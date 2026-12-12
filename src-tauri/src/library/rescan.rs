@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::db::{delete_unused_tags, insert_clip, path_text, Library, NewClip};
+use super::names::sanitize_file_name;
 use crate::error::Result;
 
 impl Library {
@@ -30,7 +31,10 @@ impl Library {
             rows
         };
         // File checks and probing happen without the lock held.
-        let (present, gone): (Vec<_>, Vec<_>) = known.into_iter().partition(|(_, p)| p.exists());
+        let listed: HashSet<String> = on_disk.iter().map(|f| path_key(&f.path)).collect();
+        let (gone, present): (Vec<_>, Vec<_>) = known
+            .into_iter()
+            .partition(|(_, p)| is_gone(p, clips_dir, &listed));
         let present: HashSet<String> = present.iter().map(|(_, p)| path_key(p)).collect();
         let new_files: Vec<FoundClip> = on_disk
             .into_iter()
@@ -43,8 +47,13 @@ impl Library {
         }
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        for (id, _) in &gone {
-            tx.execute("DELETE FROM clips WHERE id = ?1", [id])?;
+        let mut changed = false;
+        for (id, path) in &gone {
+            // The row may have been renamed or repointed since the snapshot.
+            changed |= tx.execute(
+                "DELETE FROM clips WHERE id = ?1 AND path = ?2",
+                params![id, path_text(path)],
+            )? > 0;
         }
         for found in new_files {
             let path = path_text(&found.path);
@@ -76,10 +85,11 @@ impl Library {
                     tracks: Vec::new(),
                 },
             )?;
+            changed = true;
         }
         delete_unused_tags(&tx)?;
         tx.commit()?;
-        Ok(true)
+        Ok(changed)
     }
 
     /// Rewrites clip and thumbnail paths under `old_dir` to the same place under `new_dir`,
@@ -100,7 +110,7 @@ impl Library {
                 .collect::<rusqlite::Result<_>>()?;
             rows
         };
-        let moved = |p: &Path| p.strip_prefix(old_dir).ok().map(|rest| new_dir.join(rest));
+        let moved = |p: &Path| strip_prefix_ci(p, old_dir).map(|rest| new_dir.join(rest));
         for (id, path, thumbnail) in rows {
             let new_path = moved(&path);
             let new_thumbnail = thumbnail.as_deref().and_then(moved);
@@ -190,16 +200,48 @@ fn clip_files(clips_dir: &Path) -> Result<Vec<ClipFile>> {
     Ok(found)
 }
 
-/// The existing game named `folder`, else `folder:<lowercased folder>`.
+/// The existing game whose name is `folder`, else one whose sanitized name (what its clip
+/// folder is called) is `folder`, both compared case-insensitively; else
+/// `folder:<lowercased folder>`.
 fn game_id_for_folder(conn: &Connection, folder: &str) -> Result<String> {
-    let existing = conn
-        .query_row(
-            "SELECT id FROM games WHERE name = ?1 ORDER BY id LIMIT 1",
-            [folder],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(existing.unwrap_or_else(|| format!("folder:{}", folder.to_lowercase())))
+    let mut stmt = conn.prepare("SELECT id, name FROM games ORDER BY id")?;
+    let games = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let wanted = folder.to_lowercase();
+    let exact = games.iter().find(|(_, name)| name.to_lowercase() == wanted);
+    let sanitized = || {
+        games
+            .iter()
+            .find(|(_, name)| sanitize_file_name(name).to_lowercase() == wanted)
+    };
+    Ok(exact
+        .or_else(sanitized)
+        .map(|(id, _)| id.clone())
+        .unwrap_or_else(|| format!("folder:{wanted}")))
+}
+
+/// Whether the row at `path` should be dropped: only rows under `clips_dir` (whose
+/// listing just succeeded) that were not listed and are confirmed missing. A file whose
+/// existence cannot be determined counts as present.
+fn is_gone(path: &Path, clips_dir: &Path, listed: &HashSet<String>) -> bool {
+    strip_prefix_ci(path, clips_dir).is_some()
+        && !listed.contains(&path_key(path))
+        && matches!(path.try_exists(), Ok(false))
+}
+
+/// `path` relative to `dir`, comparing components case-insensitively as Windows does.
+fn strip_prefix_ci(path: &Path, dir: &Path) -> Option<PathBuf> {
+    let mut rest = path.components();
+    for want in dir.components() {
+        let got = rest.next()?;
+        let same = got.as_os_str().to_string_lossy().to_lowercase()
+            == want.as_os_str().to_string_lossy().to_lowercase();
+        if !same {
+            return None;
+        }
+    }
+    Some(rest.as_path().to_path_buf())
 }
 
 /// Windows paths compare case-insensitively.
@@ -307,5 +349,112 @@ mod tests {
         assert_eq!(clip.path, new.join("Hades").join("a.mp4"));
         assert_eq!(clip.thumbnail_path, moved.thumbnail_path);
         assert_eq!(lib.get(elsewhere.id).unwrap(), elsewhere);
+    }
+
+    #[test]
+    fn rescan_keeps_rows_outside_clips_dir_even_if_file_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let clips_dir = dir.path().join("clips");
+        fs::create_dir_all(&clips_dir).unwrap();
+        let outside = lib
+            .add_clip(new_clip(&dir.path().join("offline share"), "a", 1))
+            .unwrap();
+        fs::remove_file(&outside.path).unwrap();
+        assert!(!lib.rescan(&clips_dir, no_probe).unwrap());
+        assert_eq!(lib.list_clips().unwrap(), vec![outside]);
+    }
+
+    #[test]
+    fn rescan_does_not_delete_a_row_whose_path_changed_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let added = lib.add_clip(new_clip(dir.path(), "a", 1)).unwrap();
+        fs::remove_file(&added.path).unwrap();
+        // A dropped-in file makes rescan probe between its snapshot and its write.
+        fs::write(dir.path().join("Hades").join("dropped.mp4"), b"x").unwrap();
+        let renamed = dir.path().join("Hades").join("renamed.mp4");
+        fs::write(&renamed, b"x").unwrap();
+        lib.rescan(dir.path(), |_| {
+            // Simulates a rename on another thread after the snapshot was taken.
+            lib.conn()
+                .execute(
+                    "UPDATE clips SET path = ?1 WHERE id = ?2",
+                    params![path_text(&renamed), added.id],
+                )
+                .unwrap();
+            None
+        })
+        .unwrap();
+        assert_eq!(lib.get(added.id).unwrap().path, renamed);
+    }
+
+    #[test]
+    fn rescan_matches_games_by_sanitized_name_case_insensitively() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let mut ori = new_clip(&dir.path().join("elsewhere"), "known", 1);
+        ori.game_id = "steam:1057090".into();
+        ori.game_name = "Ori: Will of the Wisps".into();
+        lib.add_clip(ori).unwrap();
+        let folder = dir.path().join("clips").join("ori will of the wisps");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("dropped.mp4"), b"x").unwrap();
+
+        assert!(lib.rescan(&dir.path().join("clips"), no_probe).unwrap());
+
+        let dropped = lib
+            .list_clips()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.name == "dropped")
+            .unwrap();
+        assert_eq!(dropped.game_id, "steam:1057090");
+        assert_eq!(dropped.game_name, "Ori: Will of the Wisps");
+    }
+
+    #[test]
+    fn rescan_prefers_exact_game_name_over_sanitized_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let mut colon = new_clip(&dir.path().join("a"), "x", 1);
+        colon.game_id = "steam:1".into();
+        colon.game_name = "Ori: Will".into();
+        lib.add_clip(colon).unwrap();
+        let mut plain = new_clip(&dir.path().join("b"), "y", 2);
+        plain.game_id = "steam:2".into();
+        plain.game_name = "Ori Will".into();
+        lib.add_clip(plain).unwrap();
+        let folder = dir.path().join("clips").join("Ori Will");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("dropped.mp4"), b"x").unwrap();
+
+        assert!(lib.rescan(&dir.path().join("clips"), no_probe).unwrap());
+
+        let dropped = lib
+            .list_clips()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.name == "dropped")
+            .unwrap();
+        assert_eq!(dropped.game_id, "steam:2");
+    }
+
+    #[test]
+    fn repoint_matches_old_dir_case_insensitively() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let old = dir.path().join("Old Clips");
+        let new = dir.path().join("new");
+        let mut c = new_clip(&old, "a", 1);
+        c.thumbnail_path = Some(old.join(".thumbs").join("1.jpg"));
+        let moved = lib.add_clip(c).unwrap();
+
+        let old_other_case = PathBuf::from(path_text(&old).to_uppercase());
+        lib.repoint(&old_other_case, &new).unwrap();
+
+        let clip = lib.get(moved.id).unwrap();
+        assert_eq!(clip.path, new.join("Hades").join("a.mp4"));
+        assert_eq!(clip.thumbnail_path, Some(new.join(".thumbs").join("1.jpg")));
     }
 }

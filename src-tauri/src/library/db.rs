@@ -264,25 +264,28 @@ impl Library {
     }
 
     /// `delete_clip` with the file-removal step supplied, so tests need not use the
-    /// real Recycle Bin. The row stays if `remove_file` fails.
+    /// real Recycle Bin. Nothing changes if the file's existence cannot be determined or
+    /// `remove_file` fails; the thumbnail goes only once the row removal has committed.
     fn delete_clip_with(
         &self,
         id: i64,
         remove_file: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<()> {
         let clip = self.get(id)?;
-        if clip.path.exists() {
+        if clip.path.try_exists()? {
             remove_file(&clip.path)?;
+        }
+        {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM clips WHERE id = ?1", [id])?;
+            delete_unused_tags(&tx)?;
+            tx.commit()?;
         }
         if let Some(thumbnail) = &clip.thumbnail_path {
             // The clip itself is gone; a thumbnail that cannot be deleted is only litter.
             let _ = fs::remove_file(thumbnail);
         }
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM clips WHERE id = ?1", [id])?;
-        delete_unused_tags(&tx)?;
-        tx.commit()?;
         Ok(())
     }
 }
@@ -641,6 +644,23 @@ pub(super) mod tests {
         lib.delete_clip_with(added.id, |_| panic!("no file to remove"))
             .unwrap();
         assert!(lib.list_clips().unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_changes_nothing_when_file_existence_is_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let thumb = dir.path().join("thumb.jpg");
+        fs::write(&thumb, b"jpg").unwrap();
+        let mut c = new_clip(dir.path(), "a", 1);
+        // A NUL makes the existence check itself fail, standing in for an I/O error.
+        c.path = dir.path().join("Hades").join("bad\0name.mp4");
+        c.thumbnail_path = Some(thumb.clone());
+        let added = lib.add_clip(c).unwrap();
+        let result = lib.delete_clip_with(added.id, |_| panic!("must not remove"));
+        assert!(matches!(result, Err(AppError::Io(_))));
+        assert_eq!(lib.get(added.id).unwrap(), added);
+        assert!(thumb.exists());
     }
 
     #[test]
