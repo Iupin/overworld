@@ -1,0 +1,291 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import type { Clip, Settings } from "../types";
+
+vi.mock("@tauri-apps/api/core", () => ({
+  convertFileSrc: (path: string) => `http://asset.localhost/${encodeURIComponent(path)}`,
+}));
+
+vi.mock("../api", () => ({
+  listClips: vi.fn(),
+  listTags: vi.fn(),
+  getSettings: vi.fn(),
+  renameClip: vi.fn(),
+  setClipTags: vi.fn(),
+  setClipMix: vi.fn(),
+  deleteClip: vi.fn(),
+  revealClip: vi.fn(),
+  rescanLibrary: vi.fn(),
+  onClipSaved: vi.fn(),
+  onLibraryChanged: vi.fn(),
+}));
+
+import {
+  deleteClip,
+  getSettings,
+  listClips,
+  listTags,
+  onClipSaved,
+  onLibraryChanged,
+  renameClip,
+  rescanLibrary,
+  revealClip,
+  setClipTags,
+} from "../api";
+import Library from "./Library";
+
+const clip = (over: Partial<Clip> & Pick<Clip, "id" | "name">): Clip => ({
+  path: `D:\\Clips\\Hades\\${over.name}.mp4`,
+  gameId: "steam:1145360",
+  gameName: "Hades",
+  createdAt: 1_765_500_000,
+  durationMs: 30_000,
+  sizeBytes: 1_000,
+  thumbnailPath: `C:\\Data\\thumbs\\${over.id}.jpg`,
+  tags: [],
+  tracks: [
+    { index: 1, label: "Game", inMix: true },
+    { index: 2, label: "Microphone", inMix: true },
+  ],
+  ...over,
+});
+
+const bossRun = clip({ id: 1, name: "Boss run", tags: ["funny"], createdAt: 1_765_500_300 });
+const chase = clip({ id: 2, name: "Chase", durationMs: 65_000, createdAt: 1_765_500_200 });
+const halo = clip({
+  id: 3,
+  name: "Warthog",
+  gameId: "steam:1240440",
+  gameName: "Halo",
+  createdAt: 1_765_500_100,
+});
+
+let clipSaved: (c: Clip) => void;
+let libraryChanged: () => void;
+
+const cardNames = () => screen.getAllByRole("article").map((a) => a.getAttribute("aria-label"));
+
+async function renderLibrary(gameId: string | null = null, onRescanned = vi.fn()) {
+  render(<Library gameId={gameId} onRescanned={onRescanned} />);
+  await screen.findAllByRole("article");
+}
+
+describe("Library", () => {
+  beforeEach(() => {
+    vi.mocked(listClips).mockReset().mockResolvedValue([bossRun, chase, halo]);
+    vi.mocked(listTags).mockReset().mockResolvedValue(["funny", "boss fight"]);
+    vi.mocked(getSettings).mockReset().mockResolvedValue({ hotkey: "Ctrl+Shift+S" } as Settings);
+    vi.mocked(renameClip).mockReset();
+    vi.mocked(setClipTags).mockReset();
+    vi.mocked(deleteClip).mockReset().mockResolvedValue(undefined);
+    vi.mocked(revealClip).mockReset().mockResolvedValue(undefined);
+    vi.mocked(rescanLibrary).mockReset().mockResolvedValue([bossRun, chase, halo]);
+    vi.mocked(onClipSaved)
+      .mockReset()
+      .mockImplementation(async (h) => {
+        clipSaved = h;
+        return () => {};
+      });
+    vi.mocked(onLibraryChanged)
+      .mockReset()
+      .mockImplementation(async (h) => {
+        libraryChanged = h;
+        return () => {};
+      });
+  });
+
+  it("renders a card per clip, newest first, with duration and tags", async () => {
+    await renderLibrary();
+    expect(cardNames()).toEqual(["Boss run", "Chase", "Warthog"]);
+    const card = screen.getByRole("article", { name: "Chase" });
+    expect(within(card).getByText("1:05")).toBeInTheDocument();
+    const thumb = screen.getByRole("button", { name: "Play Boss run" }).querySelector("img");
+    expect(thumb).toHaveAttribute(
+      "src",
+      `http://asset.localhost/${encodeURIComponent("C:\\Data\\thumbs\\1.jpg")}`,
+    );
+    expect(within(screen.getByRole("article", { name: "Boss run" })).getByText("funny")).toBeInTheDocument();
+  });
+
+  it("shows only the selected game's clips", async () => {
+    await renderLibrary("steam:1240440");
+    expect(cardNames()).toEqual(["Warthog"]);
+  });
+
+  it("filters by text and sorts by the chosen key", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.selectOptions(screen.getByLabelText("Sort"), "Name (A–Z)");
+    expect(cardNames()).toEqual(["Boss run", "Chase", "Warthog"]);
+    await user.selectOptions(screen.getByLabelText("Sort"), "Longest");
+    expect(cardNames()[0]).toBe("Chase");
+    await user.type(screen.getByLabelText("Search"), "WART");
+    expect(cardNames()).toEqual(["Warthog"]);
+  });
+
+  it("filters by tag", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.type(screen.getByLabelText("Filter by tag"), "funny{Enter}");
+    expect(cardNames()).toEqual(["Boss run"]);
+    const filters = screen.getByRole("search", { name: "Filters" });
+    await user.click(within(filters).getByRole("button", { name: "Remove tag funny" }));
+    expect(cardNames()).toHaveLength(3);
+  });
+
+  it("commits a rename on Enter", async () => {
+    vi.mocked(renameClip).mockResolvedValue({ ...chase, name: "Best chase" });
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.click(screen.getByRole("button", { name: "Chase" }));
+    const input = screen.getByLabelText("Clip name");
+    await user.clear(input);
+    await user.type(input, "Best chase{Enter}");
+    expect(renameClip).toHaveBeenCalledWith(2, "Best chase");
+    expect(await screen.findByRole("article", { name: "Best chase" })).toBeInTheDocument();
+    expect(screen.queryByLabelText("Clip name")).not.toBeInTheDocument();
+  });
+
+  it("cancels a rename on Escape", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.click(screen.getByRole("button", { name: "Chase" }));
+    await user.type(screen.getByLabelText("Clip name"), " nope{Escape}");
+    expect(renameClip).not.toHaveBeenCalled();
+    expect(screen.queryByLabelText("Clip name")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Chase" })).toBeInTheDocument();
+  });
+
+  it("shows a rename error and keeps editing", async () => {
+    vi.mocked(renameClip).mockRejectedValue({ kind: "io", message: "file is in use" });
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.click(screen.getByRole("button", { name: "Chase" }));
+    await user.type(screen.getByLabelText("Clip name"), "!{Enter}");
+    expect(await screen.findByRole("alert")).toHaveTextContent("file is in use");
+    expect(screen.getByLabelText("Clip name")).toHaveValue("Chase!");
+  });
+
+  it("adds a tag on Enter via setClipTags", async () => {
+    vi.mocked(setClipTags).mockResolvedValue({ ...bossRun, tags: ["funny", "boss"] });
+    const user = userEvent.setup();
+    await renderLibrary();
+    const card = screen.getByRole("article", { name: "Boss run" });
+    await user.type(within(card).getByLabelText("Add tag"), "Boss{Enter}");
+    expect(setClipTags).toHaveBeenCalledWith(1, ["funny", "Boss"]);
+    expect(await within(card).findByText("boss")).toBeInTheDocument();
+    expect(within(card).getByLabelText("Add tag")).toHaveValue("");
+  });
+
+  it("adds a tag on comma and offers existing tags", async () => {
+    vi.mocked(setClipTags).mockResolvedValue({ ...chase, tags: ["clutch"] });
+    const user = userEvent.setup();
+    await renderLibrary();
+    const card = screen.getByRole("article", { name: "Chase" });
+    const input = within(card).getByLabelText("Add tag");
+    const options = [...(input as HTMLInputElement).list!.options].map((o) => o.value);
+    expect(options).toEqual(["funny", "boss fight"]);
+    await user.type(input, "clutch,");
+    expect(setClipTags).toHaveBeenCalledWith(2, ["clutch"]);
+  });
+
+  it("removes a tag on ×", async () => {
+    vi.mocked(setClipTags).mockResolvedValue({ ...bossRun, tags: [] });
+    const user = userEvent.setup();
+    await renderLibrary();
+    const card = screen.getByRole("article", { name: "Boss run" });
+    await user.click(within(card).getByRole("button", { name: "Remove tag funny" }));
+    expect(setClipTags).toHaveBeenCalledWith(1, []);
+  });
+
+  it("deletes only after confirmation", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    const card = screen.getByRole("article", { name: "Chase" });
+    await user.click(within(card).getByRole("button", { name: "Delete" }));
+    expect(deleteClip).not.toHaveBeenCalled();
+    await user.click(within(card).getByRole("button", { name: "Cancel" }));
+    expect(deleteClip).not.toHaveBeenCalled();
+
+    await user.click(within(card).getByRole("button", { name: "Delete" }));
+    await user.click(within(card).getByRole("button", { name: "Move to Recycle Bin" }));
+    expect(deleteClip).toHaveBeenCalledWith(2);
+    await vi.waitFor(() => expect(cardNames()).toEqual(["Boss run", "Warthog"]));
+  });
+
+  it("shows the clip in its folder", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    const card = screen.getByRole("article", { name: "Chase" });
+    await user.click(within(card).getByRole("button", { name: "Show in folder" }));
+    expect(revealClip).toHaveBeenCalledWith(2);
+  });
+
+  it("opens the player with a tick box per track and closes it on Escape", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.click(screen.getByRole("button", { name: "Play Chase" }));
+    const dialog = screen.getByRole("dialog", { name: "Chase" });
+    const audio = within(dialog).getByRole("group", { name: "Audio in this clip" });
+    expect(within(audio).getAllByRole("checkbox")).toHaveLength(2);
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("shows the empty state with the hotkey from settings", async () => {
+    vi.mocked(listClips).mockResolvedValue([]);
+    render(<Library gameId={null} />);
+    expect(
+      await screen.findByText("No clips yet. Press Ctrl+Shift+S in a game to save one."),
+    ).toBeInTheDocument();
+  });
+
+  it("says when no clip matches the filters", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.type(screen.getByLabelText("Search"), "zzz");
+    expect(screen.getByText("No clips match.")).toBeInTheDocument();
+  });
+
+  it("shows an error when the clips cannot be loaded", async () => {
+    vi.mocked(listClips).mockRejectedValue({ kind: "db", message: "database is locked" });
+    render(<Library gameId={null} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("database is locked");
+  });
+
+  it("adds a card when a clip-saved event arrives", async () => {
+    await renderLibrary();
+    await vi.waitFor(() => expect(onClipSaved).toHaveBeenCalled());
+    act(() => clipSaved(clip({ id: 9, name: "Fresh", createdAt: 1_765_600_000 })));
+    expect(cardNames()).toEqual(["Fresh", "Boss run", "Chase", "Warthog"]);
+  });
+
+  it("keeps a clip saved while the first list is still loading", async () => {
+    let resolveList!: (clips: Clip[]) => void;
+    vi.mocked(listClips).mockReturnValue(new Promise((r) => (resolveList = r)));
+    render(<Library gameId={null} />);
+    await vi.waitFor(() => expect(onClipSaved).toHaveBeenCalled());
+    act(() => clipSaved(clip({ id: 9, name: "Fresh", createdAt: 1_765_600_000 })));
+    await act(async () => resolveList([bossRun]));
+    expect(cardNames()).toEqual(["Fresh", "Boss run"]);
+  });
+
+  it("reloads on library-changed", async () => {
+    await renderLibrary();
+    await vi.waitFor(() => expect(onLibraryChanged).toHaveBeenCalled());
+    vi.mocked(listClips).mockResolvedValue([chase]);
+    act(() => libraryChanged());
+    await vi.waitFor(() => expect(cardNames()).toEqual(["Chase"]));
+  });
+
+  it("rescans the library when the window gets focus", async () => {
+    const onRescanned = vi.fn();
+    await renderLibrary(null, onRescanned);
+    vi.mocked(rescanLibrary).mockResolvedValue([halo]);
+    fireEvent.focus(window);
+    expect(rescanLibrary).toHaveBeenCalled();
+    await vi.waitFor(() => expect(cardNames()).toEqual(["Warthog"]));
+    expect(onRescanned).toHaveBeenCalled();
+  });
+});

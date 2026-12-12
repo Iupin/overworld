@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { act, render, screen } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import type { Game, RecorderStatus, Settings, Theme } from "./types";
+import type { Clip, Game, RecorderStatus, Settings, Theme } from "./types";
 
 vi.mock("./api", () => ({
   getSettings: vi.fn(),
@@ -12,6 +12,15 @@ vi.mock("./api", () => ({
   pickFolder: vi.fn(),
   listMicrophones: vi.fn(),
   completeSetup: vi.fn(),
+  listClips: vi.fn(),
+  listGames: vi.fn(),
+  listTags: vi.fn(),
+  rescanLibrary: vi.fn(),
+  onClipSaved: vi.fn(),
+  onLibraryChanged: vi.fn(),
+}));
+vi.mock("@tauri-apps/api/core", () => ({
+  convertFileSrc: (path: string) => `http://asset.localhost/${encodeURIComponent(path)}`,
 }));
 vi.mock("./theme", () => ({ applyTheme: vi.fn() }));
 
@@ -19,9 +28,15 @@ import {
   getSettings,
   getStatus,
   getTheme,
+  listClips,
+  listGames,
   listMicrophones,
+  listTags,
+  onClipSaved,
+  onLibraryChanged,
   onStatusChanged,
   onThemeChanged,
+  rescanLibrary,
 } from "./api";
 import { applyTheme } from "./theme";
 import App from "./App";
@@ -58,6 +73,24 @@ const buffering = (over: Partial<Extract<RecorderStatus, { state: "buffering" }>
     ...over,
   }) as RecorderStatus;
 
+const clip = (id: number, name: string, game: { id: string; name: string }): Clip => ({
+  id,
+  path: `D:\\Clips\\${game.name}\\${name}.mp4`,
+  gameId: game.id,
+  gameName: game.name,
+  name,
+  createdAt: 1_765_500_000 + id,
+  durationMs: 30_000,
+  sizeBytes: 1_000,
+  thumbnailPath: null,
+  tags: [],
+  tracks: [],
+});
+const hadesClip = clip(1, "Boss run", hades);
+const haloClip = clip(2, "Warthog", { id: "steam:1240440", name: "Halo" });
+const haloTheme: Theme = { ...theme, gameId: "steam:1240440", accent: "#44aa66" };
+const liveTheme: Theme = { ...theme, gameId: null, accent: "#7aa2f7" };
+
 let statusHandler: (s: RecorderStatus) => void;
 let themeHandler: (t: Theme) => void;
 const unlistenStatus = vi.fn();
@@ -69,6 +102,15 @@ describe("App", () => {
     vi.mocked(getStatus).mockReset().mockResolvedValue({ state: "idle" });
     vi.mocked(getTheme).mockReset().mockResolvedValue(theme);
     vi.mocked(listMicrophones).mockReset().mockResolvedValue([]);
+    vi.mocked(listClips).mockReset().mockResolvedValue([hadesClip, haloClip]);
+    vi.mocked(listGames).mockReset().mockResolvedValue([
+      { gameId: hades.id, gameName: "Hades", clips: 1 },
+      { gameId: haloClip.gameId, gameName: "Halo", clips: 1 },
+    ]);
+    vi.mocked(listTags).mockReset().mockResolvedValue([]);
+    vi.mocked(rescanLibrary).mockReset().mockResolvedValue([hadesClip, haloClip]);
+    vi.mocked(onClipSaved).mockReset().mockResolvedValue(() => {});
+    vi.mocked(onLibraryChanged).mockReset().mockResolvedValue(() => {});
     vi.mocked(applyTheme).mockReset();
     unlistenStatus.mockReset();
     unlistenTheme.mockReset();
@@ -144,6 +186,55 @@ describe("App", () => {
     expect(screen.getByRole("heading", { name: "About" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Library" }));
     expect(screen.getByRole("heading", { name: "Library" })).toBeInTheDocument();
+  });
+
+  describe("game rail", () => {
+    it("lists the games in the rail on the Library only", async () => {
+      const user = userEvent.setup();
+      render(<App />);
+      const rail = await screen.findByRole("navigation", { name: "Main" });
+      expect(await within(rail).findByRole("button", { name: "Hades 1" })).toBeInTheDocument();
+      expect(within(rail).getByRole("button", { name: "All clips 2" })).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: "Settings" }));
+      expect(within(rail).queryByRole("button", { name: /^All clips/ })).not.toBeInTheDocument();
+    });
+
+    it("filters the Library and applies the game's theme, then restores the live theme", async () => {
+      vi.mocked(getTheme).mockImplementation(async (id) =>
+        id === "steam:1240440" ? haloTheme : liveTheme,
+      );
+      const user = userEvent.setup();
+      render(<App />);
+      await screen.findByRole("article", { name: "Warthog" });
+      await vi.waitFor(() => expect(applyTheme).toHaveBeenCalledWith(liveTheme));
+      vi.mocked(applyTheme).mockClear();
+
+      await user.click(screen.getByRole("button", { name: "Halo 1" }));
+      expect(getTheme).toHaveBeenLastCalledWith("steam:1240440");
+      await vi.waitFor(() => expect(applyTheme).toHaveBeenCalledWith(haloTheme));
+      expect(screen.queryByRole("article", { name: "Boss run" })).not.toBeInTheDocument();
+      expect(screen.getByRole("article", { name: "Warthog" })).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: /^All clips/ }));
+      expect(getTheme).toHaveBeenLastCalledWith(null);
+      await vi.waitFor(() => expect(applyTheme).toHaveBeenLastCalledWith(liveTheme));
+      expect(screen.getByRole("article", { name: "Boss run" })).toBeInTheDocument();
+    });
+
+    it("keeps the selected game's theme when the live theme changes", async () => {
+      vi.mocked(getTheme).mockImplementation(async (id) =>
+        id === "steam:1240440" ? haloTheme : liveTheme,
+      );
+      const user = userEvent.setup();
+      render(<App />);
+      await user.click(await screen.findByRole("button", { name: "Halo 1" }));
+      await vi.waitFor(() => expect(applyTheme).toHaveBeenCalledWith(haloTheme));
+      vi.mocked(applyTheme).mockClear();
+
+      act(() => themeHandler(theme));
+      expect(applyTheme).not.toHaveBeenCalled();
+    });
   });
 
   describe("header status", () => {

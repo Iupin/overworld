@@ -1,8 +1,9 @@
 // Routing between Setup | Library | Settings | About, and the header with the recorder status.
 
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { getSettings, getStatus, getTheme, onStatusChanged, onThemeChanged } from "./api";
 import { errorMessage } from "./lib/errors";
+import GameRail from "./components/GameRail";
 import { applyTheme } from "./theme";
 import type { RecorderStatus, Settings as AppSettings } from "./types";
 import About from "./views/About";
@@ -27,6 +28,24 @@ export default function App() {
   // Once an event has arrived, the initial fetch is stale and must not overwrite it.
   const statusEventSeen = useRef(false);
   const themeEventSeen = useRef(false);
+  // The game picked in the Library's rail (null = All clips). While one is picked its theme
+  // stays applied; live theme changes apply again once All clips is picked.
+  const [railGame, setRailGame] = useState<string | null>(null);
+  const railGameRef = useRef<string | null>(null);
+  const themeRequest = useRef(0);
+  const [railReload, setRailReload] = useState(0);
+
+  const selectRailGame = useCallback((gameId: string | null) => {
+    if (gameId === railGameRef.current) return;
+    railGameRef.current = gameId;
+    setRailGame(gameId);
+    const request = ++themeRequest.current;
+    // getTheme(null) is the live theme. A failed theme keeps the current colours.
+    getTheme(gameId)
+      .then((t) => request === themeRequest.current && applyTheme(t))
+      .catch(() => {});
+  }, []);
+  const reloadRail = useCallback(() => setRailReload((n) => n + 1), []);
 
   useEffect(() => {
     let cancelled = false;
@@ -47,6 +66,8 @@ export default function App() {
       }),
       onThemeChanged((t) => {
         themeEventSeen.current = true;
+        if (railGameRef.current !== null) return;
+        themeRequest.current++; // newer than any pending getTheme(null)
         applyTheme(t);
       }),
     ];
@@ -57,7 +78,7 @@ export default function App() {
         if (!statusEventSeen.current) setStatus(s);
         const game = s.state === "buffering" || s.state === "paused" ? s.game.id : null;
         return getTheme(game).then((t) => {
-          if (!cancelled && !themeEventSeen.current) applyTheme(t);
+          if (!cancelled && !themeEventSeen.current && railGameRef.current === null) applyTheme(t);
         });
       })
       .catch((e) => {
@@ -90,19 +111,23 @@ export default function App() {
       <Header status={status} statusError={statusError} />
       <nav className="ow-rail" aria-label="Main">
         {NAV.map(({ view: v, label }) => (
-          <button
-            key={v}
-            type="button"
-            className={`ow-rail-item ow-rail-${v}`}
-            aria-current={view === v ? "page" : undefined}
-            onClick={() => setView(v)}
-          >
-            {label}
-          </button>
+          <Fragment key={v}>
+            <button
+              type="button"
+              className={`ow-rail-item ow-rail-${v}`}
+              aria-current={view === v ? "page" : undefined}
+              onClick={() => setView(v)}
+            >
+              {label}
+            </button>
+            {v === "library" && view === "library" && (
+              <GameRail selected={railGame} onSelect={selectRailGame} reloadKey={railReload} />
+            )}
+          </Fragment>
         ))}
       </nav>
       <main className="ow-main">
-        {view === "library" && <Library />}
+        {view === "library" && <Library gameId={railGame} onRescanned={reloadRail} />}
         {view === "settings" && <Settings />}
         {view === "about" && <About />}
       </main>

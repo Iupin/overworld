@@ -363,3 +363,290 @@ select {
   align-self: flex-end;
   padding: 10px 28px;
 }
+
+/* ---- Library: game rail, toolbar, clip grid, player ---- */
+
+.ow-games {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 2px 0 6px 10px;
+  padding-left: 6px;
+  border-left: 1px solid var(--ow-border);
+}
+
+.ow-game {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+  color: var(--ow-text-muted);
+}
+
+.ow-game:hover {
+  background: var(--ow-hover);
+  color: var(--ow-text);
+}
+
+.ow-game[aria-pressed="true"] {
+  color: var(--ow-text);
+  background: color-mix(in srgb, var(--ow-accent) 14%, transparent);
+}
+
+.ow-game-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ow-game-count {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ow-text-muted);
+}
+
+.ow-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+.ow-search {
+  width: 220px;
+}
+
+.ow-sort {
+  width: auto;
+  margin-left: auto;
+}
+
+.ow-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.ow-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 4px 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: color-mix(in srgb, var(--ow-accent) 18%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ow-accent) 40%, transparent);
+}
+
+.ow-tag::before {
+  content: "#";
+  color: var(--ow-text-muted);
+}
+
+.ow-tag-remove {
+  padding: 0 4px;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  cursor: pointer;
+  color: var(--ow-text-muted);
+  line-height: 1.2;
+}
+
+.ow-tag-remove:hover:not(:disabled) {
+  color: var(--ow-text);
+  background: var(--ow-hover);
+}
+
+.ow-tag-input {
+  width: 110px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px dashed var(--ow-border);
+  background: none;
+  font-size: 12px;
+}
+
+.ow-tag-input:focus {
+  border-style: solid;
+  border-color: var(--ow-accent);
+}
+
+.ow-empty {
+  margin: 48px 0;
+  text-align: center;
+}
+
+.ow-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 16px;
+}
+
+.ow-card {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: var(--ow-radius);
+  border: 1px solid var(--ow-border);
+  background: var(--ow-raised);
+}
+
+.ow-thumb {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  padding: 0;
+  border: 0;
+  cursor: pointer;
+  background: color-mix(in srgb, var(--ow-dominant) 60%, var(--ow-surface));
+}
+
+.ow-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.ow-thumb:hover img {
+  filter: brightness(1.1);
+}
+
+.ow-duration {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: color-mix(in srgb, var(--ow-surface) 80%, transparent);
+}
+
+.ow-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px 12px;
+}
+
+.ow-clip-name {
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+  font-weight: 600;
+  cursor: text;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ow-clip-name:hover {
+  text-decoration: underline dotted var(--ow-text-muted);
+}
+
+.ow-clip-name-input {
+  padding: 2px 6px;
+  font-weight: 600;
+}
+
+.ow-card-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.ow-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ow-card-actions .ow-button {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.ow-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: color-mix(in srgb, var(--ow-surface) 82%, transparent);
+  backdrop-filter: blur(4px);
+}
+
+.ow-player {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: min(1100px, 100%);
+  max-height: 100%;
+  overflow-y: auto;
+  padding: 16px;
+  border-radius: 12px;
+  border: 1px solid var(--ow-border);
+  background: var(--ow-dominant);
+}
+
+.ow-player-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ow-player-title {
+  margin: 0;
+  font-size: 16px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ow-player-video {
+  width: 100%;
+  max-height: 70vh;
+  border-radius: 6px;
+  background: var(--ow-surface);
+}
+
+.ow-tracks {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 18px;
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--ow-radius);
+  border: 1px solid var(--ow-border);
+}
+
+.ow-tracks legend {
+  padding: 0 4px;
+}
+
+.ow-track {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.ow-track input {
+  accent-color: var(--ow-accent);
+}

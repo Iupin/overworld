@@ -1,4 +1,194 @@
-// Clip library view. Placeholder until the Library task replaces it.
-export default function Library() {
-  return <h1 className="ow-view-title">Library</h1>;
+// Clip library: grid of clips filtered by the rail's game, tags and text, sorted; plays a clip
+// in the Player. Reloads on clip-saved / library-changed and rescans the folder on window focus.
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  getSettings,
+  listClips,
+  listTags,
+  onClipSaved,
+  onLibraryChanged,
+  rescanLibrary,
+} from "../api";
+import ClipCard from "../components/ClipCard";
+import Player from "../components/Player";
+import TagEditor from "../components/TagEditor";
+import { errorMessage } from "../lib/errors";
+import { applyQuery, type SortKey } from "../lib/filter";
+import type { Clip } from "../types";
+
+interface Props {
+  /** The game selected in the rail; null = all clips. */
+  gameId: string | null;
+  /** Called after a rescan on window focus has reloaded the clips. */
+  onRescanned?: () => void;
+}
+
+const SORTS: { label: string; sort: SortKey; ascending: boolean }[] = [
+  { label: "Newest", sort: "date", ascending: false },
+  { label: "Oldest", sort: "date", ascending: true },
+  { label: "Name (A–Z)", sort: "name", ascending: true },
+  { label: "Name (Z–A)", sort: "name", ascending: false },
+  { label: "Longest", sort: "duration", ascending: false },
+  { label: "Shortest", sort: "duration", ascending: true },
+];
+
+const upsert = (clips: Clip[], clip: Clip) =>
+  clips.some((c) => c.id === clip.id) ? clips.map((c) => (c.id === clip.id ? clip : c)) : [clip, ...clips];
+
+export default function Library({ gameId, onRescanned }: Props) {
+  const [clips, setClips] = useState<Clip[] | null>(null);
+  const [allTags, setAllTags] = useState<string[]>([]);
+  const [hotkey, setHotkey] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [text, setText] = useState("");
+  const [filterTags, setFilterTags] = useState<string[]>([]);
+  const [sortIndex, setSortIndex] = useState(0);
+  const [playingId, setPlayingId] = useState<number | null>(null);
+
+  // Only the latest load applies. Clips saved while a load is in flight may be missing from
+  // its result, so they are kept until a load that started after them has landed.
+  const loadSeq = useRef(0);
+  const savedDuringLoad = useRef<{ seq: number; clip: Clip }[]>([]);
+  const onRescannedRef = useRef(onRescanned);
+  onRescannedRef.current = onRescanned;
+
+  const load = useCallback((fetch: () => Promise<Clip[]>, after?: () => void) => {
+    const seq = ++loadSeq.current;
+    fetch()
+      .then((list) => {
+        if (seq !== loadSeq.current) return;
+        const missed = savedDuringLoad.current
+          .filter((s) => s.seq >= seq && !list.some((c) => c.id === s.clip.id))
+          .map((s) => s.clip);
+        savedDuringLoad.current = [];
+        setClips([...missed, ...list]);
+        setLoadError(null);
+        after?.();
+      })
+      .catch((e) => seq === loadSeq.current && setLoadError(errorMessage(e)));
+  }, []);
+
+  const loadTags = useCallback(() => {
+    listTags()
+      .then(setAllTags)
+      // Autocomplete is a convenience; without it tags can still be typed.
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    load(listClips);
+    loadTags();
+    getSettings()
+      .then((s) => !cancelled && setHotkey(s.hotkey))
+      .catch(() => {});
+
+    const subscriptions = [
+      onClipSaved((clip) => {
+        savedDuringLoad.current.push({ seq: loadSeq.current, clip });
+        setClips((cs) => upsert(cs ?? [], clip));
+      }),
+      onLibraryChanged(() => {
+        load(listClips);
+        loadTags();
+      }),
+    ];
+    const onFocus = () => load(rescanLibrary, () => onRescannedRef.current?.());
+    window.addEventListener("focus", onFocus);
+
+    return () => {
+      cancelled = true;
+      loadSeq.current++;
+      window.removeEventListener("focus", onFocus);
+      for (const subscription of subscriptions) {
+        subscription.then((unlisten) => unlisten()).catch(() => {});
+      }
+    };
+  }, [load, loadTags]);
+
+  const { sort, ascending } = SORTS[sortIndex];
+  const shown = useMemo(
+    () => (clips ? applyQuery(clips, { gameId, tags: filterTags, text, sort, ascending }) : []),
+    [clips, gameId, filterTags, text, sort, ascending],
+  );
+  const playing = clips?.find((c) => c.id === playingId) ?? null;
+
+  const onChanged = useCallback(
+    (clip: Clip) => {
+      setClips((cs) => (cs ? upsert(cs, clip) : cs));
+      loadTags();
+    },
+    [loadTags],
+  );
+  const closePlayer = useCallback(() => setPlayingId(null), []);
+
+  return (
+    <section className="ow-library">
+      <h1 className="ow-view-title">Library</h1>
+      <div className="ow-toolbar" role="search" aria-label="Filters">
+        <input
+          className="ow-input ow-search"
+          type="search"
+          aria-label="Search"
+          placeholder="Search"
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+        />
+        <TagEditor
+          tags={filterTags}
+          suggestions={allTags}
+          onChange={(tags) => {
+            setFilterTags(tags);
+            return true;
+          }}
+          label="Filter by tag"
+          placeholder="Filter by tag"
+        />
+        <select
+          className="ow-input ow-sort"
+          aria-label="Sort"
+          value={sortIndex}
+          onChange={(e) => setSortIndex(Number(e.target.value))}
+        >
+          {SORTS.map((s, i) => (
+            <option key={s.label} value={i}>
+              {s.label}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      {loadError && (
+        <p className="ow-error" role="alert">
+          Could not load clips: {loadError}
+        </p>
+      )}
+
+      {clips === null ? (
+        !loadError && <div aria-busy="true" />
+      ) : clips.length === 0 ? (
+        <p className="ow-empty ow-muted">
+          No clips yet. Press {hotkey ?? "the save hotkey"} in a game to save one.
+        </p>
+      ) : shown.length === 0 ? (
+        <p className="ow-empty ow-muted">No clips match.</p>
+      ) : (
+        <div className="ow-grid">
+          {shown.map((clip) => (
+            <ClipCard
+              key={clip.id}
+              clip={clip}
+              allTags={allTags}
+              onOpen={() => setPlayingId(clip.id)}
+              onChanged={onChanged}
+              onDeleted={(id) => setClips((cs) => cs && cs.filter((c) => c.id !== id))}
+            />
+          ))}
+        </div>
+      )}
+
+      {playing && <Player key={playing.id} clip={playing} onClose={closePlayer} onChanged={onChanged} />}
+    </section>
+  );
 }
