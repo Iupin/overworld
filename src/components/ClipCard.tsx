@@ -103,7 +103,11 @@ export default function ClipCard({ clip, allTags, onOpen, onChanged, onDeleted }
             onChange={(e) => setEditing(e.target.value)}
             onKeyDown={onNameKey}
             // Only Enter renames; clicking away cancels like Escape.
-            onBlur={() => !saving && setEditing(null)}
+            onBlur={() => {
+              if (saving) return;
+              setEditing(null);
+              setError(null);
+            }}
           />
         )}
         <div className="ow-card-meta ow-muted">

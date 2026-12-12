@@ -20,8 +20,9 @@ import type { Clip } from "../types";
 interface Props {
   /** The game selected in the rail; null = all clips. */
   gameId: string | null;
-  /** Called after a rescan on window focus has reloaded the clips. */
-  onRescanned?: () => void;
+  /** Called when clips may have come or gone (a delete, or a rescan on window focus), so
+   *  the game rail can reload its counts. The backend emits no event for either. */
+  onLibraryMutated?: () => void;
 }
 
 const SORTS: { label: string; sort: SortKey; ascending: boolean }[] = [
@@ -36,7 +37,7 @@ const SORTS: { label: string; sort: SortKey; ascending: boolean }[] = [
 const upsert = (clips: Clip[], clip: Clip) =>
   clips.some((c) => c.id === clip.id) ? clips.map((c) => (c.id === clip.id ? clip : c)) : [clip, ...clips];
 
-export default function Library({ gameId, onRescanned }: Props) {
+export default function Library({ gameId, onLibraryMutated }: Props) {
   const [clips, setClips] = useState<Clip[] | null>(null);
   const [allTags, setAllTags] = useState<string[]>([]);
   const [hotkey, setHotkey] = useState<string | null>(null);
@@ -50,8 +51,8 @@ export default function Library({ gameId, onRescanned }: Props) {
   // its result, so they are kept until a load that started after them has landed.
   const loadSeq = useRef(0);
   const savedDuringLoad = useRef<{ seq: number; clip: Clip }[]>([]);
-  const onRescannedRef = useRef(onRescanned);
-  onRescannedRef.current = onRescanned;
+  const onMutatedRef = useRef(onLibraryMutated);
+  onMutatedRef.current = onLibraryMutated;
 
   const load = useCallback((fetch: () => Promise<Clip[]>, after?: () => void) => {
     const seq = ++loadSeq.current;
@@ -94,7 +95,7 @@ export default function Library({ gameId, onRescanned }: Props) {
         loadTags();
       }),
     ];
-    const onFocus = () => load(rescanLibrary, () => onRescannedRef.current?.());
+    const onFocus = () => load(rescanLibrary, () => onMutatedRef.current?.());
     window.addEventListener("focus", onFocus);
 
     return () => {
@@ -118,6 +119,14 @@ export default function Library({ gameId, onRescanned }: Props) {
     (clip: Clip) => {
       setClips((cs) => (cs ? upsert(cs, clip) : cs));
       loadTags();
+    },
+    [loadTags],
+  );
+  const onDeleted = useCallback(
+    (id: number) => {
+      setClips((cs) => cs && cs.filter((c) => c.id !== id));
+      loadTags();
+      onMutatedRef.current?.();
     },
     [loadTags],
   );
@@ -182,7 +191,7 @@ export default function Library({ gameId, onRescanned }: Props) {
               allTags={allTags}
               onOpen={() => setPlayingId(clip.id)}
               onChanged={onChanged}
-              onDeleted={(id) => setClips((cs) => cs && cs.filter((c) => c.id !== id))}
+              onDeleted={onDeleted}
             />
           ))}
         </div>

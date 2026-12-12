@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
@@ -49,9 +49,28 @@ function deferred<T>() {
 
 const video = () => document.querySelector("video") as HTMLVideoElement;
 
+// jsdom has no media playback; these stand in for the element's methods.
+const pause = vi.fn();
+const play = vi.fn();
+const load = vi.fn();
+
+function setPaused(paused: boolean) {
+  Object.defineProperty(video(), "paused", { configurable: true, get: () => paused });
+}
+
 describe("Player", () => {
   beforeEach(() => {
     vi.mocked(setClipMix).mockReset();
+    pause.mockReset();
+    play.mockReset().mockResolvedValue(undefined);
+    load.mockReset();
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(pause);
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(play);
+    vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(load);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   it("plays the clip with controls and autoplay", () => {
@@ -112,6 +131,19 @@ describe("Player", () => {
     expect(screen.getByRole("checkbox", { name: "Microphone" })).toBeEnabled();
   });
 
+  it("releases the file while the mix is updating", async () => {
+    const pending = deferred<Clip>();
+    vi.mocked(setClipMix).mockReturnValue(pending.promise);
+    const user = userEvent.setup();
+    render(<Harness />);
+    setPaused(false);
+    await user.click(screen.getByRole("checkbox", { name: "Microphone" }));
+    expect(video()).not.toHaveAttribute("src");
+    expect(pause).toHaveBeenCalled();
+    expect(load).toHaveBeenCalled();
+    await act(async () => pending.resolve({ ...clip, tracks: [clip.tracks[0], { ...clip.tracks[1], inMix: false }] }));
+  });
+
   it("reloads the video at the same position after the mix changes", async () => {
     vi.mocked(setClipMix).mockResolvedValue({
       ...clip,
@@ -120,15 +152,54 @@ describe("Player", () => {
     const user = userEvent.setup();
     render(<Harness />);
     const before = video().getAttribute("src");
+    expect(before).toMatch(/\?v=0$/);
     video().currentTime = 12.5;
+    setPaused(false);
 
     await user.click(screen.getByRole("checkbox", { name: "Microphone" }));
-    await vi.waitFor(() => expect(video().getAttribute("src")).not.toBe(before));
-    expect(video().getAttribute("src")).toMatch(/\?v=\d+$/);
+    await vi.waitFor(() => expect(video().getAttribute("src")).toMatch(/\?v=1$/));
 
     video().currentTime = 0;
     fireEvent.loadedMetadata(video());
     expect(video().currentTime).toBe(12.5);
+    expect(play).toHaveBeenCalled();
+  });
+
+  it("restores the same source and position when the mix change fails", async () => {
+    vi.mocked(setClipMix).mockRejectedValue({ kind: "ffmpeg", message: "remix failed" });
+    const user = userEvent.setup();
+    render(<Harness />);
+    const before = video().getAttribute("src");
+    video().currentTime = 7;
+    setPaused(false);
+
+    await user.click(screen.getByRole("checkbox", { name: "Microphone" }));
+    await screen.findByRole("alert");
+    expect(video().getAttribute("src")).toBe(before);
+    expect(screen.getByRole("checkbox", { name: "Microphone" })).toBeChecked();
+
+    video().currentTime = 0;
+    fireEvent.loadedMetadata(video());
+    expect(video().currentTime).toBe(7);
+  });
+
+  it("keeps a paused video paused after the reload", async () => {
+    vi.mocked(setClipMix).mockResolvedValue({
+      ...clip,
+      tracks: [clip.tracks[0], { ...clip.tracks[1], inMix: false }],
+    });
+    const user = userEvent.setup();
+    render(<Harness />);
+    video().currentTime = 3;
+    setPaused(true);
+
+    await user.click(screen.getByRole("checkbox", { name: "Microphone" }));
+    await vi.waitFor(() => expect(video().getAttribute("src")).toMatch(/\?v=1$/));
+    pause.mockClear();
+    fireEvent.loadedMetadata(video());
+    expect(pause).toHaveBeenCalled();
+    expect(play).not.toHaveBeenCalled();
+    expect(video().currentTime).toBe(3);
   });
 
   it("closes on Escape and on the close button", async () => {

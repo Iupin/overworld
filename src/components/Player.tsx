@@ -17,7 +17,10 @@ export default function Player({ clip, onClose, onChanged }: Props) {
   const videoRef = useRef<HTMLVideoElement>(null);
   // Bumped after each remix: the file on disk was rewritten, so the source must not be cached.
   const [version, setVersion] = useState(0);
-  const resumeAt = useRef<number | null>(null);
+  // While the mix is rebuilt the video lets go of the file: Windows refuses to rewrite a file
+  // that is open elsewhere. Where to pick up again once the source is back.
+  const [released, setReleased] = useState(false);
+  const resume = useRef<{ time: number; paused: boolean } | null>(null);
   // The ticks being saved; null when the clip's own `inMix` values are shown.
   const [pending, setPending] = useState<number[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -36,24 +39,38 @@ export default function Player({ clip, onClose, onChanged }: Props) {
     const next = on ? [...ticked, index].sort((a, b) => a - b) : ticked.filter((i) => i !== index);
     setPending(next);
     setError(null);
+    releaseFile();
     try {
       const updated = await setClipMix(clip.id, next);
-      resumeAt.current = videoRef.current?.currentTime ?? null;
       onChanged(updated);
       setVersion((v) => v + 1);
     } catch (e) {
       setError(errorMessage(e));
     } finally {
       setPending(null);
+      setReleased(false); // the source comes back: the new version on success, else the old one
     }
+  }
+
+  function releaseFile() {
+    const video = videoRef.current;
+    if (!video) return;
+    resume.current = { time: video.currentTime, paused: video.paused };
+    video.pause();
+    video.removeAttribute("src");
+    video.load();
+    setReleased(true);
   }
 
   function onLoadedMetadata() {
     const video = videoRef.current;
-    if (video && resumeAt.current !== null) {
-      video.currentTime = resumeAt.current;
-      resumeAt.current = null;
-    }
+    const at = resume.current;
+    if (!video || !at) return;
+    resume.current = null;
+    video.currentTime = at.time;
+    // Pausing now also stops autoplay from starting it again.
+    if (at.paused) video.pause();
+    else video.play().catch(() => {});
   }
 
   return (
@@ -74,7 +91,7 @@ export default function Player({ clip, onClose, onChanged }: Props) {
         <video
           ref={videoRef}
           className="ow-player-video"
-          src={`${convertFileSrc(clip.path)}?v=${version}`}
+          src={released ? undefined : `${convertFileSrc(clip.path)}?v=${version}`}
           controls
           autoPlay
           onLoadedMetadata={onLoadedMetadata}

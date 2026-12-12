@@ -66,8 +66,8 @@ let libraryChanged: () => void;
 
 const cardNames = () => screen.getAllByRole("article").map((a) => a.getAttribute("aria-label"));
 
-async function renderLibrary(gameId: string | null = null, onRescanned = vi.fn()) {
-  render(<Library gameId={gameId} onRescanned={onRescanned} />);
+async function renderLibrary(gameId: string | null = null, onLibraryMutated = vi.fn()) {
+  render(<Library gameId={gameId} onLibraryMutated={onLibraryMutated} />);
   await screen.findAllByRole("article");
 }
 
@@ -214,6 +214,69 @@ describe("Library", () => {
     await vi.waitFor(() => expect(cardNames()).toEqual(["Boss run", "Warthog"]));
   });
 
+  it("reloads tags and reports the change after a delete", async () => {
+    const onLibraryMutated = vi.fn();
+    const user = userEvent.setup();
+    await renderLibrary(null, onLibraryMutated);
+    await vi.waitFor(() => expect(listTags).toHaveBeenCalledTimes(1));
+    const card = screen.getByRole("article", { name: "Boss run" });
+    await user.click(within(card).getByRole("button", { name: "Delete" }));
+    await user.click(within(card).getByRole("button", { name: "Move to Recycle Bin" }));
+    await vi.waitFor(() => expect(onLibraryMutated).toHaveBeenCalled());
+    expect(listTags).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the card and the confirmation when the delete fails", async () => {
+    vi.mocked(deleteClip).mockRejectedValue({ kind: "io", message: "file is in use" });
+    const onLibraryMutated = vi.fn();
+    const user = userEvent.setup();
+    await renderLibrary(null, onLibraryMutated);
+    const card = screen.getByRole("article", { name: "Chase" });
+    await user.click(within(card).getByRole("button", { name: "Delete" }));
+    await user.click(within(card).getByRole("button", { name: "Move to Recycle Bin" }));
+    expect(await within(card).findByRole("alert")).toHaveTextContent("file is in use");
+    expect(within(card).getByRole("button", { name: "Move to Recycle Bin" })).toBeEnabled();
+    expect(cardNames()).toEqual(["Boss run", "Chase", "Warthog"]);
+    expect(onLibraryMutated).not.toHaveBeenCalled();
+  });
+
+  it("keeps the typed tag and the old tags when setClipTags fails", async () => {
+    vi.mocked(setClipTags).mockRejectedValue({ kind: "db", message: "database is locked" });
+    const user = userEvent.setup();
+    await renderLibrary();
+    await vi.waitFor(() => expect(listTags).toHaveBeenCalledTimes(1));
+    const card = screen.getByRole("article", { name: "Boss run" });
+    await user.type(within(card).getByLabelText("Add tag"), "Boss{Enter}");
+    expect(await within(card).findByRole("alert")).toHaveTextContent("database is locked");
+    expect(within(card).getByLabelText("Add tag")).toHaveValue("Boss");
+    expect(within(card).getByText("funny")).toBeInTheDocument();
+    expect(within(card).queryByText("Boss")).not.toBeInTheDocument();
+    expect(listTags).toHaveBeenCalledTimes(1);
+  });
+
+  it("reloads the known tags after the tags change", async () => {
+    vi.mocked(setClipTags).mockResolvedValue({ ...bossRun, tags: [] });
+    const user = userEvent.setup();
+    await renderLibrary();
+    await vi.waitFor(() => expect(listTags).toHaveBeenCalledTimes(1));
+    const card = screen.getByRole("article", { name: "Boss run" });
+    await user.click(within(card).getByRole("button", { name: "Remove tag funny" }));
+    await vi.waitFor(() => expect(listTags).toHaveBeenCalledTimes(2));
+  });
+
+  it("clears the rename error when the edit is cancelled by clicking away", async () => {
+    vi.mocked(renameClip).mockRejectedValue({ kind: "io", message: "file is in use" });
+    const user = userEvent.setup();
+    await renderLibrary();
+    const card = screen.getByRole("article", { name: "Chase" });
+    await user.click(within(card).getByRole("button", { name: "Chase" }));
+    await user.type(within(card).getByLabelText("Clip name"), "!{Enter}");
+    await within(card).findByRole("alert");
+    await user.click(screen.getByRole("heading", { name: "Library" }));
+    expect(within(card).queryByLabelText("Clip name")).not.toBeInTheDocument();
+    expect(within(card).queryByRole("alert")).not.toBeInTheDocument();
+  });
+
   it("shows the clip in its folder", async () => {
     const user = userEvent.setup();
     await renderLibrary();
@@ -279,13 +342,23 @@ describe("Library", () => {
     await vi.waitFor(() => expect(cardNames()).toEqual(["Chase"]));
   });
 
+  it("keeps the clips and shows an error when the rescan on focus fails", async () => {
+    const onLibraryMutated = vi.fn();
+    await renderLibrary(null, onLibraryMutated);
+    vi.mocked(rescanLibrary).mockRejectedValue({ kind: "io", message: "clips folder is unavailable" });
+    fireEvent.focus(window);
+    expect(await screen.findByRole("alert")).toHaveTextContent("clips folder is unavailable");
+    expect(cardNames()).toEqual(["Boss run", "Chase", "Warthog"]);
+    expect(onLibraryMutated).not.toHaveBeenCalled();
+  });
+
   it("rescans the library when the window gets focus", async () => {
-    const onRescanned = vi.fn();
-    await renderLibrary(null, onRescanned);
+    const onLibraryMutated = vi.fn();
+    await renderLibrary(null, onLibraryMutated);
     vi.mocked(rescanLibrary).mockResolvedValue([halo]);
     fireEvent.focus(window);
     expect(rescanLibrary).toHaveBeenCalled();
     await vi.waitFor(() => expect(cardNames()).toEqual(["Warthog"]));
-    expect(onRescanned).toHaveBeenCalled();
+    expect(onLibraryMutated).toHaveBeenCalled();
   });
 });

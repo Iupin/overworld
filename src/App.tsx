@@ -127,7 +127,7 @@ export default function App() {
         ))}
       </nav>
       <main className="ow-main">
-        {view === "library" && <Library gameId={railGame} onRescanned={reloadRail} />}
+        {view === "library" && <Library gameId={railGame} onLibraryMutated={reloadRail} />}
         {view === "settings" && <Settings />}
         {view === "about" && <About />}
       </main>

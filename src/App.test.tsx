@@ -16,6 +16,7 @@ vi.mock("./api", () => ({
   listGames: vi.fn(),
   listTags: vi.fn(),
   rescanLibrary: vi.fn(),
+  deleteClip: vi.fn(),
   onClipSaved: vi.fn(),
   onLibraryChanged: vi.fn(),
 }));
@@ -217,6 +218,32 @@ describe("App", () => {
       expect(screen.getByRole("article", { name: "Warthog" })).toBeInTheDocument();
 
       await user.click(screen.getByRole("button", { name: /^All clips/ }));
+      expect(getTheme).toHaveBeenLastCalledWith(null);
+      await vi.waitFor(() => expect(applyTheme).toHaveBeenLastCalledWith(liveTheme));
+      expect(screen.getByRole("article", { name: "Boss run" })).toBeInTheDocument();
+    });
+
+    it("returns to All clips after deleting the selected game's only clip", async () => {
+      vi.mocked(getTheme).mockImplementation(async (id) =>
+        id === "steam:1240440" ? haloTheme : liveTheme,
+      );
+      const { deleteClip } = await import("./api");
+      vi.mocked(deleteClip).mockResolvedValue(undefined);
+      const user = userEvent.setup();
+      render(<App />);
+      await user.click(await screen.findByRole("button", { name: "Halo 1" }));
+      await vi.waitFor(() => expect(applyTheme).toHaveBeenCalledWith(haloTheme));
+
+      vi.mocked(listGames).mockResolvedValue([{ gameId: hades.id, gameName: "Hades", clips: 1 }]);
+      const card = screen.getByRole("article", { name: "Warthog" });
+      await user.click(within(card).getByRole("button", { name: "Delete" }));
+      await user.click(within(card).getByRole("button", { name: "Move to Recycle Bin" }));
+
+      expect(deleteClip).toHaveBeenCalledWith(2);
+      await vi.waitFor(() =>
+        expect(screen.getByRole("button", { name: "All clips 1" })).toHaveAttribute("aria-pressed", "true"),
+      );
+      expect(screen.queryByRole("button", { name: /^Halo/ })).not.toBeInTheDocument();
       expect(getTheme).toHaveBeenLastCalledWith(null);
       await vi.waitFor(() => expect(applyTheme).toHaveBeenLastCalledWith(liveTheme));
       expect(screen.getByRole("article", { name: "Boss run" })).toBeInTheDocument();
