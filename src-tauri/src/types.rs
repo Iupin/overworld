@@ -1,0 +1,285 @@
+//! Shared types: the frozen contract between backend modules and the UI (`src/types.ts`).
+//!
+//! JSON shape: struct fields are camelCase; unit-only enums are camelCase strings
+//! (e.g. `"steam"`, `"nvenc"`); enums with data are internally tagged (`DetectEvent` by
+//! `kind`, `RecorderStatus` by `state`) with camelCase tags and fields.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+/// Event names emitted to the UI.
+pub mod events {
+    /// Payload: `RecorderStatus`.
+    pub const STATUS_CHANGED: &str = "status-changed";
+    /// Payload: `Theme`.
+    pub const THEME_CHANGED: &str = "theme-changed";
+    /// Payload: `Clip`.
+    pub const CLIP_SAVED: &str = "clip-saved";
+    /// Payload: `ClipSaveFailed`.
+    pub const CLIP_SAVE_FAILED: &str = "clip-save-failed";
+    /// Payload: `()`.
+    pub const LIBRARY_CHANGED: &str = "library-changed";
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum GameSource {
+    Steam,
+    Epic,
+    Manual,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Game {
+    /// `"steam:1145360"` | `"epic:<AppName>"` | `"manual:<lowercased exe path>"`.
+    pub id: String,
+    pub name: String,
+    pub install_dir: PathBuf,
+    pub source: GameSource,
+    pub steam_app_id: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureTarget {
+    pub pid: u32,
+    pub hwnd: isize,
+    pub monitor_index: u32,
+    pub exe: PathBuf,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum DetectEvent {
+    GameStarted { game: Game, target: CaptureTarget },
+    TargetChanged { target: CaptureTarget },
+    GameStopped,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Theme {
+    pub game_id: Option<String>,
+    /// Colours are `"#rrggbb"`.
+    pub dominant: String,
+    pub accent: String,
+    pub surface: String,
+    pub text: String,
+    pub hero_path: Option<PathBuf>,
+    pub cover_path: Option<PathBuf>,
+    pub logo_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum BitratePreset {
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    pub setup_complete: bool,
+    pub clips_dir: Option<PathBuf>,
+    pub hotkey: String,
+    pub clip_seconds: u32,
+    pub max_height: u32,
+    pub fps: u32,
+    pub bitrate: BitratePreset,
+    pub autostart: bool,
+    pub manual_games: Vec<PathBuf>,
+    pub ignored_exes: Vec<String>,
+    pub force_legacy_capture: bool,
+    pub audio: AudioSettings,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioSettings {
+    /// WASAPI device id; `None` = no microphone.
+    pub microphone: Option<String>,
+    /// 0..=100, default 100.
+    pub mic_volume: u8,
+    /// Exe file names, lowercase, e.g. `"discord.exe"`.
+    pub allowed_apps: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// An application currently playing sound.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioApp {
+    pub exe: String,
+    pub name: String,
+}
+
+/// One source audio track stored in a clip.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipTrack {
+    /// 1-based position among the clip's source tracks.
+    pub index: u32,
+    /// e.g. `"Game"`, `"Microphone"`, `"discord.exe"`, `"System sound"`.
+    pub label: String,
+    /// Whether this track is included in the clip's mix.
+    pub in_mix: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Clip {
+    pub id: i64,
+    pub path: PathBuf,
+    pub game_id: String,
+    pub game_name: String,
+    pub name: String,
+    /// Unix seconds.
+    pub created_at: i64,
+    pub duration_ms: i64,
+    pub size_bytes: i64,
+    pub thumbnail_path: Option<PathBuf>,
+    pub tags: Vec<String>,
+    pub tracks: Vec<ClipTrack>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GameCount {
+    pub game_id: String,
+    pub game_name: String,
+    pub clips: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum VideoEncoder {
+    Nvenc,
+    Amf,
+    Qsv,
+    Cpu,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum CaptureMode {
+    Window,
+    Monitor,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum AudioMode {
+    Process,
+    System,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum RecorderStatus {
+    Idle,
+    Buffering {
+        game: Game,
+        encoder: VideoEncoder,
+        audio: bool,
+        mic_live: bool,
+        /// Display names of sources that failed.
+        missing_audio: Vec<String>,
+    },
+    Paused {
+        game: Game,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+/// Returned by `get_about`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct About {
+    pub app_version: String,
+    pub ffmpeg_version: String,
+    pub ffmpeg_license: String,
+    pub ffmpeg_source_url: String,
+    /// True when the modes are `CaptureMode::Monitor` / `AudioMode::System`.
+    pub legacy_capture: bool,
+}
+
+/// Payload of the `clip-save-failed` event.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipSaveFailed {
+    pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn game() -> Game {
+        Game {
+            id: "steam:1145360".into(),
+            name: "Hades".into(),
+            install_dir: PathBuf::from(r"C:\Games\Hades"),
+            source: GameSource::Steam,
+            steam_app_id: Some(1145360),
+        }
+    }
+
+    #[test]
+    fn game_serializes_camel_case() {
+        let value = serde_json::to_value(game()).unwrap();
+        assert_eq!(value["installDir"], json!(r"C:\Games\Hades"));
+        assert_eq!(value["steamAppId"], json!(1145360));
+        assert_eq!(value["source"], json!("steam"));
+        assert!(value.get("install_dir").is_none());
+    }
+
+    #[test]
+    fn recorder_status_is_tagged_by_state_with_camel_case_fields() {
+        let status = RecorderStatus::Buffering {
+            game: game(),
+            encoder: VideoEncoder::Nvenc,
+            audio: true,
+            mic_live: false,
+            missing_audio: vec!["Microphone".into()],
+        };
+        let value = serde_json::to_value(&status).unwrap();
+        assert_eq!(value["state"], json!("buffering"));
+        assert_eq!(value["encoder"], json!("nvenc"));
+        assert_eq!(value["micLive"], json!(false));
+        assert_eq!(value["missingAudio"], json!(["Microphone"]));
+        let back: RecorderStatus = serde_json::from_value(value).unwrap();
+        assert_eq!(back, status);
+        assert_eq!(serde_json::to_value(RecorderStatus::Idle).unwrap(), json!({ "state": "idle" }));
+    }
+
+    #[test]
+    fn detect_event_is_tagged_by_kind() {
+        let value = serde_json::to_value(DetectEvent::GameStopped).unwrap();
+        assert_eq!(value, json!({ "kind": "gameStopped" }));
+    }
+
+    #[test]
+    fn clip_tracks_serialize_camel_case() {
+        let track = ClipTrack { index: 1, label: "Game".into(), in_mix: true };
+        assert_eq!(
+            serde_json::to_value(track).unwrap(),
+            json!({ "index": 1, "label": "Game", "inMix": true })
+        );
+    }
+}

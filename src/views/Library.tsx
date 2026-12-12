@@ -1,0 +1,1 @@
+// Clip library view.

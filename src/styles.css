@@ -1,0 +1,13 @@
+:root {
+  --ow-dominant: #202430;
+  --ow-accent: #5cc88c;
+  --ow-surface: #14161d;
+  --ow-text: #e8eaf0;
+}
+
+body {
+  margin: 0;
+  font-family: system-ui, sans-serif;
+  background: var(--ow-surface);
+  color: var(--ow-text);
+}

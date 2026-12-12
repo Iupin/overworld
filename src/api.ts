@@ -1,0 +1,96 @@
+// Typed wrappers for every Tauri command and event. The UI talks to Rust only through here.
+// Rejected promises carry an `AppError` ({ kind, message }).
+
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type {
+  About,
+  AudioApp,
+  AudioDevice,
+  Clip,
+  ClipSaveFailed,
+  GameCount,
+  RecorderStatus,
+  Settings,
+  Theme,
+} from "./types";
+
+// ---- Commands ----
+
+export const getSettings = () => invoke<Settings>("get_settings");
+
+export const completeSetup = (
+  clipsDir: string,
+  hotkey: string,
+  clipSeconds: number,
+  microphone: string | null,
+) => invoke<Settings>("complete_setup", { clipsDir, hotkey, clipSeconds, microphone });
+
+export const listMicrophones = () => invoke<AudioDevice[]>("list_microphones");
+
+export const listAudioApps = () => invoke<AudioApp[]>("list_audio_apps");
+
+export const updateSettings = (settings: Settings) =>
+  invoke<Settings>("update_settings", { settings });
+
+export const moveClipsDir = (newDir: string, moveFiles: boolean) =>
+  invoke<Settings>("move_clips_dir", { newDir, moveFiles });
+
+export const pickFolder = () => invoke<string | null>("pick_folder");
+
+export const getStatus = () => invoke<RecorderStatus>("get_status");
+
+export const getTheme = (gameId: string | null) => invoke<Theme>("get_theme", { gameId });
+
+export const saveClipNow = () => invoke<Clip>("save_clip_now");
+
+export const listClips = () => invoke<Clip[]>("list_clips");
+
+export const listGames = () => invoke<GameCount[]>("list_games");
+
+export const listTags = () => invoke<string[]>("list_tags");
+
+export const renameClip = (id: number, name: string) => invoke<Clip>("rename_clip", { id, name });
+
+export const setClipTags = (id: number, tags: string[]) =>
+  invoke<Clip>("set_clip_tags", { id, tags });
+
+/** `tracks`: the 1-based indices of the clip's source tracks to include in the mix. */
+export const setClipMix = (id: number, tracks: number[]) =>
+  invoke<Clip>("set_clip_mix", { id, tracks });
+
+export const deleteClip = (id: number) => invoke<void>("delete_clip", { id });
+
+export const revealClip = (id: number) => invoke<void>("reveal_clip", { id });
+
+export const rescanLibrary = () => invoke<Clip[]>("rescan_library");
+
+export const getAbout = () => invoke<About>("get_about");
+
+// ---- Events ----
+
+export const EVENTS = {
+  statusChanged: "status-changed",
+  themeChanged: "theme-changed",
+  clipSaved: "clip-saved",
+  clipSaveFailed: "clip-save-failed",
+  libraryChanged: "library-changed",
+} as const;
+
+function subscribe<T>(event: string, handler: (payload: T) => void): Promise<UnlistenFn> {
+  return listen<T>(event, (e) => handler(e.payload));
+}
+
+export const onStatusChanged = (handler: (status: RecorderStatus) => void) =>
+  subscribe(EVENTS.statusChanged, handler);
+
+export const onThemeChanged = (handler: (theme: Theme) => void) =>
+  subscribe(EVENTS.themeChanged, handler);
+
+export const onClipSaved = (handler: (clip: Clip) => void) => subscribe(EVENTS.clipSaved, handler);
+
+export const onClipSaveFailed = (handler: (failure: ClipSaveFailed) => void) =>
+  subscribe(EVENTS.clipSaveFailed, handler);
+
+export const onLibraryChanged = (handler: () => void) =>
+  subscribe<null>(EVENTS.libraryChanged, () => handler());

@@ -1,0 +1,1 @@
+// Capturing a hotkey combination.
