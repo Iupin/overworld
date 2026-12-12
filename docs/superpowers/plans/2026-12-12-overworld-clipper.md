@@ -1,0 +1,499 @@
+# Overworld Clipper Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** A Windows tray app that detects a running game, themes itself from the game's artwork, keeps a rolling recording through a bundled ffmpeg, saves the last N seconds on a global hotkey, and lets clips be renamed, tagged, filtered and sorted.
+
+**Architecture:** Tauri v2. Rust owns settings, detection, theming, recording, audio, the clip database and the hotkey; each is a module with a narrow interface joined by the shared types in `types.rs`. A React UI talks to Rust only through the typed wrappers in `src/api.ts`. ffmpeg runs as a sidecar process writing 1-second segments that are joined without re-encoding on save.
+
+**Tech Stack:** Rust (stable, 1.99), Tauri 2 + plugins (global-shortcut, dialog, autostart, single-instance, notification, updater, shell), rusqlite (bundled), sysinfo, windows crate, wasapi, image, reqwest, serde, thiserror, tokio; React 18 + TypeScript + Vite + Vitest; ffmpeg 9.x sidecar.
+
+**Spec:** `docs/superpowers/specs/2026-12-12-overworld-clipper-design.md`
+
+## Global Constraints
+
+- Windows only. Windows 11 full experience; Windows 10 2004+ uses monitor capture and whole-system audio.
+- Never inject into or open a handle with write access to a game process.
+- The app only ever runs its own bundled `ffmpeg.exe` (Tauri sidecar), never one from PATH.
+- Encoder order is exactly `h264_nvenc`, `h264_amf`, `h264_qsv`, CPU; chosen by a working test encode, never by card name.
+- Defaults: hotkey `Alt+F10`, clip length 30 s (allowed 15–300 s), 60 fps, height cap 1440, Medium bitrate (20 Mbit/s at 1080p60), autostart on.
+- Segment length 1 s, one keyframe per second. Clip path: `<clips folder>\<Game>\<Game> YYYY-MM-DD HH-mm-ss.mp4` (local time).
+- Network use is limited to Steam artwork/store-search requests and update checks. No telemetry.
+- Every module's pure logic is test-first. Rust tests: `cargo test --manifest-path src-tauri/Cargo.toml`. UI tests: `npm test`.
+- All Rust errors go through `crate::error::AppError`; no `unwrap`/`expect` outside tests and startup invariants.
+- Commit after every task with the message given. (The owner's approval of this plan is the instruction to initialise git and commit.)
+- UI components use only the CSS variables `--ow-dominant`, `--ow-accent`, `--ow-surface`, `--ow-text` for colour.
+
+## Review Focus
+
+1. Game names with characters Windows forbids or non-ASCII (`Ori: Will of the Wisps`, `ELDEN RING™`, `东方`): the clip folder and file are created and the clip saves. → Task 10, Task 6.
+2. Clips folder on a drive that is unplugged or full at save time: the user gets a notification, the app keeps recording, the next save works once fixed. → Task 6.
+3. The game window is resized or changes resolution mid-recording: recording continues (restart ffmpeg on size change) and a clip saved across the change plays. → Task 6.
+4. Steam library spread over several drives, or a malformed/half-written `.vdf`/`.acf`/`.item` file: valid entries still load; bad files are skipped, never a crash. → Task 7.
+5. Silence: the game plays no sound for part of the clip: audio and video stay in sync (silence is written, not skipped). → Task 5.
+
+## File Structure
+
+```
+package.json, vite.config.ts, tsconfig.json, index.html
+src/                          React UI
+  api.ts                      typed wrappers for every command and event
+  types.ts                    TS mirrors of Rust types
+  theme.ts                    apply Theme to CSS variables
+  App.tsx                     routing: Setup | Library | Settings; header
+  views/Setup.tsx  views/Library.tsx  views/Settings.tsx  views/About.tsx
+  components/ClipCard.tsx  TagEditor.tsx  Player.tsx  GameRail.tsx  HotkeyInput.tsx
+  lib/filter.ts               pure filter/sort of clips
+  styles.css
+src-tauri/
+  Cargo.toml, tauri.conf.json, capabilities/default.json, build.rs
+  binaries/ffmpeg-x86_64-pc-windows-msvc.exe   (fetched by scripts/fetch-ffmpeg.ps1, git-ignored)
+  src/main.rs                 calls overworld_lib::run()
+  src/lib.rs                  module list, run()
+  src/error.rs                AppError
+  src/types.rs                shared types (below)
+  src/platform.rs             Windows build number -> CaptureMode/AudioMode; foreground window; window size
+  src/settings.rs
+  src/detect/{mod.rs,steam.rs,epic.rs,catalogue.rs,matcher.rs,watcher.rs}
+  src/theme/{mod.rs,palette.rs,artwork.rs}
+  src/encoder.rs
+  src/recorder/{mod.rs,command.rs,buffer.rs,save.rs,supervisor.rs}
+  src/audio.rs
+  src/library/{mod.rs,db.rs,names.rs,rescan.rs}
+  src/hotkey.rs
+  src/commands.rs             #[tauri::command] functions only; no logic
+  src/app.rs                  tray, autostart, single instance, wiring of events
+scripts/fetch-ffmpeg.ps1
+docs/decisions.md, docs/research/, docs/manual-checklist.md, README.md
+```
+
+## Team and phases
+
+- **Phase 0 (sequential):** Task 1 (lead dev), then Task 2 (spike) — Task 2 can overlap Phase 1 for teams B, C, D.
+- **Phase 1 (parallel, one dev agent per team):** Team A = Tasks 3–6 (needs Task 2 findings for 4–6); Team B = Tasks 7–9; Team C = Tasks 10–12; Team D = Tasks 13–15.
+- **Phase 2 (sequential):** Tasks 16–18.
+- Each team touches only its own files plus what its tasks list. `types.rs`, `api.ts`, `types.ts` and `commands.rs` signatures are frozen after Task 1; a change needs the architect.
+- The documentation agent runs after each phase: appends to `docs/decisions.md` every decision made during the phase (what, why, alternatives), files research under `docs/research/`, and keeps `README.md` current.
+- The architect reviews every task before it is marked done.
+
+---
+
+### Task 1: Scaffold, shared types, frozen interfaces
+
+**Files:** everything in File Structure as empty-but-compiling modules; full content for `types.rs`, `error.rs`, `src/types.ts`, `src/api.ts`, `commands.rs` (bodies `todo!()`-free: return `Err(AppError::NotImplemented)`).
+
+**Produces (frozen):**
+
+```rust
+// types.rs — all derive Debug, Clone, Serialize, Deserialize, PartialEq; serde rename_all = "camelCase"
+pub enum GameSource { Steam, Epic, Manual }
+pub struct Game { pub id: String,            // "steam:1145360" | "epic:<AppName>" | "manual:<lowercased exe path>"
+                  pub name: String, pub install_dir: PathBuf,
+                  pub source: GameSource, pub steam_app_id: Option<u32> }
+pub struct CaptureTarget { pub pid: u32, pub hwnd: isize, pub monitor_index: u32,
+                           pub exe: PathBuf, pub width: u32, pub height: u32 }
+pub enum DetectEvent { GameStarted { game: Game, target: CaptureTarget },
+                       TargetChanged { target: CaptureTarget }, GameStopped }
+pub struct Theme { pub game_id: Option<String>, pub dominant: String, pub accent: String,
+                   pub surface: String, pub text: String,          // "#rrggbb"
+                   pub hero_path: Option<PathBuf>, pub cover_path: Option<PathBuf>, pub logo_path: Option<PathBuf> }
+pub enum BitratePreset { Low, Medium, High }
+pub struct Settings { pub setup_complete: bool, pub clips_dir: Option<PathBuf>, pub hotkey: String,
+                      pub clip_seconds: u32, pub max_height: u32, pub fps: u32, pub bitrate: BitratePreset,
+                      pub autostart: bool, pub manual_games: Vec<PathBuf>, pub ignored_exes: Vec<String>,
+                      pub force_legacy_capture: bool }
+pub struct Clip { pub id: i64, pub path: PathBuf, pub game_id: String, pub game_name: String, pub name: String,
+                  pub created_at: i64 /* unix s */, pub duration_ms: i64, pub size_bytes: i64,
+                  pub thumbnail_path: Option<PathBuf>, pub tags: Vec<String> }
+pub struct GameCount { pub game_id: String, pub game_name: String, pub clips: u32 }
+pub enum VideoEncoder { Nvenc, Amf, Qsv, Cpu }
+pub enum CaptureMode { Window, Monitor }
+pub enum AudioMode { Process, System }
+pub enum RecorderStatus { Idle, Buffering { game: Game, encoder: VideoEncoder, audio: bool }, Paused { game: Game }, Failed { message: String } }
+```
+
+```rust
+// error.rs
+#[derive(thiserror::Error, Debug)] pub enum AppError { Io, Db, Ffmpeg(String), Network(String), InvalidInput(String),
+  NotRecording, ClipsDirUnavailable(PathBuf), HotkeyTaken(String), NotImplemented }   // Serialize as { kind, message }
+pub type Result<T> = std::result::Result<T, AppError>;
+```
+
+Tauri commands (names are the contract; `api.ts` exports a camelCase wrapper for each):
+`get_settings() -> Settings`, `complete_setup(clips_dir, hotkey, clip_seconds) -> Settings`, `update_settings(settings) -> Settings`, `move_clips_dir(new_dir, move_files: bool) -> Settings`, `pick_folder() -> Option<PathBuf>`, `get_status() -> RecorderStatus`, `get_theme(game_id: Option<String>) -> Theme`, `save_clip_now() -> Clip`, `list_clips() -> Vec<Clip>`, `list_games() -> Vec<GameCount>`, `list_tags() -> Vec<String>`, `rename_clip(id, name) -> Clip`, `set_clip_tags(id, tags) -> Clip`, `delete_clip(id)`, `reveal_clip(id)`, `rescan_library() -> Vec<Clip>`, `get_about() -> About { app_version, ffmpeg_version, ffmpeg_license, ffmpeg_source_url, legacy_capture: bool }` (`legacy_capture` is true when the modes are `Monitor`/`System`).
+
+Events (payload types as above): `status-changed: RecorderStatus`, `theme-changed: Theme`, `clip-saved: Clip`, `clip-save-failed: { message }`, `library-changed: ()`.
+
+- [ ] Step 1: `git init`; add `.gitignore` (`node_modules`, `dist`, `src-tauri/target`, `src-tauri/binaries/*.exe`).
+- [ ] Step 2: Create the Tauri 2 + React + TS + Vite project in place (`npm create tauri-app@latest` into a temp dir and move, or by hand); app identifier `app.overworld.clipper`, product name `Overworld`.
+- [ ] Step 3: Write `types.rs`, `error.rs`, module stubs, `commands.rs` stubs registered in `lib.rs`.
+- [ ] Step 4: Write `src/types.ts` mirroring every type and `src/api.ts` with one wrapper per command and `on<Event>` subscribe helpers.
+- [ ] Step 5: Test `types::tests::game_serializes_camel_case`: `serde_json::to_value(Game{..})` has keys `installDir`, `steamAppId`. Run `cargo test` → PASS. Run `npm run build` → succeeds.
+- [ ] Step 6: Commit `scaffold tauri app, shared types and frozen command interface`.
+
+### Task 2: ffmpeg experiment (throwaway code, kept findings)
+
+**Files:** Create `scripts/fetch-ffmpeg.ps1`, `docs/research/2026-12-ffmpeg-capture.md`. Scratch scripts are not committed.
+
+Answer, with the exact command lines that worked on this machine (RTX 3080, Windows 11), each verified by playing the output:
+1. `gfxcapture` window capture by HWND at 60 fps into `h264_nvenc` with frames kept on the GPU; the options for hiding the border and cursor; behaviour when the window resizes or minimises.
+2. The equivalent filter chain feeding `h264_amf` and `h264_qsv` (constructed from ffmpeg docs; marked unverified) and `libx264`/CPU fallback (verified).
+3. `ddagrab` monitor capture by output index into the same encoders.
+4. Raw audio in from a Windows named pipe (`-f f32le -ar 48000 -ac 2 -i \\.\pipe\...`) muxed with the video, and how sync behaves when the pipe starts late.
+5. Segment muxer flags giving 1 s `.ts` segments, 1 s GOP, a `segments.csv` list updated as each segment closes, and `-segment_start_number`.
+6. Joining segments with the concat demuxer and `-c copy -movflags +faststart` into MP4; that a join across an ffmpeg restart (timestamp gap, or a resolution change) plays in the WebView2 `<video>` element — if a resolution change does not play, record that and Task 6 re-encodes only in that case.
+7. HDR: whether a cheap GPU tone-map exists in this build; if not, say so.
+8. Which Windows build numbers support hiding the capture border and per-process audio loopback (Microsoft docs).
+9. Whether an LGPL Windows build (e.g. BtbN `win64-lgpl`) contains nvenc, amf, qsv, gfxcapture, ddagrab, aac and a CPU H.264 encoder. Pick the build; record URL, version, SHA-256, licence.
+
+- [ ] Step 1: Run the experiments; write the findings document with one section per question and a final "Decisions for Tasks 4–6, 17" list.
+- [ ] Step 2: Write `scripts/fetch-ffmpeg.ps1`: downloads the chosen pinned build, verifies SHA-256, extracts `ffmpeg.exe` to `src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe`. Run it; `& src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe -version` prints the pinned version.
+- [ ] Step 3: Commit `research: ffmpeg capture, segmenting and bundling findings`.
+
+---
+
+## Team A — recording
+
+### Task 3: Encoder selection
+
+**Files:** `src-tauri/src/encoder.rs`
+
+**Produces:**
+```rust
+pub const CANDIDATES: [VideoEncoder; 4] = [Nvenc, Amf, Qsv, Cpu];
+pub fn ffmpeg_name(e: VideoEncoder) -> &'static str;   // h264_nvenc, h264_amf, h264_qsv, and the CPU encoder chosen in Task 2
+pub fn select(probe: impl Fn(VideoEncoder) -> bool) -> Option<VideoEncoder>;
+pub fn probe_with_ffmpeg(ffmpeg: &Path, e: VideoEncoder) -> bool;  // 1 s lavfi testsrc2 1280x720@60 -> -f null -, exit code 0, 10 s timeout
+pub fn cached_or_select(cache_file: &Path, driver_version: &str, probe: impl Fn(VideoEncoder) -> bool) -> Option<VideoEncoder>;
+pub fn gpu_driver_version() -> String;   // from DXGI adapter / registry; "" if unknown
+```
+
+- [ ] Tests first: `select_picks_first_working` (probe true only for Amf, Qsv → `Some(Amf)`); `select_none_when_all_fail` → `None`; `select_order_is_nvenc_amf_qsv_cpu` (record probe call order); `cache_reused_for_same_driver` (probe not called second time); `cache_invalidated_on_driver_change` (probe called again); `cache_ignored_when_corrupt`. Run → FAIL.
+- [ ] Implement. Run → PASS.
+- [ ] Integration test (`#[ignore]`, run with `-- --ignored`): `probe_with_ffmpeg` on the bundled binary returns true for `Nvenc` and `Cpu` on this machine.
+- [ ] Commit `encoder selection by working probe with driver-keyed cache`.
+
+### Task 4: ffmpeg command construction and buffer bookkeeping
+
+**Files:** `src-tauri/src/recorder/command.rs`, `src-tauri/src/recorder/buffer.rs`
+
+**Consumes:** Task 2 findings (exact flags), `types.rs`.
+
+**Produces:**
+```rust
+// command.rs
+pub struct RecordSpec { pub mode: CaptureMode, pub target: CaptureTarget, pub encoder: VideoEncoder,
+                        pub fps: u32, pub max_height: u32, pub bitrate: BitratePreset,
+                        pub audio_pipe: Option<String>, pub buffer_dir: PathBuf, pub start_number: u64 }
+pub fn output_size(w: u32, h: u32, max_height: u32) -> (u32, u32);        // keep aspect, even numbers, never upscale
+pub fn bitrate_kbps(p: BitratePreset, w: u32, h: u32, fps: u32) -> u32;   // base 12000/20000/35000 at 1920x1080@60; linear in pixels; x0.6 when fps <= 30; rounded
+pub fn record_args(spec: &RecordSpec) -> Vec<String>;
+pub fn join_args(list_file: &Path, out: &Path) -> Vec<String>;
+pub fn thumbnail_args(clip: &Path, out_jpg: &Path) -> Vec<String>;        // frame at 1 s, 480 px wide
+// buffer.rs
+pub struct Segment { pub file: PathBuf, pub start: f64, pub end: f64 }
+pub fn parse_segment_list(csv: &str) -> Vec<Segment>;                     // skips malformed lines
+pub fn select_tail(segments: &[Segment], seconds: u32) -> &[Segment];     // fewest trailing segments whose durations sum >= seconds; all if not enough
+pub fn expired(segments: &[Segment], keep_seconds: u32) -> &[Segment];    // leading segments not needed to cover keep_seconds
+pub fn concat_list(segments: &[Segment]) -> String;                       // "file '<path with forward slashes, ' escaped>'\n" per segment
+```
+
+- [ ] Tests first: `output_size(2560,1440,1440)==(2560,1440)`; `output_size(3840,2160,1440)==(2560,1440)`; `output_size(1921,1081,1440)==(1920,1080)`; `output_size(1280,720,1440)==(1280,720)`; `bitrate_kbps(Medium,1920,1080,60)==20000`; `bitrate_kbps(Medium,2560,1440,60)==35556`; `bitrate_kbps(Medium,1920,1080,30)==12000`; `bitrate_kbps(High,1920,1080,60)==35000`; `record_args` contains the encoder name for each of the four encoders, the window source for `Window` and `ddagrab` for `Monitor`, the pipe path only when `audio_pipe` is `Some`, `-segment_time 1`, the start number, and a GOP equal to `fps`; `parse_segment_list` on three good lines and one garbage line → 3 segments; `select_tail` of 40 one-second segments, 30 → last 30; of 10 segments, 30 → all 10; with a 0.4 s short segment in the tail still sums ≥ 30; `expired` with keep 35 of 40 → first 5; `concat_list` escapes `'` and uses forward slashes.
+- [ ] Run → FAIL. Implement. Run → PASS.
+- [ ] Commit `ffmpeg argument builders and rolling-buffer bookkeeping`.
+
+### Task 5: Audio capture to named pipe
+
+**Files:** `src-tauri/src/audio.rs`, `src-tauri/src/platform.rs` (capability part)
+
+**Produces:**
+```rust
+// platform.rs
+pub fn windows_build() -> u32;
+pub fn modes_for_build(build: u32, force_legacy: bool) -> (CaptureMode, AudioMode); // thresholds from Task 2 finding 8
+// audio.rs
+pub struct AudioCapture { /* thread handle, stop flag */ }
+pub fn pipe_name(session: u64) -> String;                 // r"\\.\pipe\overworld-audio-<session>"
+pub fn start(mode: AudioMode, pid: u32, pipe: &str) -> Result<AudioCapture>;   // creates the pipe server, waits for ffmpeg to connect, then streams
+impl AudioCapture { pub fn stop(self); }
+pub(crate) fn fill_gap(last_frame: u64, now_frame: u64) -> u64;  // frames of silence to write so the stream is continuous
+```
+Format is fixed: 48 000 Hz, stereo, f32le. Loopback delivers nothing while the game is silent; the capture thread tracks elapsed frames against a monotonic clock and writes zeros for any gap over 10 ms (Review Focus 5). `Process` mode uses WASAPI process loopback including the process tree; `System` uses default render endpoint loopback.
+
+- [ ] Tests first: `modes_for_build(22631,false)==(Window,Process)`; `modes_for_build(19045,false)==(Monitor,System)`; `modes_for_build(22631,true)==(Monitor,System)`; `fill_gap(48000, 96000)==48000`; `fill_gap(48000, 48100)==0` (under 10 ms = 480 frames → 0); `pipe_name(7)` ends with `overworld-audio-7`.
+- [ ] Run → FAIL. Implement. Run → PASS.
+- [ ] Integration test (`#[ignore]`): start `System` capture, have bundled ffmpeg read the pipe for 3 s into a `.wav` with no sound playing; file duration is 3.0 s ± 0.1.
+- [ ] Commit `game audio capture to named pipe with silence filling`.
+
+### Task 6: Recorder supervisor and clip saving
+
+**Files:** `src-tauri/src/recorder/supervisor.rs`, `src-tauri/src/recorder/save.rs`, `src-tauri/src/recorder/mod.rs`
+
+**Consumes:** Tasks 3–5; `library::names::{sanitize_file_name, unique_path, clip_file_stem}` (Task 10; until merged, code against the signatures there).
+
+**Produces:**
+```rust
+pub struct Recorder { /* shared state behind a mutex */ }
+pub struct RecorderDeps { pub ffmpeg: PathBuf, pub buffer_root: PathBuf, pub encoder: VideoEncoder,
+                          pub modes: (CaptureMode, AudioMode) }
+pub struct SavedClip { pub path: PathBuf, pub thumbnail: Option<PathBuf>, pub duration_ms: i64, pub size_bytes: i64, pub created_at: i64 }
+impl Recorder {
+  pub fn new(deps: RecorderDeps, on_status: impl Fn(RecorderStatus) + Send + Sync + 'static) -> Self;
+  pub fn start(&self, game: Game, target: CaptureTarget, settings: &Settings) -> Result<()>;
+  pub fn retarget(&self, target: CaptureTarget) -> Result<()>;      // restart ffmpeg; buffer cleared
+  pub fn set_foreground(&self, game_is_foreground: bool);           // Monitor mode only: stop/resume ffmpeg, numbering continues
+  pub fn stop(&self);                                               // kill ffmpeg, stop audio, delete buffer dir
+  pub fn save_clip(&self, settings: &Settings, thumbs_dir: &Path) -> Result<SavedClip>;
+  pub fn status(&self) -> RecorderStatus;
+}
+// save.rs (pure parts)
+pub fn next_backoff(attempt: u32) -> Option<Duration>;   // 1 s, 2 s, 4 s, then None
+```
+Behaviour: one buffer dir per session under `buffer_root`; a housekeeping tick every second deletes `buffer::expired(.., clip_seconds + 5)`. If the window falls back (window capture exits within 3 s of start twice), switch that session to `Monitor`. A change in target window size → `retarget` semantics but **keeping** the buffer (Review Focus 3; if Task 2 finding 6 says mixed-resolution joins do not play, the join re-encodes when segment sizes differ). ffmpeg exit → restart with `next_backoff`; after `None`, status `Failed`. If audio start fails, record video-only with `audio: false`. `save_clip`: `NotRecording` if idle; wait for the segment list to grow (timeout 2500 ms; on timeout use what exists); `select_tail`; write concat list; create `<clips_dir>\<sanitized game>\`; run join; on any failure creating the folder or writing → `ClipsDirUnavailable` and recording continues (Review Focus 2); thumbnail failure is not an error. Recording is never paused by a save.
+
+- [ ] Tests first (unit): `next_backoff(0..=3)` = 1 s, 2 s, 4 s, None.
+- [ ] Tests first (integration, `#[ignore]`, bundled ffmpeg; the recorder accepts a test-only `RecordSource::Lavfi` in place of a window): `buffer_rolls` — run 12 s with clip_seconds 5, at most 11 segment files remain; `save_produces_playable_clip` — after 8 s, save with clip_seconds 5 → MP4 exists, ffprobe-style duration (parse `ffmpeg -i` stderr) 5.0 ± 1.0 s, has a video and an audio stream; `save_short_buffer` — after 3 s with clip_seconds 30 → clip of 2–4 s; `save_to_missing_drive_fails_cleanly` — clips_dir `Q:\nope` → `Err(ClipsDirUnavailable)`, status still `Buffering`, a following save to a temp dir succeeds; `save_with_unicode_game_name` — game name `ELDEN RING™: 東方` → file exists under a sanitized folder (Review Focus 1); `restart_after_ffmpeg_killed` — kill the child, status returns to `Buffering` within 3 s; `stop_deletes_buffer`.
+- [ ] Run → FAIL. Implement. Run → PASS.
+- [ ] Commit `recorder: supervised ffmpeg, rolling buffer, clip save`.
+
+---
+
+## Team B — detection and theming
+
+### Task 7: Installed-games catalogue
+
+**Files:** `src-tauri/src/detect/steam.rs`, `epic.rs`, `catalogue.rs`; fixtures under `src-tauri/tests/fixtures/{steam,epic}/`
+
+**Produces:**
+```rust
+// steam.rs
+pub fn parse_library_folders(vdf: &str) -> Vec<PathBuf>;
+pub fn parse_app_manifest(acf: &str, library: &Path) -> Option<Game>;   // install_dir = <library>\steamapps\common\<installdir>
+pub fn steam_root() -> Option<PathBuf>;                                  // registry HKCU\Software\Valve\Steam\SteamPath
+pub fn scan(root: &Path) -> Vec<Game>;
+// epic.rs
+pub fn parse_item(json: &str) -> Option<Game>;                           // DisplayName, InstallLocation, AppName
+pub fn scan(manifests_dir: &Path) -> Vec<Game>;                          // %ProgramData%\Epic\EpicGamesLauncher\Data\Manifests
+// catalogue.rs
+pub fn manual_game(exe: &Path) -> Game;                                  // name = file stem, install_dir = the exe path itself
+pub fn build(steam_root: Option<&Path>, epic_dir: Option<&Path>, manual: &[PathBuf]) -> Vec<Game>;
+```
+Skip Steam app ids that are not games: `228980` (Steamworks Common Redistributables) and any manifest whose name starts with `Proton` or `Steam Linux Runtime`.
+
+- [ ] Tests first: `parse_library_folders` on a two-drive fixture → `[C:\Program Files (x86)\Steam, D:\SteamLibrary]` (unescapes `\\`); `parse_app_manifest` fixture for Hades → id `steam:1145360`, name `Hades`, `steam_app_id Some(1145360)`, install_dir ends `steamapps\common\Hades`; truncated `.acf` → `None`; redistributables manifest → `None`; `parse_item` fixture → id `epic:<AppName>`, name from `DisplayName`; malformed JSON → `None`; `scan` over a fixture tree containing one good and one garbage file per launcher → exactly the good ones, no panic (Review Focus 4); `manual_game("C:\\Games\\Foo\\foo.exe")` → id `manual:c:\games\foo\foo.exe`, name `foo`.
+- [ ] Run → FAIL. Implement. Run → PASS.
+- [ ] Commit `installed-games catalogue for steam, epic and manual entries`.
+
+### Task 8: Process matching and the watcher
+
+**Files:** `src-tauri/src/detect/matcher.rs`, `watcher.rs`, `mod.rs`; `platform.rs` (window enumeration part)
+
+**Produces:**
+```rust
+// matcher.rs
+pub struct WindowInfo { pub hwnd: isize, pub width: u32, pub height: u32, pub monitor_index: u32 }
+pub struct ProcInfo { pub pid: u32, pub exe: PathBuf, pub window: Option<WindowInfo> }   // largest visible top-level window
+pub fn find_game(catalogue: &[Game], procs: &[ProcInfo], ignored_exes: &[String], foreground_pid: Option<u32>)
+    -> Option<(Game, CaptureTarget)>;
+pub fn next_event(current: Option<&(Game, CaptureTarget)>, found: Option<(Game, CaptureTarget)>) -> Option<DetectEvent>;
+// watcher.rs
+pub fn spawn(get_settings: impl Fn() -> Settings + Send + 'static, on_event: impl Fn(DetectEvent) + Send + 'static,
+             on_foreground: impl Fn(bool) + Send + 'static) -> WatcherHandle;   // 2 s poll; catalogue rebuilt at start and every 600 s
+// platform.rs
+pub fn list_processes_with_windows() -> Vec<ProcInfo>;   pub fn foreground_pid() -> Option<u32>;
+```
+Rules: path comparison is case-insensitive; a process matches a game when its exe is inside `install_dir` (or equals it for manual games); processes with no visible window never match; exe file names in `ignored_exes` (case-insensitive) never match, and the built-in ignore list is `UnityCrashHandler64.exe`, `UnityCrashHandler32.exe`, `CrashReportClient.exe`, `EasyAntiCheat.exe`, `EasyAntiCheat_EOS.exe`, `BEService.exe`, `QtWebEngineProcess.exe`, `vc_redist.x64.exe`. Within a game: foreground process wins, else largest window area. Across games: if `current` is still running it stays, regardless of foreground. `next_event`: None→Some = `GameStarted`; Some→None = `GameStopped`; same game, different pid or hwnd = `TargetChanged`; same game, same hwnd, different size = `TargetChanged`; otherwise `None`.
+
+- [ ] Tests first, one per rule above, named after the rule (e.g. `process_without_window_never_matches`, `foreground_process_wins_within_game`, `largest_window_wins_without_foreground`, `current_game_sticks_when_second_game_starts`, `paths_compare_case_insensitively`, `builtin_ignored_exe_skipped`, `launcher_handoff_emits_target_changed`, `resize_emits_target_changed`, `no_change_emits_nothing`).
+- [ ] Run → FAIL. Implement matcher, then watcher and platform enumeration. Run → PASS.
+- [ ] Manual check: run a debug binary that prints events; start and quit an installed Steam game; see `GameStarted` then `GameStopped`.
+- [ ] Commit `game detection: process matching and watcher`.
+
+### Task 9: Theming
+
+**Files:** `src-tauri/src/theme/palette.rs`, `artwork.rs`, `mod.rs`
+
+**Produces:**
+```rust
+// palette.rs
+pub struct Rgb(pub u8, pub u8, pub u8);
+pub fn to_hex(c: Rgb) -> String;  pub fn contrast_ratio(a: Rgb, b: Rgb) -> f64;      // WCAG 2
+pub fn extract(img: &image::RgbImage) -> (Rgb /*dominant*/, Rgb /*accent*/);          // downscale to 64 px wide, quantize, dominant = most common non-grey bucket, accent = most saturated bucket far from dominant
+pub fn build_theme_colors(dominant: Rgb, accent: Rgb) -> (Rgb, Rgb, Rgb, Rgb);        // (dominant, accent, surface, text): surface = dominant darkened to lightness <= 0.12; text #f2f2f2; accent lightened until contrast(accent, surface) >= 4.5
+// artwork.rs
+pub fn steam_urls(app_id: u32) -> [String; 3];   // hero, cover (library_600x900), logo on Steam's public CDN
+pub fn store_search_url(name: &str) -> String;   pub fn parse_store_search(json: &str, name: &str) -> Option<u32>; // exact case-insensitive name match first, else first result
+pub async fn fetch_to(url: &str, dest: &Path) -> Result<()>;                          // 10 s timeout; generic User-Agent "Overworld"
+// mod.rs
+pub fn default_theme() -> Theme;                 // dominant #1b1d23, accent #7aa2f7, surface #111318, text #f2f2f2
+pub async fn theme_for(game: &Game, cache_dir: &Path) -> Theme;                       // never errors: falls back to exe icon colours, then default_theme with game_id set
+pub fn cached(game_id: &str, cache_dir: &Path) -> Option<Theme>;                      // <cache_dir>\<sanitized id>\theme.json + images
+```
+A failed network fetch is not cached, so it is retried the next time the game is seen.
+
+- [ ] Tests first: `contrast_ratio(white, black)` = 21.0 ± 0.01; `to_hex(Rgb(255,0,128))=="#ff0080"`; `extract` on a solid `(200,30,30)` image → dominant within 16 per channel of it; on an image 70 % dark blue / 30 % orange → dominant bluish, accent orangish; `build_theme_colors` for any of 5 fixed inputs (including pure white, pure black, mid grey) → `contrast_ratio(text, surface) >= 4.5` and `contrast_ratio(accent, surface) >= 4.5`; `steam_urls(1145360)` each contain `1145360`; `parse_store_search` fixture picks the exact-name match over the first result, empty results → `None`; `cached` round-trips a theme written by `theme_for` (use a local `file://`-free test by injecting a fetch closure); fetch failure → theme equals default colours with `game_id` set and nothing written to cache.
+- [ ] Run → FAIL. Implement. Run → PASS.
+- [ ] Commit `game theming from artwork with contrast-safe palette and cache`.
+
+---
+
+## Team C — settings, library, shell
+
+### Task 10: Settings and file names
+
+**Files:** `src-tauri/src/settings.rs`, `src-tauri/src/library/names.rs`
+
+**Produces:**
+```rust
+// settings.rs
+impl Default for Settings;                                 // values from Global Constraints; setup_complete false; clips_dir None
+pub fn load(file: &Path) -> Settings;                      // missing or corrupt file -> Default (corrupt file renamed to settings.json.bad)
+pub fn save(file: &Path, s: &Settings) -> Result<()>;      // write temp file then rename
+pub fn validate(s: &Settings) -> Result<()>;               // clip_seconds 15..=300; fps 30|60; max_height in {720,1080,1440,2160}; hotkey parses
+pub fn is_writable_dir(p: &Path) -> bool;
+// names.rs
+pub fn sanitize_file_name(raw: &str) -> String;
+pub fn unique_path(dir: &Path, stem: &str, ext: &str, exists: impl Fn(&Path) -> bool) -> PathBuf;
+pub fn clip_file_stem(game_name: &str, local: chrono::NaiveDateTime) -> String;   // "<sanitized game> YYYY-MM-DD HH-mm-ss"
+```
+`sanitize_file_name`: replace each of `< > : " / \ | ? *` and control characters with a space; collapse runs of whitespace; trim spaces and dots from both ends; if the result (case-insensitive, ignoring extension) is a reserved device name (`CON PRN AUX NUL COM1–9 LPT1–9`) append `_`; truncate to 120 characters on a char boundary; empty → `Clip`. Non-ASCII letters and `™` are kept.
+
+- [ ] Tests first: defaults equal Global Constraints; `load` of missing file → default; corrupt file → default and `.bad` exists; save→load round-trip; `validate` rejects 14 and 301, accepts 15 and 300; `sanitize_file_name("Ori: Will of the Wisps")=="Ori Will of the Wisps"`; `("ELDEN RING™")` unchanged; `("東方")` unchanged; `("a/b\\c?")=="a b c"`; `("  ..name.. ")=="name"`; `("CON")=="CON_"`; `("")=="Clip"`; 300-char input → 120 chars; `unique_path` with none existing → `dir\stem.mp4`; with `stem.mp4` and `stem (2).mp4` existing → `stem (3).mp4`; `clip_file_stem("Hades", 2026-12-12 09:05:03)=="Hades 2026-12-12 09-05-03"`.
+- [ ] Run → FAIL. Implement. Run → PASS.
+- [ ] Commit `settings persistence and safe clip file names`.
+
+### Task 11: Clip library
+
+**Files:** `src-tauri/src/library/db.rs`, `rescan.rs`, `mod.rs`
+
+**Consumes:** Task 10 names.
+
+**Produces:**
+```rust
+pub struct Library { /* rusqlite Connection in a Mutex */ }
+pub struct NewClip { pub path: PathBuf, pub game_id: String, pub game_name: String, pub name: String,
+                     pub created_at: i64, pub duration_ms: i64, pub size_bytes: i64, pub thumbnail_path: Option<PathBuf> }
+impl Library {
+  pub fn open(db_file: &Path) -> Result<Self>;   pub fn open_in_memory() -> Result<Self>;   // runs migrations (user_version)
+  pub fn add_clip(&self, c: NewClip) -> Result<Clip>;
+  pub fn get(&self, id: i64) -> Result<Clip>;
+  pub fn list_clips(&self) -> Result<Vec<Clip>>;          // newest first, tags sorted
+  pub fn list_games(&self) -> Result<Vec<GameCount>>;     // only games with clips, by name
+  pub fn list_tags(&self) -> Result<Vec<String>>;         // only tags in use, sorted
+  pub fn rename_clip(&self, id: i64, new_name: &str) -> Result<Clip>;   // renames file on disk (sanitize + unique_path) and row, in that order; DB unchanged if the file rename fails
+  pub fn set_tags(&self, id: i64, tags: &[String]) -> Result<Clip>;
+  pub fn delete_clip(&self, id: i64) -> Result<()>;       // file to Recycle Bin (trash crate), thumbnail deleted, row removed
+  pub fn rescan(&self, clips_dir: &Path, probe: impl Fn(&Path) -> Option<i64 /*duration_ms*/>) -> Result<bool>; // true if anything changed
+  pub fn repoint(&self, old_dir: &Path, new_dir: &Path) -> Result<()>;
+}
+pub fn normalize_tag(raw: &str) -> Option<String>;        // trim, collapse inner whitespace, strip leading '#', lowercase; empty -> None; max 32 chars
+```
+Schema: `games(id TEXT PK, name)`, `clips(id INTEGER PK, path TEXT UNIQUE, game_id, name, created_at, duration_ms, size_bytes, thumbnail_path)`, `tags(id INTEGER PK, name TEXT UNIQUE)`, `clip_tags(clip_id, tag_id, PRIMARY KEY(clip_id, tag_id))` with `ON DELETE CASCADE`; unused tags are deleted after `set_tags`/`delete_clip`. Rescan: rows whose file is gone are removed; `.mp4` files in a first-level subfolder of `clips_dir` not in the DB are added with game name = folder name, game id = existing game with that name or `folder:<lowercased name>`, name = file stem, created_at = file modified time.
+
+- [ ] Tests first (in-memory DB + temp dir): add→list returns the clip with empty tags; `normalize_tag("  #Boss  Fight ")==Some("boss fight")`, `("  ")==None`; `set_tags(["Boss","boss ","funny"])` → `["boss","funny"]`; tag removed from its last clip disappears from `list_tags`; `rename_clip(id,"Best: run?")` → file on disk is `Best run.mp4`, `clip.name=="Best run"`, old file gone; rename to an existing name → ` (2)`; rename when the file is missing → `Err`, row unchanged; `delete_clip` removes row and tags; `list_games` counts; rescan drops a deleted file's row, adds a dropped-in `Hades\foo.mp4` as game `Hades`, ignores `.txt` and top-level files, returns `false` on a second run; `repoint` rewrites paths.
+- [ ] Run → FAIL. Implement. Run → PASS.
+- [ ] Commit `clip library: sqlite storage, rename, tags, rescan`.
+
+### Task 12: Hotkey, app shell and command bodies
+
+**Files:** `src-tauri/src/hotkey.rs`, `app.rs`, `commands.rs`, `lib.rs`, `tauri.conf.json`, `capabilities/default.json`
+
+**Consumes:** `Recorder` (Task 6 signatures), `Library`, `settings`, `theme`, `detect::watcher` — coded against signatures; real wiring is verified in Task 16.
+
+**Produces:**
+```rust
+// hotkey.rs
+pub fn parse(s: &str) -> Result<tauri_plugin_global_shortcut::Shortcut>;     // "Alt+F10", "Ctrl+Shift+S"; needs a non-modifier key
+pub fn register(app: &AppHandle, s: &str) -> Result<()>;                      // unregisters the previous one; Err(HotkeyTaken) leaves the previous registered
+// app.rs
+pub struct AppState { pub settings: Mutex<Settings>, pub library: Library, pub recorder: Recorder,
+                      pub current_game: Mutex<Option<Game>>, pub paths: AppPaths }
+pub struct AppPaths { pub settings_file, db_file, thumbs_dir, theme_cache_dir, buffer_root, encoder_cache: PathBuf }  // under app data / temp
+pub fn save_clip_flow(app: &AppHandle) -> Result<Clip>;   // recorder.save_clip -> library.add_clip -> emit clip-saved + notification + sound; on Err emit clip-save-failed + notification
+```
+Shell behaviour: single instance (second launch focuses the window); tray icon with tooltip `Overworld` / `Overworld — buffering <game>`, menu `Open`, `Save clip`, `Quit`; closing the window hides it; started with `--minimized` (autostart argument) the window stays hidden; autostart plugin follows `settings.autostart`. Hotkey press with no game → notification `No game is being recorded`. Success notification text: `Clip saved — <game>`. `complete_setup` requires `is_writable_dir`. `move_clips_dir(move_files=true)` moves game subfolders then `library.repoint`; `false` just switches and rescans.
+
+- [ ] Tests first: `parse("Alt+F10")` ok; `parse("Ctrl+Shift+S")` ok; `parse("Alt")` → `InvalidInput`; `parse("")` → `InvalidInput`; `parse("Alt+NotAKey")` → `InvalidInput`.
+- [ ] Run → FAIL. Implement hotkey, app shell, and every command body in `commands.rs` as a thin call into the modules. Run → PASS; `cargo build` succeeds.
+- [ ] Commit `app shell: tray, autostart, single instance, hotkey, command bodies`.
+
+---
+
+## Team D — UI
+
+All UI tasks mock `src/api.ts` in tests (`vi.mock`). Layout follows the sketch in spec section 7.
+
+### Task 13: UI shell, theme application, first-launch setup
+
+**Files:** `src/App.tsx`, `src/theme.ts`, `src/views/Setup.tsx`, `src/components/HotkeyInput.tsx`, `src/styles.css`, tests beside each as `*.test.tsx`
+
+**Produces:** `applyTheme(t: Theme): void` (sets the four `--ow-*` variables and `--ow-hero` to `url(convertFileSrc(heroPath))` or `none` on `document.documentElement`); `formatHotkey(e: KeyboardEvent): string | null` (e.g. `Alt+F10`; `null` for modifier-only); `<App>` shows `Setup` when `!settings.setupComplete`, else header + rail + routed view; header shows status text `Buffering: <game>` / `Paused: <game>` / `Idle` / the failure message, and a warning chip `No game audio` when `audio` is false; subscribes to `status-changed` and `theme-changed`.
+
+- [ ] Tests first: `applyTheme` sets `--ow-accent` to the theme's accent; `formatHotkey({altKey, key:"F10"})=="Alt+F10"`; `formatHotkey({ctrlKey, shiftKey, key:"s"})=="Ctrl+Shift+S"`; `formatHotkey({key:"Alt"})===null`; Setup: Finish is disabled until a folder is chosen; clicking Browse calls `pickFolder`; Finish calls `completeSetup(dir, "Alt+F10", 30)` with defaults; an error from `completeSetup` is shown; App renders Setup when `setupComplete` is false and Library when true; a `theme-changed` event calls `applyTheme`.
+- [ ] Run `npm test` → FAIL. Implement. Run → PASS.
+- [ ] Commit `ui shell, live theming, first-launch setup`.
+
+### Task 14: Library view
+
+**Files:** `src/lib/filter.ts`, `src/views/Library.tsx`, `src/components/{ClipCard,TagEditor,Player,GameRail}.tsx`, tests
+
+**Produces:**
+```ts
+export type SortKey = "date" | "name" | "duration";
+export interface Query { gameId: string | null; tags: string[]; text: string; sort: SortKey; ascending: boolean }
+export function applyQuery(clips: Clip[], q: Query): Clip[];   // all selected tags required; text matches name, case-insensitive; name sort uses localeCompare with numeric
+export function formatDuration(ms: number): string;            // 30000 -> "0:30", 65000 -> "1:05", 3600000 -> "60:00"
+```
+Behaviour: grid of `ClipCard` (thumbnail via `convertFileSrc`, name, duration, date, tags); click opens `Player` (a `<video controls autoplay>` in a modal; Escape closes); name is click-to-edit, Enter commits via `renameClip`, Escape cancels; `TagEditor` adds on Enter or comma with autocomplete from `listTags`, removes on ×, commits via `setClipTags`; delete asks for confirmation then `deleteClip`; "Show in folder" → `revealClip`; `GameRail` lists `All clips` and `listGames()` with counts; selecting a game sets `gameId` and calls `getTheme(gameId)` → `applyTheme` (restored to the live theme on `All clips`); reloads on `clip-saved` and `library-changed`; calls `rescanLibrary` on window focus; empty state text `No clips yet. Press <hotkey> in a game to save one.`
+
+- [ ] Tests first: `applyQuery` — game filter; two tags both required; text filter case-insensitive; each sort key both directions; `"clip 10"` after `"clip 2"` by name; `formatDuration` values above; Library renders a card per clip; rename commits on Enter and cancels on Escape; adding tag `Boss` calls `setClipTags(id, [...existing, "Boss"])`; delete only after confirm; empty state shown with the hotkey from settings; a `clip-saved` event adds the card.
+- [ ] Run → FAIL. Implement. Run → PASS.
+- [ ] Commit `library view: browse, play, rename, tag, filter, sort`.
+
+### Task 15: Settings and About views
+
+**Files:** `src/views/Settings.tsx`, `src/views/About.tsx`, tests
+
+Behaviour: fields for clips folder (Browse → confirm dialog `Move existing clips to the new folder?` → `moveClipsDir(dir, answer)`), hotkey (`HotkeyInput`; `HotkeyTaken` error shown inline and the old value kept), clip length (15–300 s slider + number), max height (720/1080/1440/2160), fps (30/60), bitrate (Low/Medium/High), start with Windows, manually added games (add via file picker filtered to `.exe`, remove), ignored executables (add by name, remove). Each change calls `updateSettings` and shows the returned value. When `getAbout().legacyCapture` is true, show the note `On this version of Windows, clips include all system sound.` About shows app version, ffmpeg version, licence text and source link, and the privacy note from spec 8.7.
+
+- [ ] Tests first: changing clip length to 60 calls `updateSettings` with `clipSeconds: 60`; values outside 15–300 are clamped; hotkey error keeps the old value and shows the message; moving the folder passes the dialog answer; legacy note shown only when `legacyCapture`; About renders the ffmpeg licence and link.
+- [ ] Run → FAIL. Implement. Run → PASS.
+- [ ] Commit `settings and about views`.
+
+---
+
+## Phase 2 — integration and release
+
+### Task 16: Wire everything and prove it end to end
+
+**Files:** `src-tauri/src/app.rs`, `lib.rs`; `docs/manual-checklist.md`
+
+Wiring in `run()`: load settings → resolve the sidecar ffmpeg path → `encoder::cached_or_select` (if `None`, status `Failed { "No working video encoder" }`) → `platform::modes_for_build` → build `Recorder` (on_status emits `status-changed` and updates the tray tooltip) → open `Library`, rescan → register hotkey (only when `setup_complete`) → `watcher::spawn`: `GameStarted` → set `current_game`, `recorder.start`, spawn `theme_for` then emit `theme-changed`; `TargetChanged` → `recorder.retarget` (or size-change path); `GameStopped` → `recorder.stop`, emit default theme; `on_foreground` → `recorder.set_foreground`. Settings changes that affect recording (fps, height, bitrate, clip length) take effect at the next game start, except clip length which applies immediately.
+
+- [ ] Step 1: Implement the wiring. `cargo test` and `npm test` → all PASS. `npm run tauri dev` starts with no errors in the console.
+- [ ] Step 2: Write `docs/manual-checklist.md` covering: first launch setup; relaunch does not show setup; start a Steam game → header shows buffering and theme changes within ~5 s; hotkey in game → notification, clip appears, plays with sound; clip length change respected; rename, tag, filter by tag, sort; delete goes to Recycle Bin; quit game → idle + default theme; second app launch focuses the first; tray Quit exits and leaves no `ffmpeg.exe` running; alt-tab during recording does not put other windows in a clip; resize the game window mid-recording and save (Review Focus 3); `force_legacy_capture` on → monitor capture pauses when the game is not in front and audio is system-wide; unplugged/missing clips folder → failure notification then success after fixing (Review Focus 2).
+- [ ] Step 3: Run the checklist on this machine with a real installed game; record each result in the checklist file. Fix what fails (use superpowers:systematic-debugging) and re-run those lines.
+- [ ] Step 4: Commit `integrate detection, theming, recording, library and ui`.
+
+### Task 17: Bundling and release
+
+**Files:** `src-tauri/tauri.conf.json`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `.github/workflows/release.yml`, `src-tauri/resources/FFMPEG-LICENSE.txt`, `scripts/fetch-ffmpeg.ps1`
+
+- `bundle.externalBin: ["binaries/ffmpeg"]`; `build.rs` fails with a clear message telling the developer to run `scripts/fetch-ffmpeg.ps1` if the sidecar is missing.
+- NSIS target, `installMode: currentUser`; the ffmpeg licence text is bundled as a resource and shown by `get_about`, which also returns the pinned version and the source URL recorded in Task 2.
+- Updater plugin: endpoint `https://github.com/<OWNER>/<REPO>/releases/latest/download/latest.json` and public key read from `tauri.conf.json` placeholders `OVERWORLD_UPDATE_ENDPOINT` / `OVERWORLD_UPDATE_PUBKEY` documented in the README; with placeholders unset, update checks are skipped silently. Check on startup; prompt before installing; skip while `RecorderStatus` is `Buffering` or `Paused`.
+- Signing: the workflow signs when `WINDOWS_CERTIFICATE` and `WINDOWS_CERTIFICATE_PASSWORD` secrets exist, otherwise builds unsigned; updater artifacts are signed with `TAURI_SIGNING_PRIVATE_KEY`.
+- Workflow: on tag `v*` — checkout, Node + Rust, `scripts/fetch-ffmpeg.ps1`, tests, `tauri build`, upload installer + `latest.json` to a draft GitHub Release.
+
+- [ ] Step 1: Test first: `updater_skips_while_recording` — the pure gate `should_check_updates(status: &RecorderStatus, endpoint: Option<&str>) -> bool` is false for `Buffering`/`Paused`, false for `None` endpoint, true for `Idle` with an endpoint. Run → FAIL. Implement. PASS.
+- [ ] Step 2: Configure bundling, updater and workflow as above.
+- [ ] Step 3: `npm run tauri build` → an installer exists under `src-tauri/target/release/bundle/nsis/`. Install it on this machine; the installed app launches, About shows the ffmpeg version, and a clip saves in a real game using the bundled ffmpeg (confirm via Task Manager that the running `ffmpeg.exe` path is inside the install folder).
+- [ ] Step 4: Commit `bundle ffmpeg sidecar, installer, updater and release workflow`.
+
+### Task 18: Documentation (documentation agent)
+
+**Files:** `README.md`, `docs/decisions.md`, `docs/research/*`
+
+- [ ] README: what it does; install; first launch; hotkey; supported launchers and manual add; Windows 10 differences; known limits (hotkey swallowed by some exclusive-fullscreen/anti-cheat games, HDR result per Task 2, SmartScreen warning while unsigned, **AMD and Intel encoder paths not yet verified on real hardware**, Windows 10 path verified only via the forced setting); privacy note; building from source (including `fetch-ffmpeg.ps1`); release setup (certificate, updater keys, endpoint); ffmpeg licence notice; "owed before first public release" list from spec 8.7.
+- [ ] `docs/decisions.md`: every decision from the spec marked (call), every Task 2 decision, and any made during the build, each as date / decision / why / alternatives.
+- [ ] Verify every command in the README by running it. Commit `docs: readme, decisions log, research notes`.
