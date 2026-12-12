@@ -19,16 +19,23 @@ vi.mock("./api", () => ({
   deleteClip: vi.fn(),
   onClipSaved: vi.fn(),
   onLibraryChanged: vi.fn(),
+  listAudioApps: vi.fn(),
+  getAbout: vi.fn(),
+  updateSettings: vi.fn(),
+  moveClipsDir: vi.fn(),
 }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({
   convertFileSrc: (path: string) => `http://asset.localhost/${encodeURIComponent(path)}`,
 }));
 vi.mock("./theme", () => ({ applyTheme: vi.fn() }));
 
 import {
+  getAbout,
   getSettings,
   getStatus,
   getTheme,
+  listAudioApps,
   listClips,
   listGames,
   listMicrophones,
@@ -61,7 +68,20 @@ const theme: Theme = {
   logoPath: null,
 };
 
-const settings = (setupComplete: boolean) => ({ setupComplete }) as Settings;
+const settings = (setupComplete: boolean): Settings => ({
+  setupComplete,
+  clipsDir: setupComplete ? "D:\\Clips" : null,
+  hotkey: "Alt+F10",
+  clipSeconds: 30,
+  maxHeight: 1440,
+  fps: 60,
+  bitrate: "medium",
+  autostart: true,
+  manualGames: [],
+  ignoredExes: [],
+  forceLegacyCapture: false,
+  audio: { microphone: null, micVolume: 100, allowedApps: [] },
+});
 
 const buffering = (over: Partial<Extract<RecorderStatus, { state: "buffering" }>> = {}) =>
   ({
@@ -103,6 +123,14 @@ describe("App", () => {
     vi.mocked(getStatus).mockReset().mockResolvedValue({ state: "idle" });
     vi.mocked(getTheme).mockReset().mockResolvedValue(theme);
     vi.mocked(listMicrophones).mockReset().mockResolvedValue([]);
+    vi.mocked(listAudioApps).mockReset().mockResolvedValue([]);
+    vi.mocked(getAbout).mockReset().mockResolvedValue({
+      appVersion: "0.1.0",
+      ffmpegVersion: "9.0.1",
+      ffmpegLicense: "LGPL v2.1",
+      ffmpegSourceUrl: "https://ffmpeg.org/",
+      legacyCapture: false,
+    });
     vi.mocked(listClips).mockReset().mockResolvedValue([hadesClip, haloClip]);
     vi.mocked(listGames).mockReset().mockResolvedValue([
       { gameId: hades.id, gameName: "Hades", clips: 1 },

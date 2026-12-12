@@ -29,6 +29,20 @@ describe("formatHotkey", () => {
   it("names the space bar", () => {
     expect(formatHotkey(key({ altKey: true, key: " ", code: "Space" }))).toBe("Alt+Space");
   });
+
+  it("ignores a key without a modifier unless it is a function key", () => {
+    expect(formatHotkey(key({ key: "s" }))).toBeNull();
+    expect(formatHotkey(key({ key: " ", code: "Space" }))).toBeNull();
+    expect(formatHotkey(key({ key: "1", code: "Digit1" }))).toBeNull();
+    expect(formatHotkey(key({ key: "Enter" }))).toBeNull();
+    expect(formatHotkey(key({ key: "F25" }))).toBeNull();
+  });
+
+  it("accepts a function key F1 to F24 on its own", () => {
+    expect(formatHotkey(key({ key: "F9" }))).toBe("F9");
+    expect(formatHotkey(key({ key: "F1" }))).toBe("F1");
+    expect(formatHotkey(key({ key: "F24" }))).toBe("F24");
+  });
 });
 
 describe("HotkeyInput", () => {
@@ -47,5 +61,12 @@ describe("HotkeyInput", () => {
 
     fireEvent.keyDown(input, { key: "s", code: "KeyS", ctrlKey: true, shiftKey: true });
     expect(onChange).toHaveBeenCalledWith("Ctrl+Shift+S");
+  });
+
+  it("ignores a bare letter so typing is never hijacked", () => {
+    const onChange = vi.fn();
+    render(<HotkeyInput id="hk" value="Alt+F10" onChange={onChange} />);
+    fireEvent.keyDown(screen.getByRole("textbox"), { key: "s", code: "KeyS" });
+    expect(onChange).not.toHaveBeenCalled();
   });
 });

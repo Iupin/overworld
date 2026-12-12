@@ -14,7 +14,12 @@ function keyName(e: KeyboardEvent): string {
   return e.key.length === 1 ? e.key.toUpperCase() : e.key;
 }
 
-/** e.g. "Alt+F10" or "Ctrl+Shift+S"; null while only modifiers are held. */
+const FUNCTION_KEY = /^F([1-9]|1[0-9]|2[0-4])$/;
+
+/**
+ * e.g. "Alt+F10" or "Ctrl+Shift+S"; null while only modifiers are held, and for a key
+ * without a modifier unless it is F1–F24 (a bare letter would hijack typing everywhere).
+ */
 export function formatHotkey(e: KeyboardEvent): string | null {
   if (!e.key || MODIFIER_KEYS.has(e.key) || IGNORED_KEYS.has(e.key)) return null;
   const parts: string[] = [];
@@ -22,7 +27,9 @@ export function formatHotkey(e: KeyboardEvent): string | null {
   if (e.altKey) parts.push("Alt");
   if (e.shiftKey) parts.push("Shift");
   if (e.metaKey) parts.push("Super");
-  parts.push(keyName(e));
+  const name = keyName(e);
+  if (parts.length === 0 && !FUNCTION_KEY.test(name)) return null;
+  parts.push(name);
   return parts.join("+");
 }
 
