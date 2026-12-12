@@ -5,16 +5,19 @@ use std::path::{Path, PathBuf};
 use crate::types::{CaptureTarget, DetectEvent, Game};
 
 /// A visible top-level window: `width`/`height` are the client area in pixels;
-/// `monitor_index` is the DXGI output index of the monitor it is (mostly) on.
+/// `monitor_index` is the DXGI output index of the monitor it is (mostly) on. A `cloaked`
+/// window (e.g. on another virtual desktop) is not on screen: it cannot start a game, but
+/// it still counts as the current game's window.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowInfo {
     pub hwnd: isize,
     pub width: u32,
     pub height: u32,
     pub monitor_index: u32,
+    pub cloaked: bool,
 }
 
-/// A running process and its largest visible top-level window, if any.
+/// A running process and its largest visible top-level window (uncloaked preferred), if any.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcInfo {
     pub pid: u32,
@@ -55,21 +58,41 @@ fn is_ignored(exe: &Path, ignored_exes: &[String]) -> bool {
         || ignored_exes.iter().any(|i| i.to_lowercase() == name)
 }
 
-/// The running game and the window to capture. Only processes with a visible window whose
-/// exe is inside a game's `install_dir` and not ignored are candidates; of those the
-/// foreground process wins, else the one with the largest window area.
+/// The running game and the window to capture. Only processes with a visible, uncloaked
+/// window whose exe is inside a game's `install_dir` and not ignored are candidates; of
+/// those the foreground process wins, else the one with the largest window area.
 pub fn find_game(
     catalogue: &[Game],
     procs: &[ProcInfo],
     ignored_exes: &[String],
     foreground_pid: Option<u32>,
 ) -> Option<(Game, CaptureTarget)> {
+    pick(catalogue, procs, ignored_exes, foreground_pid, false)
+}
+
+/// The game a process belongs to, unless its exe is ignored.
+fn game_of<'a>(
+    catalogue: &'a [Game],
+    proc: &ProcInfo,
+    ignored_exes: &[String],
+) -> Option<&'a Game> {
+    if is_ignored(&proc.exe, ignored_exes) {
+        return None;
+    }
+    catalogue.iter().find(|g| is_inside(&proc.exe, &g.install_dir))
+}
+
+/// [`find_game`], optionally also accepting cloaked windows.
+fn pick(
+    catalogue: &[Game],
+    procs: &[ProcInfo],
+    ignored_exes: &[String],
+    foreground_pid: Option<u32>,
+    allow_cloaked: bool,
+) -> Option<(Game, CaptureTarget)> {
     let candidates = procs.iter().filter_map(|proc| {
-        let window = proc.window.as_ref()?;
-        if is_ignored(&proc.exe, ignored_exes) {
-            return None;
-        }
-        let game = catalogue.iter().find(|g| is_inside(&proc.exe, &g.install_dir))?;
+        let window = proc.window.as_ref().filter(|w| allow_cloaked || !w.cloaked)?;
+        let game = game_of(catalogue, proc, ignored_exes)?;
         Some((game, proc, window))
     });
 
@@ -99,23 +122,45 @@ pub fn find_game(
     })
 }
 
-/// Like [`find_game`], but while the `current` game is still running it stays the game,
-/// whatever else runs or has the foreground; only its capture target may change.
+/// What [`find_game_keeping_current`] sees running.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Found {
+    /// No game.
+    Nothing,
+    /// This game, captured through this target.
+    Game(Game, CaptureTarget),
+    /// The current game is still running but has no window right now.
+    CurrentWithoutWindow,
+}
+
+/// Like [`find_game`], but the `current` game stays the game for as long as any of its
+/// non-ignored processes is alive, windowed or not, whatever else runs or has the
+/// foreground. Its capture target may change, preferring uncloaked windows but accepting
+/// cloaked ones (e.g. on another virtual desktop). Only once it has exited can another game
+/// be found, and starting a game always needs a visible, uncloaked window.
 pub fn find_game_keeping_current(
     current: Option<&(Game, CaptureTarget)>,
     catalogue: &[Game],
     procs: &[ProcInfo],
     ignored_exes: &[String],
     foreground_pid: Option<u32>,
-) -> Option<(Game, CaptureTarget)> {
-    current
-        .and_then(|(game, _)| {
-            find_game(std::slice::from_ref(game), procs, ignored_exes, foreground_pid)
-        })
-        .or_else(|| find_game(catalogue, procs, ignored_exes, foreground_pid))
+) -> Found {
+    if let Some((game, _)) = current {
+        let only = std::slice::from_ref(game);
+        if procs.iter().any(|proc| game_of(only, proc, ignored_exes).is_some()) {
+            return pick(only, procs, ignored_exes, foreground_pid, false)
+                .or_else(|| pick(only, procs, ignored_exes, foreground_pid, true))
+                .map_or(Found::CurrentWithoutWindow, |(game, target)| Found::Game(game, target));
+        }
+    }
+    match find_game(catalogue, procs, ignored_exes, foreground_pid) {
+        Some((game, target)) => Found::Game(game, target),
+        None => Found::Nothing,
+    }
 }
 
-/// The event that moves the watcher from `current` to `found`, if any. A different game
+/// The event that moves the watcher from `current` to `found`, if any. The same game with
+/// any change of target (pid, window, size or monitor) is `TargetChanged`. A different game
 /// than the current one yields `GameStopped` first; calling again with no current game
 /// then yields its `GameStarted`.
 pub fn next_event(
@@ -129,11 +174,7 @@ pub fn next_event(
         (Some((current_game, current_target)), Some((game, target))) => {
             if current_game.id != game.id {
                 Some(DetectEvent::GameStopped)
-            } else if current_target.pid != target.pid
-                || current_target.hwnd != target.hwnd
-                || current_target.width != target.width
-                || current_target.height != target.height
-            {
+            } else if *current_target != target {
                 Some(DetectEvent::TargetChanged { target })
             } else {
                 None
@@ -170,8 +211,16 @@ mod tests {
                 width,
                 height,
                 monitor_index: 0,
+                cloaked: false,
             }),
         }
+    }
+
+    fn cloaked(mut proc: ProcInfo) -> ProcInfo {
+        if let Some(window) = proc.window.as_mut() {
+            window.cloaked = true;
+        }
+        proc
     }
 
     fn target(pid: u32, hwnd: isize, width: u32, height: u32) -> CaptureTarget {
@@ -187,6 +236,13 @@ mod tests {
 
     fn found_pid(found: Option<(Game, CaptureTarget)>) -> Option<(String, u32)> {
         found.map(|(game, target)| (game.id, target.pid))
+    }
+
+    fn tracked_pid(found: Found) -> Option<(String, u32)> {
+        match found {
+            Found::Game(game, target) => Some((game.id, target.pid)),
+            Found::Nothing | Found::CurrentWithoutWindow => None,
+        }
     }
 
     #[test]
@@ -290,7 +346,7 @@ mod tests {
             proc(8, r"D:\Steam\common\Other\other.exe", Some((80, 800, 600))),
         ];
         let found = find_game_keeping_current(None, &[hades(), other], &procs, &[], Some(8));
-        assert_eq!(found_pid(found), Some(("steam:42".into(), 8)));
+        assert_eq!(tracked_pid(found), Some(("steam:42".into(), 8)));
     }
 
     #[test]
@@ -303,7 +359,7 @@ mod tests {
         ];
         let found =
             find_game_keeping_current(Some(&current), &[other, hades()], &procs, &[], Some(8));
-        assert_eq!(found_pid(found), Some(("steam:1145360".into(), 7)));
+        assert_eq!(tracked_pid(found), Some(("steam:1145360".into(), 7)));
     }
 
     #[test]
@@ -312,7 +368,7 @@ mod tests {
         let current = (hades(), target(7, 70, 1920, 1080));
         let procs = [proc(8, r"D:\Steam\common\Other\other.exe", Some((80, 3840, 2160)))];
         let found = find_game_keeping_current(Some(&current), &[hades(), other], &procs, &[], None);
-        assert_eq!(found_pid(found), Some(("steam:42".into(), 8)));
+        assert_eq!(tracked_pid(found), Some(("steam:42".into(), 8)));
     }
 
     #[test]
@@ -372,5 +428,70 @@ mod tests {
         let current = (hades(), target(7, 70, 1920, 1080));
         let found = (steam_game(42, r"D:\Steam\common\Other"), target(8, 80, 1920, 1080));
         assert_eq!(next_event(Some(&current), Some(found)), Some(DetectEvent::GameStopped));
+    }
+
+    #[test]
+    fn cloaked_window_does_not_start_game() {
+        let procs = [cloaked(proc(7, r"C:\Games\Hades\Hades.exe", Some((70, 1920, 1080))))];
+        assert_eq!(find_game(&[hades()], &procs, &[], Some(7)), None);
+        assert_eq!(
+            find_game_keeping_current(None, &[hades()], &procs, &[], Some(7)),
+            Found::Nothing
+        );
+    }
+
+    #[test]
+    fn current_game_with_cloaked_window_keeps_its_target() {
+        let current = (hades(), target(7, 70, 1920, 1080));
+        let procs = [cloaked(proc(7, r"C:\Games\Hades\Hades.exe", Some((70, 1920, 1080))))];
+        let found = find_game_keeping_current(Some(&current), &[hades()], &procs, &[], None);
+        assert_eq!(found, Found::Game(current.0, current.1));
+    }
+
+    #[test]
+    fn uncloaked_window_preferred_for_current_game() {
+        let current = (hades(), target(7, 70, 3840, 2160));
+        let procs = [
+            cloaked(proc(7, r"C:\Games\Hades\Hades.exe", Some((70, 3840, 2160)))),
+            proc(8, r"C:\Games\Hades\Other.exe", Some((80, 800, 600))),
+        ];
+        let found = find_game_keeping_current(Some(&current), &[hades()], &procs, &[], None);
+        assert_eq!(tracked_pid(found), Some(("steam:1145360".into(), 8)));
+    }
+
+    #[test]
+    fn current_game_without_window_is_kept_while_its_process_lives() {
+        let other = steam_game(42, r"D:\Steam\common\Other");
+        let current = (hades(), target(7, 70, 1920, 1080));
+        let procs = [
+            proc(7, r"C:\Games\Hades\Hades.exe", None),
+            proc(8, r"D:\Steam\common\Other\other.exe", Some((80, 3840, 2160))),
+        ];
+        let found =
+            find_game_keeping_current(Some(&current), &[other, hades()], &procs, &[], Some(8));
+        assert_eq!(found, Found::CurrentWithoutWindow);
+    }
+
+    #[test]
+    fn ignored_process_does_not_keep_current_game_alive() {
+        let other = steam_game(42, r"D:\Steam\common\Other");
+        let current = (hades(), target(7, 70, 1920, 1080));
+        let procs = [
+            proc(9, r"C:\Games\Hades\UnityCrashHandler64.exe", None),
+            proc(8, r"D:\Steam\common\Other\other.exe", Some((80, 3840, 2160))),
+        ];
+        let found = find_game_keeping_current(Some(&current), &[hades(), other], &procs, &[], None);
+        assert_eq!(tracked_pid(found), Some(("steam:42".into(), 8)));
+    }
+
+    #[test]
+    fn monitor_change_emits_target_changed() {
+        let current = (hades(), target(7, 70, 1920, 1080));
+        let mut moved = current.clone();
+        moved.1.monitor_index = 1;
+        assert_eq!(
+            next_event(Some(&current), Some(moved.clone())),
+            Some(DetectEvent::TargetChanged { target: moved.1 })
+        );
     }
 }

@@ -2,14 +2,15 @@
 
 // ---- window and process enumeration (detect) ----
 //
-// Query-only: windows are enumerated, and processes are opened solely with
+// Query-only: processes and windows are enumerated, and processes are opened solely with
 // PROCESS_QUERY_LIMITED_INFORMATION to read their exe path.
 
 use crate::detect::matcher::{ProcInfo, WindowInfo};
 
-/// Every process that owns at least one visible (not cloaked), unowned, non-tool top-level window with a
-/// non-empty client area, with its largest such window. Processes whose exe path cannot be
-/// read are left out. Sorted by pid.
+/// Every running process whose exe path can be read, sorted by pid, each with its largest
+/// visible, unowned, non-tool top-level window with a non-empty client area (`None` if it
+/// has none). An uncloaked window is preferred over a cloaked one; cloaked windows are
+/// reported with `cloaked: true`.
 pub fn list_processes_with_windows() -> Vec<ProcInfo> {
     use std::collections::BTreeMap;
     use windows::Win32::Foundation::LPARAM;
@@ -22,37 +23,40 @@ pub fn list_processes_with_windows() -> Vec<ProcInfo> {
         EnumWindows(Some(collect_window), LPARAM(&mut found as *mut Vec<FoundWindow> as isize))
     };
 
-    let mut largest: BTreeMap<u32, FoundWindow> = BTreeMap::new();
+    let rank = |w: &FoundWindow| (!w.cloaked, u64::from(w.width) * u64::from(w.height));
+    let mut best: BTreeMap<u32, FoundWindow> = BTreeMap::new();
     for window in found {
-        let area = |w: &FoundWindow| u64::from(w.width) * u64::from(w.height);
-        match largest.get(&window.pid) {
-            Some(best) if area(best) >= area(&window) => {}
+        match best.get(&window.pid) {
+            Some(current) if rank(current) >= rank(&window) => {}
             _ => {
-                largest.insert(window.pid, window);
+                best.insert(window.pid, window);
             }
         }
     }
 
-    let outputs = dxgi_output_indices();
+    let mut monitors: Vec<isize> = best.values().map(|w| w.monitor).collect();
+    monitors.sort_unstable();
+    monitors.dedup();
+    let indices = monitor_indices(&monitors);
+
     let mut path_buffer = vec![0u16; 32_768];
-    largest
-        .into_values()
-        .filter_map(|window| {
-            let exe = process_exe(window.pid, &mut path_buffer)?;
-            let monitor_index = outputs
-                .iter()
-                .find(|(monitor, _)| *monitor == window.monitor)
-                .map_or(0, |(_, index)| *index);
-            Some(ProcInfo {
-                pid: window.pid,
-                exe,
-                window: Some(WindowInfo {
-                    hwnd: window.hwnd,
-                    width: window.width,
-                    height: window.height,
-                    monitor_index,
-                }),
-            })
+    let mut pids = all_pids();
+    pids.sort_unstable();
+    pids.dedup();
+    pids.into_iter()
+        .filter_map(|pid| {
+            let exe = process_exe(pid, &mut path_buffer)?;
+            let window = best.remove(&pid).map(|w| WindowInfo {
+                hwnd: w.hwnd,
+                width: w.width,
+                height: w.height,
+                monitor_index: indices
+                    .iter()
+                    .find(|(monitor, _)| *monitor == w.monitor)
+                    .map_or(0, |(_, index)| *index),
+                cloaked: w.cloaked,
+            });
+            Some(ProcInfo { pid, exe, window })
         })
         .collect()
 }
@@ -81,6 +85,8 @@ struct FoundWindow {
     height: u32,
     /// `HMONITOR` of the monitor nearest the window.
     monitor: isize,
+    /// Hidden by DWM (suspended store app, other virtual desktop).
+    cloaked: bool,
 }
 
 unsafe extern "system" fn collect_window(
@@ -95,7 +101,8 @@ unsafe extern "system" fn collect_window(
     windows::core::BOOL::from(true)
 }
 
-/// A window worth capturing, or `None` for hidden, cloaked, owned, tool and empty windows.
+/// A window worth capturing (possibly cloaked), or `None` for hidden, owned, tool and empty
+/// windows.
 /// A minimised window reports its restored client size, so minimising is not a resize.
 fn describe_window(hwnd: windows::Win32::Foundation::HWND) -> Option<FoundWindow> {
     use windows::Win32::Foundation::RECT;
@@ -113,7 +120,6 @@ fn describe_window(hwnd: windows::Win32::Foundation::HWND) -> Option<FoundWindow
         if !IsWindowVisible(hwnd).as_bool() || GetWindow(hwnd, GW_OWNER).is_ok() {
             return None;
         }
-        // Cloaked windows (suspended store apps, other virtual desktops) are not on screen.
         let mut cloaked = 0u32;
         let cloaked_query = DwmGetWindowAttribute(
             hwnd,
@@ -121,9 +127,7 @@ fn describe_window(hwnd: windows::Win32::Foundation::HWND) -> Option<FoundWindow
             (&mut cloaked as *mut u32).cast(),
             std::mem::size_of::<u32>() as u32,
         );
-        if cloaked_query.is_ok() && cloaked != 0 {
-            return None;
-        }
+        let cloaked = cloaked_query.is_ok() && cloaked != 0;
         let ex_style = WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32);
         if ex_style.contains(WS_EX_TOOLWINDOW) {
             return None;
@@ -161,7 +165,59 @@ fn describe_window(hwnd: windows::Win32::Foundation::HWND) -> Option<FoundWindow
         }
 
         let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize;
-        Some(FoundWindow { pid, hwnd: hwnd.0 as isize, width, height, monitor })
+        Some(FoundWindow { pid, hwnd: hwnd.0 as isize, width, height, monitor, cloaked })
+    }
+}
+
+/// DXGI output indices by `HMONITOR`, kept until a monitor handle it has not seen appears.
+#[derive(Debug, Default)]
+struct MonitorIndexCache {
+    /// Every handle seen when the cache was built, with or without a DXGI output.
+    known: Vec<isize>,
+    indices: Vec<(isize, u32)>,
+}
+
+impl MonitorIndexCache {
+    fn needs_rebuild(&self, seen: &[isize]) -> bool {
+        seen.iter().any(|monitor| !self.known.contains(monitor))
+    }
+}
+
+static MONITOR_INDEX_CACHE: std::sync::Mutex<Option<MonitorIndexCache>> =
+    std::sync::Mutex::new(None);
+
+/// `(HMONITOR, output index)` pairs covering `seen`, enumerating DXGI outputs only when
+/// `seen` holds a monitor handle the cache does not know (monitors added or changed).
+fn monitor_indices(seen: &[isize]) -> Vec<(isize, u32)> {
+    let mut cache = MONITOR_INDEX_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let cache = cache.get_or_insert_with(MonitorIndexCache::default);
+    if cache.needs_rebuild(seen) {
+        let indices = dxgi_output_indices();
+        let mut known: Vec<isize> = indices.iter().map(|(monitor, _)| *monitor).collect();
+        known.extend_from_slice(seen);
+        *cache = MonitorIndexCache { known, indices };
+    }
+    cache.indices.clone()
+}
+
+/// Ids of all running processes.
+fn all_pids() -> Vec<u32> {
+    use windows::Win32::System::ProcessStatus::EnumProcesses;
+
+    let mut pids = vec![0u32; 1024];
+    loop {
+        let capacity = u32::try_from(pids.len() * std::mem::size_of::<u32>()).unwrap_or(u32::MAX);
+        let mut needed = 0u32;
+        // SAFETY: `pids` holds `capacity` bytes; `needed` receives the bytes written.
+        if unsafe { EnumProcesses(pids.as_mut_ptr(), capacity, &mut needed) }.is_err() {
+            return Vec::new();
+        }
+        // A full buffer may mean there were more processes: grow and ask again.
+        if needed < capacity || pids.len() >= 1 << 20 {
+            pids.truncate(needed as usize / std::mem::size_of::<u32>());
+            return pids;
+        }
+        pids.resize(pids.len() * 2, 0);
     }
 }
 
@@ -227,12 +283,23 @@ mod detect_enumeration_tests {
     #[ignore = "prints this machine's windowed processes; run manually with --nocapture"]
     fn print_processes_with_windows() {
         let procs = list_processes_with_windows();
-        for proc in &procs {
+        for proc in procs.iter().filter(|p| p.window.is_some()) {
             println!("{proc:?}");
         }
+        let windowless = procs.iter().filter(|p| p.window.is_none()).count();
+        println!("{} processes, {windowless} without a window", procs.len());
         println!("foreground pid: {:?}", foreground_pid());
-        assert!(!procs.is_empty());
-        assert!(procs.iter().all(|p| p.window.is_some()));
+        assert!(procs.iter().any(|p| p.window.is_some()));
+        assert!(procs.iter().any(|p| p.window.is_none()));
+    }
+
+    #[test]
+    fn monitor_cache_rebuilds_only_for_unknown_handles() {
+        let cache = MonitorIndexCache { known: vec![1, 2], indices: vec![(1, 0)] };
+        assert!(!cache.needs_rebuild(&[]));
+        assert!(!cache.needs_rebuild(&[1, 2]));
+        assert!(cache.needs_rebuild(&[1, 3]));
+        assert!(MonitorIndexCache::default().needs_rebuild(&[1]));
     }
 }
 
