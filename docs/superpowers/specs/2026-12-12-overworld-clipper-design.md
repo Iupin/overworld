@@ -29,6 +29,8 @@ NVIDIA and AMD cards.
 - The user chooses which audio goes into clips: the game's audio is always included, their
   selected microphone is included, and they can allow other applications' audio (for
   example voice chat). **(decided, added 2026-12-12 after approval)**
+- Each audio source is recorded as its own track. The final clip carries a mix, and the
+  user selects which tracks are included in that mix. **(decided, added 2026-12-12)**
 - Written in Rust and Tauri. **(decided)**
 - ffmpeg is the recording engine, and ffmpeg is bundled inside the application; the
   user never installs it separately. **(decided)**
@@ -38,8 +40,6 @@ NVIDIA and AMD cards.
 - Trimming, editing, or joining clips.
 - Uploading or sharing to any service.
 - Webcam, overlays drawn inside the game.
-- Separate audio tracks per source inside the clip file (all chosen sources are mixed
-  into one track so clips play correctly everywhere). **(call)**
 - macOS and Linux.
 - Long-form "record the whole session" recording.
 - Hand-made per-game themes.
@@ -118,7 +118,8 @@ everything on it is changeable later in Settings.
 ```
 - Grid of clips with thumbnail, name, duration, date, tags.
 - Left rail lists games with clip counts; selecting one filters to it.
-- Click a clip to play it in an in-app player. Rename inline. Add and remove tags, with
+- Click a clip to play it in an in-app player. The player lists the clip's audio tracks
+  with tick boxes for which are in the mix. Rename inline. Add and remove tags, with
   autocomplete from existing tags. Delete (to the Recycle Bin, with confirmation). "Show
   in folder".
 - Filter by game, by one or more tags (clips must have all selected tags), and by text
@@ -202,14 +203,24 @@ Rust modules, each with one job and a narrow interface:
   capture the monitor the game is on (`ddagrab`).
 - **Audio capture (`audio`):** the Rust side captures each chosen source separately —
   the game's processes (always), every running process of each allowed application
-  (Windows per-process loopback), and the selected microphone — mixes them into one
-  48 kHz stereo stream, and sends that to ffmpeg through a named pipe. Encoded as AAC,
-  one audio track. **(call)** Mixing happens in the app, not in ffmpeg, so an allowed
-  application that starts or exits mid-game is picked up within a few seconds without
-  restarting the recording. Changing the audio settings takes effect immediately, even
-  mid-game. If one source fails (microphone unplugged, an app's capture refused), the
+  (Windows per-process loopback), and the selected microphone — and keeps each as its
+  own track. **(call on mechanism)** Each source has a fixed slot (game, microphone,
+  then one per allowed application); the app sends all slots to ffmpeg sample-aligned
+  through one named pipe, and ffmpeg encodes each slot as a separate AAC track in the
+  buffer. An allowed application that starts or exits mid-game is picked up within a
+  few seconds (its slot is silent while it is not running). Changing the microphone
+  volume applies immediately; changing which microphone or which applications are
+  recorded mid-game restarts the recording and the buffer starts again. At most 6
+  allowed applications. **(call)** If one source fails (microphone unplugged, an app's capture refused), the
   others continue and the UI shows which source is missing. If all audio fails,
   recording continues video-only with a warning.
+- **Tracks and the mix (call on details):** a saved clip contains the video, a mix
+  track first (the one every player plays), and then each source track separately,
+  labelled (Game, Microphone, the application's name). On save, the mix includes every
+  track. In the library, a clip shows its tracks with a tick box each; changing the
+  ticks rebuilds only the mix track (video and source tracks are untouched, so it takes
+  a moment, not a re-encode of the video) and the choice is remembered per clip. The
+  source tracks stay in the file, so the choice can always be changed back.
 - The window header shows a microphone indicator whenever the microphone is being
   recorded. **(call)**
 - **Rolling buffer:** ffmpeg writes short segments (1 second each, one keyframe per
