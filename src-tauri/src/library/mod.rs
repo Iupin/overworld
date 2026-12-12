@@ -3,3 +3,5 @@
 pub mod db;
 pub mod names;
 pub mod rescan;
+
+pub use db::{normalize_tag, Library, NewClip};
