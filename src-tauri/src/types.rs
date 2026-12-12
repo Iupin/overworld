@@ -82,8 +82,9 @@ pub enum BitratePreset {
     High,
 }
 
+/// Missing fields take their `Default` (in `settings.rs`), so files from older versions load.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub setup_complete: bool,
     pub clips_dir: Option<PathBuf>,
@@ -96,12 +97,11 @@ pub struct Settings {
     pub manual_games: Vec<PathBuf>,
     pub ignored_exes: Vec<String>,
     pub force_legacy_capture: bool,
-    #[serde(default)]
     pub audio: AudioSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct AudioSettings {
     /// WASAPI device id; `None` = no microphone.
     pub microphone: Option<String>,

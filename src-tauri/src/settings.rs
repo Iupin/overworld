@@ -44,22 +44,32 @@ impl Default for AudioSettings {
     }
 }
 
-/// Reads the settings file. A missing or unreadable file gives the defaults; a file that
-/// does not parse is moved aside to `<name>.bad` (replacing an older one) and gives the
-/// defaults, so the user's broken file is kept for inspection but never blocks startup.
+/// Reads the settings file.
+///
+/// - Missing file: the defaults.
+/// - Fields absent from the file (written by an older version) take their defaults.
+/// - A file that cannot be read or does not parse (bad JSON, not UTF-8, locked, access
+///   denied) is kept as `<name>.bad`, replacing an older one, and the defaults are
+///   returned. This way a later `save` can never destroy the user's only copy. If even
+///   that copy cannot be made, the defaults are still returned.
 pub fn load(file: &Path) -> Settings {
-    let text = match fs::read_to_string(file) {
-        Ok(text) => text,
-        Err(_) => return Settings::default(),
+    let parsed = match fs::read(file) {
+        Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Settings::default(),
+        Err(_) => None,
     };
-    match serde_json::from_str(&text) {
-        Ok(settings) => settings,
-        Err(_) => {
-            // Best effort: if the rename fails the defaults are still returned, and the
-            // next `save` overwrites the corrupt file.
-            let _ = fs::rename(file, with_suffix(file, ".bad"));
-            Settings::default()
-        }
+    parsed.unwrap_or_else(|| {
+        keep_as_bad(file);
+        Settings::default()
+    })
+}
+
+/// Moves `file` to `<name>.bad`; if it cannot be moved (e.g. another program holds it
+/// open), copies it instead. Best effort: failures are ignored.
+fn keep_as_bad(file: &Path) {
+    let bad = with_suffix(file, ".bad");
+    if fs::rename(file, &bad).is_err() {
+        let _ = fs::copy(file, &bad);
     }
 }
 
@@ -266,6 +276,87 @@ mod tests {
         assert_eq!(s.clip_seconds, 90);
         assert_eq!(s.audio, AudioSettings::default());
         assert!(!dir.path().join("settings.json.bad").exists());
+    }
+
+    #[test]
+    fn file_from_older_version_with_few_fields_loads_with_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = settings_file(&dir);
+        fs::write(&file, r#"{"setupComplete": true, "hotkey": "Ctrl+F9"}"#).unwrap();
+        let expected = Settings {
+            setup_complete: true,
+            hotkey: "Ctrl+F9".into(),
+            ..Settings::default()
+        };
+        assert_eq!(load(&file), expected);
+        assert!(file.exists());
+        assert!(!dir.path().join("settings.json.bad").exists());
+    }
+
+    #[test]
+    fn audio_with_missing_fields_fills_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = settings_file(&dir);
+        fs::write(&file, r#"{"audio": {"allowedApps": ["discord.exe"]}}"#).unwrap();
+        let s = load(&file);
+        assert_eq!(s.audio.allowed_apps, vec!["discord.exe".to_string()]);
+        assert_eq!(s.audio.mic_volume, 100);
+        assert_eq!(s.audio.microphone, None);
+    }
+
+    #[test]
+    fn invalid_utf8_file_is_kept_as_bad() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = settings_file(&dir);
+        fs::write(&file, [0xff, 0xfe]).unwrap();
+        assert_eq!(load(&file), Settings::default());
+        assert!(!file.exists());
+        let bad = dir.path().join("settings.json.bad");
+        assert_eq!(fs::read(bad).unwrap(), vec![0xff, 0xfe]);
+    }
+
+    /// Opens `file` and holds it with the given Windows share mode, so other opens,
+    /// renames or reads that need more sharing fail as they would with a locked file.
+    #[cfg(windows)]
+    fn hold_with_share_mode(file: &Path, share_mode: u32) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(share_mode)
+            .open(file)
+            .unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn corrupt_file_that_cannot_be_renamed_is_copied_to_bad() {
+        const FILE_SHARE_READ: u32 = 1;
+        let dir = tempfile::tempdir().unwrap();
+        let file = settings_file(&dir);
+        fs::write(&file, "{ not json").unwrap();
+        // Readers allowed, renames (which need delete sharing) refused.
+        let held = hold_with_share_mode(&file, FILE_SHARE_READ);
+        assert_eq!(load(&file), Settings::default());
+        drop(held);
+        let bad = dir.path().join("settings.json.bad");
+        assert_eq!(fs::read_to_string(bad).unwrap(), "{ not json");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{ not json");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unreadable_file_gives_default_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = settings_file(&dir);
+        fs::write(&file, r#"{"setupComplete": true}"#).unwrap();
+        // No sharing at all: reading, renaming and copying all fail.
+        let held = hold_with_share_mode(&file, 0);
+        assert_eq!(load(&file), Settings::default());
+        drop(held);
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            r#"{"setupComplete": true}"#
+        );
     }
 
     #[test]
