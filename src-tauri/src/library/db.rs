@@ -1,1 +1,756 @@
 //! The SQLite clip database.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+use rusqlite::{params, Connection, OptionalExtension, Row};
+
+use super::names::{sanitize_file_name, unique_path};
+use crate::error::{AppError, Result};
+use crate::types::{Clip, ClipTrack, GameCount};
+
+/// Longest tag (in chars) `normalize_tag` produces.
+const MAX_TAG_CHARS: usize = 32;
+
+/// `PRAGMA user_version` once all migrations have run.
+const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA_V1: &str = "
+CREATE TABLE games (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+CREATE TABLE clips (
+    id INTEGER PRIMARY KEY,
+    path TEXT NOT NULL UNIQUE,
+    game_id TEXT NOT NULL REFERENCES games(id),
+    name TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    thumbnail_path TEXT
+);
+CREATE INDEX clips_game_id ON clips(game_id);
+CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+CREATE TABLE clip_tags (
+    clip_id INTEGER NOT NULL REFERENCES clips(id) ON DELETE CASCADE,
+    tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    PRIMARY KEY (clip_id, tag_id)
+);
+CREATE INDEX clip_tags_tag_id ON clip_tags(tag_id);
+CREATE TABLE clip_tracks (
+    clip_id INTEGER NOT NULL REFERENCES clips(id) ON DELETE CASCADE,
+    idx INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    in_mix INTEGER NOT NULL,
+    PRIMARY KEY (clip_id, idx)
+);
+";
+
+const SELECT_CLIP: &str = "SELECT c.id, c.path, c.game_id, g.name, c.name, c.created_at, \
+     c.duration_ms, c.size_bytes, c.thumbnail_path \
+     FROM clips c JOIN games g ON g.id = c.game_id";
+
+/// A clip to be added to the library, as saved by the recorder.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewClip {
+    pub path: PathBuf,
+    pub game_id: String,
+    pub game_name: String,
+    pub name: String,
+    pub created_at: i64,
+    pub duration_ms: i64,
+    pub size_bytes: i64,
+    pub thumbnail_path: Option<PathBuf>,
+    pub tracks: Vec<ClipTrack>,
+}
+
+/// The saved clips, their tags and audio tracks.
+pub struct Library {
+    conn: Mutex<Connection>,
+}
+
+impl Library {
+    /// Opens (creating if needed) the database file and runs migrations.
+    pub fn open(db_file: &Path) -> Result<Self> {
+        Self::init(Connection::open(db_file)?)
+    }
+
+    /// An empty database that lives only as long as the `Library`.
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(mut conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "foreign_keys", true)?;
+        migrate(&mut conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// The connection. A panic while it was held cannot leave it mid-transaction (an
+    /// unfinished transaction rolls back on drop), so a poisoned lock is still usable.
+    pub(super) fn conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn add_clip(&self, c: NewClip) -> Result<Clip> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let id = insert_clip(&tx, &c)?;
+        tx.commit()?;
+        get_clip(&conn, id)
+    }
+
+    /// The clip with `id`; `InvalidInput` if there is none.
+    pub fn get(&self, id: i64) -> Result<Clip> {
+        get_clip(&self.conn(), id)
+    }
+
+    /// All clips, newest first, each with its tags sorted and tracks in index order.
+    pub fn list_clips(&self) -> Result<Vec<Clip>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "{SELECT_CLIP} ORDER BY c.created_at DESC, c.id DESC"
+        ))?;
+        let clips = stmt
+            .query_map([], clip_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        clips
+            .into_iter()
+            .map(|clip| with_details(&conn, clip))
+            .collect()
+    }
+
+    /// Games that have at least one clip, by name.
+    pub fn list_games(&self) -> Result<Vec<GameCount>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT g.id, g.name, COUNT(*) FROM games g JOIN clips c ON c.game_id = g.id \
+             GROUP BY g.id ORDER BY g.name, g.id",
+        )?;
+        let games = stmt
+            .query_map([], |r| {
+                Ok(GameCount {
+                    game_id: r.get(0)?,
+                    game_name: r.get(1)?,
+                    clips: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(games)
+    }
+
+    /// Tags on at least one clip, sorted.
+    pub fn list_tags(&self) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT t.name FROM tags t JOIN clip_tags ct ON ct.tag_id = t.id ORDER BY t.name",
+        )?;
+        let tags = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(tags)
+    }
+
+    /// Renames the clip's file to the sanitized `new_name` (numbered if taken), then its
+    /// row. The row is left unchanged if the file cannot be renamed.
+    pub fn rename_clip(&self, id: i64, new_name: &str) -> Result<Clip> {
+        let conn = self.conn();
+        let clip = get_clip(&conn, id)?;
+        // Fail clearly for a missing file even when the name would not change.
+        fs::metadata(&clip.path)?;
+
+        let dir = clip.path.parent().ok_or_else(|| {
+            AppError::InvalidInput(format!("clip path has no folder: {}", clip.path.display()))
+        })?;
+        let ext = clip
+            .path
+            .extension()
+            .map_or_else(|| "mp4".into(), |e| e.to_string_lossy());
+        let stem = sanitize_file_name(new_name);
+        // The clip's own file does not count as taken, so renaming to the current name
+        // (or a case-only change) does not produce a " (2)".
+        let target = unique_path(dir, &stem, &ext, |p| {
+            !p.as_os_str().eq_ignore_ascii_case(clip.path.as_os_str()) && p.exists()
+        });
+        let name = target
+            .file_stem()
+            .map_or(stem.clone(), |s| s.to_string_lossy().into_owned());
+
+        let moved = target != clip.path;
+        if moved {
+            fs::rename(&clip.path, &target)?;
+        }
+        let updated = conn.execute(
+            "UPDATE clips SET path = ?1, name = ?2 WHERE id = ?3",
+            params![path_text(&target), name, id],
+        );
+        if let Err(e) = updated {
+            if moved {
+                // Best effort: put the file back so it still matches the row.
+                let _ = fs::rename(&target, &clip.path);
+            }
+            return Err(e.into());
+        }
+        get_clip(&conn, id)
+    }
+
+    /// Replaces the clip's tags with the normalized, de-duplicated `tags`.
+    pub fn set_tags(&self, id: i64, tags: &[String]) -> Result<Clip> {
+        let mut names: Vec<String> = tags.iter().filter_map(|t| normalize_tag(t)).collect();
+        names.sort();
+        names.dedup();
+
+        let mut conn = self.conn();
+        get_clip(&conn, id)?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM clip_tags WHERE clip_id = ?1", [id])?;
+        for name in &names {
+            tx.execute(
+                "INSERT INTO tags (name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
+                [name],
+            )?;
+            tx.execute(
+                "INSERT INTO clip_tags (clip_id, tag_id) SELECT ?1, id FROM tags WHERE name = ?2",
+                params![id, name],
+            )?;
+        }
+        delete_unused_tags(&tx)?;
+        tx.commit()?;
+        get_clip(&conn, id)
+    }
+
+    /// Sets which source tracks are in the clip's mix. `remix` rebuilds the file's mix
+    /// track from the clip's path, the labels of all its tracks in index order, and the
+    /// requested indices; the rows change only if it succeeds.
+    pub fn set_mix(
+        &self,
+        id: i64,
+        tracks: &[u32],
+        remix: impl Fn(&Path, &[String], &[u32]) -> Result<()>,
+    ) -> Result<Clip> {
+        let clip = self.get(id)?;
+        if let Some(bad) = tracks
+            .iter()
+            .find(|i| !clip.tracks.iter().any(|t| t.index == **i))
+        {
+            return Err(AppError::InvalidInput(format!(
+                "clip {id} has no audio track {bad}"
+            )));
+        }
+        let labels: Vec<String> = clip.tracks.iter().map(|t| t.label.clone()).collect();
+
+        // The remix runs ffmpeg, so the lock is not held meanwhile.
+        remix(&clip.path, &labels, tracks)?;
+
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for track in &clip.tracks {
+            tx.execute(
+                "UPDATE clip_tracks SET in_mix = ?1 WHERE clip_id = ?2 AND idx = ?3",
+                params![tracks.contains(&track.index), id, track.index],
+            )?;
+        }
+        tx.commit()?;
+        get_clip(&conn, id)
+    }
+
+    /// Sends the clip's file to the Recycle Bin, deletes its thumbnail and removes its row.
+    pub fn delete_clip(&self, id: i64) -> Result<()> {
+        self.delete_clip_with(id, move_to_recycle_bin)
+    }
+
+    /// `delete_clip` with the file-removal step supplied, so tests need not use the
+    /// real Recycle Bin. The row stays if `remove_file` fails.
+    fn delete_clip_with(
+        &self,
+        id: i64,
+        remove_file: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<()> {
+        let clip = self.get(id)?;
+        if clip.path.exists() {
+            remove_file(&clip.path)?;
+        }
+        if let Some(thumbnail) = &clip.thumbnail_path {
+            // The clip itself is gone; a thumbnail that cannot be deleted is only litter.
+            let _ = fs::remove_file(thumbnail);
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM clips WHERE id = ?1", [id])?;
+        delete_unused_tags(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+/// Trims, strips leading `#`, collapses inner whitespace, lowercases and cuts to 32 chars.
+/// `None` if nothing is left.
+pub fn normalize_tag(raw: &str) -> Option<String> {
+    let collapsed = raw
+        .trim()
+        .trim_start_matches('#')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let cut: String = collapsed.chars().take(MAX_TAG_CHARS).collect();
+    let tag = cut.trim_end();
+    (!tag.is_empty()).then(|| tag.to_string())
+}
+
+fn migrate(conn: &mut Connection) -> Result<()> {
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version < 1 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(SCHEMA_V1)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+fn move_to_recycle_bin(path: &Path) -> Result<()> {
+    trash::delete(path).map_err(|e| AppError::Io(io::Error::other(e.to_string())))
+}
+
+/// How paths are stored in the database.
+pub(super) fn path_text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// Inserts (or renames) the clip's game, the clip and its tracks; returns the clip id.
+pub(super) fn insert_clip(conn: &Connection, c: &NewClip) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO games (id, name) VALUES (?1, ?2) \
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name",
+        params![c.game_id, c.game_name],
+    )?;
+    conn.execute(
+        "INSERT INTO clips (path, game_id, name, created_at, duration_ms, size_bytes, thumbnail_path) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            path_text(&c.path),
+            c.game_id,
+            c.name,
+            c.created_at,
+            c.duration_ms,
+            c.size_bytes,
+            c.thumbnail_path.as_deref().map(path_text),
+        ],
+    )?;
+    let id = conn.last_insert_rowid();
+    for track in &c.tracks {
+        conn.execute(
+            "INSERT INTO clip_tracks (clip_id, idx, label, in_mix) VALUES (?1, ?2, ?3, ?4)",
+            params![id, track.index, track.label, track.in_mix],
+        )?;
+    }
+    Ok(id)
+}
+
+pub(super) fn delete_unused_tags(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM clip_tags)",
+        [],
+    )?;
+    Ok(())
+}
+
+fn get_clip(conn: &Connection, id: i64) -> Result<Clip> {
+    let clip = conn
+        .query_row(
+            &format!("{SELECT_CLIP} WHERE c.id = ?1"),
+            [id],
+            clip_from_row,
+        )
+        .optional()?
+        .ok_or_else(|| AppError::InvalidInput(format!("no clip with id {id}")))?;
+    with_details(conn, clip)
+}
+
+/// A clip row without its tags and tracks.
+fn clip_from_row(r: &Row) -> rusqlite::Result<Clip> {
+    Ok(Clip {
+        id: r.get(0)?,
+        path: PathBuf::from(r.get::<_, String>(1)?),
+        game_id: r.get(2)?,
+        game_name: r.get(3)?,
+        name: r.get(4)?,
+        created_at: r.get(5)?,
+        duration_ms: r.get(6)?,
+        size_bytes: r.get(7)?,
+        thumbnail_path: r.get::<_, Option<String>>(8)?.map(PathBuf::from),
+        tags: Vec::new(),
+        tracks: Vec::new(),
+    })
+}
+
+/// Fills in the clip's tags (sorted) and tracks (by index).
+fn with_details(conn: &Connection, mut clip: Clip) -> Result<Clip> {
+    let mut tags = conn.prepare_cached(
+        "SELECT t.name FROM tags t JOIN clip_tags ct ON ct.tag_id = t.id \
+         WHERE ct.clip_id = ?1 ORDER BY t.name",
+    )?;
+    clip.tags = tags
+        .query_map([clip.id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut tracks = conn.prepare_cached(
+        "SELECT idx, label, in_mix FROM clip_tracks WHERE clip_id = ?1 ORDER BY idx",
+    )?;
+    clip.tracks = tracks
+        .query_map([clip.id], |r| {
+            Ok(ClipTrack {
+                index: r.get(0)?,
+                label: r.get(1)?,
+                in_mix: r.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(clip)
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::fs;
+
+    pub(in crate::library) fn track(index: u32, label: &str) -> ClipTrack {
+        ClipTrack {
+            index,
+            label: label.into(),
+            in_mix: true,
+        }
+    }
+
+    /// Creates `<dir>\Hades\<stem>.mp4` and a `NewClip` pointing at it.
+    pub(in crate::library) fn new_clip(dir: &Path, stem: &str, created_at: i64) -> NewClip {
+        let game_dir = dir.join("Hades");
+        fs::create_dir_all(&game_dir).unwrap();
+        let path = game_dir.join(format!("{stem}.mp4"));
+        fs::write(&path, b"video").unwrap();
+        NewClip {
+            path,
+            game_id: "steam:1145360".into(),
+            game_name: "Hades".into(),
+            name: stem.into(),
+            created_at,
+            duration_ms: 30_000,
+            size_bytes: 5,
+            thumbnail_path: None,
+            tracks: vec![],
+        }
+    }
+
+    fn tags(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn remove_test_file(path: &Path) -> Result<()> {
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn add_then_list_returns_clip_with_empty_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let added = lib.add_clip(new_clip(dir.path(), "a", 100)).unwrap();
+        let clips = lib.list_clips().unwrap();
+        assert_eq!(clips, vec![added.clone()]);
+        assert_eq!(added.name, "a");
+        assert_eq!(added.game_name, "Hades");
+        assert_eq!(added.duration_ms, 30_000);
+        assert!(added.tags.is_empty());
+        assert!(added.tracks.is_empty());
+    }
+
+    #[test]
+    fn list_clips_is_newest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        lib.add_clip(new_clip(dir.path(), "old", 100)).unwrap();
+        lib.add_clip(new_clip(dir.path(), "new", 200)).unwrap();
+        let names: Vec<_> = lib
+            .list_clips()
+            .unwrap()
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(names, ["new", "old"]);
+    }
+
+    #[test]
+    fn open_persists_to_file_and_reopens() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("library.db");
+        let added = Library::open(&db)
+            .unwrap()
+            .add_clip(new_clip(dir.path(), "a", 1))
+            .unwrap();
+        let reopened = Library::open(&db).unwrap();
+        assert_eq!(reopened.list_clips().unwrap(), vec![added]);
+    }
+
+    #[test]
+    fn get_unknown_id_is_an_error() {
+        let lib = Library::open_in_memory().unwrap();
+        assert!(lib.get(42).is_err());
+    }
+
+    #[test]
+    fn normalize_tag_cleans_input() {
+        assert_eq!(
+            normalize_tag("  #Boss  Fight "),
+            Some("boss fight".to_string())
+        );
+        assert_eq!(normalize_tag("  "), None);
+        assert_eq!(normalize_tag("#"), None);
+        assert_eq!(normalize_tag(&"x".repeat(40)), Some("x".repeat(32)));
+        assert_eq!(
+            normalize_tag(&format!("{} y", "x".repeat(31))),
+            Some("x".repeat(31))
+        );
+    }
+
+    #[test]
+    fn set_tags_normalizes_dedupes_and_sorts() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let id = lib.add_clip(new_clip(dir.path(), "a", 1)).unwrap().id;
+        let clip = lib
+            .set_tags(id, &tags(&["funny", "Boss", "boss ", " "]))
+            .unwrap();
+        assert_eq!(clip.tags, ["boss", "funny"]);
+        assert_eq!(lib.get(id).unwrap().tags, ["boss", "funny"]);
+        assert_eq!(lib.list_tags().unwrap(), ["boss", "funny"]);
+    }
+
+    #[test]
+    fn tag_removed_from_its_last_clip_disappears() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let a = lib.add_clip(new_clip(dir.path(), "a", 1)).unwrap().id;
+        let b = lib.add_clip(new_clip(dir.path(), "b", 2)).unwrap().id;
+        lib.set_tags(a, &tags(&["boss", "funny"])).unwrap();
+        lib.set_tags(b, &tags(&["boss"])).unwrap();
+        lib.set_tags(a, &tags(&["boss"])).unwrap();
+        assert_eq!(lib.list_tags().unwrap(), ["boss"]);
+        lib.set_tags(a, &[]).unwrap();
+        lib.set_tags(b, &[]).unwrap();
+        assert!(lib.list_tags().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rename_sanitizes_and_moves_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let added = lib.add_clip(new_clip(dir.path(), "a", 1)).unwrap();
+        let clip = lib.rename_clip(added.id, "Best: run?").unwrap();
+        let expected = dir.path().join("Hades").join("Best run.mp4");
+        assert_eq!(clip.name, "Best run");
+        assert_eq!(clip.path, expected);
+        assert!(expected.exists());
+        assert!(!added.path.exists());
+        assert_eq!(lib.get(added.id).unwrap(), clip);
+    }
+
+    #[test]
+    fn rename_to_existing_name_gets_a_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        lib.add_clip(new_clip(dir.path(), "Best run", 1)).unwrap();
+        let other = lib.add_clip(new_clip(dir.path(), "b", 2)).unwrap();
+        let clip = lib.rename_clip(other.id, "Best run").unwrap();
+        assert_eq!(clip.name, "Best run (2)");
+        assert_eq!(clip.path, dir.path().join("Hades").join("Best run (2).mp4"));
+        assert!(clip.path.exists());
+    }
+
+    #[test]
+    fn rename_to_its_own_name_keeps_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let added = lib.add_clip(new_clip(dir.path(), "Best run", 1)).unwrap();
+        let clip = lib.rename_clip(added.id, "Best run").unwrap();
+        assert_eq!(clip, added);
+        assert!(added.path.exists());
+    }
+
+    #[test]
+    fn rename_when_file_missing_fails_and_leaves_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let added = lib.add_clip(new_clip(dir.path(), "a", 1)).unwrap();
+        fs::remove_file(&added.path).unwrap();
+        assert!(lib.rename_clip(added.id, "Best run").is_err());
+        assert_eq!(lib.get(added.id).unwrap(), added);
+    }
+
+    #[test]
+    fn delete_removes_row_tags_tracks_file_and_thumbnail() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let thumb = dir.path().join("thumb.jpg");
+        fs::write(&thumb, b"jpg").unwrap();
+        let mut c = new_clip(dir.path(), "a", 1);
+        c.thumbnail_path = Some(thumb.clone());
+        c.tracks = vec![track(1, "Game"), track(2, "Microphone")];
+        let added = lib.add_clip(c).unwrap();
+        lib.set_tags(added.id, &tags(&["boss"])).unwrap();
+
+        lib.delete_clip_with(added.id, remove_test_file).unwrap();
+
+        assert!(lib.get(added.id).is_err());
+        assert!(lib.list_clips().unwrap().is_empty());
+        assert!(lib.list_tags().unwrap().is_empty());
+        assert!(lib.list_games().unwrap().is_empty());
+        assert!(!added.path.exists());
+        assert!(!thumb.exists());
+        let conn = lib.conn();
+        let count = |table: &str| -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count("clip_tags"), 0);
+        assert_eq!(count("clip_tracks"), 0);
+    }
+
+    #[test]
+    fn delete_keeps_row_when_file_removal_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let added = lib.add_clip(new_clip(dir.path(), "a", 1)).unwrap();
+        let result = lib.delete_clip_with(added.id, |_| {
+            Err(AppError::Io(std::io::Error::other("locked")))
+        });
+        assert!(result.is_err());
+        assert_eq!(lib.get(added.id).unwrap(), added);
+    }
+
+    #[test]
+    fn delete_of_already_missing_file_still_removes_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let added = lib.add_clip(new_clip(dir.path(), "a", 1)).unwrap();
+        fs::remove_file(&added.path).unwrap();
+        lib.delete_clip_with(added.id, |_| panic!("no file to remove"))
+            .unwrap();
+        assert!(lib.list_clips().unwrap().is_empty());
+    }
+
+    #[test]
+    fn tracks_come_back_in_index_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let mut c = new_clip(dir.path(), "a", 1);
+        c.tracks = vec![track(2, "Microphone"), track(1, "Game")];
+        let added = lib.add_clip(c).unwrap();
+        let expected = vec![track(1, "Game"), track(2, "Microphone")];
+        assert_eq!(added.tracks, expected);
+        assert_eq!(lib.get(added.id).unwrap().tracks, expected);
+    }
+
+    fn clip_with_two_tracks(lib: &Library, dir: &Path) -> Clip {
+        let mut c = new_clip(dir, "a", 1);
+        c.tracks = vec![track(1, "Game"), track(2, "Microphone")];
+        lib.add_clip(c).unwrap()
+    }
+
+    #[test]
+    fn set_mix_calls_remix_then_updates_tracks() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let added = clip_with_two_tracks(&lib, dir.path());
+        let calls = RefCell::new(vec![]);
+        let clip = lib
+            .set_mix(added.id, &[1], |path, labels, indices| {
+                calls
+                    .borrow_mut()
+                    .push((path.to_path_buf(), labels.to_vec(), indices.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            calls.into_inner(),
+            vec![(added.path.clone(), tags(&["Game", "Microphone"]), vec![1])]
+        );
+        assert!(clip.tracks[0].in_mix);
+        assert!(!clip.tracks[1].in_mix);
+        assert_eq!(lib.get(added.id).unwrap(), clip);
+    }
+
+    #[test]
+    fn set_mix_with_unknown_index_is_invalid_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let added = clip_with_two_tracks(&lib, dir.path());
+        let called = RefCell::new(false);
+        let result = lib.set_mix(added.id, &[9], |_, _, _| {
+            *called.borrow_mut() = true;
+            Ok(())
+        });
+        assert!(matches!(result, Err(AppError::InvalidInput(_))));
+        assert!(!called.into_inner());
+        assert_eq!(lib.get(added.id).unwrap(), added);
+    }
+
+    #[test]
+    fn set_mix_leaves_rows_when_remix_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let added = clip_with_two_tracks(&lib, dir.path());
+        let result = lib.set_mix(added.id, &[1], |_, _, _| {
+            Err(AppError::Ffmpeg("boom".into()))
+        });
+        assert!(matches!(result, Err(AppError::Ffmpeg(_))));
+        assert_eq!(lib.get(added.id).unwrap(), added);
+    }
+
+    #[test]
+    fn set_mix_with_no_tracks_is_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let added = clip_with_two_tracks(&lib, dir.path());
+        let clip = lib.set_mix(added.id, &[], |_, _, _| Ok(())).unwrap();
+        assert!(clip.tracks.iter().all(|t| !t.in_mix));
+    }
+
+    #[test]
+    fn list_games_counts_clips_by_game_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        lib.add_clip(new_clip(dir.path(), "a", 1)).unwrap();
+        lib.add_clip(new_clip(dir.path(), "b", 2)).unwrap();
+        let mut ori = new_clip(dir.path(), "c", 3);
+        ori.game_id = "steam:1057090".into();
+        ori.game_name = "Ori and the Will of the Wisps".into();
+        lib.add_clip(ori).unwrap();
+        let mut aaa = new_clip(dir.path(), "d", 4);
+        aaa.game_id = "epic:aaa".into();
+        aaa.game_name = "Alan Wake 2".into();
+        let aaa_id = lib.add_clip(aaa).unwrap().id;
+        lib.delete_clip_with(aaa_id, remove_test_file).unwrap();
+
+        let games = lib.list_games().unwrap();
+        assert_eq!(
+            games,
+            vec![
+                GameCount {
+                    game_id: "steam:1145360".into(),
+                    game_name: "Hades".into(),
+                    clips: 2
+                },
+                GameCount {
+                    game_id: "steam:1057090".into(),
+                    game_name: "Ori and the Will of the Wisps".into(),
+                    clips: 1
+                },
+            ]
+        );
+    }
+}
