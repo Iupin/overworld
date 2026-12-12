@@ -1,1 +1,56 @@
 // Capturing a hotkey combination.
+
+import type { KeyboardEvent as ReactKeyboardEvent } from "react";
+
+const MODIFIER_KEYS = new Set(["Alt", "AltGraph", "Control", "Shift", "Meta", "OS", "Super", "Hyper"]);
+const IGNORED_KEYS = new Set(["Dead", "Unidentified", "Process"]);
+
+/** The physical key for letters and digits (unaffected by Shift or layout), else the key name. */
+function keyName(e: KeyboardEvent): string {
+  const code = e.code ?? "";
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+  if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+  if (e.key === " ") return "Space";
+  return e.key.length === 1 ? e.key.toUpperCase() : e.key;
+}
+
+/** e.g. "Alt+F10" or "Ctrl+Shift+S"; null while only modifiers are held. */
+export function formatHotkey(e: KeyboardEvent): string | null {
+  if (!e.key || MODIFIER_KEYS.has(e.key) || IGNORED_KEYS.has(e.key)) return null;
+  const parts: string[] = [];
+  if (e.ctrlKey) parts.push("Ctrl");
+  if (e.altKey) parts.push("Alt");
+  if (e.shiftKey) parts.push("Shift");
+  if (e.metaKey) parts.push("Super");
+  parts.push(keyName(e));
+  return parts.join("+");
+}
+
+interface Props {
+  id: string;
+  value: string;
+  onChange: (hotkey: string) => void;
+}
+
+/** A read-only field: focus it and press the combination to record it. */
+export function HotkeyInput({ id, value, onChange }: Props) {
+  function onKeyDown(e: ReactKeyboardEvent<HTMLInputElement>) {
+    if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey) return; // keep keyboard navigation
+    e.preventDefault();
+    const hotkey = formatHotkey(e.nativeEvent);
+    if (hotkey) onChange(hotkey);
+  }
+
+  return (
+    <input
+      id={id}
+      className="ow-input ow-hotkey"
+      type="text"
+      readOnly
+      value={value}
+      onKeyDown={onKeyDown}
+      title="Click here, then press the key combination"
+      spellCheck={false}
+    />
+  );
+}

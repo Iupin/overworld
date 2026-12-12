@@ -1,4 +1,173 @@
-// Routing between Setup | Library | Settings, and the header. Placeholder until the UI tasks.
+// Routing between Setup | Library | Settings | About, and the header with the recorder status.
+
+import { useEffect, useRef, useState } from "react";
+import { getSettings, getStatus, getTheme, onStatusChanged, onThemeChanged } from "./api";
+import { errorMessage } from "./lib/errors";
+import { applyTheme } from "./theme";
+import type { RecorderStatus, Settings as AppSettings } from "./types";
+import About from "./views/About";
+import Library from "./views/Library";
+import Settings from "./views/Settings";
+import Setup from "./views/Setup";
+
+type View = "library" | "settings" | "about";
+
+const NAV: { view: View; label: string }[] = [
+  { view: "library", label: "Library" },
+  { view: "settings", label: "Settings" },
+  { view: "about", label: "About" },
+];
+
 export default function App() {
-  return <h1>Overworld</h1>;
+  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [status, setStatus] = useState<RecorderStatus | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [view, setView] = useState<View>("library");
+  // Once an event has arrived, the initial fetch is stale and must not overwrite it.
+  const statusEventSeen = useRef(false);
+  const themeEventSeen = useRef(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    getSettings()
+      .then((s) => !cancelled && setSettings(s))
+      .catch((e) => !cancelled && setLoadError(errorMessage(e)));
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const subscriptions = [
+      onStatusChanged((s) => {
+        statusEventSeen.current = true;
+        setStatus(s);
+      }),
+      onThemeChanged((t) => {
+        themeEventSeen.current = true;
+        applyTheme(t);
+      }),
+    ];
+
+    getStatus()
+      .then((s) => {
+        if (cancelled) return;
+        if (!statusEventSeen.current) setStatus(s);
+        const game = s.state === "buffering" || s.state === "paused" ? s.game.id : null;
+        return getTheme(game).then((t) => {
+          if (!cancelled && !themeEventSeen.current) applyTheme(t);
+        });
+      })
+      .catch((e) => {
+        // A theme that fails to load keeps the default colours; only a missing status is shown.
+        if (!cancelled && !statusEventSeen.current) setStatusError(errorMessage(e));
+      });
+
+    return () => {
+      cancelled = true;
+      for (const subscription of subscriptions) {
+        subscription.then((unlisten) => unlisten()).catch(() => {});
+      }
+    };
+  }, []);
+
+  if (loadError) {
+    return (
+      <main className="ow-centered">
+        <p className="ow-error" role="alert">
+          Could not load settings: {loadError}
+        </p>
+      </main>
+    );
+  }
+  if (!settings) return <main className="ow-centered" aria-busy="true" />;
+  if (!settings.setupComplete) return <Setup onComplete={setSettings} />;
+
+  return (
+    <div className="ow-shell">
+      <Header status={status} statusError={statusError} />
+      <nav className="ow-rail" aria-label="Main">
+        {NAV.map(({ view: v, label }) => (
+          <button
+            key={v}
+            type="button"
+            className={`ow-rail-item ow-rail-${v}`}
+            aria-current={view === v ? "page" : undefined}
+            onClick={() => setView(v)}
+          >
+            {label}
+          </button>
+        ))}
+      </nav>
+      <main className="ow-main">
+        {view === "library" && <Library />}
+        {view === "settings" && <Settings />}
+        {view === "about" && <About />}
+      </main>
+    </div>
+  );
+}
+
+function statusText(s: RecorderStatus): string {
+  switch (s.state) {
+    case "buffering":
+      return `Buffering: ${s.game.name}`;
+    case "paused":
+      return `Paused: ${s.game.name}`;
+    case "idle":
+      return "Idle";
+    case "failed":
+      return s.message;
+  }
+}
+
+function Header({
+  status,
+  statusError,
+}: {
+  status: RecorderStatus | null;
+  statusError: string | null;
+}) {
+  const buffering = status?.state === "buffering" ? status : null;
+  const text = status ? statusText(status) : statusError;
+  return (
+    <header className="ow-header">
+      <span className="ow-brand">Overworld</span>
+      <div className="ow-status" role="status">
+        {buffering && !buffering.audio && <span className="ow-chip ow-chip-warn">No game audio</span>}
+        {buffering && buffering.missingAudio.length > 0 && (
+          <span className="ow-chip ow-chip-warn">Missing: {buffering.missingAudio.join(", ")}</span>
+        )}
+        {buffering?.micLive && (
+          <span
+            className="ow-mic"
+            title="Microphone is being recorded"
+            aria-label="Microphone is being recorded"
+            role="img"
+          >
+            <MicIcon />
+          </span>
+        )}
+        {text && (
+          <span className="ow-status-text" data-state={status?.state ?? "failed"}>
+            <span className="ow-status-dot" aria-hidden="true" />
+            {text}
+          </span>
+        )}
+      </div>
+    </header>
+  );
+}
+
+function MicIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
+      <path
+        fill="currentColor"
+        d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2Z"
+      />
+    </svg>
+  );
 }
