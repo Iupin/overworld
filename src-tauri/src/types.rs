@@ -96,6 +96,7 @@ pub struct Settings {
     pub manual_games: Vec<PathBuf>,
     pub ignored_exes: Vec<String>,
     pub force_legacy_capture: bool,
+    #[serde(default)]
     pub audio: AudioSettings,
 }
 

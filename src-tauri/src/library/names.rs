@@ -1,1 +1,174 @@
 //! Clip folder and file naming.
+
+use std::path::{Path, PathBuf};
+
+/// Longest file name (in chars) `sanitize_file_name` produces.
+const MAX_NAME_CHARS: usize = 120;
+
+/// Used when a name sanitises to nothing.
+const FALLBACK_NAME: &str = "Clip";
+
+/// Device names Windows reserves regardless of extension.
+const RESERVED_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Makes `raw` safe to use as a Windows file or folder name.
+///
+/// Forbidden characters (`< > : " / \ | ? *`) and control characters become spaces,
+/// whitespace runs collapse to one space, spaces and dots are trimmed from both ends, a
+/// reserved device name gets `_` appended to its base name, the result is cut to 120 chars,
+/// and an empty result becomes `Clip`. Non-ASCII letters and symbols such as `™` are kept.
+pub fn sanitize_file_name(raw: &str) -> String {
+    let replaced: String = raw
+        .chars()
+        .map(|c| if is_forbidden(c) { ' ' } else { c })
+        .collect();
+    let collapsed = replaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut name = trim_spaces_and_dots(&collapsed).to_string();
+
+    // Windows treats `CON`, `con.txt` and `CON .txt` alike, so test the part before the
+    // first dot and put the `_` there, keeping any extension intact.
+    let base_len = name.find('.').unwrap_or(name.len());
+    let base = name[..base_len].trim_end();
+    if RESERVED_NAMES.iter().any(|r| r.eq_ignore_ascii_case(base)) {
+        name.insert(base.len(), '_');
+    }
+
+    if let Some((cut, _)) = name.char_indices().nth(MAX_NAME_CHARS) {
+        name.truncate(cut);
+        // A cut can expose a trailing space or dot, which Windows strips or rejects.
+        name.truncate(trim_spaces_and_dots(&name).len());
+    }
+
+    if name.is_empty() {
+        FALLBACK_NAME.to_string()
+    } else {
+        name
+    }
+}
+
+fn is_forbidden(c: char) -> bool {
+    matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control()
+}
+
+fn trim_spaces_and_dots(s: &str) -> &str {
+    s.trim_matches(|c| c == ' ' || c == '.')
+}
+
+/// Returns `dir\stem.ext`, or the first free `dir\stem (n).ext` for n = 2, 3, ...
+/// `ext` may be given with or without its leading dot.
+pub fn unique_path(dir: &Path, stem: &str, ext: &str, exists: impl Fn(&Path) -> bool) -> PathBuf {
+    let ext = ext.trim_start_matches('.');
+    let first = dir.join(format!("{stem}.{ext}"));
+    if !exists(&first) {
+        return first;
+    }
+    (2u64..)
+        .map(|n| dir.join(format!("{stem} ({n}).{ext}")))
+        .find(|p| !exists(p))
+        .unwrap_or(first) // unreachable: the counter is unbounded
+}
+
+/// `"<sanitized game> YYYY-MM-DD HH-mm-ss"` for a clip saved at local time `local`.
+pub fn clip_file_stem(game_name: &str, local: chrono::NaiveDateTime) -> String {
+    format!(
+        "{} {}",
+        sanitize_file_name(game_name),
+        local.format("%Y-%m-%d %H-%M-%S")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::NaiveDate;
+
+    #[test]
+    fn forbidden_characters_become_spaces_and_collapse() {
+        assert_eq!(
+            sanitize_file_name("Ori: Will of the Wisps"),
+            "Ori Will of the Wisps"
+        );
+        assert_eq!(sanitize_file_name("a/b\\c?"), "a b c");
+        assert_eq!(sanitize_file_name("a<b>c\"d|e*f"), "a b c d e f");
+        assert_eq!(sanitize_file_name("tab\there\u{7}bell"), "tab here bell");
+    }
+
+    #[test]
+    fn non_ascii_is_kept() {
+        assert_eq!(sanitize_file_name("ELDEN RING™"), "ELDEN RING™");
+        assert_eq!(sanitize_file_name("東方"), "東方");
+        assert_eq!(sanitize_file_name("东方"), "东方");
+    }
+
+    #[test]
+    fn trims_spaces_and_dots() {
+        assert_eq!(sanitize_file_name("  ..name.. "), "name");
+    }
+
+    #[test]
+    fn reserved_device_names_get_underscore() {
+        assert_eq!(sanitize_file_name("CON"), "CON_");
+        assert_eq!(sanitize_file_name("con"), "con_");
+        assert_eq!(sanitize_file_name("LPT9"), "LPT9_");
+        assert_eq!(sanitize_file_name("Nul.txt"), "Nul_.txt");
+        assert_eq!(sanitize_file_name("CONTROL"), "CONTROL");
+        assert_eq!(sanitize_file_name("COM10"), "COM10");
+    }
+
+    #[test]
+    fn empty_becomes_clip() {
+        assert_eq!(sanitize_file_name(""), "Clip");
+        assert_eq!(sanitize_file_name(" ?*. "), "Clip");
+    }
+
+    #[test]
+    fn long_names_are_truncated_to_120_chars() {
+        let long = "a".repeat(300);
+        assert_eq!(sanitize_file_name(&long).chars().count(), 120);
+        let wide = "東".repeat(300);
+        assert_eq!(sanitize_file_name(&wide), "東".repeat(120));
+    }
+
+    #[test]
+    fn truncation_does_not_leave_trailing_space_or_dot() {
+        let raw = format!("{} . tail", "a".repeat(119));
+        assert_eq!(sanitize_file_name(&raw), "a".repeat(119));
+    }
+
+    #[test]
+    fn unique_path_uses_plain_name_when_free() {
+        let dir = Path::new(r"C:\Clips\Hades");
+        assert_eq!(
+            unique_path(dir, "stem", "mp4", |_| false),
+            dir.join("stem.mp4")
+        );
+        assert_eq!(
+            unique_path(dir, "stem", ".mp4", |_| false),
+            dir.join("stem.mp4")
+        );
+    }
+
+    #[test]
+    fn unique_path_counts_up_past_taken_names() {
+        let dir = Path::new(r"C:\Clips\Hades");
+        let taken = [dir.join("stem.mp4"), dir.join("stem (2).mp4")];
+        let path = unique_path(dir, "stem", "mp4", |p| taken.iter().any(|t| t == p));
+        assert_eq!(path, dir.join("stem (3).mp4"));
+    }
+
+    #[test]
+    fn clip_file_stem_formats_local_time() {
+        let at = NaiveDate::from_ymd_opt(2026, 12, 12)
+            .unwrap()
+            .and_hms_opt(9, 5, 3)
+            .unwrap();
+        assert_eq!(clip_file_stem("Hades", at), "Hades 2026-12-12 09-05-03");
+        assert_eq!(
+            clip_file_stem("Ori: Will of the Wisps", at),
+            "Ori Will of the Wisps 2026-12-12 09-05-03"
+        );
+    }
+}
