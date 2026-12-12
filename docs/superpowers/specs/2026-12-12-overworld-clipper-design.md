@@ -26,6 +26,9 @@ NVIDIA and AMD cards.
 - The user chooses where clips are saved, on first ever launch. **(decided)**
 - Clips can be renamed and tagged for browsing and sorting. **(decided)**
 - Works on NVIDIA and AMD graphics cards. **(decided)**
+- The user chooses which audio goes into clips: the game's audio is always included, their
+  selected microphone is included, and they can allow other applications' audio (for
+  example voice chat). **(decided, added 2026-12-12 after approval)**
 - Written in Rust and Tauri. **(decided)**
 - ffmpeg is the recording engine, and ffmpeg is bundled inside the application; the
   user never installs it separately. **(decided)**
@@ -34,7 +37,9 @@ NVIDIA and AMD cards.
 
 - Trimming, editing, or joining clips.
 - Uploading or sharing to any service.
-- Microphone recording, webcam, overlays drawn inside the game.
+- Webcam, overlays drawn inside the game.
+- Separate audio tracks per source inside the clip file (all chosen sources are mixed
+  into one track so clips play correctly everywhere). **(call)**
 - macOS and Linux.
 - Long-form "record the whole session" recording.
 - Hand-made per-game themes.
@@ -80,8 +85,10 @@ giving the most confidence in AMD support without AMD hardware.
 ## 7. What the user sees
 
 ### First launch
-A setup screen with three things: the clips folder (folder picker, required), the save
-hotkey (default Alt+F10), and the clip length (default 30 seconds). A "Finish" button is
+A setup screen with four things: the clips folder (folder picker, required), the save
+hotkey (default Alt+F10), the clip length (default 30 seconds), and the microphone
+(a list of the PC's microphones plus "No microphone"; the Windows default microphone is
+pre-selected **(call)**). A "Finish" button is
 disabled until a writable folder is chosen. Setup never appears again once finished;
 everything on it is changeable later in Settings.
 
@@ -118,7 +125,10 @@ everything on it is changeable later in Settings.
   in the name. Sort by date, name, or duration, ascending or descending.
 
 ### Settings
-Clips folder, hotkey, clip length (15 s to 5 min), quality (resolution cap, frame rate
+Clips folder, hotkey, clip length (15 s to 5 min), audio (microphone and its volume;
+the list of other applications whose sound is allowed in clips, added from a list of
+apps currently playing sound or by executable name; the game itself is shown as always
+included and cannot be removed), quality (resolution cap, frame rate
 30/60, bitrate preset), start with Windows, manually added games, games to ignore.
 
 ## 8. How it works
@@ -190,10 +200,18 @@ Rust modules, each with one job and a narrow interface:
   Graphics Capture source (`gfxcapture`), keeping frames on the graphics card through to
   the encoder where the encoder allows it. Fallback if window capture fails for a game:
   capture the monitor the game is on (`ddagrab`).
-- **Audio capture (`audio`):** the Rust side captures the game process's audio only
-  (Windows per-process loopback), and streams raw audio to ffmpeg through a named pipe.
-  Encoded as AAC. If audio capture fails, recording continues video-only and the UI
-  shows a warning.
+- **Audio capture (`audio`):** the Rust side captures each chosen source separately —
+  the game's processes (always), every running process of each allowed application
+  (Windows per-process loopback), and the selected microphone — mixes them into one
+  48 kHz stereo stream, and sends that to ffmpeg through a named pipe. Encoded as AAC,
+  one audio track. **(call)** Mixing happens in the app, not in ffmpeg, so an allowed
+  application that starts or exits mid-game is picked up within a few seconds without
+  restarting the recording. Changing the audio settings takes effect immediately, even
+  mid-game. If one source fails (microphone unplugged, an app's capture refused), the
+  others continue and the UI shows which source is missing. If all audio fails,
+  recording continues video-only with a warning.
+- The window header shows a microphone indicator whenever the microphone is being
+  recorded. **(call)**
 - **Rolling buffer:** ffmpeg writes short segments (1 second each, one keyframe per
   second) to a buffer folder in the app's temp area, and the recorder deletes segments
   older than the clip length plus a margin.
@@ -207,8 +225,9 @@ Rust modules, each with one job and a narrow interface:
   Windows cannot hide its yellow capture border or capture one process's audio (builds
   before 20348, i.e. Windows 10), monitor capture (`ddagrab`) is the primary video
   method, with the foreground pause described below, and audio is whole-system
-  loopback. Settings shows a plain note on those machines that clips include all system
-  sound. The opening experiment must confirm the exact build numbers.
+  loopback plus the selected microphone. Choosing individual applications is not
+  possible there; Settings shows a plain note on those machines that clips include all
+  system sound. The opening experiment must confirm the exact build numbers.
 - **What "the last N seconds" means (call):** wall-clock time. With window capture,
   only the game's window is ever recorded, so alt-tabbing never leaks other windows; a
   minimised game simply shows its last frame. With the monitor fallback, buffering

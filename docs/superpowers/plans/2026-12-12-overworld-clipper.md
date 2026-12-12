@@ -18,6 +18,7 @@
 - Encoder order is exactly `h264_nvenc`, `h264_amf`, `h264_qsv`, CPU; chosen by a working test encode, never by card name.
 - Defaults: hotkey `Alt+F10`, clip length 30 s (allowed 15–300 s), 60 fps, height cap 1440, Medium bitrate (20 Mbit/s at 1080p60), autostart on.
 - Segment length 1 s, one keyframe per second. Clip path: `<clips folder>\<Game>\<Game> YYYY-MM-DD HH-mm-ss.mp4` (local time).
+- Audio: the game's audio is always recorded and cannot be removed; the selected microphone and each allowed application are separate sources mixed in Rust into one 48 000 Hz stereo f32le stream; one AAC track per clip. On Windows 10 (legacy) the sources are whole-system loopback plus the microphone.
 - Network use is limited to Steam artwork/store-search requests and update checks. No telemetry.
 - Every module's pure logic is test-first. Rust tests: `cargo test --manifest-path src-tauri/Cargo.toml`. UI tests: `npm test`.
 - All Rust errors go through `crate::error::AppError`; no `unwrap`/`expect` outside tests and startup invariants.
@@ -30,7 +31,7 @@
 2. Clips folder on a drive that is unplugged or full at save time: the user gets a notification, the app keeps recording, the next save works once fixed. → Task 6.
 3. The game window is resized or changes resolution mid-recording: recording continues (restart ffmpeg on size change) and a clip saved across the change plays. → Task 6.
 4. Steam library spread over several drives, or a malformed/half-written `.vdf`/`.acf`/`.item` file: valid entries still load; bad files are skipped, never a crash. → Task 7.
-5. Silence: the game plays no sound for part of the clip: audio and video stay in sync (silence is written, not skipped). → Task 5.
+5. Silence and sources that come and go: the game plays no sound for part of the clip, the microphone is unplugged, or an allowed app (voice chat) starts or quits mid-game: audio and video stay in sync, the remaining sources keep recording, and the newcomer is picked up. → Task 5.
 
 ## File Structure
 
@@ -101,7 +102,12 @@ pub enum BitratePreset { Low, Medium, High }
 pub struct Settings { pub setup_complete: bool, pub clips_dir: Option<PathBuf>, pub hotkey: String,
                       pub clip_seconds: u32, pub max_height: u32, pub fps: u32, pub bitrate: BitratePreset,
                       pub autostart: bool, pub manual_games: Vec<PathBuf>, pub ignored_exes: Vec<String>,
-                      pub force_legacy_capture: bool }
+                      pub force_legacy_capture: bool, pub audio: AudioSettings }
+pub struct AudioSettings { pub microphone: Option<String>,   // WASAPI device id; None = no microphone
+                           pub mic_volume: u8,                // 0..=100, default 100
+                           pub allowed_apps: Vec<String> }    // exe file names, lowercase, e.g. "discord.exe"
+pub struct AudioDevice { pub id: String, pub name: String, pub is_default: bool }
+pub struct AudioApp { pub exe: String, pub name: String }     // an application currently playing sound
 pub struct Clip { pub id: i64, pub path: PathBuf, pub game_id: String, pub game_name: String, pub name: String,
                   pub created_at: i64 /* unix s */, pub duration_ms: i64, pub size_bytes: i64,
                   pub thumbnail_path: Option<PathBuf>, pub tags: Vec<String> }
@@ -109,7 +115,7 @@ pub struct GameCount { pub game_id: String, pub game_name: String, pub clips: u3
 pub enum VideoEncoder { Nvenc, Amf, Qsv, Cpu }
 pub enum CaptureMode { Window, Monitor }
 pub enum AudioMode { Process, System }
-pub enum RecorderStatus { Idle, Buffering { game: Game, encoder: VideoEncoder, audio: bool }, Paused { game: Game }, Failed { message: String } }
+pub enum RecorderStatus { Idle, Buffering { game: Game, encoder: VideoEncoder, audio: bool, mic_live: bool, missing_audio: Vec<String> /* display names of sources that failed */ }, Paused { game: Game }, Failed { message: String } }
 ```
 
 ```rust
@@ -120,7 +126,7 @@ pub type Result<T> = std::result::Result<T, AppError>;
 ```
 
 Tauri commands (names are the contract; `api.ts` exports a camelCase wrapper for each):
-`get_settings() -> Settings`, `complete_setup(clips_dir, hotkey, clip_seconds) -> Settings`, `update_settings(settings) -> Settings`, `move_clips_dir(new_dir, move_files: bool) -> Settings`, `pick_folder() -> Option<PathBuf>`, `get_status() -> RecorderStatus`, `get_theme(game_id: Option<String>) -> Theme`, `save_clip_now() -> Clip`, `list_clips() -> Vec<Clip>`, `list_games() -> Vec<GameCount>`, `list_tags() -> Vec<String>`, `rename_clip(id, name) -> Clip`, `set_clip_tags(id, tags) -> Clip`, `delete_clip(id)`, `reveal_clip(id)`, `rescan_library() -> Vec<Clip>`, `get_about() -> About { app_version, ffmpeg_version, ffmpeg_license, ffmpeg_source_url, legacy_capture: bool }` (`legacy_capture` is true when the modes are `Monitor`/`System`).
+`get_settings() -> Settings`, `complete_setup(clips_dir, hotkey, clip_seconds, microphone: Option<String>) -> Settings`, `list_microphones() -> Vec<AudioDevice>`, `list_audio_apps() -> Vec<AudioApp>`, `update_settings(settings) -> Settings`, `move_clips_dir(new_dir, move_files: bool) -> Settings`, `pick_folder() -> Option<PathBuf>`, `get_status() -> RecorderStatus`, `get_theme(game_id: Option<String>) -> Theme`, `save_clip_now() -> Clip`, `list_clips() -> Vec<Clip>`, `list_games() -> Vec<GameCount>`, `list_tags() -> Vec<String>`, `rename_clip(id, name) -> Clip`, `set_clip_tags(id, tags) -> Clip`, `delete_clip(id)`, `reveal_clip(id)`, `rescan_library() -> Vec<Clip>`, `get_about() -> About { app_version, ffmpeg_version, ffmpeg_license, ffmpeg_source_url, legacy_capture: bool }` (`legacy_capture` is true when the modes are `Monitor`/`System`).
 
 Events (payload types as above): `status-changed: RecorderStatus`, `theme-changed: Theme`, `clip-saved: Clip`, `clip-save-failed: { message }`, `library-changed: ()`.
 
@@ -202,28 +208,40 @@ pub fn concat_list(segments: &[Segment]) -> String;                       // "fi
 - [ ] Run → FAIL. Implement. Run → PASS.
 - [ ] Commit `ffmpeg argument builders and rolling-buffer bookkeeping`.
 
-### Task 5: Audio capture to named pipe
+### Task 5: Audio sources, mixer and named pipe
 
-**Files:** `src-tauri/src/audio.rs`, `src-tauri/src/platform.rs` (capability part)
+**Files:** `src-tauri/src/audio.rs` (split into `src-tauri/src/audio/{mod.rs,mixer.rs,sources.rs,devices.rs}` — replace the stub file), `src-tauri/src/platform.rs` (capability part)
 
 **Produces:**
 ```rust
 // platform.rs
 pub fn windows_build() -> u32;
 pub fn modes_for_build(build: u32, force_legacy: bool) -> (CaptureMode, AudioMode); // thresholds from Task 2 finding 8
-// audio.rs
-pub struct AudioCapture { /* thread handle, stop flag */ }
+// audio/mod.rs
+pub struct SourceReport { pub any_audio: bool, pub mic_live: bool, pub missing: Vec<String> }
+pub struct AudioCapture { /* mixer thread, source threads, stop flag */ }
 pub fn pipe_name(session: u64) -> String;                 // r"\\.\pipe\overworld-audio-<session>"
-pub fn start(mode: AudioMode, pid: u32, pipe: &str) -> Result<AudioCapture>;   // creates the pipe server, waits for ffmpeg to connect, then streams
-impl AudioCapture { pub fn stop(self); }
-pub(crate) fn fill_gap(last_frame: u64, now_frame: u64) -> u64;  // frames of silence to write so the stream is continuous
+pub fn start(mode: AudioMode, game_pid: u32, settings: AudioSettings, pipe: &str,
+             on_report: impl Fn(SourceReport) + Send + 'static) -> Result<AudioCapture>;  // creates the pipe server, waits for ffmpeg to connect, then streams
+impl AudioCapture { pub fn update(&self, settings: AudioSettings);   // applies immediately: add/remove mic and apps, change volume
+                    pub fn stop(self); }
+// audio/devices.rs
+pub fn list_microphones() -> Result<Vec<AudioDevice>>;    // active capture endpoints
+pub fn list_audio_apps() -> Vec<AudioApp>;                // processes with an active render session, de-duplicated by exe, excluding this app
+// audio/mixer.rs (pure)
+pub const RATE: u32 = 48_000;  pub const TICK_FRAMES: usize = 480;        // 10 ms
+pub fn frames_due(elapsed: Duration, frames_written: u64) -> u64;         // whole ticks only
+pub fn mix(inputs: &[(&[f32], f32)], out: &mut [f32]);                    // sum of sample*gain, clamped to [-1.0, 1.0]; a short input counts as silence for its missing tail
+pub fn gain(volume: u8) -> f32;                                           // 0 -> 0.0, 100 -> 1.0, linear
+// audio/sources.rs (pure part)
+pub fn pids_for_apps(allowed: &[String], procs: &[(u32, String /*exe file name*/)], game_pids: &[u32]) -> Vec<(String, u32)>;
 ```
-Format is fixed: 48 000 Hz, stereo, f32le. Loopback delivers nothing while the game is silent; the capture thread tracks elapsed frames against a monotonic clock and writes zeros for any gap over 10 ms (Review Focus 5). `Process` mode uses WASAPI process loopback including the process tree; `System` uses default render endpoint loopback.
+Design: every source is a thread capturing into its own ring buffer, always as 48 000 Hz stereo f32 (ask WASAPI to convert with the auto-convert stream flags; the microphone is captured the same way). Sources: the game (`Process` mode: process loopback of `game_pid` including its process tree; `System` mode: default render endpoint loopback, and `allowed_apps` is ignored); one per running process of each allowed app (`Process` mode only), re-scanned every 2 s so apps that start or exit mid-game are attached and detached; the microphone when `settings.microphone` is `Some`. The mixer thread wakes every 10 ms, uses `frames_due` against a monotonic clock, takes that many frames from each ring (zeros where a ring is short — this is what keeps sync through silence), `mix`es with the mic at `gain(mic_volume)` and others at 1.0, and writes to the pipe. A source that fails to start or dies is dropped, named in `SourceReport.missing` (`Microphone`, or the app's exe name), and retried on the 2 s scan; the others continue (Review Focus 5). The game can never be removed from the mix. `on_report` is called whenever the report changes. An allowed app that is the game itself, or shares a pid with the game's tree, is not captured twice.
 
-- [ ] Tests first: `modes_for_build(22631,false)==(Window,Process)`; `modes_for_build(19045,false)==(Monitor,System)`; `modes_for_build(22631,true)==(Monitor,System)`; `fill_gap(48000, 96000)==48000`; `fill_gap(48000, 48100)==0` (under 10 ms = 480 frames → 0); `pipe_name(7)` ends with `overworld-audio-7`.
+- [ ] Tests first: `modes_for_build(22631,false)==(Window,Process)`; `modes_for_build(19045,false)==(Monitor,System)`; `modes_for_build(22631,true)==(Monitor,System)`; `frames_due(1 s, 0)==48000`; `frames_due(1 s, 48000)==0`; `frames_due(15 ms, 0)==480`; `mix` of `[0.25,0.25]` and `[0.5,-0.5]` at gain 1 → `[0.75,-0.25]`; `mix` clamps `0.8+0.8` to `1.0`; `mix` with a short second input treats the tail as silence; `mix` with gain 0.5 halves that input; `gain(0)==0.0`, `gain(100)==1.0`, `gain(50)==0.5`; `pids_for_apps(["discord.exe"], [(1,"Discord.exe"),(2,"Discord.exe"),(3,"game.exe")], [3])` → both Discord pids; an allowed exe whose pid is in `game_pids` is excluded; `pipe_name(7)` ends with `overworld-audio-7`.
 - [ ] Run → FAIL. Implement. Run → PASS.
-- [ ] Integration test (`#[ignore]`): start `System` capture, have bundled ffmpeg read the pipe for 3 s into a `.wav` with no sound playing; file duration is 3.0 s ± 0.1.
-- [ ] Commit `game audio capture to named pipe with silence filling`.
+- [ ] Integration tests (`#[ignore]`): start `System` capture with no microphone, have bundled ffmpeg read the pipe for 3 s into a `.wav` with no sound playing → duration 3.0 s ± 0.1; start with `microphone: Some("no-such-device")` → still 3.0 s ± 0.1 and the report lists `Microphone` as missing; `list_microphones()` returns without error.
+- [ ] Commit `audio: selectable sources mixed to a named pipe with silence filling`.
 
 ### Task 6: Recorder supervisor and clip saving
 
@@ -239,7 +257,8 @@ pub struct RecorderDeps { pub ffmpeg: PathBuf, pub buffer_root: PathBuf, pub enc
 pub struct SavedClip { pub path: PathBuf, pub thumbnail: Option<PathBuf>, pub duration_ms: i64, pub size_bytes: i64, pub created_at: i64 }
 impl Recorder {
   pub fn new(deps: RecorderDeps, on_status: impl Fn(RecorderStatus) + Send + Sync + 'static) -> Self;
-  pub fn start(&self, game: Game, target: CaptureTarget, settings: &Settings) -> Result<()>;
+  pub fn start(&self, game: Game, target: CaptureTarget, settings: &Settings) -> Result<()>;   // audio sources from settings.audio
+  pub fn update_audio(&self, audio: AudioSettings);                 // forwards to AudioCapture::update; no restart
   pub fn retarget(&self, target: CaptureTarget) -> Result<()>;      // restart ffmpeg; buffer cleared
   pub fn set_foreground(&self, game_is_foreground: bool);           // Monitor mode only: stop/resume ffmpeg, numbering continues
   pub fn stop(&self);                                               // kill ffmpeg, stop audio, delete buffer dir
@@ -249,7 +268,7 @@ impl Recorder {
 // save.rs (pure parts)
 pub fn next_backoff(attempt: u32) -> Option<Duration>;   // 1 s, 2 s, 4 s, then None
 ```
-Behaviour: one buffer dir per session under `buffer_root`; a housekeeping tick every second deletes `buffer::expired(.., clip_seconds + 5)`. If the window falls back (window capture exits within 3 s of start twice), switch that session to `Monitor`. A change in target window size → `retarget` semantics but **keeping** the buffer (Review Focus 3; if Task 2 finding 6 says mixed-resolution joins do not play, the join re-encodes when segment sizes differ). ffmpeg exit → restart with `next_backoff`; after `None`, status `Failed`. If audio start fails, record video-only with `audio: false`. `save_clip`: `NotRecording` if idle; wait for the segment list to grow (timeout 2500 ms; on timeout use what exists); `select_tail`; write concat list; create `<clips_dir>\<sanitized game>\`; run join; on any failure creating the folder or writing → `ClipsDirUnavailable` and recording continues (Review Focus 2); thumbnail failure is not an error. Recording is never paused by a save.
+Behaviour: one buffer dir per session under `buffer_root`; a housekeeping tick every second deletes `buffer::expired(.., clip_seconds + 5)`. If the window falls back (window capture exits within 3 s of start twice), switch that session to `Monitor`. A change in target window size → `retarget` semantics but **keeping** the buffer (Review Focus 3; if Task 2 finding 6 says mixed-resolution joins do not play, the join re-encodes when segment sizes differ). ffmpeg exit → restart with `next_backoff`; after `None`, status `Failed`. If audio start fails, record video-only with `audio: false`. `SourceReport` from the audio module is copied into `Buffering { audio, mic_live, missing_audio }` and re-emitted through `on_status`. `save_clip`: `NotRecording` if idle; wait for the segment list to grow (timeout 2500 ms; on timeout use what exists); `select_tail`; write concat list; create `<clips_dir>\<sanitized game>\`; run join; on any failure creating the folder or writing → `ClipsDirUnavailable` and recording continues (Review Focus 2); thumbnail failure is not an error. Recording is never paused by a save.
 
 - [ ] Tests first (unit): `next_backoff(0..=3)` = 1 s, 2 s, 4 s, None.
 - [ ] Tests first (integration, `#[ignore]`, bundled ffmpeg; the recorder accepts a test-only `RecordSource::Lavfi` in place of a window): `buffer_rolls` — run 12 s with clip_seconds 5, at most 11 segment files remain; `save_produces_playable_clip` — after 8 s, save with clip_seconds 5 → MP4 exists, ffprobe-style duration (parse `ffmpeg -i` stderr) 5.0 ± 1.0 s, has a video and an audio stream; `save_short_buffer` — after 3 s with clip_seconds 30 → clip of 2–4 s; `save_to_missing_drive_fails_cleanly` — clips_dir `Q:\nope` → `Err(ClipsDirUnavailable)`, status still `Buffering`, a following save to a temp dir succeeds; `save_with_unicode_game_name` — game name `ELDEN RING™: 東方` → file exists under a sanitized folder (Review Focus 1); `restart_after_ffmpeg_killed` — kill the child, status returns to `Buffering` within 3 s; `stop_deletes_buffer`.
@@ -346,10 +365,11 @@ A failed network fetch is not cached, so it is retried the next time the game is
 **Produces:**
 ```rust
 // settings.rs
-impl Default for Settings;                                 // values from Global Constraints; setup_complete false; clips_dir None
+impl Default for Settings;                                 // values from Global Constraints; setup_complete false; clips_dir None; audio = { microphone: None, mic_volume: 100, allowed_apps: [] }
 pub fn load(file: &Path) -> Settings;                      // missing or corrupt file -> Default (corrupt file renamed to settings.json.bad)
 pub fn save(file: &Path, s: &Settings) -> Result<()>;      // write temp file then rename
-pub fn validate(s: &Settings) -> Result<()>;               // clip_seconds 15..=300; fps 30|60; max_height in {720,1080,1440,2160}; hotkey parses
+pub fn validate(s: &Settings) -> Result<()>;               // clip_seconds 15..=300; fps 30|60; max_height in {720,1080,1440,2160}; hotkey parses; mic_volume <= 100
+pub fn normalize_app(exe: &str) -> Option<String>;         // trim, file name only, lowercase, must end with .exe; else None
 pub fn is_writable_dir(p: &Path) -> bool;
 // names.rs
 pub fn sanitize_file_name(raw: &str) -> String;
@@ -358,7 +378,7 @@ pub fn clip_file_stem(game_name: &str, local: chrono::NaiveDateTime) -> String; 
 ```
 `sanitize_file_name`: replace each of `< > : " / \ | ? *` and control characters with a space; collapse runs of whitespace; trim spaces and dots from both ends; if the result (case-insensitive, ignoring extension) is a reserved device name (`CON PRN AUX NUL COM1–9 LPT1–9`) append `_`; truncate to 120 characters on a char boundary; empty → `Clip`. Non-ASCII letters and `™` are kept.
 
-- [ ] Tests first: defaults equal Global Constraints; `load` of missing file → default; corrupt file → default and `.bad` exists; save→load round-trip; `validate` rejects 14 and 301, accepts 15 and 300; `sanitize_file_name("Ori: Will of the Wisps")=="Ori Will of the Wisps"`; `("ELDEN RING™")` unchanged; `("東方")` unchanged; `("a/b\\c?")=="a b c"`; `("  ..name.. ")=="name"`; `("CON")=="CON_"`; `("")=="Clip"`; 300-char input → 120 chars; `unique_path` with none existing → `dir\stem.mp4`; with `stem.mp4` and `stem (2).mp4` existing → `stem (3).mp4`; `clip_file_stem("Hades", 2026-12-12 09:05:03)=="Hades 2026-12-12 09-05-03"`.
+- [ ] Tests first: defaults equal Global Constraints; `load` of missing file → default; corrupt file → default and `.bad` exists; save→load round-trip; `validate` rejects 14 and 301, accepts 15 and 300; rejects `mic_volume` 101; `normalize_app(" C:\\Apps\\Discord.EXE ")==Some("discord.exe")`, `normalize_app("notes.txt")==None`; a settings file written before the `audio` field existed loads with default audio (`#[serde(default)]`); `sanitize_file_name("Ori: Will of the Wisps")=="Ori Will of the Wisps"`; `("ELDEN RING™")` unchanged; `("東方")` unchanged; `("a/b\\c?")=="a b c"`; `("  ..name.. ")=="name"`; `("CON")=="CON_"`; `("")=="Clip"`; 300-char input → 120 chars; `unique_path` with none existing → `dir\stem.mp4`; with `stem.mp4` and `stem (2).mp4` existing → `stem (3).mp4`; `clip_file_stem("Hades", 2026-12-12 09:05:03)=="Hades 2026-12-12 09-05-03"`.
 - [ ] Run → FAIL. Implement. Run → PASS.
 - [ ] Commit `settings persistence and safe clip file names`.
 
@@ -411,7 +431,7 @@ pub struct AppState { pub settings: Mutex<Settings>, pub library: Library, pub r
 pub struct AppPaths { pub settings_file, db_file, thumbs_dir, theme_cache_dir, buffer_root, encoder_cache: PathBuf }  // under app data / temp
 pub fn save_clip_flow(app: &AppHandle) -> Result<Clip>;   // recorder.save_clip -> library.add_clip -> emit clip-saved + notification + sound; on Err emit clip-save-failed + notification
 ```
-Shell behaviour: single instance (second launch focuses the window); tray icon with tooltip `Overworld` / `Overworld — buffering <game>`, menu `Open`, `Save clip`, `Quit`; closing the window hides it; started with `--minimized` (autostart argument) the window stays hidden; autostart plugin follows `settings.autostart`. Hotkey press with no game → notification `No game is being recorded`. Success notification text: `Clip saved — <game>`. `complete_setup` requires `is_writable_dir`. `move_clips_dir(move_files=true)` moves game subfolders then `library.repoint`; `false` just switches and rescans.
+Shell behaviour: single instance (second launch focuses the window); tray icon with tooltip `Overworld` / `Overworld — buffering <game>`, menu `Open`, `Save clip`, `Quit`; closing the window hides it; started with `--minimized` (autostart argument) the window stays hidden; autostart plugin follows `settings.autostart`. Hotkey press with no game → notification `No game is being recorded`. Success notification text: `Clip saved — <game>`. `complete_setup` requires `is_writable_dir` and stores the chosen microphone. `update_settings` normalizes `allowed_apps` with `normalize_app` (dropping invalid and duplicate entries) and, when `audio` changed, calls `recorder.update_audio`. `list_microphones`/`list_audio_apps` call the audio module. `move_clips_dir(move_files=true)` moves game subfolders then `library.repoint`; `false` just switches and rescans.
 
 - [ ] Tests first: `parse("Alt+F10")` ok; `parse("Ctrl+Shift+S")` ok; `parse("Alt")` → `InvalidInput`; `parse("")` → `InvalidInput`; `parse("Alt+NotAKey")` → `InvalidInput`.
 - [ ] Run → FAIL. Implement hotkey, app shell, and every command body in `commands.rs` as a thin call into the modules. Run → PASS; `cargo build` succeeds.
@@ -427,9 +447,9 @@ All UI tasks mock `src/api.ts` in tests (`vi.mock`). Layout follows the sketch i
 
 **Files:** `src/App.tsx`, `src/theme.ts`, `src/views/Setup.tsx`, `src/components/HotkeyInput.tsx`, `src/styles.css`, tests beside each as `*.test.tsx`
 
-**Produces:** `applyTheme(t: Theme): void` (sets the four `--ow-*` variables and `--ow-hero` to `url(convertFileSrc(heroPath))` or `none` on `document.documentElement`); `formatHotkey(e: KeyboardEvent): string | null` (e.g. `Alt+F10`; `null` for modifier-only); `<App>` shows `Setup` when `!settings.setupComplete`, else header + rail + routed view; header shows status text `Buffering: <game>` / `Paused: <game>` / `Idle` / the failure message, and a warning chip `No game audio` when `audio` is false; subscribes to `status-changed` and `theme-changed`.
+**Produces:** `applyTheme(t: Theme): void` (sets the four `--ow-*` variables and `--ow-hero` to `url(convertFileSrc(heroPath))` or `none` on `document.documentElement`); `formatHotkey(e: KeyboardEvent): string | null` (e.g. `Alt+F10`; `null` for modifier-only); `<App>` shows `Setup` when `!settings.setupComplete`, else header + rail + routed view; header shows status text `Buffering: <game>` / `Paused: <game>` / `Idle` / the failure message, a warning chip `No game audio` when `audio` is false, a chip `Missing: <names>` when `missingAudio` is non-empty, and a microphone indicator (title `Microphone is being recorded`) when `micLive`; subscribes to `status-changed` and `theme-changed`.
 
-- [ ] Tests first: `applyTheme` sets `--ow-accent` to the theme's accent; `formatHotkey({altKey, key:"F10"})=="Alt+F10"`; `formatHotkey({ctrlKey, shiftKey, key:"s"})=="Ctrl+Shift+S"`; `formatHotkey({key:"Alt"})===null`; Setup: Finish is disabled until a folder is chosen; clicking Browse calls `pickFolder`; Finish calls `completeSetup(dir, "Alt+F10", 30)` with defaults; an error from `completeSetup` is shown; App renders Setup when `setupComplete` is false and Library when true; a `theme-changed` event calls `applyTheme`.
+- [ ] Tests first: `applyTheme` sets `--ow-accent` to the theme's accent; `formatHotkey({altKey, key:"F10"})=="Alt+F10"`; `formatHotkey({ctrlKey, shiftKey, key:"s"})=="Ctrl+Shift+S"`; `formatHotkey({key:"Alt"})===null`; Setup: Finish is disabled until a folder is chosen; clicking Browse calls `pickFolder`; the microphone list comes from `listMicrophones()` plus `No microphone`, with the `isDefault` device pre-selected; Finish calls `completeSetup(dir, "Alt+F10", 30, <default device id>)` with defaults, and with `null` when `No microphone` is chosen; an error from `completeSetup` is shown; App renders Setup when `setupComplete` is false and Library when true; a `theme-changed` event calls `applyTheme`.
 - [ ] Run `npm test` → FAIL. Implement. Run → PASS.
 - [ ] Commit `ui shell, live theming, first-launch setup`.
 
@@ -454,9 +474,9 @@ Behaviour: grid of `ClipCard` (thumbnail via `convertFileSrc`, name, duration, d
 
 **Files:** `src/views/Settings.tsx`, `src/views/About.tsx`, tests
 
-Behaviour: fields for clips folder (Browse → confirm dialog `Move existing clips to the new folder?` → `moveClipsDir(dir, answer)`), hotkey (`HotkeyInput`; `HotkeyTaken` error shown inline and the old value kept), clip length (15–300 s slider + number), max height (720/1080/1440/2160), fps (30/60), bitrate (Low/Medium/High), start with Windows, manually added games (add via file picker filtered to `.exe`, remove), ignored executables (add by name, remove). Each change calls `updateSettings` and shows the returned value. When `getAbout().legacyCapture` is true, show the note `On this version of Windows, clips include all system sound.` About shows app version, ffmpeg version, licence text and source link, and the privacy note from spec 8.7.
+Behaviour: fields for clips folder (Browse → confirm dialog `Move existing clips to the new folder?` → `moveClipsDir(dir, answer)`), hotkey (`HotkeyInput`; `HotkeyTaken` error shown inline and the old value kept), clip length (15–300 s slider + number), max height (720/1080/1440/2160), fps (30/60), bitrate (Low/Medium/High), audio (a row `Game audio — always included` with no remove control; microphone select from `listMicrophones()` plus `No microphone`; microphone volume 0–100; allowed applications: add from `listAudioApps()` or by typing an exe name, remove), start with Windows, manually added games (add via file picker filtered to `.exe`, remove), ignored executables (add by name, remove). Each change calls `updateSettings` and shows the returned value. When `getAbout().legacyCapture` is true, show the note `On this version of Windows, clips include all system sound.` About shows app version, ffmpeg version, licence text and source link, and the privacy note from spec 8.7.
 
-- [ ] Tests first: changing clip length to 60 calls `updateSettings` with `clipSeconds: 60`; values outside 15–300 are clamped; hotkey error keeps the old value and shows the message; moving the folder passes the dialog answer; legacy note shown only when `legacyCapture`; About renders the ffmpeg licence and link.
+- [ ] Tests first: changing clip length to 60 calls `updateSettings` with `clipSeconds: 60`; the game-audio row has no remove button; picking a microphone calls `updateSettings` with `audio.microphone` set to its id; adding `Discord.exe` from the app list calls `updateSettings` with `audio.allowedApps` containing it; removing it removes it; when `legacyCapture` the allowed-applications control is disabled; values outside 15–300 are clamped; hotkey error keeps the old value and shows the message; moving the folder passes the dialog answer; legacy note shown only when `legacyCapture`; About renders the ffmpeg licence and link.
 - [ ] Run → FAIL. Implement. Run → PASS.
 - [ ] Commit `settings and about views`.
 
@@ -471,7 +491,7 @@ Behaviour: fields for clips folder (Browse → confirm dialog `Move existing cli
 Wiring in `run()`: load settings → resolve the sidecar ffmpeg path → `encoder::cached_or_select` (if `None`, status `Failed { "No working video encoder" }`) → `platform::modes_for_build` → build `Recorder` (on_status emits `status-changed` and updates the tray tooltip) → open `Library`, rescan → register hotkey (only when `setup_complete`) → `watcher::spawn`: `GameStarted` → set `current_game`, `recorder.start`, spawn `theme_for` then emit `theme-changed`; `TargetChanged` → `recorder.retarget` (or size-change path); `GameStopped` → `recorder.stop`, emit default theme; `on_foreground` → `recorder.set_foreground`. Settings changes that affect recording (fps, height, bitrate, clip length) take effect at the next game start, except clip length which applies immediately.
 
 - [ ] Step 1: Implement the wiring. `cargo test` and `npm test` → all PASS. `npm run tauri dev` starts with no errors in the console.
-- [ ] Step 2: Write `docs/manual-checklist.md` covering: first launch setup; relaunch does not show setup; start a Steam game → header shows buffering and theme changes within ~5 s; hotkey in game → notification, clip appears, plays with sound; clip length change respected; rename, tag, filter by tag, sort; delete goes to Recycle Bin; quit game → idle + default theme; second app launch focuses the first; tray Quit exits and leaves no `ffmpeg.exe` running; alt-tab during recording does not put other windows in a clip; resize the game window mid-recording and save (Review Focus 3); `force_legacy_capture` on → monitor capture pauses when the game is not in front and audio is system-wide; unplugged/missing clips folder → failure notification then success after fixing (Review Focus 2).
+- [ ] Step 2: Write `docs/manual-checklist.md` covering: first launch setup; relaunch does not show setup; start a Steam game → header shows buffering and theme changes within ~5 s; hotkey in game → notification, clip appears, plays with sound; clip length change respected; rename, tag, filter by tag, sort; delete goes to Recycle Bin; quit game → idle + default theme; second app launch focuses the first; tray Quit exits and leaves no `ffmpeg.exe` running; alt-tab during recording does not put other windows in a clip; resize the game window mid-recording and save (Review Focus 3); with a microphone selected, speech is audible in the clip and the header shows the microphone indicator; with a voice-chat or music app allowed, its sound is in the clip, and an app not allowed (e.g. a browser playing video) is not; allow an app mid-game and the next clip includes it; unplug the microphone mid-game → `Missing: Microphone` chip and clips still save; `force_legacy_capture` on → monitor capture pauses when the game is not in front and audio is system-wide; unplugged/missing clips folder → failure notification then success after fixing (Review Focus 2).
 - [ ] Step 3: Run the checklist on this machine with a real installed game; record each result in the checklist file. Fix what fails (use superpowers:systematic-debugging) and re-run those lines.
 - [ ] Step 4: Commit `integrate detection, theming, recording, library and ui`.
 
