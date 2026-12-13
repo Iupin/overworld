@@ -62,6 +62,7 @@ copyright line is as given in its MIT licence file:
   transpose 0.2.3           MIT OR Apache-2.0   Copyright (c) 2022 The transpose Developers
   array-init 2.1.0          MIT OR Apache-2.0   Copyright (c) 2017-2020 The array-init developers
   primal-check 0.3.4        MIT OR Apache-2.0   Copyright (c) 2014 Huon Wilson
+  num-complex 0.4.6         MIT OR Apache-2.0   Copyright (c) 2014 The Rust Project Developers
   anymap3 1.1.0             BlueOak-1.0.0 OR MIT OR Apache-2.0   Copyright (c) 2014-2022 Chris Morgan
 
 The MIT licence of each of them:

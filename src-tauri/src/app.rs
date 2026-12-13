@@ -2015,6 +2015,13 @@ mod tests {
         assert!(notices.contains("BSD-3-Clause"));
         assert!(notices.contains("Copyright (c) 2005-2017, Xiph.Org Foundation"));
         assert!(notices.contains("Permission is hereby granted"));
+        // Every crate the noise suppression added to Cargo.lock.
+        for name in [
+            "rustfft", "realfft", "easyfft", "generic_singleton", "strength_reduce", "transpose",
+            "array-init", "primal-check", "num-complex", "anymap3",
+        ] {
+            assert!(notices.contains(&format!("  {name} ")), "{name} is missing from the notices");
+        }
     }
 
     #[test]
