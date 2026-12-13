@@ -22,6 +22,22 @@ export const toggleMaximizeWindow = () => quietly(current()?.toggleMaximize());
 
 export const closeWindow = () => quietly(current()?.close());
 
+/**
+ * Whether the window can be seen right now (shown and not minimised), or null outside Tauri or
+ * when it cannot be read. The app starts hidden in the tray (autostart) without any event saying
+ * so, so the page asks once at start-up.
+ */
+export async function readWindowShown(): Promise<boolean | null> {
+  const win = current();
+  if (!win) return null;
+  try {
+    const [visible, minimized] = await Promise.all([win.isVisible(), win.isMinimized()]);
+    return visible && !minimized;
+  } catch {
+    return null;
+  }
+}
+
 /** Calls `onChange` with the maximised state now and whenever the window is resized. */
 export function watchMaximized(onChange: (maximized: boolean) => void): () => void {
   const win = current();

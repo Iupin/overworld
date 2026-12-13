@@ -111,6 +111,14 @@ html[data-hidden] *::before,
 html[data-hidden] *::after {
   animation-play-state: paused !important;
 }
+/* Nor any transition: a theme that changes while hidden (usually a game starting) is applied at
+   once instead of cross-fading the whole page for nobody. */
+html[data-hidden],
+html[data-hidden] *,
+html[data-hidden] *::before,
+html[data-hidden] *::after {
+  transition: none !important;
+}
 
 @media (prefers-reduced-motion: reduce) {
   *,

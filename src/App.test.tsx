@@ -3,6 +3,18 @@ import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { Clip, Game, RecorderStatus, Settings, Theme } from "./types";
 
+// The real window, as the title bar and the start-up visibility check see it.
+const appWindow = {
+  isVisible: vi.fn(),
+  isMinimized: vi.fn(),
+  isMaximized: vi.fn(async () => false),
+  onResized: vi.fn(async () => () => {}),
+  minimize: vi.fn(async () => {}),
+  toggleMaximize: vi.fn(async () => {}),
+  close: vi.fn(async () => {}),
+};
+vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => appWindow }));
+
 vi.mock("./api", () => ({
   getSettings: vi.fn(),
   getStatus: vi.fn(),
@@ -57,6 +69,12 @@ import {
 import { applyTheme } from "./theme";
 import App from "./App";
 import { SAVED_TOAST_MS } from "./components/Toasts";
+
+beforeEach(() => {
+  appWindow.isVisible.mockReset().mockResolvedValue(true);
+  appWindow.isMinimized.mockReset().mockResolvedValue(false);
+});
+
 
 const hades: Game = {
   id: "steam:1145360",
@@ -287,6 +305,41 @@ describe("App", () => {
     act(() => windowShownHandler?.(false));
     expect(document.documentElement.hasAttribute("data-hidden")).toBe(true);
     act(() => windowShownHandler?.(true));
+    expect(document.documentElement.hasAttribute("data-hidden")).toBe(false);
+  });
+
+  it("starts paused when the window starts hidden in the tray", async () => {
+    appWindow.isVisible.mockResolvedValue(false);
+    render(<App />);
+    await vi.waitFor(() => expect(document.documentElement.hasAttribute("data-hidden")).toBe(true));
+    act(() => windowShownHandler?.(true));
+    expect(document.documentElement.hasAttribute("data-hidden")).toBe(false);
+  });
+
+  it("starts paused when the window starts minimised", async () => {
+    appWindow.isMinimized.mockResolvedValue(true);
+    render(<App />);
+    await vi.waitFor(() => expect(document.documentElement.hasAttribute("data-hidden")).toBe(true));
+  });
+
+  it("lets an event that arrives during the start-up check win over the check", async () => {
+    let answer: (v: boolean) => void = () => {};
+    appWindow.isVisible.mockReturnValue(new Promise<boolean>((r) => (answer = r)));
+    render(<App />);
+    await vi.waitFor(() => expect(windowShownHandler).not.toBeNull());
+    act(() => windowShownHandler?.(true));
+    await act(async () => answer(false));
+    expect(document.documentElement.hasAttribute("data-hidden")).toBe(false);
+  });
+
+  it("is never left paused once the window gets focus, even if an event was missed", async () => {
+    render(<App />);
+    await vi.waitFor(() => expect(windowShownHandler).not.toBeNull());
+    act(() => windowShownHandler?.(false));
+    expect(document.documentElement.hasAttribute("data-hidden")).toBe(true);
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
     expect(document.documentElement.hasAttribute("data-hidden")).toBe(false);
   });
 

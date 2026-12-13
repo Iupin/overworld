@@ -21,7 +21,8 @@ import Toasts, { type SavedToast } from "./components/Toasts";
 import TooltipLayer from "./components/TooltipLayer";
 import { errorMessage } from "./lib/errors";
 import { keepListening } from "./lib/listeners";
-import { onVisibilityChange, setWindowShown } from "./lib/visibility";
+import { isDocumentHidden, onVisibilityChange, setWindowShown, windowShownReports } from "./lib/visibility";
+import { readWindowShown } from "./lib/window";
 import { applyTheme } from "./theme";
 import type { RecorderStatus, Settings as AppSettings, Theme } from "./types";
 import About from "./views/About";
@@ -85,8 +86,25 @@ export default function App() {
   // CSS pauses every animation while the window is hidden (see styles/base.css).
   useEffect(() => {
     const mark = (visible: boolean) => document.documentElement.toggleAttribute("data-hidden", !visible);
-    mark(document.visibilityState !== "hidden");
+    mark(!isDocumentHidden());
     return onVisibilityChange(mark);
+  }, []);
+
+  // The app reports hiding and showing as events (main-window-shown), but nothing says that it
+  // started hidden in the tray, so ask once. A report that arrives while asking is newer and
+  // wins. Focus means the window is on screen, so a missed event cannot leave the page paused.
+  useEffect(() => {
+    let cancelled = false;
+    const reportsBefore = windowShownReports();
+    void readWindowShown().then((shown) => {
+      if (!cancelled && shown !== null && windowShownReports() === reportsBefore) setWindowShown(shown);
+    });
+    const onFocus = () => setWindowShown(true);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", onFocus);
+    };
   }, []);
 
   useEffect(() => {
