@@ -857,7 +857,7 @@ function AudioSection({
   const allowed = settings.audio.allowedApps;
 
   // Every application with sound (playing ones first, as listed), then allowed ones that
-  // have none right now, so they can still be unticked.
+  // have none right now, so they can still be switched off.
   const fresh: AudioApp[] | null = audioApps && [
     ...audioApps,
     ...allowed
@@ -933,7 +933,7 @@ function AudioSection({
         <div className="ow-setting-block">
           <p className="ow-note">
             Game audio and the selected microphone are always recorded. Other applications are recorded only
-            when ticked.
+            when switched on.
           </p>
           {legacy && <p className="ow-note">On this version of Windows, clips include all system sound.</p>}
           {rows.length > 0 ? (

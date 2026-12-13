@@ -1,6 +1,6 @@
 // Per-game filter tiles with clip counts, shown in the sidebar while the Library is open:
 // "All clips" first, then a monogram tile per game. Each tile's accessible name is its
-// label and count ("Hades 12"); the tooltip spells it out.
+// label and count ("Ember Run 12"); the tooltip spells it out.
 
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { listGames, onClipSaved, onLibraryChanged } from "../api";

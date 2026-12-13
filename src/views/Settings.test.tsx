@@ -279,7 +279,7 @@ describe("Settings", () => {
     expect(rows.every((r) => !(r as HTMLInputElement).checked)).toBe(true);
     expect(
       screen.getByText(
-        "Game audio and the selected microphone are always recorded. Other applications are recorded only when ticked.",
+        "Game audio and the selected microphone are always recorded. Other applications are recorded only when switched on.",
       ),
     ).toBeInTheDocument();
 
