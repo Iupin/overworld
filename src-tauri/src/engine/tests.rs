@@ -436,6 +436,9 @@ fn the_developer_switch_shows_in_the_status() {
         f.engine.status(),
         RecorderStatus::Failed { message: DETECTION_OFF_MESSAGE.into() }
     );
+    // Shown in the header, but no "Recording stopped" notification: nothing stopped.
+    eventually("status shown", || !f.shell.statuses().is_empty());
+    assert!(f.shell.stopped().is_empty(), "{:?}", f.shell.stopped());
 }
 
 #[test]

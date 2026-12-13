@@ -154,6 +154,25 @@ impl NoticeState {
         }
     }
 
+    /// Waits up to `timeout` for notice `id`'s confirmation. Without it the notice is
+    /// abandoned: it no longer waits, so a late confirmation finds nothing (the window is
+    /// only ever shown by [`show`] after a confirmation it waited for).
+    fn settle(&self, id: u64, rx: &mpsc::Receiver<()>, timeout: Duration) -> bool {
+        if acknowledged(rx, timeout) {
+            return true;
+        }
+        self.abandon(id);
+        false
+    }
+
+    /// Stops waiting for notice `id` (if it is the one waited for).
+    fn abandon(&self, id: u64) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.as_ref().is_some_and(|(waiting, _)| *waiting == id) {
+            *pending = None;
+        }
+    }
+
     /// Whether notice `id` is still the latest one (it owns the window).
     fn is_latest(&self, id: u64) -> bool {
         self.generation.load(Ordering::SeqCst) == id
@@ -264,12 +283,18 @@ pub fn show(app: &AppHandle, mut notice: InGameNotice, game_hwnd: Option<isize>)
     let (generation, confirmed) = state.begin();
     notice.id = generation;
     notice.show_ms = SHOW_MS;
-    // The card is rendered (and confirmed) before the window appears.
+    // The card is rendered (and confirmed) before the window appears. On any failure from
+    // here on, this notice is the latest one, so an earlier card's hide timer will skip: the
+    // window is hidden here instead (a card shown before may be up, now with this card's
+    // content), and the save gets the Windows notification.
     if app.emit_to(WINDOW_LABEL, events::INGAME_NOTICE, &notice).is_err() {
+        state.abandon(generation);
+        hide_if_latest(app, generation);
         return false;
     }
-    if !acknowledged(&confirmed, ACK_TIMEOUT) {
+    if !state.settle(generation, &confirmed, ACK_TIMEOUT) {
         applog::warn("in-game notification page did not confirm the card; using a Windows notification");
+        hide_if_latest(app, generation);
         return false;
     }
     let target = window.clone();
@@ -279,6 +304,7 @@ pub fn show(app: &AppHandle, mut notice: InGameNotice, game_hwnd: Option<isize>)
         }
     });
     if shown.is_err() {
+        hide_if_latest(app, generation);
         return false;
     }
     let app = app.clone();
@@ -286,27 +312,31 @@ pub fn show(app: &AppHandle, mut notice: InGameNotice, game_hwnd: Option<isize>)
         .name("overworld-notice".into())
         .spawn(move || {
             std::thread::sleep(HIDE_AFTER);
-            let Some(state) = app.try_state::<NoticeState>() else { return };
-            if !state.is_latest(generation) {
-                return; // a newer notice owns the window now
-            }
-            if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
-                let target = window.clone();
-                let app = app.clone();
-                let _ = window.run_on_main_thread(move || {
-                    // Again here: a newer notice may have been shown since the check above
-                    // (its show runs on this thread before this closure).
-                    if !app.try_state::<NoticeState>().is_some_and(|s| s.is_latest(generation)) {
-                        return;
-                    }
-                    if let Ok(hwnd) = target.hwnd() {
-                        win32::hide(hwnd.0 as isize);
-                    }
-                });
-            }
+            hide_if_latest(&app, generation);
         })
         .map_err(|e| applog::warn(&format!("in-game notification hide timer not started: {e}")));
     true
+}
+
+/// Hides the window if notice `generation` is still the latest (a newer notice owns the
+/// window otherwise). The check is made again on the main thread, where a newer notice's
+/// show runs, so a show posted meanwhile is never undone.
+fn hide_if_latest(app: &AppHandle, generation: u64) {
+    let Some(state) = app.try_state::<NoticeState>() else { return };
+    if !state.is_latest(generation) {
+        return;
+    }
+    let Some(window) = app.get_webview_window(WINDOW_LABEL) else { return };
+    let target = window.clone();
+    let app = app.clone();
+    let _ = window.run_on_main_thread(move || {
+        if !app.try_state::<NoticeState>().is_some_and(|s| s.is_latest(generation)) {
+            return;
+        }
+        if let Ok(hwnd) = target.hwnd() {
+            win32::hide(hwnd.0 as isize);
+        }
+    });
 }
 
 /// Debug builds only: with this variable set (and detection switched off, see
@@ -533,6 +563,28 @@ mod tests {
         assert!(acknowledged(&second_rx, Duration::from_millis(20)));
         assert!(!state.is_latest(first));
         assert!(state.is_latest(second));
+    }
+
+    #[test]
+    fn a_card_that_times_out_while_another_shows_is_abandoned_and_the_window_hidden() {
+        let state = NoticeState::default();
+        state.set_window_ok(true);
+        state.set_page_ready(true);
+        // Card 1 is confirmed and showing.
+        let (first, first_rx) = state.begin();
+        state.acknowledge(first);
+        assert!(state.settle(first, &first_rx, Duration::from_millis(20)));
+        // Card 2 is not confirmed in time: not shown (the save gets the toast) ...
+        let (second, second_rx) = state.begin();
+        assert!(!state.settle(second, &second_rx, Duration::from_millis(20)));
+        // ... and, being the latest notice, its failure must hide the window (card 1's own
+        // hide timer will skip, since card 1 is no longer the latest).
+        assert!(state.is_latest(second));
+        assert!(!state.is_latest(first));
+        // A late confirmation for the abandoned card changes nothing.
+        state.acknowledge(second);
+        assert!(second_rx.try_recv().is_err(), "nobody waits for card 2 any more");
+        assert_eq!(route(true, true, state.usable(), false), Route::InGame, "the next save may use the card again");
     }
 
     #[test]

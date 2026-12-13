@@ -577,9 +577,12 @@ impl<R: Recording> Engine<R> {
 
 /// The reason of `status` if it is a failure that `last` was not (so a failure is reported
 /// once, not again while it lasts).
+/// The developer switch's status (see [`Engine::set_detection_off`]) is no failure: nothing
+/// stopped, so it is not reported.
 fn newly_failed<'a>(last: Option<&RecorderStatus>, status: &'a RecorderStatus) -> Option<&'a str> {
     match (last, status) {
         (Some(RecorderStatus::Failed { .. }), _) => None,
+        (_, RecorderStatus::Failed { message }) if message == DETECTION_OFF_MESSAGE => None,
         (_, RecorderStatus::Failed { message }) => Some(message),
         _ => None,
     }
@@ -588,6 +591,9 @@ fn newly_failed<'a>(last: Option<&RecorderStatus>, status: &'a RecorderStatus) -
 /// Logs a status change: every failure, and each change of state.
 fn log_status(last: Option<&RecorderStatus>, status: &RecorderStatus) {
     match status {
+        RecorderStatus::Failed { message } if message == DETECTION_OFF_MESSAGE => {
+            applog::info(&format!("status: {message}"))
+        }
         RecorderStatus::Failed { message } => applog::error(&format!("recorder failed: {message}")),
         RecorderStatus::Buffering {
             game,

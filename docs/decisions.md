@@ -1309,6 +1309,11 @@ round (tag filter, player background click).
     and `notice-shown` with the notice id once the card is in place. `notice::show` waits up
     to 700 ms for that confirmation (on the save thread; never on the main thread, where the
     confirmation arrives) and only then shows the window; otherwise the save gets the toast.
+    On every failure after a notice has started (emit failed, no confirmation in time, show
+    not posted) the window is hidden if that notice is still the latest (an earlier card's
+    hide timer skips once a newer notice exists, so it would otherwise stay up), and the
+    notice is abandoned: a late confirmation finds nobody waiting and shows nothing
+    (fix round 2).
   - *Exclusive full screen:* `SHQueryUserNotificationState() == QUNS_RUNNING_D3D_FULL_SCREEN`
     routes to the toast (Windows queues it), so no window of ours is put over such a game.
   - *Capture exclusion is required:* after creation the window's display affinity is read
@@ -1332,7 +1337,8 @@ round (tag filter, player background click).
   first game's theme could stay until it did).
 - **`OVERWORLD_NO_DETECTION` in release builds.** Kept (it is how a test run is made safe),
   but no longer quiet: logged as a warning, and the header shows "Detection off (developer
-  switch)" instead of "Idle".
+  switch)" instead of "Idle" No "Recording stopped" notification is raised for it
+  (nothing stopped).
 - **Left as is, for the owner to know (review M6).** In the Library's tag filter a comma is
   now typed like any other character (it used to add a tag; tags are picked or entered with
   Enter there). Users with the Windows "No Sounds" scheme used to get a silent save (the old
