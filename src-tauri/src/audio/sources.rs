@@ -8,8 +8,9 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-use super::mixer::RATE;
+use super::mixer::{RATE, TICK_FRAMES};
 
 /// `(allowed exe, pid)` for every process in `procs` whose exe file name matches an
 /// allowed app (case-insensitive), in `allowed` order, leaving out pids in `game_pids` so
@@ -36,6 +37,10 @@ pub fn pids_for_apps(
 /// Frames a ring must hold before the writer starts taking from it (30 ms). Absorbs the
 /// jitter between WASAPI packets and writer ticks.
 const PRIME_FRAMES: usize = 1_440;
+/// Backlog a primed ring may build up beyond [`PRIME_FRAMES`] (2 ticks) before the
+/// oldest samples are dropped back down to [`PRIME_FRAMES`]. Keeps a source whose clock
+/// runs slightly fast, or that delivered a burst, aligned with the other slots.
+const DRIFT_MARGIN_FRAMES: usize = 2 * TICK_FRAMES;
 /// Frames a ring holds at most (200 ms); older samples are dropped beyond that.
 const MAX_FRAMES: usize = (RATE as usize) / 5;
 
@@ -60,6 +65,8 @@ impl Ring {
 
     /// Replaces `out` with up to `frames` stereo frames. Returns fewer (possibly none)
     /// while priming or when the ring runs short; the writer treats the rest as silence.
+    /// A primed ring holding more than [`PRIME_FRAMES`] + [`DRIFT_MARGIN_FRAMES`] first
+    /// drops its oldest samples down to [`PRIME_FRAMES`].
     pub fn take(&mut self, frames: usize, out: &mut Vec<f32>) {
         out.clear();
         if !self.primed {
@@ -69,6 +76,9 @@ impl Ring {
             let excess = self.samples.len() - PRIME_FRAMES * 2;
             self.samples.drain(..excess);
             self.primed = true;
+        } else if self.samples.len() > (PRIME_FRAMES + DRIFT_MARGIN_FRAMES) * 2 {
+            let excess = self.samples.len() - PRIME_FRAMES * 2;
+            self.samples.drain(..excess);
         }
         let n = self.samples.len().min(frames * 2) & !1;
         out.extend(self.samples.drain(..n));
@@ -92,8 +102,13 @@ pub fn lock_ring(ring: &SharedRing) -> MutexGuard<'_, Ring> {
 pub enum SourceKind {
     /// Loopback of the default render endpoint (follows the default device).
     SystemLoopback,
-    /// Process loopback of a process and its children.
-    Process(u32),
+    /// Process loopback of a process and all its descendants: the game.
+    ProcessTree(u32),
+    /// Process loopback of one process only, without its children: one process of an
+    /// allowed app. Every process of an app is captured on its own, so including the tree
+    /// would capture a child twice, and an allowed launcher that started the game would
+    /// capture the game's audio into its own slot.
+    AppProcess(u32),
     /// A capture endpoint by WASAPI device id.
     Microphone(String),
 }
@@ -114,7 +129,30 @@ const RUNNING: u8 = 1;
 const FAILED: u8 = 2;
 const STOPPED: u8 = 3;
 
-/// A running capture thread and its ring.
+/// How long stopping a source waits for its thread before detaching it. A thread still
+/// inside WASAPI activation (which has no timeout) finishes and cleans up on its own: it
+/// sees the stop flag as soon as activation returns.
+pub const JOIN_BUDGET: Duration = Duration::from_millis(500);
+
+/// What a source thread's body gets: its ring, its stop flag and its state.
+pub struct SourceContext {
+    pub ring: SharedRing,
+    stop: Arc<AtomicBool>,
+    state: Arc<AtomicU8>,
+}
+
+impl SourceContext {
+    pub fn stop_requested(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    /// Marks the source as capturing.
+    pub fn set_running(&self) {
+        self.state.store(RUNNING, Ordering::SeqCst);
+    }
+}
+
+/// A capture thread and its ring.
 pub struct Source {
     pub kind: SourceKind,
     pub ring: SharedRing,
@@ -124,23 +162,33 @@ pub struct Source {
 }
 
 impl Source {
-    /// Starts capturing `kind` on a new thread. A failure to start shows as
-    /// [`SourceState::Failed`], never as an error here.
+    /// Starts capturing `kind` through WASAPI on a new thread. A failure to start shows
+    /// as [`SourceState::Failed`], never as an error here.
     pub fn spawn(kind: SourceKind) -> Source {
+        Source::spawn_with(kind, capture_thread)
+    }
+
+    /// Runs `body` on a new source thread: `Ok` ends as [`SourceState::Stopped`], `Err` as
+    /// [`SourceState::Failed`]. The body calls [`SourceContext::set_running`] once it
+    /// captures and returns soon after [`SourceContext::stop_requested`].
+    pub fn spawn_with(
+        kind: SourceKind,
+        body: impl FnOnce(&SourceKind, &SourceContext) -> Result<(), String> + Send + 'static,
+    ) -> Source {
         let ring = SharedRing::default();
         let stop = Arc::new(AtomicBool::new(false));
         let state = Arc::new(AtomicU8::new(STARTING));
-        let thread = {
-            let (kind, ring, stop, state) =
-                (kind.clone(), ring.clone(), stop.clone(), state.clone());
+        let context =
+            SourceContext { ring: ring.clone(), stop: stop.clone(), state: state.clone() };
+        let thread_kind = kind.clone();
+        let thread =
             std::thread::Builder::new().name("overworld-audio-source".into()).spawn(move || {
-                let ended = match capture_thread(&kind, &ring, &stop, &state) {
+                let ended = match body(&thread_kind, &context) {
                     Ok(()) => STOPPED,
                     Err(_) => FAILED,
                 };
-                state.store(ended, Ordering::SeqCst);
-            })
-        };
+                context.state.store(ended, Ordering::SeqCst);
+            });
         let thread = match thread {
             Ok(handle) => Some(handle),
             Err(_) => {
@@ -149,6 +197,20 @@ impl Source {
             }
         };
         Source { kind, ring, stop, state, thread }
+    }
+
+    /// A source without a thread whose state the test sets through the returned cell.
+    #[cfg(test)]
+    pub fn fake(kind: SourceKind) -> (Source, FakeState) {
+        let state = Arc::new(AtomicU8::new(STARTING));
+        let source = Source {
+            kind,
+            ring: SharedRing::default(),
+            stop: Arc::new(AtomicBool::new(false)),
+            state: state.clone(),
+            thread: None,
+        };
+        (source, FakeState(state))
     }
 
     pub fn state(&self) -> SourceState {
@@ -165,39 +227,63 @@ impl Source {
         self.stop.store(true, Ordering::SeqCst);
     }
 
-    /// Stops the thread and waits for it (at most one capture wait, about 50 ms, once
-    /// the stream has started).
-    pub fn stop(mut self) {
-        self.shutdown();
-    }
-
-    fn shutdown(&mut self) {
-        self.request_stop();
-        if let Some(thread) = self.thread.take() {
+    /// Waits for the thread until `deadline`, then joins it if it has ended or detaches
+    /// it if not.
+    fn finish(&mut self, deadline: Instant) {
+        let Some(thread) = self.thread.take() else { return };
+        while !thread.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if thread.is_finished() {
             let _ = thread.join();
         }
+        // Otherwise dropping the handle detaches the thread.
     }
 }
 
 impl Drop for Source {
     fn drop(&mut self) {
-        self.shutdown();
+        self.request_stop();
+        self.finish(Instant::now() + JOIN_BUDGET);
+    }
+}
+
+/// Stops every source, waiting at most [`JOIN_BUDGET`] in total: all are asked to stop
+/// first, then joined while time remains; any thread still running then is detached.
+pub fn stop_all(sources: impl IntoIterator<Item = Source>) {
+    let mut sources: Vec<Source> = sources.into_iter().collect();
+    sources.iter().for_each(Source::request_stop);
+    let deadline = Instant::now() + JOIN_BUDGET;
+    for source in &mut sources {
+        source.finish(deadline);
+    }
+}
+
+/// Sets a fake source's state.
+#[cfg(test)]
+pub struct FakeState(Arc<AtomicU8>);
+
+#[cfg(test)]
+impl FakeState {
+    pub fn set(&self, state: SourceState) {
+        let value = match state {
+            SourceState::Starting => STARTING,
+            SourceState::Running => RUNNING,
+            SourceState::Failed => FAILED,
+            SourceState::Stopped => STOPPED,
+        };
+        self.0.store(value, Ordering::SeqCst);
     }
 }
 
 /// Initialises COM for this thread, captures until `stop`, and closes COM again after
 /// every COM object is dropped.
-fn capture_thread(
-    kind: &SourceKind,
-    ring: &SharedRing,
-    stop: &AtomicBool,
-    state: &AtomicU8,
-) -> Result<(), String> {
+fn capture_thread(kind: &SourceKind, context: &SourceContext) -> Result<(), String> {
     let init = wasapi::initialize_mta();
     if init.is_err() {
         return Err(format!("COM initialisation failed: {init:?}"));
     }
-    let result = capture(kind, ring, stop, state).map_err(|e| e.to_string());
+    let result = capture(kind, context).map_err(|e| e.to_string());
     // SAFETY: balances the successful initialisation above; `capture` has returned, so
     // every COM object it created is dropped.
     unsafe { wasapi::deinitialize() };
@@ -209,33 +295,34 @@ const WAIT_MS: u32 = 50;
 /// WASAPI buffer length requested, in 100 ns units (100 ms).
 const BUFFER_HNS: i64 = 1_000_000;
 
-fn capture(
-    kind: &SourceKind,
-    ring: &SharedRing,
-    stop: &AtomicBool,
-    state: &AtomicU8,
-) -> Result<(), wasapi::WasapiError> {
+fn capture(kind: &SourceKind, context: &SourceContext) -> Result<(), wasapi::WasapiError> {
     use wasapi::{AudioClient, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
 
     let mut client = match kind {
         SourceKind::SystemLoopback => AudioClient::new_default_device_client(Direction::Render)?,
-        SourceKind::Process(pid) => AudioClient::new_application_loopback_client(*pid, true)?,
+        SourceKind::ProcessTree(pid) => AudioClient::new_application_loopback_client(*pid, true)?,
+        SourceKind::AppProcess(pid) => AudioClient::new_application_loopback_client(*pid, false)?,
         SourceKind::Microphone(id) => {
             DeviceEnumerator::new()?.get_device(id)?.get_iaudioclient()?
         }
     };
+    // Activation can take long (it has no timeout); a source stopped meanwhile was
+    // detached and should not start streaming.
+    if context.stop_requested() {
+        return Ok(());
+    }
     let format = WaveFormat::new(32, 32, SampleType::Float, RATE as usize, 2, None);
     let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: BUFFER_HNS };
     client.initialize_client(&format, Direction::Capture, mode, None)?;
     let event = client.set_get_eventhandle()?;
     let capture = client.get_audiocaptureclient()?;
     client.start_stream()?;
-    state.store(RUNNING, Ordering::SeqCst);
+    context.set_running();
 
     let mut bytes: VecDeque<u8> = VecDeque::new();
     let mut samples: Vec<f32> = Vec::new();
     let result = loop {
-        if stop.load(Ordering::SeqCst) {
+        if context.stop_requested() {
             break Ok(());
         }
         // A timeout only means no packet yet (silence on a loopback): drain anyway.
@@ -251,7 +338,7 @@ fn capture(
         let (whole_samples, _) = bytes.make_contiguous().as_chunks::<4>();
         samples.extend(whole_samples.iter().map(|b| f32::from_le_bytes(*b)));
         bytes.clear();
-        lock_ring(ring).push(&samples);
+        lock_ring(&context.ring).push(&samples);
     };
     let _ = client.stop_stream();
     result
@@ -293,6 +380,59 @@ mod tests {
         assert!(pids_for_apps(&["obs64.exe".into()], &procs(), &[]).is_empty());
     }
 
+    /// A source whose "activation" ignores the stop flag for 3 s.
+    fn stuck_source() -> Source {
+        Source::spawn_with(SourceKind::AppProcess(1), |_, _| {
+            std::thread::sleep(Duration::from_secs(3));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn stop_all_detaches_a_stuck_source_within_the_budget() {
+        let begun = Instant::now();
+        stop_all([stuck_source(), stuck_source(), stuck_source()]);
+        let took = begun.elapsed();
+        assert!(took >= JOIN_BUDGET && took < JOIN_BUDGET + Duration::from_millis(300), "{took:?}");
+    }
+
+    #[test]
+    fn dropping_a_stuck_source_is_bounded() {
+        let begun = Instant::now();
+        drop(stuck_source());
+        assert!(begun.elapsed() < JOIN_BUDGET + Duration::from_millis(300));
+    }
+
+    #[test]
+    fn a_source_that_honours_stop_is_joined_promptly_and_ends_stopped() {
+        let source = Source::spawn_with(SourceKind::Microphone("x".into()), |_, context| {
+            context.set_running();
+            while !context.stop_requested() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok(())
+        });
+        while source.state() == SourceState::Starting {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(source.state(), SourceState::Running);
+        let state = source.state.clone();
+        let begun = Instant::now();
+        stop_all([source]);
+        assert!(begun.elapsed() < Duration::from_millis(200));
+        assert_eq!(state.load(Ordering::SeqCst), STOPPED);
+    }
+
+    #[test]
+    fn a_failing_body_ends_failed() {
+        let source = Source::spawn_with(SourceKind::SystemLoopback, |_, _| Err("no".into()));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while source.state() != SourceState::Failed && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(source.state(), SourceState::Failed);
+    }
+
     fn frames(n: usize, value: f32) -> Vec<f32> {
         vec![value; n * 2]
     }
@@ -322,6 +462,25 @@ mod tests {
         ring.push(&frames(480, 0.4));
         ring.take(480, &mut out);
         assert!(out.is_empty(), "must prime again after running short");
+    }
+
+    #[test]
+    fn ring_backlog_stays_bounded_when_the_source_runs_fast() {
+        let mut ring = Ring::default();
+        let mut out = Vec::new();
+        ring.push(&frames(PRIME_FRAMES, 0.1));
+        // The source delivers 10 frames per tick more than the writer takes: 2 s of
+        // drift over 2000 ticks would reach the 200 ms cap without trimming.
+        for tick in 0..2000 {
+            ring.push(&frames(TICK_FRAMES + 10, 0.2));
+            ring.take(TICK_FRAMES, &mut out);
+            assert_eq!(out.len(), TICK_FRAMES * 2, "tick {tick} ran short");
+            let backlog = ring.samples.len() / 2;
+            assert!(
+                backlog <= PRIME_FRAMES + 2 * TICK_FRAMES,
+                "tick {tick}: backlog {backlog} frames"
+            );
+        }
     }
 
     #[test]

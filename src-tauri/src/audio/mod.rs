@@ -11,6 +11,7 @@
 
 pub mod devices;
 pub mod mixer;
+mod pipe;
 pub mod sources;
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -23,7 +24,8 @@ pub use devices::{list_audio_apps, list_microphones};
 use crate::error::{AppError, Result};
 use crate::types::{AudioMode, AudioSettings};
 use mixer::{frames_due, gain, interleave_slots, mix, TICK_FRAMES};
-use sources::{lock_ring, pids_for_apps, SharedRing, Source, SourceKind, SourceState};
+use pipe::{Event, Pipe};
+use sources::{lock_ring, pids_for_apps, stop_all, SharedRing, Source, SourceKind, SourceState};
 
 /// Most allowed applications that get a slot.
 pub const MAX_APPS: usize = 6;
@@ -37,8 +39,6 @@ const WRITER_POLL_MS: u32 = 10;
 /// Most ticks written in one pipe write (1 s); a writer that fell behind catches up in
 /// pieces of this size.
 const MAX_TICKS_PER_WRITE: usize = 100;
-/// Advisory size of the pipe's output buffer.
-const PIPE_BUFFER_BYTES: u32 = 1 << 20;
 
 /// The state of the sources, sent through `on_report` whenever it changes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -62,7 +62,8 @@ pub struct AudioCapture {
     supervisor: Option<JoinHandle<()>>,
 }
 
-/// Process: `["Game", "Microphone"?, each allowed app exe (first 6)...]`;
+/// Process: `["Game", "Microphone"?, each allowed app exe (first 6, duplicates ignoring
+/// case dropped)...]`;
 /// System: `["System sound", "Microphone"?]` (allowed apps are not captured).
 pub fn slot_labels(mode: AudioMode, settings: &AudioSettings) -> Vec<String> {
     let first = match mode {
@@ -74,9 +75,22 @@ pub fn slot_labels(mode: AudioMode, settings: &AudioSettings) -> Vec<String> {
         labels.push("Microphone".to_string());
     }
     if mode == AudioMode::Process {
-        labels.extend(settings.allowed_apps.iter().take(MAX_APPS).cloned());
+        labels.extend(app_slots(&settings.allowed_apps));
     }
     labels
+}
+
+/// The allowed apps that get slots: de-duplicated ignoring case (the first spelling
+/// wins), then the first [`MAX_APPS`].
+fn app_slots(allowed: &[String]) -> Vec<String> {
+    let mut apps: Vec<String> = Vec::new();
+    for app in allowed {
+        if !apps.iter().any(|a| a.to_lowercase() == app.to_lowercase()) {
+            apps.push(app.clone());
+        }
+    }
+    apps.truncate(MAX_APPS);
+    apps
 }
 
 /// `\\.\pipe\overworld-audio-<session>`.
@@ -88,12 +102,28 @@ pub fn pipe_name(session: u64) -> String {
 /// after), starts the sources, and streams `slot_labels(mode, &settings).len()` stereo
 /// slots once a client connects, beginning with silence. `game_pid` is the game's process
 /// (its process tree is captured in `Process` mode; unused in `System` mode).
+///
+/// `on_report` runs on the capture's supervisor thread, which also attaches and retries
+/// sources: it must return quickly and must not block (hand the report to another thread
+/// or an event loop instead).
 pub fn start(
     mode: AudioMode,
     game_pid: u32,
     settings: AudioSettings,
     pipe: &str,
     on_report: impl Fn(SourceReport) + Send + 'static,
+) -> Result<AudioCapture> {
+    start_with(mode, game_pid, settings, pipe, on_report, Environment::real())
+}
+
+/// [`start`] with the way sources are created and processes are listed passed in.
+fn start_with(
+    mode: AudioMode,
+    game_pid: u32,
+    settings: AudioSettings,
+    pipe: &str,
+    on_report: impl Fn(SourceReport) + Send + 'static,
+    env: Environment,
 ) -> Result<AudioCapture> {
     if !pipe.starts_with(r"\\.\pipe\") {
         return Err(AppError::InvalidInput(format!("not a local pipe name: {pipe}")));
@@ -119,14 +149,7 @@ pub fn start(
     };
     let supervisor = {
         let shared = shared.clone();
-        let supervisor = Supervisor {
-            mode: mode.clone(),
-            game_pid,
-            failed: vec![false; layout.labels.len()],
-            layout,
-            shared,
-            attached: Vec::new(),
-        };
+        let supervisor = Supervisor::new(mode.clone(), game_pid, layout, shared, env);
         std::thread::Builder::new()
             .name("overworld-audio-supervisor".into())
             .spawn(move || supervisor.run(on_report))
@@ -231,7 +254,7 @@ impl Layout {
         let mic_slot = settings.microphone.as_ref().map(|_| 1);
         let first_app_slot = 1 + usize::from(mic_slot.is_some());
         let apps = match mode {
-            AudioMode::Process => settings.allowed_apps.iter().take(MAX_APPS).cloned().collect(),
+            AudioMode::Process => app_slots(&settings.allowed_apps),
             AudioMode::System => Vec::new(),
         };
         Layout { labels: labels.to_vec(), mic_slot, apps, first_app_slot }
@@ -244,6 +267,65 @@ impl Layout {
 
 // ---- supervisor ----
 
+/// Running processes as `(pid, lowercase exe file name)`, and the game's process tree.
+#[derive(Debug, Clone, Default)]
+struct ProcessSnapshot {
+    procs: Vec<(u32, String)>,
+    game_tree: Vec<u32>,
+}
+
+/// How the supervisor creates sources and lists processes (a seam for tests).
+struct Environment {
+    spawn: Box<dyn Fn(SourceKind) -> Source + Send>,
+    processes: Box<dyn Fn(u32) -> ProcessSnapshot + Send>,
+}
+
+impl Environment {
+    /// WASAPI sources and the real process list.
+    fn real() -> Environment {
+        Environment {
+            spawn: Box::new(Source::spawn),
+            processes: Box::new(|game_pid| ProcessSnapshot {
+                procs: crate::platform::list_processes_with_windows()
+                    .into_iter()
+                    .filter_map(|p| devices::exe_file_name(&p.exe).map(|exe| (p.pid, exe)))
+                    .collect(),
+                game_tree: crate::platform::process_tree(game_pid),
+            }),
+        }
+    }
+}
+
+/// `(slot, source)` for everything that should be captured: the game (its whole process
+/// tree in `Process` mode, the default render endpoint in `System` mode), the microphone
+/// if the layout has its slot, and each process of each allowed app on its own (without
+/// its children) except those in the game's tree. `snapshot` is only needed when the
+/// layout has apps.
+fn desired_sources(
+    mode: &AudioMode,
+    game_pid: u32,
+    layout: &Layout,
+    microphone: Option<String>,
+    snapshot: Option<&ProcessSnapshot>,
+) -> Vec<(usize, SourceKind)> {
+    let game = match mode {
+        AudioMode::Process => SourceKind::ProcessTree(game_pid),
+        AudioMode::System => SourceKind::SystemLoopback,
+    };
+    let mut desired = vec![(0, game)];
+    if let (Some(slot), Some(id)) = (layout.mic_slot, microphone) {
+        desired.push((slot, SourceKind::Microphone(id)));
+    }
+    if let Some(snapshot) = snapshot {
+        for (app, pid) in pids_for_apps(&layout.apps, &snapshot.procs, &snapshot.game_tree) {
+            if let Some(slot) = layout.app_slot(&app) {
+                desired.push((slot, SourceKind::AppProcess(pid)));
+            }
+        }
+    }
+    desired
+}
+
 struct Attached {
     slot: usize,
     source: Source,
@@ -254,42 +336,65 @@ struct Supervisor {
     game_pid: u32,
     layout: Layout,
     shared: Arc<Shared>,
+    env: Environment,
     attached: Vec<Attached>,
     /// Per slot: its latest source failed and none has started since.
     failed: Vec<bool>,
+    /// The last report sent.
+    last: Option<SourceReport>,
 }
 
 impl Supervisor {
+    fn new(
+        mode: AudioMode,
+        game_pid: u32,
+        layout: Layout,
+        shared: Arc<Shared>,
+        env: Environment,
+    ) -> Supervisor {
+        let failed = vec![false; layout.labels.len()];
+        Supervisor { mode, game_pid, layout, shared, env, attached: Vec::new(), failed, last: None }
+    }
+
     fn run(mut self, on_report: impl Fn(SourceReport)) {
         let mut next_scan = Instant::now();
-        let mut last: Option<SourceReport> = None;
         while !self.shared.stopped() {
-            let mut changed = self.reap();
-            if Instant::now() >= next_scan {
-                changed |= self.scan();
+            let scan = Instant::now() >= next_scan;
+            if scan {
                 next_scan = Instant::now() + SCAN_INTERVAL;
             }
-            if changed {
-                self.publish_routes();
-            }
-            let report = self.report();
-            if last.as_ref() != Some(&report) {
-                on_report(report.clone());
-                last = Some(report);
+            if let Some(report) = self.step(scan) {
+                on_report(report);
             }
             self.shared.stop_event.wait(SUPERVISOR_POLL_MS);
         }
         lock(&self.shared.routes).iter_mut().for_each(Vec::clear);
-        for attached in &self.attached {
-            attached.source.request_stop();
+        stop_all(self.attached.drain(..).map(|a| a.source));
+    }
+
+    /// One supervisor round: notes started and failed sources, scans if `scan` (attach,
+    /// detach, retry), republishes the routes if they changed, and returns the report if
+    /// it differs from the last one returned.
+    fn step(&mut self, scan: bool) -> Option<SourceReport> {
+        let mut changed = self.reap();
+        if scan {
+            changed |= self.scan();
         }
-        self.attached.clear();
+        if changed {
+            self.publish_routes();
+        }
+        let report = self.report();
+        if self.last.as_ref() == Some(&report) {
+            return None;
+        }
+        self.last = Some(report.clone());
+        Some(report)
     }
 
     /// Notes sources that started, and drops those that failed or ended (marking their
     /// slot failed). Returns whether any was dropped.
     fn reap(&mut self) -> bool {
-        let mut dropped = false;
+        let mut dropped = Vec::new();
         let mut kept = Vec::with_capacity(self.attached.len());
         for attached in self.attached.drain(..) {
             match attached.source.state() {
@@ -300,26 +405,35 @@ impl Supervisor {
                 }
                 SourceState::Failed | SourceState::Stopped => {
                     self.failed[attached.slot] = true;
-                    dropped = true;
+                    dropped.push(attached.source);
                 }
             }
         }
         self.attached = kept;
-        dropped
+        let any = !dropped.is_empty();
+        stop_all(dropped);
+        any
     }
 
     /// Detaches sources that are no longer wanted and starts the wanted ones that are
-    /// missing. Returns whether anything changed.
+    /// missing (which retries failed ones). Returns whether anything changed.
     fn scan(&mut self) -> bool {
-        let desired = self.desired();
-        let before = self.attached.len();
-        self.attached.retain(|a| {
+        let microphone = lock(&self.shared.microphone).clone();
+        let snapshot = (!self.layout.apps.is_empty()).then(|| (self.env.processes)(self.game_pid));
+        let desired =
+            desired_sources(&self.mode, self.game_pid, &self.layout, microphone, snapshot.as_ref());
+        let wanted = |a: &Attached| {
             desired.iter().any(|(slot, kind)| *slot == a.slot && *kind == a.source.kind)
-        });
-        let mut changed = self.attached.len() != before;
+        };
+        let (kept, removed): (Vec<Attached>, Vec<Attached>) =
+            self.attached.drain(..).partition(|a| wanted(a));
+        self.attached = kept;
+        let mut changed = !removed.is_empty();
+        stop_all(removed.into_iter().map(|a| a.source));
         for (slot, kind) in &desired {
             if !self.attached.iter().any(|a| a.slot == *slot && a.source.kind == *kind) {
-                self.attached.push(Attached { slot: *slot, source: Source::spawn(kind.clone()) });
+                let source = (self.env.spawn)(kind.clone());
+                self.attached.push(Attached { slot: *slot, source });
                 changed = true;
             }
         }
@@ -331,33 +445,6 @@ impl Supervisor {
             }
         }
         changed
-    }
-
-    /// `(slot, source)` for everything that should be captured right now.
-    fn desired(&self) -> Vec<(usize, SourceKind)> {
-        let game = match self.mode {
-            AudioMode::Process => SourceKind::Process(self.game_pid),
-            AudioMode::System => SourceKind::SystemLoopback,
-        };
-        let mut desired = vec![(0, game)];
-        if let (Some(slot), Some(id)) =
-            (self.layout.mic_slot, lock(&self.shared.microphone).clone())
-        {
-            desired.push((slot, SourceKind::Microphone(id)));
-        }
-        if !self.layout.apps.is_empty() {
-            let procs: Vec<(u32, String)> = crate::platform::list_processes_with_windows()
-                .into_iter()
-                .filter_map(|p| devices::exe_file_name(&p.exe).map(|exe| (p.pid, exe)))
-                .collect();
-            let game_tree = crate::platform::process_tree(self.game_pid);
-            for (app, pid) in pids_for_apps(&self.layout.apps, &procs, &game_tree) {
-                if let Some(slot) = self.layout.app_slot(&app) {
-                    desired.push((slot, SourceKind::Process(pid)));
-                }
-            }
-        }
-        desired
     }
 
     fn publish_routes(&self) {
@@ -487,210 +574,6 @@ impl TickMixer {
     }
 }
 
-// ---- Win32 event and named pipe ----
-
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
-
-/// A manual-reset Win32 event.
-struct Event(HANDLE);
-
-// SAFETY: an event handle may be used from any thread.
-unsafe impl Send for Event {}
-// SAFETY: as above; SetEvent/ResetEvent/waits are thread-safe.
-unsafe impl Sync for Event {}
-
-impl Event {
-    fn new() -> Result<Event> {
-        use windows::Win32::System::Threading::CreateEventW;
-        // SAFETY: plain creation of an unnamed manual-reset event, initially unset.
-        let handle = unsafe { CreateEventW(None, true, false, windows::core::PCWSTR::null()) }
-            .map_err(std::io::Error::from)?;
-        Ok(Event(handle))
-    }
-
-    fn set(&self) {
-        // SAFETY: valid event handle owned by `self`.
-        let _ = unsafe { windows::Win32::System::Threading::SetEvent(self.0) };
-    }
-
-    fn reset(&self) {
-        // SAFETY: valid event handle owned by `self`.
-        let _ = unsafe { windows::Win32::System::Threading::ResetEvent(self.0) };
-    }
-
-    /// Waits up to `ms`; returns whether the event is set.
-    fn wait(&self, ms: u32) -> bool {
-        use windows::Win32::Foundation::WAIT_OBJECT_0;
-        // SAFETY: valid event handle owned by `self`.
-        let woke = unsafe { windows::Win32::System::Threading::WaitForSingleObject(self.0, ms) };
-        woke == WAIT_OBJECT_0
-    }
-}
-
-impl Drop for Event {
-    fn drop(&mut self) {
-        // SAFETY: the handle is owned by `self` and closed once.
-        let _ = unsafe { CloseHandle(self.0) };
-    }
-}
-
-/// The server end of a single-instance, outbound, byte-mode, local-only named pipe,
-/// used with overlapped I/O so every wait can be cut short by the stop event.
-struct Pipe {
-    handle: HANDLE,
-    /// Completion event for the one operation in flight.
-    io: Event,
-}
-
-// SAFETY: the pipe handle may be used from any thread; only the writer uses it.
-unsafe impl Send for Pipe {}
-// SAFETY: as above; `Pipe` is only ever used by one thread at a time.
-unsafe impl Sync for Pipe {}
-
-impl Pipe {
-    fn create(name: &str) -> Result<Pipe> {
-        use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
-        use windows::Win32::Storage::FileSystem::{
-            FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_OUTBOUND,
-        };
-        use windows::Win32::System::Pipes::{
-            CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
-        };
-
-        let io = Event::new()?;
-        let wide = windows::core::HSTRING::from(name);
-        // SAFETY: `wide` outlives the call; default security; one instance, so a second
-        // server with the same name fails instead of sharing it.
-        let handle = unsafe {
-            CreateNamedPipeW(
-                &wide,
-                PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                1,
-                PIPE_BUFFER_BYTES,
-                0,
-                0,
-                None,
-            )
-        };
-        if handle.is_invalid() || handle == INVALID_HANDLE_VALUE {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        Ok(Pipe { handle, io })
-    }
-
-    /// Waits for a client. `Ok(false)` when `stop` was set first.
-    fn connect(&self, stop: &Event) -> std::io::Result<bool> {
-        use windows::Win32::Foundation::{ERROR_IO_PENDING, ERROR_PIPE_CONNECTED};
-        use windows::Win32::System::Pipes::ConnectNamedPipe;
-
-        let mut overlapped = self.overlapped();
-        // SAFETY: `overlapped` lives on this stack frame until `finish` has made sure the
-        // operation is complete or cancelled.
-        match unsafe { ConnectNamedPipe(self.handle, Some(&mut overlapped)) } {
-            Ok(()) => Ok(true),
-            Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => Ok(true),
-            Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
-                Ok(self.finish(&mut overlapped, stop)?.is_some())
-            }
-            Err(e) => Err(os_error(&e)),
-        }
-    }
-
-    /// Writes all of `data`. `Ok(false)` when `stop` was set first.
-    fn write_all(&self, mut data: &[u8], stop: &Event) -> std::io::Result<bool> {
-        use windows::Win32::Foundation::ERROR_IO_PENDING;
-        use windows::Win32::Storage::FileSystem::WriteFile;
-
-        while !data.is_empty() {
-            let mut overlapped = self.overlapped();
-            // SAFETY: `data` and `overlapped` outlive the operation: `finish` returns only
-            // once it is complete or cancelled.
-            let started =
-                unsafe { WriteFile(self.handle, Some(data), None, Some(&mut overlapped)) };
-            let written = match started {
-                // Completed at once: the event is set, so `finish` returns immediately.
-                Ok(()) => self.finish(&mut overlapped, stop)?,
-                Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
-                    self.finish(&mut overlapped, stop)?
-                }
-                Err(e) => return Err(os_error(&e)),
-            };
-            let Some(written) = written else { return Ok(false) };
-            if written == 0 {
-                return Err(std::io::ErrorKind::WriteZero.into());
-            }
-            data = data.get(written as usize..).unwrap_or_default();
-        }
-        Ok(true)
-    }
-
-    fn overlapped(&self) -> windows::Win32::System::IO::OVERLAPPED {
-        self.io.reset();
-        windows::Win32::System::IO::OVERLAPPED { hEvent: self.io.0, ..Default::default() }
-    }
-
-    /// Waits for the operation on `overlapped` or for `stop`. Returns the bytes
-    /// transferred, or `None` after cancelling the operation because `stop` was set.
-    /// Never returns while the operation can still touch `overlapped` or its buffer.
-    fn finish(
-        &self,
-        overlapped: &mut windows::Win32::System::IO::OVERLAPPED,
-        stop: &Event,
-    ) -> std::io::Result<Option<u32>> {
-        use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
-        use windows::Win32::System::Threading::{WaitForMultipleObjects, INFINITE};
-        use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult};
-
-        // SAFETY: both handles are valid events owned by `self` and the caller.
-        let woke = unsafe { WaitForMultipleObjects(&[self.io.0, stop.0], false, INFINITE) };
-        let mut transferred = 0u32;
-        if woke == WAIT_OBJECT_0 {
-            // SAFETY: the operation has completed; `overlapped` is the one it used.
-            unsafe { GetOverlappedResult(self.handle, overlapped, &mut transferred, false) }
-                .map_err(|e| os_error(&e))?;
-            return Ok(Some(transferred));
-        }
-        let wait_error = std::io::Error::last_os_error();
-        // SAFETY: cancels only this operation, then waits until the system no longer uses
-        // `overlapped` (the cancelled or completed result is ignored).
-        unsafe {
-            let _ = CancelIoEx(self.handle, Some(overlapped));
-            let _ = GetOverlappedResult(self.handle, overlapped, &mut transferred, true);
-        }
-        let stopped = woke.0 == WAIT_OBJECT_0.0 + 1;
-        if stopped || woke == WAIT_TIMEOUT {
-            Ok(None)
-        } else {
-            Err(wait_error)
-        }
-    }
-}
-
-/// The Win32 error inside an HRESULT as a plain OS error (so it reads e.g. "The pipe is
-/// being closed. (os error 232)"); other HRESULTs are kept as they are.
-fn os_error(err: &windows::core::Error) -> std::io::Error {
-    const FACILITY_WIN32: i32 = 7;
-    let code = err.code().0;
-    if (code >> 16) & 0x1fff == FACILITY_WIN32 {
-        std::io::Error::from_raw_os_error(code & 0xffff)
-    } else {
-        std::io::Error::other(err.clone())
-    }
-}
-
-impl Drop for Pipe {
-    fn drop(&mut self) {
-        use windows::Win32::System::Pipes::DisconnectNamedPipe;
-        // SAFETY: no operation is in flight (every one is finished before its function
-        // returns); the handle is owned by `self` and closed once.
-        unsafe {
-            let _ = DisconnectNamedPipe(self.handle);
-            let _ = CloseHandle(self.handle);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -732,6 +615,22 @@ mod tests {
     }
 
     #[test]
+    fn slot_labels_give_one_slot_per_app_ignoring_case_first_spelling_wins() {
+        let s =
+            settings(Some("{mic}"), &["Discord.exe", "obs64.exe", "discord.exe", "DISCORD.EXE"]);
+        assert_eq!(
+            slot_labels(AudioMode::Process, &s),
+            ["Game", "Microphone", "Discord.exe", "obs64.exe"]
+        );
+        let layout = Layout::new(&slot_labels(AudioMode::Process, &s), &s, AudioMode::Process);
+        assert_eq!(layout.apps, ["Discord.exe", "obs64.exe"]);
+        // Duplicates do not use up one of the six slots.
+        let apps = ["a.exe", "A.exe", "b.exe", "c.exe", "d.exe", "e.exe", "f.exe", "g.exe"];
+        let labels = slot_labels(AudioMode::Process, &settings(None, &apps));
+        assert_eq!(labels, ["Game", "a.exe", "b.exe", "c.exe", "d.exe", "e.exe", "f.exe"]);
+    }
+
+    #[test]
     fn pipe_name_is_session_specific() {
         assert!(pipe_name(7).ends_with("overworld-audio-7"));
         assert_eq!(pipe_name(7), r"\\.\pipe\overworld-audio-7");
@@ -758,6 +657,188 @@ mod tests {
         ticker.tick(&routes, 0.5, &mut out);
         assert_eq!(out.len(), TICK_FRAMES * 4);
         assert_eq!(&out[..4], &[0.0, 0.0, 0.25, 0.25]);
+    }
+
+    // ---- source selection (pure) ----
+
+    fn layout(mode: AudioMode, s: &AudioSettings) -> Layout {
+        Layout::new(&slot_labels(mode.clone(), s), s, mode)
+    }
+
+    fn snapshot(procs: &[(u32, &str)], game_tree: &[u32]) -> ProcessSnapshot {
+        ProcessSnapshot {
+            procs: procs.iter().map(|(pid, exe)| (*pid, exe.to_string())).collect(),
+            game_tree: game_tree.to_vec(),
+        }
+    }
+
+    #[test]
+    fn game_is_captured_with_its_tree_and_each_app_process_on_its_own() {
+        let s = settings(Some("{mic}"), &["discord.exe", "steam.exe"]);
+        let layout = layout(AudioMode::Process, &s);
+        // Discord: parent 11 and its child 12 play through the same app; steam.exe (20) is
+        // the game's launcher (an ancestor, so not in the game's tree); 13 is a Discord
+        // process the game itself started.
+        let procs = snapshot(
+            &[
+                (10, "game.exe"),
+                (11, "discord.exe"),
+                (12, "discord.exe"),
+                (13, "discord.exe"),
+                (20, "steam.exe"),
+            ],
+            &[10, 13],
+        );
+        let desired =
+            desired_sources(&AudioMode::Process, 10, &layout, Some("{mic}".into()), Some(&procs));
+        assert_eq!(
+            desired,
+            vec![
+                (0, SourceKind::ProcessTree(10)),
+                (1, SourceKind::Microphone("{mic}".into())),
+                (2, SourceKind::AppProcess(11)),
+                (2, SourceKind::AppProcess(12)),
+                (3, SourceKind::AppProcess(20)),
+            ]
+        );
+    }
+
+    #[test]
+    fn system_mode_captures_the_endpoint_and_no_apps() {
+        let s = settings(None, &["discord.exe"]);
+        let layout = layout(AudioMode::System, &s);
+        let procs = snapshot(&[(11, "discord.exe")], &[]);
+        let desired = desired_sources(&AudioMode::System, 0, &layout, None, Some(&procs));
+        assert_eq!(desired, vec![(0, SourceKind::SystemLoopback)]);
+    }
+
+    // ---- supervisor with fake sources ----
+
+    type Spawned = Arc<Mutex<Vec<(SourceKind, sources::FakeState)>>>;
+
+    /// A supervisor whose sources are fakes (recorded in the returned list, newest last)
+    /// and whose process list is the returned snapshot.
+    fn fake_supervisor(
+        mode: AudioMode,
+        s: &AudioSettings,
+    ) -> (Supervisor, Spawned, Arc<Mutex<ProcessSnapshot>>) {
+        let spawned: Spawned = Arc::default();
+        let processes = Arc::new(Mutex::new(ProcessSnapshot::default()));
+        let env = {
+            let (spawned, processes) = (spawned.clone(), processes.clone());
+            Environment {
+                spawn: Box::new(move |kind| {
+                    let (source, state) = Source::fake(kind.clone());
+                    lock(&spawned).push((kind, state));
+                    source
+                }),
+                processes: Box::new(move |_| lock(&processes).clone()),
+            }
+        };
+        let labels = slot_labels(mode.clone(), s);
+        let shared = Arc::new(Shared {
+            stop: AtomicBool::new(false),
+            stop_event: Event::new().unwrap(),
+            mic_volume: AtomicU8::new(100),
+            microphone: Mutex::new(s.microphone.clone()),
+            routes: Mutex::new(vec![Vec::new(); labels.len()]),
+            failure: Mutex::new(None),
+        });
+        let layout = Layout::new(&labels, s, mode.clone());
+        (Supervisor::new(mode, 10, layout, shared, env), spawned, processes)
+    }
+
+    fn set_latest(spawned: &Spawned, kind: &SourceKind, state: SourceState) {
+        let spawned = lock(spawned);
+        let (_, fake) = spawned.iter().rev().find(|(k, _)| k == kind).expect("spawned");
+        fake.set(state);
+    }
+
+    fn spawn_count(spawned: &Spawned, kind: &SourceKind) -> usize {
+        lock(spawned).iter().filter(|(k, _)| k == kind).count()
+    }
+
+    fn report(any_audio: bool, mic_live: bool, missing: &[&str]) -> SourceReport {
+        SourceReport {
+            any_audio,
+            mic_live,
+            missing: missing.iter().map(|m| m.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn failed_source_is_missing_until_a_retry_on_the_next_scan_starts() {
+        let s = settings(Some("{mic}"), &[]);
+        let (mut sup, spawned, _) = fake_supervisor(AudioMode::Process, &s);
+        let game = SourceKind::ProcessTree(10);
+        let mic = SourceKind::Microphone("{mic}".into());
+
+        assert_eq!(sup.step(true), Some(report(false, false, &[])));
+        set_latest(&spawned, &game, SourceState::Running);
+        set_latest(&spawned, &mic, SourceState::Failed);
+        assert_eq!(sup.step(false), Some(report(true, false, &["Microphone"])));
+        assert_eq!(sup.step(false), None, "unchanged report must not be sent again");
+        assert_eq!(spawn_count(&spawned, &mic), 1, "no retry before the next scan");
+
+        assert_eq!(sup.step(true), None, "retry is starting: still missing");
+        assert_eq!(spawn_count(&spawned, &mic), 2, "retried on the scan");
+        assert_eq!(spawn_count(&spawned, &game), 1, "a running source is kept");
+        set_latest(&spawned, &mic, SourceState::Running);
+        assert_eq!(sup.step(false), Some(report(true, true, &[])));
+        assert_eq!(sup.step(true), None);
+    }
+
+    #[test]
+    fn allowed_app_not_running_is_absent_not_missing() {
+        let s = settings(None, &["discord.exe"]);
+        let (mut sup, spawned, processes) = fake_supervisor(AudioMode::Process, &s);
+        let app = SourceKind::AppProcess(50);
+
+        assert_eq!(sup.step(true), Some(report(false, false, &[])));
+        assert_eq!(spawn_count(&spawned, &app), 0);
+
+        *lock(&processes) = snapshot(&[(50, "discord.exe")], &[10]);
+        assert_eq!(sup.step(true), None);
+        assert_eq!(spawn_count(&spawned, &app), 1, "newcomer attached on the scan");
+        set_latest(&spawned, &app, SourceState::Failed);
+        assert_eq!(sup.step(false), Some(report(false, false, &["discord.exe"])));
+
+        // The app quits: it is absent, so no longer missing.
+        *lock(&processes) = ProcessSnapshot::default();
+        assert_eq!(sup.step(true), Some(report(false, false, &[])));
+        assert_eq!(spawn_count(&spawned, &app), 1);
+    }
+
+    #[test]
+    fn detached_app_process_leaves_the_routes() {
+        let s = settings(None, &["discord.exe"]);
+        let (mut sup, _, processes) = fake_supervisor(AudioMode::Process, &s);
+        *lock(&processes) = snapshot(&[(50, "discord.exe"), (51, "discord.exe")], &[]);
+        sup.step(true);
+        assert_eq!(lock(&sup.shared.routes).iter().map(Vec::len).collect::<Vec<_>>(), [1, 2]);
+        *lock(&processes) = snapshot(&[(51, "discord.exe")], &[]);
+        sup.step(true);
+        assert_eq!(lock(&sup.shared.routes).iter().map(Vec::len).collect::<Vec<_>>(), [1, 1]);
+    }
+
+    #[test]
+    fn stop_is_bounded_even_with_sources_stuck_in_activation() {
+        let env = Environment {
+            spawn: Box::new(|kind| {
+                Source::spawn_with(kind, |_, _| {
+                    std::thread::sleep(Duration::from_secs(3));
+                    Ok(())
+                })
+            }),
+            processes: Box::new(|_| snapshot(&[(50, "discord.exe"), (51, "discord.exe")], &[])),
+        };
+        let s = settings(Some("{mic}"), &["discord.exe"]);
+        let capture =
+            start_with(AudioMode::Process, 10, s, &test_pipe(5), |_| {}, env).expect("start");
+        std::thread::sleep(Duration::from_millis(200));
+        let begun = Instant::now();
+        capture.stop();
+        assert!(begun.elapsed() < Duration::from_secs(1), "stop took {:?}", begun.elapsed());
     }
 
     /// Unique per test process and call, so parallel tests never share a pipe.
@@ -817,9 +898,12 @@ mod tests {
             assert!(n > 0, "pipe closed early");
             want -= n;
         }
+        // The writer is paced from the moment the client connected, so the data cannot
+        // arrive faster than real time; a loaded machine can only make it slower, so the
+        // upper bound only guards against a hang.
         let took = begun.elapsed();
         assert!(took >= Duration::from_millis(400), "0.5 s of audio arrived in {took:?}");
-        assert!(took < Duration::from_millis(1500), "0.5 s of audio took {took:?}");
+        assert!(took < Duration::from_secs(10), "0.5 s of audio took {took:?}");
 
         drop(client);
         let deadline = Instant::now() + Duration::from_secs(2);

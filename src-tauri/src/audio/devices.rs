@@ -30,31 +30,42 @@ pub fn list_microphones() -> Result<Vec<AudioDevice>> {
 }
 
 /// Processes with an active render session on any output device, de-duplicated by exe
-/// (lowercase file name), excluding this app, sorted by name. Empty if audio sessions
-/// cannot be read.
+/// (lowercase file name), excluding this app's whole process tree (its WebView2 children
+/// play clip audio in the library), sorted by name. Empty if audio sessions cannot be
+/// read.
 pub fn list_audio_apps() -> Vec<AudioApp> {
-    let pids = with_com(active_render_session_pids)
+    let sessions = with_com(active_render_session_pids)
         .ok()
         .and_then(|sessions| sessions.ok())
         .unwrap_or_default();
-    if pids.is_empty() {
+    if sessions.is_empty() {
         return Vec::new();
     }
-    let own_pid = std::process::id();
+    let own_tree = crate::platform::process_tree(std::process::id());
     let exes: BTreeMap<u32, std::path::PathBuf> = crate::platform::list_processes_with_windows()
         .into_iter()
         .map(|proc| (proc.pid, proc.exe))
         .collect();
+    audio_apps(&sessions, &exes, &own_tree)
+}
 
+/// The apps behind `sessions` (`(pid, display name)`): pid 0, pids in `excluded` and
+/// pids without a known exe are skipped; one entry per lowercase exe (the first
+/// session's name wins), sorted by name ignoring case.
+fn audio_apps(
+    sessions: &[(u32, String)],
+    exes: &BTreeMap<u32, std::path::PathBuf>,
+    excluded: &[u32],
+) -> Vec<AudioApp> {
     let mut apps: BTreeMap<String, AudioApp> = BTreeMap::new();
-    for (pid, display_name) in pids {
-        if pid == 0 || pid == own_pid {
+    for (pid, display_name) in sessions {
+        if *pid == 0 || excluded.contains(pid) {
             continue;
         }
-        let Some(path) = exes.get(&pid) else { continue };
+        let Some(path) = exes.get(pid) else { continue };
         let Some(exe) = exe_file_name(path) else { continue };
         apps.entry(exe.clone())
-            .or_insert_with(|| AudioApp { name: app_name(&display_name, path), exe });
+            .or_insert_with(|| AudioApp { name: app_name(display_name, path), exe });
     }
     let mut apps: Vec<AudioApp> = apps.into_values().collect();
     apps.sort_by_key(|app| app.name.to_lowercase());
@@ -134,6 +145,26 @@ mod tests {
         assert_eq!(app_name("Discord", exe), "Discord");
         assert_eq!(app_name("", exe), "Discord");
         assert_eq!(app_name("@%SystemRoot%\\System32\\AudioSrv.Dll,-202", exe), "Discord");
+    }
+
+    #[test]
+    fn audio_apps_skip_this_apps_process_tree_and_deduplicate_by_exe() {
+        let exes: BTreeMap<u32, std::path::PathBuf> = [
+            (5, r"C:\Apps\Discord\Discord.exe"),
+            (6, r"C:\Apps\Discord\Discord.exe"),
+            (7, r"C:\Program Files\Overworld\overworld.exe"),
+            (8, r"C:\EdgeWebView\msedgewebview2.exe"),
+            (9, r"C:\Firefox\firefox.exe"),
+        ]
+        .into_iter()
+        .map(|(pid, path)| (pid, std::path::PathBuf::from(path)))
+        .collect();
+        let sessions: Vec<(u32, String)> =
+            [5, 6, 7, 8, 9, 0, 42].into_iter().map(|pid| (pid, String::new())).collect();
+        let apps = audio_apps(&sessions, &exes, &[7, 8]);
+        let exes: Vec<&str> = apps.iter().map(|a| a.exe.as_str()).collect();
+        assert_eq!(exes, ["discord.exe", "firefox.exe"]);
+        assert_eq!(apps[0].name, "Discord");
     }
 
     #[test]
