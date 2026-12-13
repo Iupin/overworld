@@ -1,0 +1,488 @@
+# Overworld
+
+Overworld is a game-clipping app for Windows. It notices when you start a game, keeps the
+last few seconds of the game in a rolling recording, and saves them as an MP4 file when you
+press a hotkey. The app's colours follow the game's artwork.
+
+Each clip has a mix track plus one separate audio track per source: the game, your
+microphone, and any applications you choose (for example a voice-chat app). In the clip
+library you can rename clips, tag them, filter and sort them, and change which sources are in
+a clip's mix.
+
+Overworld is built with Rust and Tauri v2, with a React and TypeScript interface. It records
+with a bundled copy of ffmpeg.
+
+## Status
+
+**Pre-release, version 0.1.0.** The app is built, but it has not yet been used with a real
+game by anyone.
+
+What has been verified, all on one development machine (an NVIDIA RTX 3080 system on
+Windows 11):
+
+- Unit tests: 419 Rust tests and 147 interface tests pass.
+- Live tests against the bundled ffmpeg: recording, saving, re-mixing, restarts, saves while
+  stopping, long and non-ASCII paths, and audio capture through Windows.
+- An end-to-end test with real window capture and real audio capture. It uses a small test
+  window of its own, not a game. It passed 7 times out of 7: recording started about 2 s
+  after the window appeared, clips had 60 fps with no dropped frames, and recording stopped
+  about 1.3 s after the window closed, with no ffmpeg process left behind.
+- The installer was built, installed for the current user, and the installed app started,
+  found its bundled ffmpeg and chose the NVIDIA encoder.
+
+What has **not** been verified:
+
+- Recording a real game. Everything in the manual checklist that needs a game, a
+  microphone, a second monitor or other hardware is still to be done
+  (`docs/manual-checklist.md`).
+- AMD (AMF) and Intel (QSV) encoding. These paths are built from documentation and have not
+  run on real hardware. An AMD test by a volunteer is planned after release.
+- Windows 10. The Windows 10 behaviour is built but untested.
+- The SmartScreen prompt, the About page and the tray menu were not looked at on screen.
+- Auto-update. No release repository exists yet, so update checks are switched off.
+
+## Requirements
+
+- **Windows 11** for the full experience: the game's window is recorded, and audio is
+  captured per application.
+- **Windows 10, version 2004 or later**, with a reduced experience: the monitor the game is
+  on is recorded instead of the window, and the audio is all system sound plus the
+  microphone. You cannot choose individual applications there. This path is untested.
+- 64-bit Windows. The installer is for x64.
+- A video encoder. Overworld tries these in order and uses the first one that works in a
+  short test encode:
+  1. NVIDIA (`h264_nvenc`), tested on an RTX 3080;
+  2. AMD (`h264_amf`), untested on hardware;
+  3. Intel Quick Sync (`h264_qsv`), untested on hardware;
+  4. the CPU, through Windows' own H.264 encoder (`h264_mf` in software mode). This is
+     slower and gives larger files at the same quality. Windows "N" editions need the
+     Media Feature Pack for it.
+
+  The choice depends on what works, not on the name of your graphics card.
+
+## Install
+
+1. Download `Overworld_<version>_x64-setup.exe` from the project's releases page.
+2. Run it. It installs for your user only, without administrator rights, into
+   `%LOCALAPPDATA%\Overworld`. It adds a Start-menu shortcut and a desktop shortcut.
+
+### The SmartScreen warning
+
+The installer is **not code-signed**. The project has no code-signing certificate. Because of
+this, Windows SmartScreen shows a blue window that says "Windows protected your PC" and names
+an unknown publisher.
+
+To continue, click **More info**, then **Run anyway**.
+
+The warning appears because Windows cannot check who made the file. It does not mean that
+anything harmful was found. If you prefer not to run an unsigned installer, you can build the
+app from source (see below).
+
+To uninstall, use Windows Settings, Apps, Installed apps.
+
+## First launch
+
+The first time Overworld starts, it shows a setup screen with four choices:
+
+- **Clips folder.** Where clips are saved. Required. The folder must be writable.
+- **Save hotkey.** The default is **Ctrl+Shift+F8**. Click the field, then press the key
+  combination you want.
+- **Clip length.** How many seconds a clip holds. The default is 30 seconds; you can choose
+  15 to 300.
+- **Microphone.** Your Windows default microphone is pre-selected. Choose "No microphone"
+  if you do not want it recorded.
+
+Click **Finish**. You can change all of these later in Settings. Setup does not appear again.
+
+Overworld then lives in the system tray. Closing the window hides it to the tray. The tray
+menu has **Open**, **Save clip** and **Quit**. By default Overworld starts with Windows,
+minimised to the tray.
+
+## Everyday use
+
+### Games are detected automatically
+
+Overworld knows the games installed through **Steam** and the **Epic Games Launcher**. It
+checks running programs every 2 seconds. When a game with a visible window is running, the
+header shows `Buffering: <game>` and recording starts. When the game exits, recording stops
+and the rolling recording is deleted.
+
+A game that is already running when Overworld starts is recorded too; you do not have to
+restart it. On the very first launch, recording begins only after Overworld has tested the
+video encoders, which can take up to about 40 seconds. Later launches reuse the result.
+
+Only one game is recorded at a time. If a second game starts, recording stays with the first
+until it exits.
+
+### Adding a game by hand
+
+For games from other launchers (GOG, the Xbox app, and so on) or games without a launcher:
+open **Settings**, go to **Games and startup**, click **Add game** and choose the game's
+`.exe` file.
+
+If Overworld treats a helper program as the game (a launcher, for example), add its exe name
+under **Ignored executables** in the same section.
+
+### Saving a clip
+
+Press the save hotkey while the game runs. Overworld saves the last N seconds (your clip
+length). You hear a short sound and see a notification, "Clip saved — <game>". If the
+recording holds less than N seconds, what exists is saved. If no game is being recorded, a
+notification says so.
+
+You can also save from the tray menu (**Save clip**).
+
+Recording continues while a clip is saved.
+
+### The library
+
+The **Library** shows your clips as a grid with a thumbnail, name, game, date, duration and
+tags. The list on the left shows your games; choose one to see only its clips.
+
+- **Play:** click a thumbnail to open the player.
+- **Rename:** click the clip's name, type the new name and press Enter. The file on disk is
+  renamed too. Escape or clicking elsewhere cancels.
+- **Tags:** type in "Add tag" on a clip. Tags are shared across clips and suggested as you
+  type.
+- **Filter:** use **Search** for text in the name, and **Filter by tag** for one or more
+  tags. A clip must have all the selected tags.
+- **Sort:** Newest, Oldest, Name (A–Z), Name (Z–A), Longest, Shortest.
+- **Show in folder:** opens File Explorer with the clip selected.
+- **Delete:** asks for confirmation, then moves the file to the Recycle Bin.
+
+The library rescans the clips folder when the app starts and when its window gets focus.
+Clips you delete by hand disappear from it. MP4 files you put into a game's folder are added
+without tags.
+
+### Changing a clip's mix
+
+In the player, **Audio in this clip** lists the clip's source tracks with a tick box each.
+Untick a source to remove it from the mix; tick it to put it back. Only the mix track is
+rebuilt. The video and the source tracks are not changed, so you can always change your mind.
+New clips mix every source.
+
+## Audio sources and tracks
+
+- **Game audio** is always recorded and cannot be removed. On Windows 11 this is the sound
+  of the game's own processes only.
+- **Microphone:** the one you selected, with its own volume (0 to 100). Volume changes apply
+  at once.
+- **Allowed applications** (Windows 11 only): up to 6 programs whose sound is also recorded,
+  for example a voice-chat app. Add them in Settings, Audio, from the list of programs
+  playing sound now, or by typing the exe name (for example `discord.exe`). An allowed
+  application that starts or quits during a game is picked up or dropped within a few
+  seconds.
+
+A saved clip contains:
+
+1. the video (H.264);
+2. audio track 1: the **mix** of the selected sources. This is the default track, the one
+   that most players play;
+3. one more track per source, in this order: `Game`, `Microphone` (if one is selected), then
+   each allowed application by name.
+
+On Windows 10 the sources are `System sound` (everything you hear) and the microphone.
+
+Adding or removing the microphone or an application while a game is running restarts the
+recording, so clips start again from that moment. Switching to a different microphone
+does not.
+
+The header shows a microphone symbol while the microphone is being recorded. It shows
+`Missing: <source>` when a source has failed (for example an unplugged microphone), and
+`No game audio` when no audio is being recorded at all. The other sources keep recording.
+
+## Settings reference
+
+Settings are changed in the app. They are stored in
+`%LOCALAPPDATA%\app.overworld.clipper\settings.json`. The name in brackets is the field
+name in that file.
+
+| Setting | Default | Allowed values | Notes |
+|---|---|---|---|
+| Clips folder (`clipsDir`) | none, chosen at setup | a writable folder | Changing it asks whether to move existing clips. |
+| Save hotkey (`hotkey`) | `Ctrl+Shift+F8` | a key with Ctrl, Alt, Shift or Win; F1–F24 may be used alone | If the combination is already in use, Settings says so and keeps the old one. |
+| Clip length (`clipSeconds`) | 30 | 15–300 seconds | Applies at once, also during a game. |
+| Maximum height (`maxHeight`) | 1440 | 720, 1080, 1440, 2160 | Window capture only. Applies at the next game start. |
+| Frame rate (`fps`) | 60 | 30, 60 | Applies at the next game start. |
+| Bitrate (`bitrate`) | Medium | Low, Medium, High | 12, 20 or 35 Mbit/s at 1080p and 60 fps, scaled by picture size, 0.6 times at 30 fps, never above 60 Mbit/s. Applies at the next game start. |
+| Microphone (`audio.microphone`) | the Windows default, chosen at setup | a microphone, or none | |
+| Microphone volume (`audio.micVolume`) | 100 | 0–100 | Applies at once. |
+| Allowed applications (`audio.allowedApps`) | none | up to 6 exe names | Windows 11 only. |
+| Start with Windows (`autostart`) | on | on, off | Starts minimised to the tray. |
+| Manually added games (`manualGames`) | none | exe paths | |
+| Ignored executables (`ignoredExes`) | none | exe names | |
+| Legacy capture (`forceLegacyCapture`) | off | true, false | Only in the settings file, for testing. Forces the Windows 10 path (monitor capture, all system sound). Needs an app restart. |
+
+If the settings file cannot be read, it is kept as `settings.json.bad` and the defaults are
+used.
+
+## Where files live
+
+- **Clips:** `<clips folder>\<Game>\<Game> YYYY-MM-DD HH-mm-ss.mp4`, in local time.
+  Characters Windows does not allow in file names are replaced. If a name is taken, " (2)",
+  " (3)" and so on is added. While a clip is being written, a temporary file named
+  `.overworld-clip-….tmp.mp4` exists in the game's folder.
+- **App data:** `%LOCALAPPDATA%\app.overworld.clipper`, which holds:
+  - `settings.json`: your settings;
+  - `library.db`: the clip library (names, tags, mix choices);
+  - `thumbs\`: clip thumbnails;
+  - `theme-cache\`: downloaded game artwork and colours;
+  - `encoder.json`: which encoder worked, so it is not tested again at every start;
+  - `overworld.log` and `overworld.log.1`: the log;
+  - `pending-repoints.json` and `move-in-progress.json`: present only if moving the clips
+    folder was interrupted or partly failed. Overworld uses them to repair the library.
+- **Rolling recording:** `%TEMP%\overworld-buffer`. It holds about the clip length plus 5
+  seconds of recording, and it is deleted when the game exits.
+- **The app itself:** `%LOCALAPPDATA%\Overworld`, including `ffmpeg.exe` and
+  `resources\FFMPEG-LICENSE.txt`.
+
+### The log file
+
+The log is `%LOCALAPPDATA%\app.overworld.clipper\overworld.log`. It records start-up, which
+encoder was chosen and why any other was rejected, game starts and stops, recording
+problems and save failures. When it reaches 1 MiB it is renamed to `overworld.log.1` and a
+new file is started.
+
+**When you report a bug, please attach `overworld.log`** (and `overworld.log.1` if it
+exists). This matters most for AMD and Intel graphics cards, because those paths have not
+been tested on real hardware. The log contains no recordings, but it does contain folder
+paths (which may include your Windows user name) and game names. Look through it before you
+share it if that concerns you.
+
+## Troubleshooting
+
+**The hotkey does nothing, or Settings says it is already in use.** Another program has
+registered the same combination. Overlays from graphics drivers and recording tools often
+do. Choose a different combination in Settings. If a combination is taken, Overworld keeps
+the previous one. If the hotkey works on the desktop but not in one game, see "Known
+limitations": some games swallow hotkeys. The tray menu's **Save clip** works as a fallback.
+
+**The header says "No working video encoder".** No encoder passed the test encode. The log
+lists each encoder with the reason it was rejected. Things to try: update your graphics
+driver; on a Windows "N" edition, install the Media Feature Pack. Overworld tests the
+encoders again when the next game starts and at the next app start. Please report it with
+the log attached.
+
+**No audio, or a "Missing: Microphone" chip.** Check that the microphone is plugged in and
+selected in Settings, Audio. If it was unplugged, plug it back in; it is retried every few
+seconds. If the saved microphone is not connected, Settings shows "Saved microphone (not
+connected)". If an allowed application's sound is missing, see "Known limitations": sound
+played by a differently named child process is not captured. On Windows 10, clips contain
+all system sound and individual applications cannot be chosen.
+
+**A game is not detected.** Overworld detects Steam and Epic games, and games you add by
+hand. Add the game's exe in Settings, Games and startup, **Add game**. Check that the exe is
+not under **Ignored executables**. The game needs a visible window. Games protected by some
+anti-cheat systems may hide their program path from other programs; Overworld cannot detect
+those (see "Known limitations").
+
+**The clips folder is unavailable (drive unplugged or full).** The save fails with a
+notification, and recording continues. Reconnect the drive or free some space, then press
+the hotkey again; what is still in the rolling recording is saved. To use a different
+folder, choose it in Settings. Setup and Settings accept only a folder Overworld can write
+to.
+
+## Known limitations
+
+- **A static or minimised game window stops the picture.** Window capture gets no new frames
+  while the window does not change or is minimised. A clip saved during that time ends where
+  the picture stopped.
+- **Some application sound is not captured.** If an allowed application plays its sound
+  from a child process with a different exe name, that sound is not recorded.
+- **Monitor capture** (Windows 10, or the fallback when window capture fails for a game)
+  records the whole monitor at its native size, with no height cap. It pauses while the
+  game is not the window in front, so other windows are not recorded. Its audio is all
+  system sound.
+- **Exclusive fullscreen and anti-cheat.** Some games in exclusive fullscreen, or with
+  aggressive anti-cheat, may not be detected, may not be capturable, or may swallow the
+  hotkey.
+- **HDR games** are recorded as 8-bit standard dynamic range. How they look has not been
+  checked; colours may look washed out.
+- **The yellow capture border.** Whether Windows draws a yellow border around the game
+  window while it is recorded has not been checked.
+- **Legacy capture** (`forceLegacyCapture`) takes effect only after the app restarts.
+- Multiple monitors and display scaling have not been tested.
+
+## Privacy
+
+Overworld has no account and no telemetry. Your recordings stay on your disk.
+
+The app makes network requests for two things only:
+
+- **Game artwork, from Steam's servers.** For a Steam game, the artwork is requested by its
+  Steam app id. For other games, the game's name is sent to Steam's public store search.
+  For a game you added by hand, that name is the exe's file name.
+- **Update checks**, once an update address is configured (it is not yet). The check goes
+  to the project's GitHub releases, once, about 15 seconds after start-up. Overworld asks
+  before installing, and never installs while a game is being recorded: if a game is being
+  recorded when the download finishes, the update is postponed to the next app start.
+
+Artwork is cached, so a game's artwork is normally downloaded once.
+
+## Building from source
+
+### Prerequisites
+
+- Windows 10 or 11, x64.
+- Rust 1.99 or later (the `rust-version` in `src-tauri/Cargo.toml`), with the MSVC
+  toolchain.
+- The Microsoft C++ build tools and the WebView2 runtime, as described in Tauri's Windows
+  prerequisites.
+- Node.js and npm. The release workflow uses Node.js 22.
+- PowerShell, for the ffmpeg fetch script.
+
+### Steps
+
+From the repository root:
+
+1. Fetch the pinned ffmpeg build and its licence:
+
+   ```powershell
+   .\scripts\fetch-ffmpeg.ps1
+   ```
+
+   If PowerShell's execution policy blocks the script, run
+   `powershell -ExecutionPolicy Bypass -File .\scripts\fetch-ffmpeg.ps1` instead.
+
+   The script downloads the pinned archive, checks its SHA-256, and installs
+   `src-tauri\binaries\ffmpeg-x86_64-pc-windows-msvc.exe` (not committed) and
+   `src-tauri\resources\FFMPEG-LICENSE.txt` (committed). It does nothing if both files are
+   already present with the right hashes. The build stops with a message if either file is
+   missing.
+
+2. Install the npm packages:
+
+   ```powershell
+   npm ci
+   ```
+
+3. Run the app in development mode (starts the Vite dev server on port 1420, then the app):
+
+   ```powershell
+   npm run tauri dev
+   ```
+
+4. Build:
+
+   ```powershell
+   npm run tauri build
+   ```
+
+   This produces the installer
+   `src-tauri\target\release\bundle\nsis\Overworld_<version>_x64-setup.exe` and its updater
+   signature `.sig`. Because updater artifacts are switched on, this step needs the updater
+   private key in the `TAURI_SIGNING_PRIVATE_KEY` environment variable and fails without it.
+   Without the key, build only the program with
+   `npm run tauri build -- --no-bundle`.
+
+The npm scripts in `package.json` are:
+
+| Script | Command |
+|---|---|
+| `npm run dev` | `vite` (the interface only) |
+| `npm run build` | `tsc && vite build` |
+| `npm run preview` | `vite preview` |
+| `npm test` | `vitest run` |
+| `npm run tauri` | `tauri` (the Tauri CLI) |
+
+### Tests
+
+```powershell
+cargo test --manifest-path src-tauri/Cargo.toml
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets
+npm test
+npm run build
+```
+
+### A separate data folder for development
+
+Set the environment variable `OVERWORLD_DATA_DIR` to an empty folder before starting the
+app. Settings, library, caches, the log, the rolling recording and the WebView2 profile then
+live in that folder, and autostart is not changed. This is a developer and testing switch,
+not a user setting. The log says when it is set.
+
+```powershell
+$env:OVERWORLD_DATA_DIR = "$env:TEMP\overworld-dev"
+npm run tauri dev
+```
+
+### Live tests (ignored by default)
+
+Some tests run the bundled ffmpeg, Windows audio capture or real window capture. They are
+marked `#[ignore]` and do not run in a normal `cargo test`. Fetch ffmpeg first. Run them on
+an otherwise idle machine; some have tight timing limits.
+
+```powershell
+# Recorder: rolling buffer, saves, restarts, re-mix (bundled ffmpeg with a test pattern; no capture)
+cargo test --manifest-path src-tauri/Cargo.toml --lib recorder:: -- --ignored
+
+# Audio: Windows audio capture through the named pipe (one at a time)
+cargo test --manifest-path src-tauri/Cargo.toml --lib audio:: -- --ignored --test-threads=1 --nocapture
+
+# Encoders: real probes (one test needs an NVIDIA card)
+cargo test --manifest-path src-tauri/Cargo.toml --lib encoder -- --include-ignored
+
+# End to end: real window capture and audio capture of a test window of its own (Windows 11)
+cargo build --manifest-path src-tauri/Cargo.toml --example e2e_window
+cargo test --manifest-path src-tauri/Cargo.toml --lib e2e -- --ignored --nocapture
+```
+
+The end-to-end test starts a small animated window (`src-tauri/examples/e2e_window.rs`),
+registers it as the only game, records about 10 seconds, saves a clip into a temporary
+folder, closes the window and checks that recording stops and no ffmpeg is left. It never
+looks for installed games and sends nothing to Steam.
+
+## Releasing (maintainers)
+
+The full list for the first public release is in `docs/release-checklist.md`. In short:
+
+1. **Updater endpoint.** There is one place to fill in: `plugins.updater.endpoints` in
+   `src-tauri/tauri.conf.json`. It is an empty list now, which switches update checks off
+   (the app logs one line, `update checks off: no update endpoint is configured`). Put the
+   release repository's manifest address there:
+   `https://github.com/<OWNER>/<REPO>/releases/latest/download/latest.json`. A placeholder
+   text that is not a URL would stop the app from starting, which is why the list is empty.
+2. **Updater key.** Update files are signed with the project's own updater key pair (made
+   with `tauri signer generate`; this is not a code-signing certificate). The public key is
+   `plugins.updater.pubkey` in `tauri.conf.json`. The private key is kept by the maintainer
+   outside the repository. Add it to the GitHub repository as the secret
+   `TAURI_SIGNING_PRIVATE_KEY`. The key has no password.
+3. **Tag.** Set the version in `src-tauri/tauri.conf.json` (the workflow checks that the tag
+   matches it), then push a tag `v<version>`, for example `v0.1.0`. The workflow
+   `.github/workflows/release.yml` has two jobs. The `build` job has read-only repository
+   access: it fetches ffmpeg, runs the Rust and interface tests, builds the installer, signs
+   the update file with the `TAURI_SIGNING_PRIVATE_KEY` secret, writes `latest.json`, and
+   uploads the files as a workflow artifact. The `release` job has write access and runs no
+   project code: it downloads that artifact and attaches the installer, its `.sig` and
+   `latest.json` to a **draft** release. Check the draft and publish it by hand.
+
+**The release workflow has not yet been run on GitHub**, because the repository does not
+exist yet. Expect to fix small problems on the first run.
+
+The installer is unsigned on purpose; no certificate steps exist in the workflow.
+
+## Licences
+
+**Overworld's own licence has not been chosen yet.** Until a licence is added, no licence is
+granted for the app's own code.
+
+**ffmpeg.** The installer includes `ffmpeg.exe`, an LGPL v3 build of ffmpeg from
+FFmpeg-Builds, version `n9.1-7-gb19b76de55-20261130`. Overworld runs it as a separate
+program and does not link to it. Under the LGPL you may use, study, change and share ffmpeg,
+and replace the bundled `ffmpeg.exe` with your own build. The licence text is installed as
+`%LOCALAPPDATA%\Overworld\resources\FFMPEG-LICENSE.txt` and shown on the About screen. The
+matching ffmpeg source is
+<https://github.com/FFmpeg/FFmpeg/tree/b19b76de5528db185d0887a931957afbb16d3194>. The pinned
+download address and hashes are in `scripts/fetch-ffmpeg.ps1`.
+
+A legal check of the H.264 and AAC encoders contained in the bundled ffmpeg binary is still
+owed before the first public release.
+
+## More documentation
+
+- `docs/decisions.md`: the decisions behind the design, with reasons and costs.
+- `docs/research/2026-12-ffmpeg-capture.md`: the ffmpeg capture experiments the recorder is
+  based on.
+- `docs/manual-checklist.md`: the checks to run with a real game before a release.
+- `docs/release-checklist.md`: the steps for the first public release.
+- `docs/work-log.md`: what was built, how it was verified, and what is still open.

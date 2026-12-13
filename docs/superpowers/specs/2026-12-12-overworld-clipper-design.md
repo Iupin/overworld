@@ -166,8 +166,9 @@ Rust modules, each with one job and a narrow interface:
 - A "game" is the install folder, not one process. Within a game, the capture target is
   the matching process that owns the foreground window, otherwise the one with the
   largest visible window. This handles launchers that start the real executable from the
-  same folder. When the target changes within the same game, the recorder restarts on
-  the new window and the buffer starts again. **(call)**
+  same folder. When the target changes within the same game, the video recording restarts
+  on the new window and the buffer is kept. In per-process audio mode a changed game
+  process also restarts audio, which clears the buffer. **(call)**
 - Events from `detect`: `game-started {game, target}`, `target-changed {target}`,
   `game-stopped`. The UI receives the same events.
 
@@ -280,16 +281,15 @@ Rust modules, each with one job and a narrow interface:
 - Auto-update through Tauri's updater plugin, with update files and their signatures
   hosted as GitHub Releases. The app checks on startup, asks before installing, and
   never updates while a game is being recorded.
-- Code signing: the build reads a signing certificate from the environment when one is
-  present and produces an unsigned installer when it is not. Until the owner obtains a
-  certificate, Windows SmartScreen will warn on install; the README says so.
+- Code signing: none. The owner decided to ship without a code-signing certificate, so
+  the installer is unsigned and Windows SmartScreen warns on install; the README says so.
 - The updater needs its own signing key pair, generated once by the owner and kept out
   of the repository.
 - A privacy note in the README and About screen: the only network traffic is artwork
   lookups (game name or store id) and update checks. No accounts, no telemetry.
 - Owed by the owner before the first public release, none of which block the build: a
-  code-signing certificate, a GitHub repository for releases, the app's own licence, and
-  a test run on an AMD card and on Windows 10.
+  GitHub repository for releases, the app's own licence, a test with real games, and
+  test runs on an AMD card (by a volunteer after release) and on Windows 10.
 
 ## 9. Testing
 

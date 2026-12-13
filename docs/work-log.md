@@ -5,35 +5,56 @@ task reports state them. The reasons behind each decision are in `docs/decisions
 
 Work began on 2026-12-12. All work was done on an NVIDIA RTX 3080 system on Windows 11.
 
-## Current status (2026-12-13)
+## Current status (2026-12-13, end of day)
 
-**The app does not yet run end to end.** The Tauri commands are still stubs that return "not
-implemented", so the UI cannot reach the backend modules, and nothing records a game yet.
+**The app is built and runs end to end, but nobody has used it with a real game yet.** All
+testing so far is automated: unit tests, live tests against the bundled ffmpeg, and an
+end-to-end test with real window capture and real audio capture of a test window of our own.
 
-Complete and reviewed:
+Done:
 
-- Scaffold, shared types and the frozen command interface (Task 1).
-- ffmpeg research and the pinned-build fetch script (Task 2).
-- Encoder selection (Task 3), ffmpeg argument builders and buffer bookkeeping (Task 4), audio
-  capture and the named pipe (Task 5). These three are on the `team-a` branch and are not yet
-  merged into `overworld-clipper`.
-- Games catalogue (Task 7 and follow-up 7b), process watcher (Task 8), theming (Task 9).
-- Settings and file names (Task 10), clip library (Task 11).
-- UI: shell and setup (Task 13), library view (Task 14), settings and about views (Task 15).
+- Every module: detection, theming, encoder choice, audio capture, the recorder, the clip
+  library, settings, the hotkey, the app shell (tray, autostart, single instance, command
+  bodies), the engine that joins them, the log file, and the UI (Tasks 1–16, each reviewed
+  clean, several after fix rounds).
+- Bundling: the ffmpeg sidecar and its licence, the per-user NSIS installer, the updater with
+  its own key pair, and a release workflow (Task 17), plus one review fix commit (`27907e9`).
+  Whether that fix's re-review was finished is not recorded in the sources used for this log.
+- Documentation: `README.md`, this log, `docs/decisions.md`, `docs/release-checklist.md`
+  (Task 18).
 
-Not done:
+Last verified state: after the Task 17 review fix (`27907e9`), `cargo test` 419 passed,
+46 ignored, and `npm test` 147 passed. Before that fix, Task 17's implementer also ran clippy
+(no warnings), `npm run build` and `npm run tauri build` (both succeeded) and the end-to-end
+test (passed), and checked that the installed build started and chose the NVIDIA encoder.
 
-- The recorder supervisor and clip saving (Task 6): in progress.
-- Hotkey, app shell (tray, autostart, single instance) and the command bodies (Task 12): not
-  started. Until this lands, every Tauri command returns "not implemented".
-- End-to-end integration and the manual checklist on a real game (Task 16): not started.
-- Bundling, installer, updater and release workflow (Task 17): not started.
-- Final documentation, including the README (Task 18): not started.
+Not verified:
+
+- Recording a real game. Every manual-checklist line that needs a game, a microphone, a second
+  monitor, Windows 10 or AMD/Intel hardware is marked "NOT RUN — for the owner"
+  (`docs/manual-checklist.md`).
+- AMD (AMF) and Intel (QSV) encoding, on any hardware.
+- Windows 10.
+- Anything that needs eyes on the screen: the window, the tray icon and menu, notifications,
+  the folder picker, the About page, the SmartScreen prompt, and whether Windows draws a yellow
+  capture border.
+- The release workflow on GitHub, and auto-update (no repository yet).
+
+What the owner still has to do (details in `docs/release-checklist.md`):
+
+- Run the manual checklist with a real game. The installed build was left installed on the
+  development machine for this (in `%LOCALAPPDATA%\Overworld`, not running, no autostart entry).
+- Choose the app's licence and add a LICENSE file.
+- Create the GitHub repository, set the updater endpoint, add the `TAURI_SIGNING_PRIVATE_KEY`
+  secret, back up the updater private key, and make the first tagged release.
+- Have the bundled H.264 and AAC encoders checked legally; optionally mirror the ffmpeg archive.
+- Get AMD, Intel and Windows 10 test reports from volunteers.
 
 How the work was organised: Tasks were run by developer agents in four teams, each in its own git
 worktree and branch (`team-a` to `team-d`), and merged into `overworld-clipper` at the end of each
-team's run. Every task was reviewed before it was marked complete. Where review found problems,
-a fix round followed and was reviewed again.
+team's run. The last four tasks (12, 16, 17, 18) ran on one branch, `shell`. Every task was
+reviewed before it was marked complete. Where review found problems, a fix round followed and was
+reviewed again.
 
 ---
 
@@ -241,7 +262,181 @@ budget, and moved tight timing checks into ignored tests. After round 2: `cargo 
 No real allowed app was captured in a test. Still to check with a real game: whether capture of an
 exited process errors or goes silent, and whether the margin holds with real packet sizes.
 
-### Task 6: recorder supervisor and clip saving
+### Task 6: recorder supervisor and clip saving (on `team-a`)
 
-In progress. Not yet built: the supervisor that runs and restarts the two ffmpeg processes, the
-rolling-buffer housekeeping, saving a clip, and the monitor-mode foreground pause.
+Wrote the recorder: one session thread per recording that owns the video ffmpeg, the audio
+ffmpeg and the audio capture; one list file per video run; video-only restarts that keep the
+buffer; audio restarts that start a new epoch; crash backoff (1, 2, 4 s, then Failed) and the
+window-to-monitor fallback; housekeeping that keeps the clip length plus 5 s; saving through a
+temporary file and a locked final rename; re-mixing; a process-wide kill-on-close job object for
+every ffmpeg child; and a 60,000 kbit/s bitrate cap. Also folded in the points handed over from
+Task 4 (mix indices filtered, repaired segment start clamped to its end, a clear error when there
+is no video yet, monitor mode at the monitor's native size). Verified: `cargo test` 288 passed,
+35 ignored, clippy clean; the recorder's ignored tests with the bundled ffmpeg (a test pattern and
+a tone writer on a real named pipe, no screen or audio capture) 19 passed, run 4 times. They
+covered a rolling buffer, a 5.00 s clip with 3 audio tracks and correct titles, a re-mix that
+changes only the mix, a short buffer, a missing drive, a Unicode game name, a 411-character path,
+overlapping saves, a killed video process, a retarget across a size change, the monitor-mode
+pause, audio crashes and layout changes. No ffmpeg was left running after any test. The
+supervisor and save code were written together with their tests, not strictly before; the report
+says so.
+
+Review found three problems: stopping (or a replacing start) deleted the buffer under a running
+save, so quitting right after the hotkey lost the clip; a retarget after a monitor fallback and a
+pause left the session stuck paused; and a change of game process cleared the buffer even in
+whole-system audio mode. Fix round 1 handed buffer deletion to the last running save, cleared the
+pause on retarget, restarted audio for a new process only in per-process mode, added
+`set_clip_seconds` so a clip-length change applies at once, made audio changes without running
+audio start it in place, attributed join errors more accurately, started children suspended until
+they are in the job, and ordered status updates. After round 1: `cargo test` 293 passed,
+42 ignored; recorder ignored tests 26 passed, run 3 times.
+
+Re-review found two more: after audio had given up, a layout change could start audio of a
+different layout in the same epoch; and housekeeping could do slow deletes while holding the lock
+that saves and stop need. Fix round 2 starts a new epoch in that case, caps current-epoch deletes
+at 16 per round under the lock, moves the other deletes to a background thread, and holds one
+lock across "decide a status change and report it". After round 2: `cargo test` 295 passed,
+44 ignored; recorder ignored tests 28 passed. Re-review found that a test-only gate serialised
+saves, so the overlapping-saves test no longer proved overlap. Fix round 3 replaced the gate with
+one that lets saves meet inside the save path and cannot hang, and moved old-epoch deletion to the
+background. After round 3: `cargo test` 295 passed, 44 ignored; recorder ignored tests 28 passed.
+Re-review was clean. Team A (Tasks 3–6) was done.
+
+The previous documentation pass (decisions log and this work log) was merged into `team-a`
+(`00f531d`). The branch `shell` was created from it for the last four tasks.
+
+### Task 12: hotkey, app shell and command bodies (on `shell`)
+
+Wrote the hotkey parser and registration (new key first, old key released after; a taken key
+returns "already in use" and keeps the old one), the app paths and state, the tray (Open, Save
+clip, Quit), single instance, hide-on-close, autostart, the save flow with notifications, the
+settings flow with serialised writes, first-launch setup, the clips-folder move, the library and
+theme commands, the folder picker, the About data, and all 20 command bodies as `async` functions
+that do blocking work off the main thread. Set the content security policy, the asset-protocol
+scope and the webview permissions. Verified: `cargo test` 313 passed, 35 ignored, clippy clean;
+`npm test` 133 passed; `npm run build` succeeded. A smoke run of `npm run tauri dev` started the
+app with no errors in its output and chose the NVIDIA encoder; nobody looked at the screen, and
+setup was not completed in that run. That run created the app's normal data folder
+(`%LOCALAPPDATA%\app.overworld.clipper`), which was left in place; later runs used a separate
+folder.
+
+Review found two problems, both in the clips-folder move: a failure part-way could leave files
+moved while the library and settings still pointed at the old folder, so the next rescan would
+delete those rows and lose names and tags; and removing the old folders afterwards could delete a
+clip saved during the move. The move then needed four fix rounds, because each round closed one
+hole and re-review found the next:
+
+- Round 1 moved files one at a time with an immediate repoint and full rollback, removed only
+  empty folders, filled in a rescanned row's tracks in the save flow, added numpad key names, made
+  the settings private with a testable commit path, and refused a second concurrent move. After
+  it: `cargo test` 326 passed, 35 ignored; `npm test` 134 passed. Still open: a file whose repoint
+  and move-back both failed left a row pointing at no file.
+- Round 2 added retries and persisted such cases in a repair file applied before every rescan,
+  with truthful messages. After it: `cargo test` 345 passed, 44 ignored (the count now included
+  the recorder tests merged from `team-a` in `21e62f5`). Still open: a second move while a repair
+  was outstanding, an unreadable repair file treated as empty, a crash mid-move, and files left in
+  both places not reported.
+- Round 3 refused folder changes while repairs are outstanding, made read errors postpone rather
+  than count as empty, added the "move in progress" marker with start-up reconciliation, reported
+  files in both places, made postponed rescans visible in the UI, and made deleting a stuck clip
+  delete its real file. After it: `cargo test` 355 passed, 44 ignored. Still open: a read-only clip
+  moved across drives could leave an undeletable copy that blocked rescans under a misleading
+  message.
+- Round 4 (a fresh implementer) handled read-only files, made the repair message name the files
+  and what is wrong with each, never recycled a file another row holds, made delete wait for a
+  running rescan and refuse during a move, and ignored a stale marker. Its read-only tests could
+  not fail first on NTFS, because Rust's file delete already ignores the read-only attribute there;
+  the helper is kept for other file systems. After it: `cargo test` 360 passed, 44 ignored, clippy
+  clean; `npm test` 134 passed. Re-review was clean.
+
+Each round's failure cases were injected through a test seam, and each fix was checked by
+disabling it and watching its test fail. The design and its accepted risks are in
+`docs/decisions.md` ("Moving the clips folder").
+
+### Task 16: integration, log file and end-to-end test (on `shell`)
+
+Wrote the engine that joins detection, theming and the recorder (ordered status delivery on its
+own thread, per-game theme locks, no-ops for events without a game, clip length applied at once,
+quality at the next game start, "No working video encoder" instead of a silent CPU fallback), the
+log file with rotation, encoder hardening (the app version in the cache key, no cache with an
+unknown driver key, logged rejection reasons), and the `OVERWORLD_DATA_DIR` developer switch, which
+also moves the WebView2 profile and skips autostart. Hardened the UI: subscription failures are
+handled, theme errors stay out of the status line, and Settings keeps separate error channels.
+Wrote the manual checklist.
+
+Verified: `cargo test` 393 passed, 0 failed, 46 ignored; clippy no warnings; `npm test` 147 passed
+(13 files); `npm run build` and `npx tauri build --no-bundle` succeeded; the encoder tests with
+the real probes 25 passed. The content security policy was checked in a release build: zero
+console errors, IPC working, thumbnails loading through the asset protocol.
+
+End-to-end test, no game: a small animated window of our own, registered as the only game in a
+temporary profile, recorded through the real watcher, engine and recorder with real Windows
+Graphics Capture and WASAPI process loopback through the bundled ffmpeg. Only the theme fetch was
+faked, so the test exe's name was not sent to Steam. It passed **7 of 7 runs**. Measured: encoder
+probe and recorder creation 292–331 ms; window to `Buffering` 2.11 s every run (the 2 s watcher
+poll dominates); window to first 1-s video segment 2.42–2.51 s; clips of 9.00 s (4 runs) or
+10.00 s (3 runs), with 540 or 600 decoded frames, exactly 60 fps, no dropped frames; streams H.264
+video, audio 0 `Mix` (default), audio 1 `Game`; save time 325–426 ms; window closed to `Idle`
+1.21–1.36 s; both ffmpeg processes gone within about 1.3 s every run. No consent prompt blocked
+capture. Whether Windows drew a yellow border could not be seen.
+
+Smoke runs of the real app, each with `OVERWORLD_DATA_DIR` set to a temporary folder, observed
+through the page text read over WebView2's debugging protocol and the log, not on screen: a fresh
+profile showed the setup screen with the microphones listed; a profile with setup complete showed
+the library, and the then-default hotkey Alt+F10 was refused as already in use (`Ctrl+Alt+Shift+F11`
+registered); a release build with no ffmpeg beside it showed "No working video encoder" and logged
+each rejected encoder with its reason. No process was left running. Review was clean. The Alt+F10
+finding led to a new default hotkey, Ctrl+Shift+F8 (see `docs/decisions.md`).
+
+### Task 17: polish, bundling and release (on `shell`)
+
+Polish: the default hotkey became Ctrl+Shift+F8; the log no longer panics on a broken console and
+reopens itself after a failed rotation; the default theme is shown at once when a new game
+replaces another; with no working encoder, the next game start runs one background re-probe and
+records the current game if it succeeds; one shared "last lines" helper for ffmpeg errors.
+
+Bundling: the ffmpeg sidecar and its LGPL v3 licence text (extracted and hash-checked by the
+fetch script, which also gained an optional mirror, tested by pointing the primary URL at a 404)
+are bundled; `build.rs` stops with a clear message when either is missing; About shows the
+licence. The installer is NSIS only, per user, unsigned. An updater key pair was generated; the
+private key is outside the repository, and the public key and an empty endpoint list are in
+`tauri.conf.json`. The app checks for updates once, 15 s after start-up, never while recording.
+The release workflow builds on a `v*` tag and makes a draft release. Its YAML and PowerShell steps
+were checked locally, and the `latest.json` step was run against the real build; **the workflow
+has not been run on GitHub**.
+
+Verified: `cargo test` 411 passed, 0 failed, 46 ignored; the end-to-end test passed again after
+the changes (14.7 s); clippy no warnings; `npm test` 147 passed (13 files); `npm run build`
+succeeded; `npm run tauri build` produced `Overworld_0.1.0_x64-setup.exe` (47.89 MiB) and its
+`.sig`. The installer was run silently for the current user: it installed `overworld.exe`,
+`ffmpeg.exe` and the licence file (both with their pinned hashes) into `%LOCALAPPDATA%\Overworld`,
+with Start-menu and desktop shortcuts and an uninstall entry. The installed app, started with a
+temporary data folder, logged its start, found `ffmpeg.exe` in the install folder, chose
+`h264_nvenc` 0.7 s after start, and logged `update checks off: no update endpoint is configured`.
+The installed ffmpeg reported the pinned version. The About page and the SmartScreen prompt were
+not looked at. The app was left installed and not running, with no autostart entry.
+
+A fix commit after review, `27907e9`, changed three things:
+
+- A game that was already running, or that started, before the recorder was ready (the encoder
+  probe still running) was not recorded until it restarted. Now it is recorded as soon as the
+  recorder is ready. On a first launch that is after the encoder choice, which can take up to
+  about 40 s. Also, after the engine has shut down, no late recording start can happen.
+- The updater checked the recording state before downloading but not after. A download can take
+  a while, and the installer closes the app. Now it checks again after the download. If a game is
+  being recorded then, the update is postponed (logged `update postponed: a game is being
+  recorded`) and offered again at the next app start.
+- The release workflow ran the project's build and tests in the same job that held the write
+  token. It is now two jobs: `build`, with a read-only token, runs the tests and the signed build
+  and uploads the files as a workflow artifact; `release`, with the write token, only downloads
+  that artifact and creates the draft release. It has still not been run on GitHub.
+
+After the fix: `cargo test` 419 passed, 46 ignored; `npm test` 147 passed.
+
+### Task 18: documentation
+
+Wrote `README.md` and `docs/release-checklist.md`, brought `docs/decisions.md` up to date with
+the recorder, audio, app shell, clips-folder move, engine, hotkey and release decisions, and
+added this log's entries from Task 6 onwards. Commands, paths, setting names and defaults were
+checked against the code and configuration by reading them; no build or test was run for this
+task.
