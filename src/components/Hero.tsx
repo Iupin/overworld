@@ -1,0 +1,222 @@
+// The hero header: the recorded game's logo or name over its artwork, the live recorder
+// status, "Save clip" (the same save the tray and the hotkey run) and "Don't record this".
+
+import { convertFileSrc } from "@tauri-apps/api/core";
+import { useEffect, useState } from "react";
+import { ignoreCurrentGame, saveClipNow } from "../api";
+import { errorMessage } from "../lib/errors";
+import type { RecorderStatus, Settings, Theme, VideoEncoder } from "../types";
+import { EyeOffIcon, MicIcon, RecordIcon } from "./Icons";
+
+const ENCODER_NAMES: Record<VideoEncoder, string> = {
+  nvenc: "NVENC",
+  amf: "AMF",
+  qsv: "Quick Sync",
+  cpu: "CPU encoder",
+};
+
+function stateLabel(s: RecorderStatus): string {
+  switch (s.state) {
+    case "buffering":
+      return "Buffering";
+    case "paused":
+      return "Paused";
+    case "idle":
+      return "Idle";
+    case "failed":
+      return s.message;
+  }
+}
+
+function overline(s: RecorderStatus | null): string {
+  switch (s?.state) {
+    case "buffering":
+      return "Now recording";
+    case "paused":
+      return "Recording paused";
+    case "failed":
+      return "Recording stopped";
+    default:
+      return "Overworld";
+  }
+}
+
+interface Props {
+  status: RecorderStatus | null;
+  statusError: string | null;
+  settings: Settings;
+  /** The theme on screen; its logo is shown when it belongs to the recorded game. */
+  theme: Theme | null;
+  onSettingsChange: (settings: Settings) => void;
+}
+
+export default function Hero({ status, statusError, settings, theme, onSettingsChange }: Props) {
+  const buffering = status?.state === "buffering" ? status : null;
+  const game = status?.state === "buffering" || status?.state === "paused" ? status.game : null;
+  const [confirmIgnore, setConfirmIgnore] = useState(false);
+  const [ignoreError, setIgnoreError] = useState<string | null>(null);
+  const [ignoring, setIgnoring] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [logoFailed, setLogoFailed] = useState(false);
+
+  // A new or no game closes a pending confirmation.
+  const gameId = game?.id ?? null;
+  useEffect(() => {
+    setConfirmIgnore(false);
+    setIgnoreError(null);
+  }, [gameId]);
+
+  const logoPath = game && theme?.gameId === game.id ? theme.logoPath : null;
+  useEffect(() => setLogoFailed(false), [logoPath]);
+
+  async function ignoreGame() {
+    setIgnoring(true);
+    try {
+      onSettingsChange(await ignoreCurrentGame());
+      setConfirmIgnore(false);
+      setIgnoreError(null);
+    } catch (e) {
+      setIgnoreError(errorMessage(e));
+    } finally {
+      setIgnoring(false);
+    }
+  }
+
+  async function saveClip() {
+    setSaving(true);
+    try {
+      await saveClipNow();
+    } catch {
+      // The save flow reports its own failure (clip-save-failed), shown as a toast.
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const statusText = status ? stateLabel(status) : statusError;
+  const canSave = buffering !== null && !saving;
+  const saveTip = buffering
+    ? `Save the last ${settings.clipSeconds} seconds (${settings.hotkey})`
+    : "Nothing is being recorded";
+
+  return (
+    <section className="ow-hero" aria-label="Recorder">
+      <div className="ow-hero-art" aria-hidden="true">
+        <span data-layer="a" />
+        <span data-layer="b" />
+      </div>
+      <div className="ow-hero-main">
+        <p className="ow-overline">{overline(status)}</p>
+        {game ? (
+          logoPath && !logoFailed ? (
+            <h2 className="ow-hero-title">
+              <img
+                className="ow-hero-logo"
+                src={convertFileSrc(logoPath)}
+                alt={game.name}
+                onError={() => setLogoFailed(true)}
+              />
+            </h2>
+          ) : (
+            <h2 className="ow-hero-title">{game.name}</h2>
+          )
+        ) : (
+          <h2 className="ow-hero-title is-quiet">No game running</h2>
+        )}
+        <div className="ow-status" role="status">
+          {statusText && (
+            <span
+              className="ow-pill"
+              data-state={status?.state ?? "failed"}
+              data-tip={status?.state === "failed" || !status ? statusText : undefined}
+            >
+              <span className="ow-status-dot" aria-hidden="true" />
+              <span className="ow-pill-state">{statusText}</span>
+              {buffering && (
+                <>
+                  <span className="ow-pill-sep" aria-hidden="true" />
+                  <span className="ow-pill-detail">{ENCODER_NAMES[buffering.encoder]}</span>
+                  <span className="ow-pill-sep" aria-hidden="true" />
+                  <span className="ow-pill-detail">Last {settings.clipSeconds} s</span>
+                </>
+              )}
+            </span>
+          )}
+          {buffering && !buffering.audio && <span className="ow-chip ow-chip-warn">No game audio</span>}
+          {buffering && buffering.missingAudio.length > 0 && (
+            <span className="ow-chip ow-chip-warn">Missing: {buffering.missingAudio.join(", ")}</span>
+          )}
+          {buffering?.micLive && (
+            <span
+              className="ow-mic"
+              title="Microphone is being recorded"
+              aria-label="Microphone is being recorded"
+              role="img"
+            >
+              <MicIcon size={16} />
+            </span>
+          )}
+        </div>
+      </div>
+
+      <div className="ow-hero-actions">
+        <span data-tip={saveTip}>
+          <button
+            type="button"
+            className="ow-button ow-button-primary ow-save"
+            disabled={!canSave}
+            aria-describedby="hero-save-hint"
+            onClick={() => void saveClip()}
+          >
+            <RecordIcon size={18} />
+            Save clip
+            <span className="ow-kbd-group" aria-hidden="true">
+              {settings.hotkey.split("+").map((key) => (
+                <kbd key={key} className="ow-kbd">
+                  {key}
+                </kbd>
+              ))}
+            </span>
+          </button>
+        </span>
+        <span id="hero-save-hint" className="ow-sr-only">
+          {buffering ? `Hotkey ${settings.hotkey}` : "Nothing is being recorded"}
+        </span>
+        {game && !confirmIgnore && (
+          <button
+            type="button"
+            className="ow-button ow-button-quiet ow-button-small"
+            data-tip="Never treat this program as a game"
+            onClick={() => setConfirmIgnore(true)}
+          >
+            <EyeOffIcon size={15} />
+            Don't record this
+          </button>
+        )}
+        {game && confirmIgnore && (
+          <div className="ow-confirm ow-popover" role="group" aria-label="Stop recording this program?">
+            <span>Stop recording {game.name} and never treat this program as a game?</span>
+            <div className="ow-row">
+              <button
+                type="button"
+                className="ow-button ow-button-primary"
+                disabled={ignoring}
+                onClick={() => void ignoreGame()}
+              >
+                Don't record
+              </button>
+              <button type="button" className="ow-button" disabled={ignoring} onClick={() => setConfirmIgnore(false)}>
+                Cancel
+              </button>
+            </div>
+            {ignoreError && (
+              <p className="ow-error" role="alert">
+                {ignoreError}
+              </p>
+            )}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}

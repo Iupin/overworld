@@ -25,6 +25,7 @@ vi.mock("./api", () => ({
   ignoreCurrentGame: vi.fn(),
   updateSettings: vi.fn(),
   moveClipsDir: vi.fn(),
+  saveClipNow: vi.fn(),
 }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({
@@ -49,9 +50,11 @@ import {
   onStatusChanged,
   onThemeChanged,
   rescanLibrary,
+  saveClipNow,
 } from "./api";
 import { applyTheme } from "./theme";
 import App from "./App";
+import { SAVED_TOAST_MS } from "./components/Toasts";
 
 const hades: Game = {
   id: "steam:1145360",
@@ -204,6 +207,7 @@ describe("App", () => {
     );
     // The new settings reach the Settings view.
     await user.click(screen.getByRole("button", { name: "Settings" }));
+    await user.click(screen.getByRole("tab", { name: "Games" }));
     expect(await screen.findByRole("button", { name: "Stop ignoring hades.exe" })).toBeInTheDocument();
   });
 
@@ -287,7 +291,8 @@ describe("App", () => {
       vi.mocked(onThemeChanged).mockRejectedValue(new Error("event bridge unavailable"));
       vi.mocked(getStatus).mockResolvedValue(buffering());
       render(<App />);
-      expect(await screen.findByText("Buffering: Hades")).toBeInTheDocument();
+      expect(await screen.findByText("Buffering")).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: "Hades" })).toBeInTheDocument();
       // Node reports unhandled rejections a little after the microtask queue drains.
       await new Promise((resolve) => setTimeout(resolve, 50));
       expect(unhandled).not.toHaveBeenCalled();
@@ -300,11 +305,11 @@ describe("App", () => {
     vi.mocked(getStatus).mockResolvedValue(buffering());
     vi.mocked(getTheme).mockRejectedValue({ kind: "network", message: "artwork server down" });
     render(<App />);
-    expect(await screen.findByText("Buffering: Hades")).toBeInTheDocument();
+    expect(await screen.findByText("Buffering")).toBeInTheDocument();
     await vi.waitFor(() => expect(getTheme).toHaveBeenCalled());
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(screen.queryByText(/artwork server down/)).not.toBeInTheDocument();
-    expect(screen.getByRole("status")).toHaveTextContent("Buffering: Hades");
+    expect(screen.getByRole("status")).toHaveTextContent("Buffering");
   });
 
   it("shows a status error when the status cannot be read, until a status arrives", async () => {
@@ -322,8 +327,11 @@ describe("App", () => {
     render(<App />);
     await screen.findByRole("heading", { name: "Library" });
 
+    expect(screen.getByRole("button", { name: "Library" })).toHaveAttribute("aria-current", "page");
     await user.click(screen.getByRole("button", { name: "Settings" }));
     expect(screen.getByRole("heading", { name: "Settings" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Settings" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("button", { name: "Library" })).not.toHaveAttribute("aria-current");
     await user.click(screen.getByRole("button", { name: "About" }));
     expect(screen.getByRole("heading", { name: "About" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Library" }));
@@ -415,11 +423,15 @@ describe("App", () => {
       render(<App />);
       await screen.findByText("Idle");
 
+      expect(screen.getByRole("heading", { name: "No game running" })).toBeInTheDocument();
       act(() => statusHandler(buffering()));
-      expect(screen.getByText("Buffering: Hades")).toBeInTheDocument();
+      expect(screen.getByText("Buffering")).toBeInTheDocument();
+      expect(screen.getByRole("status")).toHaveTextContent("NVENC");
+      expect(screen.getByRole("heading", { name: "Hades" })).toBeInTheDocument();
 
       act(() => statusHandler({ state: "paused", game: hades }));
-      expect(screen.getByText("Paused: Hades")).toBeInTheDocument();
+      expect(screen.getByText("Paused")).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: "Hades" })).toBeInTheDocument();
 
       act(() => statusHandler({ state: "failed", message: "ffmpeg exited with code 1" }));
       expect(screen.getByText("ffmpeg exited with code 1")).toBeInTheDocument();
@@ -428,7 +440,7 @@ describe("App", () => {
     it("shows no chips when everything is recorded", async () => {
       vi.mocked(getStatus).mockResolvedValue(buffering());
       render(<App />);
-      await screen.findByText("Buffering: Hades");
+      await screen.findByText("Buffering");
       expect(screen.queryByText("No game audio")).not.toBeInTheDocument();
       expect(screen.queryByText(/^Missing:/)).not.toBeInTheDocument();
       expect(screen.queryByTitle("Microphone is being recorded")).not.toBeInTheDocument();
@@ -452,6 +464,72 @@ describe("App", () => {
       vi.mocked(getStatus).mockResolvedValue(buffering({ micLive: true }));
       render(<App />);
       expect(await screen.findByTitle("Microphone is being recorded")).toBeInTheDocument();
+    });
+  });
+
+  describe("hero save button", () => {
+    it("is disabled with a reason while nothing is recorded", async () => {
+      render(<App />);
+      await screen.findByText("Idle");
+      const save = screen.getByRole("button", { name: "Save clip" });
+      expect(save).toBeDisabled();
+      expect(save).toHaveAccessibleDescription("Nothing is being recorded");
+      expect(save.closest("[data-tip]")).toHaveAttribute("data-tip", "Nothing is being recorded");
+    });
+
+    it("saves a clip through the same save as the tray while buffering", async () => {
+      vi.mocked(getStatus).mockResolvedValue(buffering());
+      vi.mocked(saveClipNow).mockReset().mockResolvedValue(hadesClip);
+      const user = userEvent.setup();
+      render(<App />);
+      await screen.findByText("Buffering");
+      const save = screen.getByRole("button", { name: "Save clip" });
+      expect(save).toBeEnabled();
+      expect(save).toHaveTextContent("Alt");
+      await user.click(save);
+      expect(saveClipNow).toHaveBeenCalledTimes(1);
+    });
+
+    it("leaves a failed save to the clip-save-failed toast", async () => {
+      vi.mocked(getStatus).mockResolvedValue(buffering());
+      vi.mocked(saveClipNow).mockReset().mockRejectedValue({ kind: "notRecording", message: "No game is being recorded" });
+      const user = userEvent.setup();
+      render(<App />);
+      await user.click(await screen.findByRole("button", { name: "Save clip" }));
+      await vi.waitFor(() => expect(screen.getByRole("button", { name: "Save clip" })).toBeEnabled());
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+  });
+
+  describe("toasts", () => {
+    it("shows a toast when a clip is saved, which goes away by itself", async () => {
+      render(<App />);
+      await screen.findByRole("heading", { name: "Library" });
+      await vi.waitFor(() => expect(savedHandlers.length).toBeGreaterThan(0));
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        act(() => savedHandlers.forEach((h) => h(hadesClip)));
+        const toast = screen.getByText("Clip saved").closest(".ow-toast") as HTMLElement;
+        expect(toast).toHaveAttribute("role", "status");
+        expect(toast).toHaveTextContent("Boss run · Hades");
+        act(() => {
+          vi.advanceTimersByTime(SAVED_TOAST_MS);
+        });
+        expect(screen.queryByText("Clip saved")).not.toBeInTheDocument();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("shows a failed save as a toast that stays", async () => {
+      render(<App />);
+      await screen.findByRole("heading", { name: "Library" });
+      await vi.waitFor(() => expect(onClipSaveFailed).toHaveBeenCalled());
+      act(() => saveFailedHandler({ message: "No game is being recorded" }));
+      const toast = await screen.findByRole("alert");
+      expect(toast).toHaveTextContent("Clip not saved");
+      expect(toast).toHaveTextContent("No game is being recorded");
+      expect(toast).toHaveClass("ow-toast");
     });
   });
 

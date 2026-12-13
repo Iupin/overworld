@@ -1,9 +1,13 @@
-// Per-game filter rail with clip counts, shown in the shell's rail while the Library is open.
+// Per-game filter tiles with clip counts, shown in the sidebar while the Library is open:
+// "All clips" first, then a monogram tile per game. Each tile's accessible name is its
+// label and count ("Hades 12"); the tooltip spells it out.
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { listGames, onClipSaved, onLibraryChanged } from "../api";
 import { keepListening } from "../lib/listeners";
+import { hueFor, initials } from "../lib/monogram";
 import type { GameCount } from "../types";
+import { GridIcon } from "./Icons";
 
 interface Props {
   /** The selected game id; null = All clips. */
@@ -12,6 +16,8 @@ interface Props {
   /** Changing it reloads the games (the Library bumps it after a rescan). */
   reloadKey: number;
 }
+
+const clipsText = (n: number) => `${n} ${n === 1 ? "clip" : "clips"}`;
 
 export default function GameRail({ selected, onSelect, reloadKey }: Props) {
   const [games, setGames] = useState<GameCount[] | null>(null);
@@ -46,34 +52,69 @@ export default function GameRail({ selected, onSelect, reloadKey }: Props) {
 
   return (
     <div className="ow-games" role="group" aria-label="Games">
-      <RailButton label="All clips" count={total} pressed={selected === null} onClick={() => onSelect(null)} />
+      <RailButton
+        label="All clips"
+        count={total}
+        tip={`All clips — ${clipsText(total)}`}
+        pressed={selected === null}
+        onClick={() => onSelect(null)}
+      >
+        <GridIcon size={20} />
+      </RailButton>
+      {games && games.length > 0 && <span className="ow-games-divider" aria-hidden="true" />}
       {games?.map((g) => (
         <RailButton
           key={g.gameId}
           label={g.gameName}
           count={g.clips}
+          tip={`${g.gameName} — ${clipsText(g.clips)}`}
           pressed={selected === g.gameId}
           onClick={() => onSelect(g.gameId)}
-        />
+          className="ow-game"
+        >
+          <Monogram id={g.gameId} name={g.gameName} />
+        </RailButton>
       ))}
     </div>
+  );
+}
+
+export function Monogram({ id, name, className = "" }: { id: string; name: string; className?: string }) {
+  return (
+    <span className={`ow-monogram ${className}`} style={{ "--hue": hueFor(id) } as CSSProperties} aria-hidden="true">
+      {initials(name)}
+    </span>
   );
 }
 
 function RailButton({
   label,
   count,
+  tip,
   pressed,
   onClick,
+  className = "",
+  children,
 }: {
   label: string;
   count: number;
+  tip: string;
   pressed: boolean;
   onClick: () => void;
+  className?: string;
+  children: ReactNode;
 }) {
   return (
-    <button type="button" className="ow-game" aria-pressed={pressed} onClick={onClick}>
-      <span className="ow-game-name">{label}</span> <span className="ow-game-count">{count}</span>
+    <button
+      type="button"
+      className={`ow-tile ${className}`}
+      aria-pressed={pressed}
+      data-tip={tip}
+      data-tip-side="right"
+      onClick={onClick}
+    >
+      {children}
+      <span className="ow-sr-only">{label}</span> <span className="ow-count">{count}</span>
     </button>
   );
 }
