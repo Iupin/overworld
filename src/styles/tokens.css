@@ -1,0 +1,129 @@
+/* Design tokens. The theme's four colours and its hero image (set by applyTheme) are the
+   source; everything else is mixed from them, so every game restyles the whole window. */
+
+/* Registered so that a theme change cross-fades instead of jumping. */
+@property --ow-dominant {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #1b1d23;
+}
+@property --ow-accent {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #7aa2f7;
+}
+@property --ow-surface {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #111318;
+}
+@property --ow-text {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #f2f2f2;
+}
+
+:root {
+  /* ---- Theme (overridden by applyTheme) ---- */
+  --ow-dominant: #1b1d23;
+  --ow-accent: #7aa2f7;
+  --ow-surface: #111318;
+  --ow-text: #f2f2f2;
+  --ow-hero: none;
+
+  /* ---- Colour roles ---- */
+  --ow-text-muted: color-mix(in srgb, var(--ow-text) 78%, var(--ow-surface));
+  --ow-text-faint: color-mix(in srgb, var(--ow-text) 58%, var(--ow-surface));
+  /* The theme's accent always contrasts with its surface; text on an accent fill is the surface. */
+  --ow-on-accent: var(--ow-surface);
+  --ow-accent-soft: color-mix(in srgb, var(--ow-accent) 18%, transparent);
+  --ow-accent-line: color-mix(in srgb, var(--ow-accent) 45%, transparent);
+  --ow-warn: color-mix(in srgb, #ffb4a2 70%, var(--ow-text));
+  --ow-warn-soft: color-mix(in srgb, #ff7a5c 16%, transparent);
+  --ow-warn-line: color-mix(in srgb, #ff8a6e 50%, transparent);
+  --ow-ok: #7fdca4;
+  --ow-danger-fill: #c42b1c;
+
+  --ow-hairline: color-mix(in srgb, var(--ow-text) 10%, transparent);
+  --ow-hairline-strong: color-mix(in srgb, var(--ow-text) 18%, transparent);
+  --ow-hover: color-mix(in srgb, var(--ow-text) 8%, transparent);
+  --ow-pressed: color-mix(in srgb, var(--ow-text) 13%, transparent);
+
+  /* Glass: translucent surfaces over the (already blurred) backdrop. No backdrop-filter:
+     the blur is paid once, on the fixed backdrop layer. */
+  --ow-glass: color-mix(in srgb, var(--ow-surface) 58%, transparent);
+  --ow-glass-strong: color-mix(in srgb, var(--ow-surface) 80%, transparent);
+  --ow-glass-solid: color-mix(in srgb, var(--ow-surface) 94%, var(--ow-dominant));
+  --ow-glass-sheen: inset 0 1px 0 color-mix(in srgb, var(--ow-text) 7%, transparent);
+  --ow-field: color-mix(in srgb, var(--ow-surface) 70%, black);
+
+  /* ---- Elevation ---- */
+  --ow-shadow-1: 0 1px 2px rgb(0 0 0 / 0.28), 0 2px 10px rgb(0 0 0 / 0.16);
+  --ow-shadow-2: 0 6px 18px rgb(0 0 0 / 0.32), 0 2px 6px rgb(0 0 0 / 0.2);
+  --ow-shadow-3: 0 24px 64px rgb(0 0 0 / 0.5), 0 6px 18px rgb(0 0 0 / 0.3);
+
+  /* ---- Shape ---- */
+  --ow-radius-xs: 4px;
+  --ow-radius-sm: 6px;
+  --ow-radius-md: 10px;
+  --ow-radius-lg: 14px;
+  --ow-radius-xl: 20px;
+  --ow-radius-pill: 999px;
+
+  /* ---- Spacing (4px grid) ---- */
+  --ow-space-1: 4px;
+  --ow-space-2: 8px;
+  --ow-space-3: 12px;
+  --ow-space-4: 16px;
+  --ow-space-5: 20px;
+  --ow-space-6: 24px;
+  --ow-space-8: 32px;
+  --ow-space-10: 40px;
+
+  /* ---- Type ---- */
+  --ow-font: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  --ow-font-display: "Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  --ow-fs-2xs: 11px;
+  --ow-fs-xs: 12px;
+  --ow-fs-sm: 13px;
+  --ow-fs-base: 14px;
+  --ow-fs-md: 15px;
+  --ow-fs-lg: 18px;
+  --ow-fs-xl: 22px;
+  --ow-fs-2xl: 28px;
+  --ow-fs-3xl: 36px;
+
+  /* ---- Focus ---- */
+  --ow-focus-ring: 0 0 0 2px var(--ow-surface), 0 0 0 4px var(--ow-accent);
+
+  /* ---- Motion ---- */
+  --ow-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ow-ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --ow-dur-fast: 120ms;
+  --ow-dur: 200ms;
+  --ow-dur-slow: 360ms;
+  --ow-dur-theme: 700ms;
+
+  /* ---- Layout ---- */
+  --ow-titlebar-h: 32px;
+  --ow-sidebar-w: 72px;
+
+  color-scheme: dark;
+  font-family: var(--ow-font);
+  font-size: var(--ow-fs-base);
+  line-height: 1.45;
+  transition:
+    --ow-dominant var(--ow-dur-theme) var(--ow-ease-in-out),
+    --ow-accent var(--ow-dur-theme) var(--ow-ease-in-out),
+    --ow-surface var(--ow-dur-theme) var(--ow-ease-in-out),
+    --ow-text var(--ow-dur-theme) var(--ow-ease-in-out);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --ow-dur-fast: 0ms;
+    --ow-dur: 0ms;
+    --ow-dur-slow: 0ms;
+    --ow-dur-theme: 0ms;
+  }
+}

@@ -21,6 +21,8 @@ export default defineConfig({
   },
   test: {
     environment: "jsdom",
+    // A visible document (and requestAnimationFrame), like the app's window when it is shown.
+    environmentOptions: { jsdom: { pretendToBeVisual: true } },
     setupFiles: ["./src/setupTests.ts"],
     include: ["src/**/*.test.{ts,tsx}"],
   },

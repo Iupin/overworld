@@ -23,6 +23,7 @@ const cssVar = (name: string) => document.documentElement.style.getPropertyValue
 describe("applyTheme", () => {
   afterEach(() => {
     document.documentElement.removeAttribute("style");
+    document.documentElement.removeAttribute("data-hero-layer");
   });
 
   it("sets --ow-accent to the theme's accent", () => {
@@ -48,5 +49,26 @@ describe("applyTheme", () => {
     applyTheme(theme);
     applyTheme({ ...theme, heroPath: null });
     expect(cssVar("--ow-hero")).toBe("none");
+  });
+
+  it("cross-fades a new hero: it goes on the hidden layer, which is then shown", () => {
+    const root = document.documentElement;
+    applyTheme(theme);
+    const first = root.dataset.heroLayer;
+    expect(cssVar(`--ow-hero-${first}`)).toBe(cssVar("--ow-hero"));
+
+    applyTheme({ ...theme, heroPath: "C:\\Cache\\other.jpg" });
+    const second = root.dataset.heroLayer;
+    expect(second).not.toBe(first);
+    expect(cssVar(`--ow-hero-${second}`)).toContain("other.jpg");
+    // The old image stays on the layer fading out.
+    expect(cssVar(`--ow-hero-${first}`)).toContain("hero%20(1).jpg");
+  });
+
+  it("does not fade when the hero stays the same", () => {
+    applyTheme(theme);
+    const layer = document.documentElement.dataset.heroLayer;
+    applyTheme({ ...theme, accent: "#123456" });
+    expect(document.documentElement.dataset.heroLayer).toBe(layer);
   });
 });

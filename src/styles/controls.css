@@ -1,0 +1,518 @@
+/* ---- Buttons ---- */
+
+.ow-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--ow-space-2);
+  height: 34px;
+  padding: 0 var(--ow-space-4);
+  border-radius: var(--ow-radius-sm);
+  border: 1px solid var(--ow-hairline-strong);
+  background: color-mix(in srgb, var(--ow-text) 6%, transparent);
+  font-size: var(--ow-fs-sm);
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color var(--ow-dur-fast) linear,
+    border-color var(--ow-dur-fast) linear,
+    transform var(--ow-dur-fast) var(--ow-ease);
+}
+.ow-button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ow-text) 11%, transparent);
+}
+.ow-button:active:not(:disabled) {
+  transform: translateY(1px);
+}
+.ow-button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ow-button-primary {
+  border-color: transparent;
+  background: var(--ow-accent);
+  color: var(--ow-on-accent);
+}
+.ow-button-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ow-accent) 86%, var(--ow-text));
+}
+
+.ow-button-quiet {
+  border-color: transparent;
+  background: transparent;
+  color: var(--ow-text-muted);
+}
+.ow-button-quiet:hover:not(:disabled) {
+  color: var(--ow-text);
+}
+
+/* Delete stands out on the card and in the player. */
+.ow-button-danger {
+  color: var(--ow-warn);
+  border-color: var(--ow-warn-line);
+}
+.ow-button-danger:hover:not(:disabled) {
+  background: var(--ow-warn-soft);
+}
+.ow-button-danger-fill {
+  border-color: transparent;
+  background: var(--ow-danger-fill);
+  color: #fff;
+}
+.ow-button-danger-fill:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ow-danger-fill) 85%, #fff);
+}
+
+.ow-button-small {
+  height: 28px;
+  padding: 0 var(--ow-space-3);
+  font-size: var(--ow-fs-xs);
+}
+
+/* Square icon-only button; its accessible name is on aria-label, its tooltip on data-tip. */
+.ow-icon-button {
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ow-radius-sm);
+  background: transparent;
+  color: var(--ow-text-muted);
+  cursor: pointer;
+  transition:
+    background-color var(--ow-dur-fast) linear,
+    color var(--ow-dur-fast) linear;
+}
+.ow-icon-button:hover:not(:disabled) {
+  background: var(--ow-hover);
+  color: var(--ow-text);
+}
+.ow-icon-button.is-danger:hover:not(:disabled) {
+  background: var(--ow-warn-soft);
+  color: var(--ow-warn);
+}
+.ow-icon-button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* ---- Fields ---- */
+
+.ow-input {
+  width: 100%;
+  height: 34px;
+  padding: 0 var(--ow-space-3);
+  border-radius: var(--ow-radius-sm);
+  border: 1px solid var(--ow-hairline-strong);
+  border-bottom-color: color-mix(in srgb, var(--ow-text) 26%, transparent);
+  background: var(--ow-field);
+  font-size: var(--ow-fs-sm);
+  transition:
+    border-color var(--ow-dur-fast) linear,
+    background-color var(--ow-dur-fast) linear;
+}
+.ow-input::placeholder {
+  color: var(--ow-text-faint);
+}
+.ow-input:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--ow-text) 26%, transparent);
+}
+.ow-input:focus-visible,
+.ow-input:focus {
+  border-color: var(--ow-accent);
+  box-shadow: 0 0 0 1px var(--ow-accent);
+}
+.ow-input:disabled {
+  opacity: 0.5;
+}
+.ow-input[aria-invalid="true"] {
+  border-color: var(--ow-warn);
+}
+select.ow-input {
+  appearance: none;
+  padding-right: 32px;
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--ow-text-muted) 50%),
+    linear-gradient(135deg, var(--ow-text-muted) 50%, transparent 50%);
+  background-position:
+    calc(100% - 17px) 50%,
+    calc(100% - 12px) 50%;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+  cursor: pointer;
+}
+select.ow-input option {
+  background: var(--ow-glass-solid);
+}
+
+.ow-search-field {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.ow-search-field > svg {
+  position: absolute;
+  left: 10px;
+  color: var(--ow-text-faint);
+  pointer-events: none;
+}
+.ow-search-field > .ow-input {
+  padding-left: 34px;
+}
+
+.ow-hotkey {
+  cursor: pointer;
+  font-weight: 650;
+  letter-spacing: 0.03em;
+}
+
+.ow-label {
+  font-size: var(--ow-fs-xs);
+  font-weight: 600;
+  color: var(--ow-text-muted);
+}
+
+.ow-hint {
+  font-size: var(--ow-fs-xs);
+  color: var(--ow-warn);
+}
+
+.ow-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ow-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ow-space-2);
+}
+.ow-row > .ow-input {
+  flex: 1;
+  width: auto;
+  min-width: 160px;
+}
+.ow-row > .ow-input.ow-number {
+  flex: 0 0 80px;
+  min-width: 0;
+}
+
+.ow-folder {
+  display: flex;
+  gap: var(--ow-space-2);
+  align-items: center;
+}
+.ow-folder-path {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--ow-space-2);
+  height: 34px;
+  padding: 0 var(--ow-space-3);
+  border-radius: var(--ow-radius-sm);
+  border: 1px solid var(--ow-hairline);
+  background: var(--ow-field);
+  font-size: var(--ow-fs-sm);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: text;
+}
+
+/* ---- Switch: a native checkbox drawn as a toggle (role and keyboard stay native) ---- */
+
+.ow-switch {
+  appearance: none;
+  position: relative;
+  flex: none;
+  width: 40px;
+  height: 22px;
+  margin: 0;
+  border-radius: var(--ow-radius-pill);
+  border: 1px solid color-mix(in srgb, var(--ow-text) 45%, transparent);
+  background: transparent;
+  cursor: pointer;
+  transition:
+    background-color var(--ow-dur) var(--ow-ease),
+    border-color var(--ow-dur) var(--ow-ease);
+}
+.ow-switch::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 4px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--ow-text-muted);
+  transform: translateY(-50%);
+  transition:
+    left var(--ow-dur) var(--ow-ease),
+    width var(--ow-dur) var(--ow-ease),
+    background-color var(--ow-dur) var(--ow-ease);
+}
+.ow-switch:hover:not(:disabled)::after {
+  width: 14px;
+}
+.ow-switch:checked {
+  border-color: var(--ow-accent);
+  background: var(--ow-accent);
+}
+.ow-switch:checked::after {
+  left: 22px;
+  background: var(--ow-on-accent);
+}
+.ow-switch:checked:hover:not(:disabled)::after {
+  left: 20px;
+}
+.ow-switch:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+/* Waiting for the backend: the knob breathes, nothing moves. */
+.ow-switch[aria-busy="true"]::after {
+  animation: ow-breathe 1s var(--ow-ease-in-out) infinite alternate;
+}
+@keyframes ow-breathe {
+  to {
+    opacity: 0.35;
+  }
+}
+
+/* ---- Segmented control: native radios drawn as one bar ---- */
+
+.ow-segmented {
+  display: inline-flex;
+  padding: 3px;
+  gap: 2px;
+  border-radius: var(--ow-radius-md);
+  border: 1px solid var(--ow-hairline);
+  background: var(--ow-field);
+}
+.ow-segment {
+  position: relative;
+}
+.ow-segment input {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  margin: 0;
+  cursor: pointer;
+}
+.ow-segment span {
+  display: grid;
+  place-items: center;
+  min-width: 64px;
+  height: 28px;
+  padding: 0 var(--ow-space-3);
+  border-radius: 7px;
+  font-size: var(--ow-fs-sm);
+  font-weight: 600;
+  color: var(--ow-text-muted);
+  transition:
+    background-color var(--ow-dur-fast) linear,
+    color var(--ow-dur-fast) linear;
+}
+.ow-segment input:hover + span {
+  color: var(--ow-text);
+  background: var(--ow-hover);
+}
+.ow-segment input:checked + span {
+  color: var(--ow-on-accent);
+  background: var(--ow-accent);
+  box-shadow: var(--ow-shadow-1);
+}
+.ow-segment input:focus-visible + span {
+  box-shadow: var(--ow-focus-ring);
+}
+
+/* ---- Slider ---- */
+
+.ow-range {
+  flex: 1;
+  min-width: 140px;
+  height: 22px;
+  margin: 0;
+  background: transparent;
+  appearance: none;
+  cursor: pointer;
+  --fill: 50%;
+}
+.ow-range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(
+    90deg,
+    var(--ow-accent) 0 var(--fill),
+    color-mix(in srgb, var(--ow-text) 22%, transparent) var(--fill) 100%
+  );
+}
+.ow-range::-webkit-slider-thumb {
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  margin-top: -7px;
+  border-radius: 50%;
+  border: 4px solid var(--ow-glass-solid);
+  background: var(--ow-accent);
+  box-shadow: 0 0 0 1px var(--ow-hairline-strong), var(--ow-shadow-1);
+  transition: border-width var(--ow-dur-fast) var(--ow-ease);
+}
+.ow-range:hover:not(:disabled)::-webkit-slider-thumb {
+  border-width: 3px;
+}
+.ow-range:focus-visible {
+  box-shadow: none;
+}
+.ow-range:focus-visible::-webkit-slider-thumb {
+  box-shadow: var(--ow-focus-ring);
+}
+.ow-range:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.ow-range-value {
+  min-width: 4ch;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--ow-text-muted);
+}
+
+/* ---- Tags ---- */
+
+.ow-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.ow-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  height: 22px;
+  padding: 0 3px 0 8px;
+  border-radius: var(--ow-radius-pill);
+  font-size: var(--ow-fs-xs);
+  font-weight: 600;
+  color: color-mix(in srgb, var(--ow-accent) 55%, var(--ow-text));
+  background: var(--ow-accent-soft);
+  border: 1px solid color-mix(in srgb, var(--ow-accent) 30%, transparent);
+}
+.ow-tag::before {
+  content: "#";
+  margin-right: 1px;
+  opacity: 0.6;
+}
+.ow-tag-static {
+  padding-right: 8px;
+}
+.ow-tag-remove {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: inherit;
+  opacity: 0.85;
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+}
+.ow-tag-remove:hover:not(:disabled) {
+  opacity: 1;
+  background: var(--ow-hover);
+}
+.ow-tag-input {
+  width: 92px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--ow-radius-pill);
+  border: 1px dashed var(--ow-hairline-strong);
+  background: none;
+  font-size: var(--ow-fs-xs);
+  transition:
+    width var(--ow-dur) var(--ow-ease),
+    border-color var(--ow-dur-fast) linear;
+}
+.ow-tag-input::placeholder {
+  color: var(--ow-text-faint);
+}
+.ow-tag-input:focus {
+  width: 130px;
+  border-style: solid;
+  border-color: var(--ow-accent);
+  box-shadow: none;
+}
+
+/* ---- Context menu ---- */
+
+.ow-menu {
+  position: fixed;
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  min-width: 190px;
+  padding: 5px;
+  border-radius: var(--ow-radius-md);
+  border: 1px solid var(--ow-hairline-strong);
+  background: var(--ow-glass-solid);
+  box-shadow: var(--ow-shadow-3);
+  animation: ow-pop-in var(--ow-dur-fast) var(--ow-ease);
+}
+.ow-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 32px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--ow-radius-sm);
+  background: none;
+  color: var(--ow-text);
+  font-size: var(--ow-fs-sm);
+  text-align: left;
+  cursor: pointer;
+}
+.ow-menu-item:hover,
+.ow-menu-item:focus-visible {
+  background: var(--ow-hover);
+  box-shadow: none;
+}
+.ow-menu-item:focus-visible {
+  box-shadow: inset 0 0 0 1px var(--ow-accent-line);
+}
+.ow-menu-danger {
+  color: var(--ow-warn);
+}
+.ow-menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--ow-hairline);
+}
+
+/* ---- Confirmations ---- */
+
+.ow-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ow-space-3);
+  padding: var(--ow-space-3) var(--ow-space-4);
+  border-radius: var(--ow-radius-md);
+  border: 1px solid var(--ow-accent-line);
+  background: var(--ow-glass-solid);
+  font-size: var(--ow-fs-sm);
+}
+.ow-confirm-danger {
+  border-color: var(--ow-warn-line);
+}
