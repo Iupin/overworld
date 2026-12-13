@@ -76,6 +76,8 @@ export interface AudioDevice {
 export interface AudioApp {
   exe: string;
   name: string;
+  /** Producing sound now. */
+  playing: boolean;
 }
 
 /** One source audio track stored in a clip. */

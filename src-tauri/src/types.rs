@@ -128,6 +128,8 @@ pub struct AudioDevice {
 pub struct AudioApp {
     pub exe: String,
     pub name: String,
+    /// Producing sound now (its session's peak meter is above zero).
+    pub playing: bool,
 }
 
 /// One source audio track stored in a clip.

@@ -51,12 +51,12 @@ pub struct ProcEntry {
 }
 
 /// Parent links of a process list, guarding against stale parent pids and cycles.
-struct ProcTree<'a> {
+pub(crate) struct ProcTree<'a> {
     by_pid: HashMap<u32, &'a ProcEntry>,
 }
 
 impl<'a> ProcTree<'a> {
-    fn new(procs: &'a [ProcEntry]) -> Self {
+    pub(crate) fn new(procs: &'a [ProcEntry]) -> Self {
         ProcTree { by_pid: procs.iter().map(|p| (p.pid, p)).collect() }
     }
 
@@ -72,7 +72,7 @@ impl<'a> ProcTree<'a> {
     }
 
     /// Strict ancestors of `pid`, nearest first; stops at a cycle.
-    fn ancestors(&self, pid: u32) -> Vec<u32> {
+    pub(crate) fn ancestors(&self, pid: u32) -> Vec<u32> {
         let mut seen = HashSet::from([pid]);
         let mut chain = Vec::new();
         let mut current = self.by_pid.get(&pid).copied();

@@ -38,9 +38,11 @@ pub async fn list_microphones() -> Result<Vec<AudioDevice>> {
     blocking(audio::list_microphones).await
 }
 
+/// Applications with audio sessions, leaving out Overworld and the current game.
 #[tauri::command]
-pub async fn list_audio_apps() -> Result<Vec<AudioApp>> {
-    blocking(|| Ok(audio::list_audio_apps())).await
+pub async fn list_audio_apps(app: AppHandle) -> Result<Vec<AudioApp>> {
+    let game_pid = app::state(&app)?.engine.current_target_pid();
+    blocking(move || Ok(audio::list_audio_apps(game_pid))).await
 }
 
 #[tauri::command]

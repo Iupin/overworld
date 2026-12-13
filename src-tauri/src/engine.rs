@@ -235,6 +235,12 @@ impl<R: Recording> Engine<R> {
         lock(&self.current).clone()
     }
 
+    /// The pid of the current game's capture target, if a game is current.
+    pub fn current_target_pid(&self) -> Option<u32> {
+        lock(&self.current).as_ref()?;
+        lock(&self.target).as_ref().map(|t| t.pid)
+    }
+
     /// The exe of the current game's capture target, if a game is current.
     pub fn current_target_exe(&self) -> Option<std::path::PathBuf> {
         lock(&self.current).as_ref()?;

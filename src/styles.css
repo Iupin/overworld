@@ -197,6 +197,18 @@ select {
   border-color: color-mix(in srgb, var(--ow-warn) 50%, transparent);
 }
 
+/* An application producing sound now, in the Settings list. */
+.ow-chip-playing {
+  padding: 1px 8px;
+  font-size: 11px;
+  color: var(--ow-accent);
+  border-color: color-mix(in srgb, var(--ow-accent) 50%, transparent);
+}
+
+.ow-app-exe {
+  font-size: 12px;
+}
+
 .ow-mic {
   display: inline-grid;
   place-items: center;

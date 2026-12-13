@@ -25,6 +25,8 @@ const BITRATES: { value: BitratePreset; label: string }[] = [
   { value: "high", label: "High" },
 ];
 const MAX_ALLOWED_APPS = 6;
+/** How often the list of applications with sound is refreshed while Settings is open. */
+export const AUDIO_APPS_REFRESH_MS = 3000;
 /** Select value for "No microphone" (device ids are never empty). */
 const NO_MIC = "";
 
@@ -81,7 +83,6 @@ export default function Settings({ settings, onChange }: Props) {
   const [volumeDraft, setVolumeDraft] = useState(settings.audio.micVolume);
   const [pendingDir, setPendingDir] = useState<string | null>(null);
   const [moving, setMoving] = useState(false);
-  const [appChoice, setAppChoice] = useState("");
   const [exeDraft, setExeDraft] = useState("");
   const [ignoreDraft, setIgnoreDraft] = useState("");
 
@@ -153,9 +154,6 @@ export default function Settings({ settings, onChange }: Props) {
         setMics([]);
         setLoadError("mics", e);
       });
-    listAudioApps()
-      .then((apps) => !cancelled && setAudioApps(apps))
-      .catch((e) => !cancelled && setLoadError("apps", e));
     getAbout()
       .then((a) => !cancelled && setLegacy(a.legacyCapture))
       .catch((e) => !cancelled && setLoadError("about", e));
@@ -163,6 +161,18 @@ export default function Settings({ settings, onChange }: Props) {
       cancelled = true;
     };
   }, [setLoadError]);
+
+  // The applications with sound: now, every few seconds while this view is open, and
+  // whenever the window gains focus.
+  useEffect(() => {
+    loadAudioApps();
+    const timer = window.setInterval(loadAudioApps, AUDIO_APPS_REFRESH_MS);
+    window.addEventListener("focus", loadAudioApps);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", loadAudioApps);
+    };
+  }, [loadAudioApps]);
 
   // ---- Clips folder ----
 
@@ -203,8 +213,14 @@ export default function Settings({ settings, onChange }: Props) {
 
   const allowed = settings.audio.allowedApps;
   const appsFull = allowed.length >= MAX_ALLOWED_APPS;
-  const appOptions = audioApps.filter((a) => !includesName(allowed, a.exe));
-  const chosenApp = appOptions.some((a) => a.exe === appChoice) ? appChoice : "";
+  // Every application with sound (playing ones first, as listed), then allowed ones that
+  // have none right now, so they can still be unticked.
+  const appRows: (AudioApp & { allowed: boolean })[] = [
+    ...audioApps.map((a) => ({ ...a, allowed: includesName(allowed, a.exe) })),
+    ...allowed
+      .filter((exe) => !audioApps.some((a) => a.exe.toLowerCase() === exe.toLowerCase()))
+      .map((exe) => ({ exe, name: exe, playing: false, allowed: true })),
+  ];
 
   function addAllowed(exe: string) {
     const name = exe.trim();
@@ -227,10 +243,16 @@ export default function Settings({ settings, onChange }: Props) {
 
   function removeAllowed(exe: string) {
     void update(
-      (s) => ({
-        ...s,
-        audio: { ...s.audio, allowedApps: s.audio.allowedApps.filter((a) => a !== exe) },
-      }),
+      (s) =>
+        includesName(s.audio.allowedApps, exe)
+          ? {
+              ...s,
+              audio: {
+                ...s.audio,
+                allowedApps: s.audio.allowedApps.filter((a) => a.toLowerCase() !== exe.toLowerCase()),
+              },
+            }
+          : s,
       "apps",
     );
   }
@@ -485,60 +507,40 @@ export default function Settings({ settings, onChange }: Props) {
         </div>
 
         <fieldset className="ow-fieldset" disabled={legacy}>
-          <legend className="ow-label">Allowed applications</legend>
+          <legend className="ow-label">Other applications</legend>
+          <p className="ow-note">
+            Game audio and the selected microphone are always recorded. Other applications are recorded only
+            when ticked.
+          </p>
           {legacy && <p className="ow-note">On this version of Windows, clips include all system sound.</p>}
-          {allowed.length > 0 && (
-            <ul className="ow-list">
-              {allowed.map((exe) => (
-                <li key={exe} className="ow-list-item">
-                  <span className="ow-list-text">{exe}</span>
-                  <button
-                    type="button"
-                    className="ow-button ow-button-small"
-                    aria-label={`Remove ${exe}`}
-                    onClick={() => removeAllowed(exe)}
-                  >
-                    Remove
-                  </button>
+          {appRows.length > 0 ? (
+            <ul className="ow-list ow-app-list" aria-label="Applications">
+              {appRows.map((app) => (
+                <li key={app.exe.toLowerCase()} className="ow-list-item">
+                  <label className="ow-check ow-app">
+                    <input
+                      type="checkbox"
+                      checked={app.allowed}
+                      disabled={!app.allowed && appsFull}
+                      onChange={(e) => (e.target.checked ? addAllowed(app.exe) : removeAllowed(app.exe))}
+                    />
+                    <span className="ow-list-text">{app.name}</span>
+                    {app.name.toLowerCase() !== app.exe.toLowerCase() && (
+                      <span className="ow-muted ow-app-exe">{app.exe}</span>
+                    )}
+                    {app.playing && <span className="ow-chip ow-chip-playing">playing</span>}
+                  </label>
                 </li>
               ))}
             </ul>
+          ) : (
+            <p className="ow-note">No application is using sound right now.</p>
           )}
-          <div className="ow-row">
-            <select
-              className="ow-input"
-              aria-label="Playing sound now"
-              value={chosenApp}
-              disabled={appsFull}
-              onChange={(e) => setAppChoice(e.target.value)}
-            >
-              <option value="">Choose an application playing sound</option>
-              {appOptions.map((a) => (
-                <option key={a.exe} value={a.exe}>
-                  {a.name}
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              className="ow-button"
-              disabled={appsFull || chosenApp === ""}
-              onClick={() => {
-                addAllowed(chosenApp);
-                setAppChoice("");
-              }}
-            >
-              Add application
-            </button>
-            <button type="button" className="ow-button" onClick={loadAudioApps}>
-              Refresh list
-            </button>
-          </div>
           <div className="ow-row">
             <input
               className="ow-input"
               aria-label="Executable name"
-              placeholder="e.g. discord.exe"
+              placeholder="Not listed? Type its name, e.g. discord.exe"
               spellCheck={false}
               value={exeDraft}
               disabled={appsFull}

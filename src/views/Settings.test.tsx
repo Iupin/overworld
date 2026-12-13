@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import type { About, Settings as AppSettings } from "../types";
@@ -23,7 +23,7 @@ import {
   pickFolder,
   updateSettings,
 } from "../api";
-import Settings from "./Settings";
+import Settings, { AUDIO_APPS_REFRESH_MS } from "./Settings";
 
 const base: AppSettings = {
   setupComplete: true,
@@ -89,8 +89,8 @@ describe("Settings", () => {
       { id: "{mic-array}", name: "Microphone Array", isDefault: true },
     ]);
     vi.mocked(listAudioApps).mockReset().mockResolvedValue([
-      { exe: "Discord.exe", name: "Discord" },
-      { exe: "Spotify.exe", name: "Spotify" },
+      { exe: "player.exe", name: "Music Player", playing: true },
+      { exe: "discord.exe", name: "Discord", playing: false },
     ]);
     vi.mocked(getAbout).mockReset().mockResolvedValue(about(false));
     vi.mocked(open).mockReset();
@@ -254,21 +254,79 @@ describe("Settings", () => {
     await vi.waitFor(() => expect(lastUpdate()?.audio.micVolume).toBe(40));
   });
 
-  it("adds Discord.exe from the app list and removes it again", async () => {
+  it("lists applications with sound as tick boxes, playing first, and ticks and unticks them", async () => {
     const user = userEvent.setup();
     renderSettings();
-    await screen.findByRole("option", { name: "Discord" });
-    await user.selectOptions(screen.getByLabelText("Playing sound now"), "Discord");
-    await user.click(screen.getByRole("button", { name: "Add application" }));
+    const list = await screen.findByRole("list", { name: "Applications" });
+    const rows = within(list).getAllByRole("checkbox");
+    expect(rows.map((r) => r.closest("label")?.textContent)).toEqual([
+      "Music Playerplayer.exeplaying",
+      "Discorddiscord.exe",
+    ]);
+    expect(rows.every((r) => !(r as HTMLInputElement).checked)).toBe(true);
+    expect(
+      screen.getByText(
+        "Game audio and the selected microphone are always recorded. Other applications are recorded only when ticked.",
+      ),
+    ).toBeInTheDocument();
 
-    await vi.waitFor(() => expect(lastUpdate()?.audio.allowedApps).toContain("Discord.exe"));
-    // The normalised name the backend returns is what is shown.
-    const remove = await screen.findByRole("button", { name: "Remove discord.exe" });
-    expect(screen.queryByRole("option", { name: "Discord" })).toBeNull();
+    await user.click(screen.getByRole("checkbox", { name: /Discord/ }));
+    await vi.waitFor(() => expect(lastUpdate()?.audio.allowedApps).toEqual(["discord.exe"]));
+    await vi.waitFor(() => expect(screen.getByRole("checkbox", { name: /Discord/ })).toBeChecked());
 
-    await user.click(remove);
+    await user.click(screen.getByRole("checkbox", { name: /Discord/ }));
     await vi.waitFor(() => expect(lastUpdate().audio.allowedApps).toEqual([]));
-    expect(screen.queryByRole("button", { name: "Remove discord.exe" })).toBeNull();
+    await vi.waitFor(() => expect(screen.getByRole("checkbox", { name: /Discord/ })).not.toBeChecked());
+  });
+
+  it("keeps an allowed application without sound listed and ticked so it can be unticked", async () => {
+    const user = userEvent.setup();
+    renderSettings({ ...base, audio: { ...base.audio, allowedApps: ["teamspeak.exe"] } });
+    const box = await screen.findByRole("checkbox", { name: /teamspeak\.exe/ });
+    expect(box).toBeChecked();
+    await user.click(box);
+    await vi.waitFor(() => expect(lastUpdate()?.audio.allowedApps).toEqual([]));
+  });
+
+  it("refreshes the application list every few seconds and when the window gains focus", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      renderSettings();
+      await vi.waitFor(() => expect(listAudioApps).toHaveBeenCalledTimes(1));
+      vi.mocked(listAudioApps).mockResolvedValue([
+        { exe: "discord.exe", name: "Discord", playing: true },
+        { exe: "player.exe", name: "Music Player", playing: false },
+      ]);
+      await act(async () => {
+        vi.advanceTimersByTime(AUDIO_APPS_REFRESH_MS);
+      });
+      await vi.waitFor(() => expect(listAudioApps).toHaveBeenCalledTimes(2));
+      await vi.waitFor(() =>
+        expect(screen.getAllByRole("checkbox")[0].closest("label")).toHaveTextContent("Discord"),
+      );
+      act(() => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      await vi.waitFor(() => expect(listAudioApps).toHaveBeenCalledTimes(3));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops refreshing the application list when Settings closes", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const view = renderSettings();
+      await vi.waitFor(() => expect(listAudioApps).toHaveBeenCalledTimes(1));
+      view.unmount();
+      await act(async () => {
+        vi.advanceTimersByTime(AUDIO_APPS_REFRESH_MS * 3);
+      });
+      window.dispatchEvent(new Event("focus"));
+      expect(listAudioApps).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("adds a typed exe name and ignores duplicates whatever their case", async () => {
@@ -291,11 +349,11 @@ describe("Settings", () => {
   it("allows at most 6 applications", async () => {
     const six = ["a.exe", "b.exe", "c.exe", "d.exe", "e.exe", "f.exe"];
     renderSettings({ ...base, audio: { ...base.audio, allowedApps: six } });
-    await screen.findByRole("option", { name: "Discord" });
+    await screen.findByRole("checkbox", { name: /Discord/ });
     expect(screen.getByText("Up to 6 applications")).toBeInTheDocument();
-    expect(screen.getByLabelText("Playing sound now")).toBeDisabled();
+    expect(screen.getByRole("checkbox", { name: /Discord/ })).toBeDisabled();
+    expect(screen.getByRole("checkbox", { name: /a\.exe/ })).toBeEnabled();
     expect(screen.getByLabelText("Executable name")).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Add application" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Add executable" })).toBeDisabled();
   });
 
@@ -347,12 +405,13 @@ describe("Settings", () => {
 
   it("clears the application list error once the list loads", async () => {
     vi.mocked(listAudioApps).mockRejectedValueOnce({ kind: "audio", message: "cannot list applications" });
-    const user = userEvent.setup();
     renderSettings();
     await screen.findByText(/cannot list applications/);
-    await user.click(screen.getByRole("button", { name: "Refresh list" }));
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
     await vi.waitFor(() => expect(screen.queryByText(/cannot list applications/)).toBeNull());
-    expect(await screen.findByRole("option", { name: "Discord" })).toBeInTheDocument();
+    expect(await screen.findByRole("checkbox", { name: /Discord/ })).toBeInTheDocument();
   });
 
   it("disables the allowed applications and shows the legacy note when legacyCapture", async () => {
@@ -361,16 +420,14 @@ describe("Settings", () => {
     expect(
       await screen.findByText("On this version of Windows, clips include all system sound."),
     ).toBeInTheDocument();
-    expect(screen.getByLabelText("Playing sound now")).toBeDisabled();
     expect(screen.getByLabelText("Executable name")).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Add application" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Add executable" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Remove discord.exe" })).toBeDisabled();
+    expect(await screen.findByRole("checkbox", { name: /Discord/ })).toBeDisabled();
   });
 
   it("shows no legacy note and enables the applications otherwise", async () => {
     renderSettings();
-    await screen.findByRole("option", { name: "Discord" });
+    await screen.findByRole("checkbox", { name: /Discord/ });
     await vi.waitFor(() => expect(getAbout).toHaveBeenCalled());
     expect(screen.queryByText("On this version of Windows, clips include all system sound.")).toBeNull();
     expect(screen.getByLabelText("Executable name")).toBeEnabled();
