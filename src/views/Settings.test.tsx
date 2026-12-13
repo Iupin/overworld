@@ -160,10 +160,14 @@ describe("Settings", () => {
     expect(lastUpdate()).toMatchObject({ maxHeight: 1080, fps: 30, bitrate: "high" });
   });
 
-  it("describes the quality levels as quality targets with a cap", () => {
+  it("describes the quality levels in words true for every encoder", () => {
     renderSettings();
     expect(screen.getByRole("radiogroup", { name: "Picture quality" })).toBeInTheDocument();
-    expect(screen.getByText(/only the data a scene needs for this quality, up to a cap/)).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Higher keeps more detail and makes larger files. With NVIDIA and AMD graphics, calm scenes take less space than busy ones.",
+      ),
+    ).toBeInTheDocument();
   });
 
   it("notes that changing video settings during a game restarts the buffer", () => {

@@ -230,6 +230,10 @@ pub(crate) fn run(
     // opened meanwhile is seen as open by the first `state` below, so the test stays silent.
     let _monitoring = board.monitor();
     let mut seen_epoch = board.state().1;
+    // A capture that registered between `monitor` and `state` must not wait for an
+    // acknowledgement that would never come: nothing has been written yet, and the first
+    // `state` in the loop sees it open, so the test starts muted.
+    board.acknowledge(seen_epoch);
     let started = Instant::now();
     let mut monitor = Monitor::default();
     let mut captured = Vec::with_capacity(BLOCK_FRAMES * 8);

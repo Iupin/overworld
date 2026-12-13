@@ -530,7 +530,7 @@ export default function Settings({ settings, onChange, initialSection = "recordi
               </Setting>
               <Setting
                 label="Picture quality"
-                description="Clips use only the data a scene needs for this quality, up to a cap for busy scenes. Higher keeps more detail and makes larger files."
+                description="Higher keeps more detail and makes larger files. With NVIDIA and AMD graphics, calm scenes take less space than busy ones."
               >
                 <Segmented
                   label="Picture quality"
