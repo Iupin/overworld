@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::audio_source::{AudioBackend, AudioHandle};
 use super::child::{ffmpeg_exe, process_alive};
+use super::supervisor::View;
 use super::*;
 use crate::audio::{slot_labels, SourceReport};
 use crate::types::{GameSource, RecorderStatus};
@@ -373,6 +374,97 @@ fn stale_session_folders_are_removed_on_creation() {
     assert!(root.path().join("keep-me").exists());
 }
 
+fn view(buffer: &Path) -> Mutex<View> {
+    Mutex::new(View {
+        game: game("Hades"),
+        buffer: buffer.to_path_buf(),
+        labels: Vec::new(),
+        keep_seconds: 30,
+        saves: 0,
+        video_pid: None,
+        audio_pid: None,
+        ended: false,
+        delete_when_saved: None,
+        audio_gave_up: false,
+    })
+}
+
+#[test]
+fn the_last_running_save_deletes_an_ended_sessions_buffer() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("session-1-1");
+    std::fs::create_dir_all(dir.join("100")).unwrap();
+    std::fs::write(dir.join("100").join("v_000001.ts"), b"x").unwrap();
+    let view = view(&dir.join("100"));
+    lock(&view).saves = 2;
+    let (first, second) = (SaveGuard(&view), SaveGuard(&view));
+    release_buffer(&view, dir.clone());
+    assert!(dir.exists(), "deleted under running saves");
+    assert!(lock(&view).ended, "no new save may begin");
+    drop(first);
+    assert!(dir.exists(), "deleted while a save still runs");
+    drop(second);
+    // Deleted on a background thread, so the save does not wait for it.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while dir.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!dir.exists(), "the last save must delete the buffer");
+}
+
+#[test]
+fn an_ended_sessions_buffer_without_saves_is_deleted_at_once() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("session-1-2");
+    std::fs::create_dir_all(&dir).unwrap();
+    let view = view(&dir);
+    release_buffer(&view, dir.clone());
+    assert!(!dir.exists());
+}
+
+#[test]
+fn no_save_can_begin_once_the_session_has_ended() {
+    let root = tempfile::tempdir().unwrap();
+    let view = view(root.path());
+    assert!(register_save(&view).is_ok());
+    lock(&view).saves = 0;
+    release_buffer(&view, root.path().join("gone"));
+    assert!(matches!(register_save(&view), Err(AppError::NotRecording)));
+    assert_eq!(lock(&view).saves, 0);
+}
+
+#[test]
+fn housekeeping_deletes_a_large_backlog_in_capped_rounds() {
+    use super::supervisor::{delete_round, DELETES_PER_ROUND};
+    let root = tempfile::tempdir().unwrap();
+    let victims: Vec<PathBuf> = (0..100)
+        .map(|n| {
+            let path = root.path().join(format!("v_{n:06}.ts"));
+            std::fs::write(&path, b"x").unwrap();
+            path
+        })
+        .collect();
+    let remaining = || victims.iter().filter(|p| p.exists()).count();
+    let view = view(root.path());
+    // A save in progress, or a clip length changed since the victims were chosen: nothing.
+    lock(&view).saves = 1;
+    assert_eq!(delete_round(&view, 30, &victims), 0);
+    lock(&view).saves = 0;
+    assert_eq!(delete_round(&view, 5, &victims), 0);
+    assert_eq!(remaining(), 100);
+    // One round deletes at most the cap; later rounds (re-choosing what is left) finish.
+    assert_eq!(delete_round(&view, 30, &victims), DELETES_PER_ROUND);
+    assert_eq!(remaining(), 100 - DELETES_PER_ROUND);
+    let mut rounds = 1;
+    while remaining() > 0 {
+        let left: Vec<PathBuf> = victims.iter().filter(|p| p.exists()).cloned().collect();
+        assert!(delete_round(&view, 30, &left) <= DELETES_PER_ROUND);
+        rounds += 1;
+        assert!(rounds <= 10, "backlog not worked off");
+    }
+    assert_eq!(rounds, 100_usize.div_ceil(DELETES_PER_ROUND));
+}
+
 // ---- integration (bundled ffmpeg) ----
 
 #[test]
@@ -613,6 +705,9 @@ fn overlapping_saves_both_succeed() {
     let s = settings(5, &root.path().join("clips"), true);
     recorder.start(game("Hades"), target(), &s).unwrap();
     record_for(&recorder, &mut pids, 4.0);
+    // Both saves must be inside the save path at the same moment to get through.
+    let gate = Arc::new(save::SaveGate::rendezvous(2));
+    recorder.gate_next_saves(gate.clone(), 2);
     let saves: Vec<_> = (0..2)
         .map(|_| {
             let (recorder, s, thumbs) = (recorder.clone(), s.clone(), root.path().join("thumbs"));
@@ -623,6 +718,8 @@ fn overlapping_saves_both_succeed() {
         .into_iter()
         .map(|t| t.join().unwrap().unwrap())
         .collect();
+    recorder.disarm_save_gate();
+    assert!(!gate.timed_out(), "the saves did not overlap");
     assert_ne!(saved[0].path, saved[1].path);
     for clip in &saved {
         assert_eq!(probe(&clip.path).audio, 3, "{}", clip.path.display());
@@ -816,8 +913,8 @@ fn monitor_mode_pauses_video_in_the_background() {
         panic!("not recording")
     };
     recorder.set_foreground(false);
-    assert!(wait_for(&recorder, &mut pids, 5, |r| r.pids().0.is_none()));
-    assert!(matches!(recorder.status(), RecorderStatus::Paused { .. }));
+    assert!(wait_for(&recorder, &mut pids, 5, |r| r.pids().0.is_none()
+        && matches!(r.status(), RecorderStatus::Paused { .. })));
     assert!(!process_alive(video));
     record_for(&recorder, &mut pids, 1.0);
     recorder.set_foreground(true);
@@ -895,6 +992,438 @@ fn starting_again_replaces_the_session() {
     assert!(
         matches!(recorder.status(), RecorderStatus::Buffering { ref game, .. } if game.name == "Celeste")
     );
+    recorder.stop();
+    pids.assert_all_gone();
+}
+
+/// Audio whose first `fails` starts fail, then tones.
+struct FlakyAudio {
+    fails: Mutex<u32>,
+}
+
+impl AudioBackend for FlakyAudio {
+    fn start(
+        &self,
+        mode: AudioMode,
+        pid: u32,
+        settings: AudioSettings,
+        pipe: &str,
+        on_report: Box<dyn Fn(SourceReport) + Send>,
+    ) -> Result<Box<dyn AudioHandle>> {
+        {
+            let mut fails = lock(&self.fails);
+            if *fails > 0 {
+                *fails -= 1;
+                return Err(AppError::InvalidInput("not yet".into()));
+            }
+        }
+        ToneAudio.start(mode, pid, settings, pipe, on_report)
+    }
+}
+
+/// Audio that reports labels other than the slot layout of its settings.
+struct MislabeledAudio;
+
+impl AudioBackend for MislabeledAudio {
+    fn start(
+        &self,
+        _: AudioMode,
+        _: u32,
+        _: AudioSettings,
+        pipe: &str,
+        _: Box<dyn Fn(SourceReport) + Send>,
+    ) -> Result<Box<dyn AudioHandle>> {
+        Ok(Box::new(ToneServer::start(
+            pipe,
+            vec!["Game".into(), "Extra".into(), "More".into()],
+        )?))
+    }
+}
+
+fn session_dir(recorder: &Recorder) -> PathBuf {
+    recorder
+        .buffer_dir()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+/// Starts a save held open by a gate (after it chose its segments), runs `interrupt`
+/// while it is held, checks the buffer survives, releases it, and returns the clip.
+fn save_held_open_across(
+    recorder: &Arc<Recorder>,
+    s: &Settings,
+    thumbs: PathBuf,
+    interrupt: impl FnOnce(),
+) -> SavedClip {
+    let dir = session_dir(recorder);
+    let gate = Arc::new(save::SaveGate::hold());
+    recorder.gate_next_saves(gate.clone(), 1);
+    let save = {
+        let (recorder, s) = (recorder.clone(), s.clone());
+        std::thread::spawn(move || recorder.save_clip(&s, &thumbs))
+    };
+    // Fail, not hang, if the save never reaches the gate.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !gate.wait_arrived(1, Duration::from_millis(100)) {
+        if save.is_finished() || Instant::now() > deadline {
+            recorder.disarm_save_gate();
+            gate.release();
+            panic!(
+                "the save did not reach the gate: {:?}",
+                save.join().map(|r| r.err())
+            );
+        }
+    }
+    interrupt();
+    assert!(dir.exists(), "the buffer was deleted under a running save");
+    gate.release();
+    let saved = save
+        .join()
+        .unwrap()
+        .expect("the save in progress must succeed");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while dir.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !dir.exists(),
+        "the buffer must be deleted once the save is done"
+    );
+    saved
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg for about 8 s"]
+fn a_save_in_progress_survives_stop() {
+    let root = tempfile::tempdir().unwrap();
+    let (recorder, _) = recorder(&root.path().join("buffer"), Arc::new(ToneAudio));
+    let recorder = Arc::new(recorder);
+    let mut pids = Pids::default();
+    let s = settings(5, &root.path().join("clips"), true);
+    recorder.start(game("Hades"), target(), &s).unwrap();
+    record_for(&recorder, &mut pids, 4.0);
+    let saved = save_held_open_across(&recorder, &s, root.path().join("thumbs"), || {
+        let begun = Instant::now();
+        recorder.stop();
+        println!("stop took {:?} with a save held open", begun.elapsed());
+        assert!(
+            begun.elapsed() < Duration::from_secs(5),
+            "stop waited for the save"
+        );
+        pids.assert_all_gone();
+    });
+    let probed = probe(&saved.path);
+    assert!(probed.duration >= 3.0, "{}", probed.duration);
+    assert_eq!(probed.audio, 3);
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg for about 8 s"]
+fn a_save_in_progress_survives_a_replacing_start() {
+    let root = tempfile::tempdir().unwrap();
+    let (recorder, _) = recorder(&root.path().join("buffer"), Arc::new(ToneAudio));
+    let recorder = Arc::new(recorder);
+    let mut pids = Pids::default();
+    let s = settings(5, &root.path().join("clips"), false);
+    recorder.start(game("Hades"), target(), &s).unwrap();
+    record_for(&recorder, &mut pids, 4.0);
+    let saved = save_held_open_across(&recorder, &s, root.path().join("thumbs"), || {
+        recorder.start(game("Celeste"), target(), &s).unwrap();
+    });
+    assert!(saved
+        .path
+        .starts_with(root.path().join("clips").join("Hades")));
+    assert_eq!(probe(&saved.path).audio, 2);
+    assert!(is_buffering(&recorder.status()));
+    record_for(&recorder, &mut pids, 0.5);
+    recorder.stop();
+    pids.assert_all_gone();
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg for about 6 s"]
+fn retarget_after_a_fallback_and_a_pause_records_again() {
+    let root = tempfile::tempdir().unwrap();
+    let (recorder, _) = recorder(&root.path().join("buffer"), Arc::new(ToneAudio));
+    let mut pids = Pids::default();
+    let s = settings(5, &root.path().join("clips"), false);
+    recorder.start(game("Hades"), target(), &s).unwrap();
+    record_for(&recorder, &mut pids, 1.0);
+    recorder.force_monitor_fallback();
+    record_for(&recorder, &mut pids, 1.0);
+    recorder.set_foreground(false);
+    assert!(wait_for(&recorder, &mut pids, 5, |r| matches!(
+        r.status(),
+        RecorderStatus::Paused { .. }
+    ) && r
+        .pids()
+        .0
+        .is_none()));
+    let mut resized = target();
+    resized.width = 640;
+    recorder.retarget(resized).unwrap();
+    assert!(
+        wait_for(&recorder, &mut pids, 5, |r| is_buffering(&r.status())
+            && r.pids().0.is_some()),
+        "stuck in {:?} with pids {:?}",
+        recorder.status(),
+        recorder.pids()
+    );
+    recorder.stop();
+    pids.assert_all_gone();
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg for about 6 s"]
+fn system_audio_survives_a_new_game_process_with_its_buffer() {
+    let root = tempfile::tempdir().unwrap();
+    let (recorder, _) = recorder_with_modes(
+        &root.path().join("buffer"),
+        Arc::new(ToneAudio),
+        (CaptureMode::Window, AudioMode::System),
+    );
+    let mut pids = Pids::default();
+    let s = settings(30, &root.path().join("clips"), false);
+    recorder.start(game("Hades"), target(), &s).unwrap();
+    record_for(&recorder, &mut pids, 2.0);
+    let (dir, (Some(video), audio)) = (recorder.buffer_dir().unwrap(), recorder.pids()) else {
+        panic!()
+    };
+    let mut relaunched = target();
+    relaunched.pid += 1;
+    recorder.retarget(relaunched).unwrap();
+    assert!(wait_for(&recorder, &mut pids, 5, |r| r
+        .pids()
+        .0
+        .is_some_and(|p| p != video)));
+    assert_eq!(
+        recorder.pids().1,
+        audio,
+        "system audio does not follow the game's pid"
+    );
+    assert_eq!(
+        recorder.buffer_dir().unwrap(),
+        dir,
+        "the buffer must be kept"
+    );
+    recorder.stop();
+    pids.assert_all_gone();
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg for about 15 s"]
+fn set_clip_seconds_changes_what_housekeeping_keeps() {
+    let root = tempfile::tempdir().unwrap();
+    let (recorder, _) = recorder(&root.path().join("buffer"), Arc::new(NoAudio));
+    let mut pids = Pids::default();
+    recorder
+        .start(game("Hades"), target(), &settings(1, root.path(), false))
+        .unwrap();
+    let count = |r: &Recorder| {
+        std::fs::read_dir(r.buffer_dir().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".ts"))
+            .count()
+    };
+    recorder.set_clip_seconds(30);
+    record_for(&recorder, &mut pids, 10.0);
+    let kept = count(&recorder);
+    println!("{kept} segment files with clip_seconds 30 after 10 s");
+    assert!(kept >= 8, "raising the clip length must keep more: {kept}");
+    recorder.set_clip_seconds(1);
+    assert!(
+        wait_for(&recorder, &mut pids, 3, |r| count(r) <= 7),
+        "{} files",
+        count(&recorder)
+    );
+    recorder.stop();
+    pids.assert_all_gone();
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg for about 5 s"]
+fn update_audio_without_running_audio_starts_it_and_keeps_the_buffer() {
+    let root = tempfile::tempdir().unwrap();
+    let flaky = Arc::new(FlakyAudio {
+        fails: Mutex::new(1),
+    });
+    let (recorder, _) = recorder(&root.path().join("buffer"), flaky);
+    let mut pids = Pids::default();
+    let s = settings(30, &root.path().join("clips"), false);
+    recorder.start(game("Hades"), target(), &s).unwrap();
+    record_for(&recorder, &mut pids, 1.5);
+    assert!(matches!(
+        recorder.status(),
+        RecorderStatus::Buffering { audio: false, .. }
+    ));
+    let (dir, video) = (recorder.buffer_dir().unwrap(), recorder.pids().0);
+    recorder.update_audio(s.audio.clone());
+    assert!(wait_for(&recorder, &mut pids, 3, |r| matches!(
+        r.status(),
+        RecorderStatus::Buffering { audio: true, .. }
+    )));
+    assert_eq!(
+        recorder.buffer_dir().unwrap(),
+        dir,
+        "same layout: the buffer must be kept"
+    );
+    assert_eq!(recorder.pids().0, video, "video must not restart");
+    record_for(&recorder, &mut pids, 2.0);
+    recorder.stop();
+    pids.assert_all_gone();
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg for about 3 s"]
+fn mismatched_capture_labels_record_video_only() {
+    let root = tempfile::tempdir().unwrap();
+    let (recorder, _) = recorder(&root.path().join("buffer"), Arc::new(MislabeledAudio));
+    let mut pids = Pids::default();
+    recorder
+        .start(game("Hades"), target(), &settings(5, root.path(), false))
+        .unwrap();
+    record_for(&recorder, &mut pids, 1.5);
+    assert!(matches!(
+        recorder.status(),
+        RecorderStatus::Buffering { audio: false, .. }
+    ));
+    assert_eq!(recorder.pids().1, None);
+    recorder.stop();
+    pids.assert_all_gone();
+}
+
+/// Tones whose first `fails` captures fail 300 ms after starting, like a capture whose
+/// client disconnects; later ones run normally.
+struct DyingAudio {
+    fails: Mutex<u32>,
+}
+
+struct DyingHandle {
+    inner: Box<dyn AudioHandle>,
+    dies_at: Option<Instant>,
+}
+
+impl AudioHandle for DyingHandle {
+    fn update(&self, settings: AudioSettings) -> bool {
+        self.inner.update(settings)
+    }
+    fn failure(&self) -> Option<String> {
+        match self.dies_at {
+            Some(at) if Instant::now() >= at => Some("test capture died".into()),
+            _ => self.inner.failure(),
+        }
+    }
+    fn labels(&self) -> Vec<String> {
+        self.inner.labels()
+    }
+}
+
+impl AudioBackend for DyingAudio {
+    fn start(
+        &self,
+        mode: AudioMode,
+        pid: u32,
+        settings: AudioSettings,
+        pipe: &str,
+        on_report: Box<dyn Fn(SourceReport) + Send>,
+    ) -> Result<Box<dyn AudioHandle>> {
+        let dies = {
+            let mut fails = lock(&self.fails);
+            let dies = *fails > 0;
+            *fails = fails.saturating_sub(1);
+            dies
+        };
+        let inner = ToneAudio.start(mode, pid, settings, pipe, on_report)?;
+        Ok(Box::new(DyingHandle {
+            inner,
+            dies_at: dies.then(|| Instant::now() + Duration::from_millis(300)),
+        }))
+    }
+}
+
+fn audio_gave_up(recorder: &Recorder) -> bool {
+    let state = lock(&recorder.inner.state);
+    state
+        .session
+        .as_ref()
+        .is_some_and(|s| lock(&s.view).audio_gave_up)
+}
+
+/// Records until audio has failed four times in a row and given up (about 8 s), with one
+/// slot (`Game`). Returns the recorder and the epoch folder audio gave up in.
+fn record_until_audio_gives_up(root: &Path, pids: &mut Pids) -> (Recorder, Settings, PathBuf) {
+    let (recorder, _) = recorder(
+        &root.join("buffer"),
+        Arc::new(DyingAudio {
+            fails: Mutex::new(4),
+        }),
+    );
+    let s = settings(30, &root.join("clips"), false);
+    recorder.start(game("Hades"), target(), &s).unwrap();
+    assert!(
+        wait_for(&recorder, pids, 15, audio_gave_up),
+        "audio did not give up"
+    );
+    let dir = recorder.buffer_dir().unwrap();
+    let audio_segments = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("a_"))
+        .count();
+    assert!(
+        audio_segments > 0,
+        "the gave-up epoch must hold audio segments for this test"
+    );
+    (recorder, s, dir)
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg for about 13 s"]
+fn after_audio_gave_up_a_new_layout_starts_in_a_new_epoch() {
+    let root = tempfile::tempdir().unwrap();
+    let mut pids = Pids::default();
+    let (recorder, s, gave_up_in) = record_until_audio_gives_up(root.path(), &mut pids);
+    let mut with_mic = s.clone();
+    with_mic.audio.microphone = Some("test-microphone".into());
+    recorder.update_audio(with_mic.audio.clone());
+    assert!(wait_for(&recorder, &mut pids, 5, |r| r.pids().1.is_some()));
+    assert_ne!(
+        recorder.buffer_dir().unwrap(),
+        gave_up_in,
+        "mixed layouts in one epoch"
+    );
+    record_for(&recorder, &mut pids, 3.0);
+    let saved = recorder
+        .save_clip(&with_mic, &root.path().join("thumbs"))
+        .unwrap();
+    assert_eq!(saved.tracks.len(), 2);
+    let probed = probe(&saved.path);
+    assert_eq!((probed.audio, probed.titles.len()), (3, 2));
+    recorder.stop();
+    pids.assert_all_gone();
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg for about 13 s"]
+fn after_audio_gave_up_the_same_layout_starts_in_the_current_epoch() {
+    let root = tempfile::tempdir().unwrap();
+    let mut pids = Pids::default();
+    let (recorder, s, gave_up_in) = record_until_audio_gives_up(root.path(), &mut pids);
+    let video = recorder.pids().0;
+    recorder.update_audio(s.audio.clone());
+    assert!(wait_for(&recorder, &mut pids, 5, |r| r.pids().1.is_some()));
+    assert_eq!(
+        recorder.buffer_dir().unwrap(),
+        gave_up_in,
+        "same layout: buffer kept"
+    );
+    assert_eq!(recorder.pids().0, video, "video must not restart");
+    record_for(&recorder, &mut pids, 3.0);
+    let saved = recorder.save_clip(&s, &root.path().join("thumbs")).unwrap();
+    assert_eq!(probe(&saved.path).audio, 2);
     recorder.stop();
     pids.assert_all_gone();
 }

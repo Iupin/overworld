@@ -21,7 +21,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
 
 pub use save::{next_backoff, remix_clip};
 
@@ -31,10 +30,8 @@ use crate::types::{
     Settings, VideoEncoder,
 };
 use audio_source::{AudioBackend, WasapiAudio};
+use folder::{delete_in_background, remove_dir_patiently};
 use supervisor::{lock, Command, Session, SessionConfig, View};
-
-/// How long `stop` keeps trying to delete the buffer folder (a save may still be reading it).
-const DELETE_RETRY: Duration = Duration::from_secs(2);
 
 pub struct RecorderDeps {
     pub ffmpeg: PathBuf,
@@ -78,7 +75,14 @@ struct Inner {
     state: Mutex<State>,
     /// Serialises `start` and `stop`, which wait for a session to end.
     control: Mutex<()>,
+    /// Held across "decide the status change + call `on_status`" so the listener sees
+    /// changes in the order they were decided and never ends on a stale status. Taken
+    /// before `state`, never while waiting on a process, a thread or a save.
+    notify: Mutex<()>,
     sessions: AtomicU64,
+    /// One-shot hook that holds the next save open after it selected its segments.
+    #[cfg(test)]
+    save_gate: Mutex<Option<(Arc<save::SaveGate>, u32)>>,
 }
 
 struct State {
@@ -95,6 +99,10 @@ struct SessionHandle {
 }
 
 impl Recorder {
+    /// `on_status` is called with every status change. It runs on the session thread (and
+    /// on the caller's thread for `start`/`stop`), so it must return quickly, must not block,
+    /// and must not call back into this `Recorder` (that would deadlock): hand the status
+    /// to another thread or an event loop instead.
     pub fn new(
         deps: RecorderDeps,
         on_status: impl Fn(RecorderStatus) + Send + Sync + 'static,
@@ -125,7 +133,10 @@ impl Recorder {
                     session: None,
                 }),
                 control: Mutex::new(()),
+                notify: Mutex::new(()),
                 sessions: AtomicU64::new(0),
+                #[cfg(test)]
+                save_gate: Mutex::new(None),
             }),
         }
     }
@@ -187,8 +198,19 @@ impl Recorder {
                 return Err(err);
             }
         };
-        lock(&inner.state).session = Some(handle);
-        self.set_status(status);
+        // Installed together with its starting status, under one lock: the session thread
+        // can only publish once its id is current, so a newer status is never overwritten.
+        let _notify = lock(&inner.notify);
+        let changed = {
+            let mut state = lock(&inner.state);
+            state.session = Some(handle);
+            let changed = state.status != status;
+            state.status = status.clone();
+            changed
+        };
+        if changed {
+            (inner.on_status)(status);
+        }
         Ok(())
     }
 
@@ -210,7 +232,8 @@ impl Recorder {
         self.send(Command::Foreground(game_is_foreground));
     }
 
-    /// Stops both ffmpeg processes and the audio capture and deletes the buffer.
+    /// Stops both ffmpeg processes and the audio capture at once and deletes the buffer;
+    /// if a save is still reading the buffer, the last such save deletes it when it ends.
     pub fn stop(&self) {
         let _control = lock(&self.inner.control);
         let session = lock(&self.inner.state).session.take();
@@ -223,7 +246,9 @@ impl Recorder {
     /// Saves the last `settings.clip_seconds` to
     /// `<clips_dir>\<game>\<game> YYYY-MM-DD HH-mm-ss.mp4` with a thumbnail in `thumbs_dir`.
     /// `NotRecording` when idle; `ClipsDirUnavailable` when the folder cannot be created or
-    /// written (recording continues either way).
+    /// written (recording continues either way). A save that has begun completes even if
+    /// the recording is stopped or replaced meanwhile. What housekeeping keeps is set by
+    /// `start` and [`Recorder::set_clip_seconds`], not by this call.
     pub fn save_clip(&self, settings: &Settings, thumbs_dir: &Path) -> Result<SavedClip> {
         let view = {
             let state = lock(&self.inner.state);
@@ -233,13 +258,10 @@ impl Recorder {
                 .map(|s| s.view.clone())
                 .ok_or(AppError::NotRecording)?
         };
-        let (buffer, labels, game_name) = {
-            let mut v = lock(&view);
-            v.saves += 1;
-            v.keep_seconds = settings.clip_seconds;
-            (v.buffer.clone(), v.labels.clone(), v.game.name.clone())
-        };
+        let (buffer, labels, game_name) = register_save(&view)?;
         let _guard = SaveGuard(&view);
+        #[cfg(test)]
+        let gate = self.take_save_gate();
         save::save(&save::SaveRequest {
             ffmpeg: &self.inner.deps.ffmpeg,
             buffer: &buffer,
@@ -248,7 +270,54 @@ impl Recorder {
             clips_dir: settings.clips_dir.as_deref(),
             clip_seconds: settings.clip_seconds,
             thumbs_dir,
+            #[cfg(test)]
+            gate,
         })
+    }
+
+    /// The test gate for this save, if armed (its own statement: the slot's lock must not
+    /// live on through the save).
+    #[cfg(test)]
+    fn take_save_gate(&self) -> Option<Arc<save::SaveGate>> {
+        let mut slot = lock(&self.inner.save_gate);
+        let (gate, uses) = slot.as_mut()?;
+        let gate = gate.clone();
+        *uses -= 1;
+        if *uses == 0 {
+            *slot = None;
+        }
+        Some(gate)
+    }
+
+    /// Passes the next `saves` saves through `gate` once each has chosen its segments.
+    #[cfg(test)]
+    pub(crate) fn gate_next_saves(&self, gate: Arc<save::SaveGate>, saves: u32) {
+        *lock(&self.inner.save_gate) = (saves > 0).then_some((gate, saves));
+    }
+
+    /// Removes an armed test gate that no save took.
+    #[cfg(test)]
+    pub(crate) fn disarm_save_gate(&self) {
+        *lock(&self.inner.save_gate) = None;
+    }
+
+    /// Sets the clip length the rolling buffer keeps (it keeps `seconds + 5`), from now on:
+    /// lowering it lets the next housekeeping trim, raising it keeps more from now on.
+    /// No-op when not recording; `start` takes it from its settings.
+    pub fn set_clip_seconds(&self, seconds: u32) {
+        let view = lock(&self.inner.state)
+            .session
+            .as_ref()
+            .map(|s| s.view.clone());
+        if let Some(view) = view {
+            lock(&view).keep_seconds = seconds;
+        }
+    }
+
+    /// Makes the session behave as if window capture had failed twice (tests only).
+    #[cfg(test)]
+    pub(crate) fn force_monitor_fallback(&self) {
+        self.send(Command::FallBackToMonitor);
     }
 
     pub fn status(&self) -> RecorderStatus {
@@ -262,6 +331,7 @@ impl Recorder {
     }
 
     fn set_status(&self, status: RecorderStatus) {
+        let _notify = lock(&self.inner.notify);
         let changed = {
             let mut state = lock(&self.inner.state);
             let changed = state.status != status;
@@ -315,6 +385,7 @@ impl StatusSink {
         let Some(inner) = self.inner.upgrade() else {
             return;
         };
+        let _notify = lock(&inner.notify);
         let changed = {
             let mut state = lock(&inner.state);
             let current = state.session.as_ref().is_some_and(|s| s.id == self.id);
@@ -343,18 +414,37 @@ fn run_session(session: Session, commands: std::sync::mpsc::Receiver<Command>, s
     }
 }
 
-/// Stops a session's thread (which stops its processes) and deletes its buffer.
+/// Stops a session's thread (which stops its processes) and deletes its buffer, or hands
+/// the deletion to the last save still reading it.
 fn end_session(session: SessionHandle) {
     let _ = session.commands.send(Command::Stop);
     let _ = session.thread.join();
-    remove_dir_patiently(&session.dir);
+    release_buffer(&session.view, session.dir);
 }
 
-fn remove_dir_patiently(dir: &Path) {
-    let deadline = Instant::now() + DELETE_RETRY;
-    while dir.exists() && std::fs::remove_dir_all(dir).is_err() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(100));
+/// Claims the buffer for a save: `(buffer, labels, game name)`, or `NotRecording` once the
+/// session has ended (its buffer may already be gone or promised to another save).
+fn register_save(view: &Mutex<View>) -> Result<(PathBuf, Vec<String>, String)> {
+    let mut v = lock(view);
+    if v.ended {
+        return Err(AppError::NotRecording);
     }
+    v.saves += 1;
+    Ok((v.buffer.clone(), v.labels.clone(), v.game.name.clone()))
+}
+
+/// Marks the session ended (no new save can begin) and deletes `dir` now if no save is
+/// running; otherwise the last [`SaveGuard`] deletes it.
+fn release_buffer(view: &Mutex<View>, dir: PathBuf) {
+    {
+        let mut view = lock(view);
+        view.ended = true;
+        if view.saves > 0 {
+            view.delete_when_saved = Some(dir);
+            return;
+        }
+    }
+    remove_dir_patiently(&dir);
 }
 
 /// Deletes session folders left behind by an earlier run of the app (e.g. after a crash).
@@ -370,12 +460,22 @@ fn remove_stale_sessions(buffer_root: &Path) {
     }
 }
 
-/// Ends a save's claim on the buffer.
+/// Ends a save's claim on the buffer; the last save of an ended session deletes it.
 struct SaveGuard<'a>(&'a Mutex<View>);
 
 impl Drop for SaveGuard<'_> {
     fn drop(&mut self) {
-        let mut view = lock(self.0);
-        view.saves = view.saves.saturating_sub(1);
+        let orphaned = {
+            let mut view = lock(self.0);
+            view.saves = view.saves.saturating_sub(1);
+            if view.saves == 0 {
+                view.delete_when_saved.take()
+            } else {
+                None
+            }
+        };
+        // On a short-lived thread, so the save returns as soon as its clip is written
+        // (startup cleanup of stale session folders is the backstop).
+        delete_in_background(orphaned.into_iter().collect());
     }
 }

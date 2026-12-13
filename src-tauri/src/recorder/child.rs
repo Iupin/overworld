@@ -13,7 +13,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
 
 use crate::error::{AppError, Result};
 
@@ -135,8 +135,9 @@ pub fn run(
     Ok(RunOutput { status, stderr })
 }
 
-/// Spawns with no console window, stdout discarded, stderr piped, and assigns the process
-/// to the app's kill-on-close job.
+/// Spawns with no console window, stdout discarded and stderr piped. The process is
+/// created suspended, put in the app's kill-on-close job and only then resumed, so ffmpeg
+/// never runs outside the job.
 fn spawn_hidden(ffmpeg: &Path, args: &[String], cwd: Option<&Path>, stdin: Stdio) -> Result<Child> {
     let mut command = Command::new(ffmpeg);
     command
@@ -144,15 +145,65 @@ fn spawn_hidden(ffmpeg: &Path, args: &[String], cwd: Option<&Path>, stdin: Stdio
         .stdin(stdin)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW.0);
+        .creation_flags(CREATE_NO_WINDOW.0 | CREATE_SUSPENDED.0);
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
-    let child = command
+    let mut child = command
         .spawn()
         .map_err(|e| AppError::Ffmpeg(format!("cannot start {}: {e}", ffmpeg.display())))?;
     assign_to_job(&child);
+    if let Err(err) = resume(child.id()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(AppError::Ffmpeg(format!(
+            "cannot start {}: {err}",
+            ffmpeg.display()
+        )));
+    }
     Ok(child)
+}
+
+/// Resumes the threads of a process created suspended (std's `Child` does not expose the
+/// primary thread handle, so the threads are found with a Toolhelp snapshot; a process
+/// created suspended has exactly its primary thread). Errors if none was resumed.
+fn resume(pid: u32) -> std::io::Result<()> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+    use windows::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    let mut resumed = 0;
+    // SAFETY: the snapshot and thread handles are closed before returning; `entry` is
+    // properly sized; only threads of our own suspended child are resumed.
+    unsafe {
+        let snapshot =
+            CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0).map_err(std::io::Error::from)?;
+        let mut entry = THREADENTRY32 {
+            dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        let mut more = Thread32First(snapshot, &mut entry).is_ok();
+        while more {
+            if entry.th32OwnerProcessID == pid {
+                if let Ok(thread) = OpenThread(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID) {
+                    if ResumeThread(thread) != u32::MAX {
+                        resumed += 1;
+                    }
+                    let _ = CloseHandle(thread);
+                }
+            }
+            more = Thread32Next(snapshot, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snapshot);
+    }
+    if resumed == 0 {
+        return Err(std::io::Error::other(
+            "its main thread could not be resumed",
+        ));
+    }
+    Ok(())
 }
 
 /// Polls until the child exits or `deadline` passes.
@@ -229,8 +280,8 @@ fn create_job() -> Option<Job> {
     }
 }
 
-/// Puts the child in the job. Not fatal if it fails (the child is still stopped by
-/// [`FfmpegChild`]'s drop; only an app crash could then leave it running).
+/// Puts the (still suspended) child in the job. Not fatal if it fails (the child is still
+/// stopped by [`FfmpegChild`]'s drop; only an app crash could then leave it running).
 fn assign_to_job(child: &Child) {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::System::JobObjects::AssignProcessToJobObject;

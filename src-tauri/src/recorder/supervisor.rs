@@ -18,13 +18,13 @@ use super::audio_source::{AudioBackend, AudioHandle};
 use super::child::FfmpegChild;
 use super::command::{audio_args, video_args, AudioSpec, VideoSpec};
 use super::folder::{
-    audio_segments, next_number, read_list, trim, video_list_name, video_lists, video_segments,
-    AUDIO_LIST,
+    audio_segments, delete_in_background, next_number, read_list, trim_victims, video_list_name,
+    video_lists, video_segments, AUDIO_LIST,
 };
 use super::save::next_backoff;
 use super::RecordSource;
 use crate::audio::{self, slot_labels, SourceReport};
-use crate::error::Result;
+use crate::error::{AppError, Result};
 use crate::types::{
     AudioMode, AudioSettings, CaptureMode, CaptureTarget, Game, RecorderStatus, Settings,
     VideoEncoder,
@@ -42,6 +42,9 @@ const KEEP_EXTRA_SECONDS: u32 = 5;
 /// closed segment never waits a whole tick to push an old one out).
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(1);
 const LOOP_POLL: Duration = Duration::from_millis(100);
+/// Most current-epoch files deleted per housekeeping round (under the `View` lock); a
+/// larger backlog (e.g. after lowering the clip length) is worked off over later rounds.
+pub(crate) const DELETES_PER_ROUND: usize = 16;
 
 // ---- video restarts ----
 
@@ -108,6 +111,13 @@ pub(crate) struct View {
     pub saves: u32,
     pub video_pid: Option<u32>,
     pub audio_pid: Option<u32>,
+    /// The session has ended: no new save may begin.
+    pub ended: bool,
+    /// The session folder, left for the last running save to delete.
+    pub delete_when_saved: Option<PathBuf>,
+    /// Audio gave up for this session after its restarts failed (tests only).
+    #[cfg(test)]
+    pub audio_gave_up: bool,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -122,6 +132,9 @@ pub(crate) enum Command {
     UpdateAudio(AudioSettings),
     /// A report from audio run `.0`.
     Report(u64, SourceReport),
+    /// As if window capture had exited early twice (tests only).
+    #[cfg(test)]
+    FallBackToMonitor,
     Stop,
 }
 
@@ -177,6 +190,8 @@ pub(crate) struct Session {
     last_housekeeping: Instant,
     /// Total size of the segment lists at the last housekeeping.
     lists_size: u64,
+    /// Slot labels of the audio segments in the current epoch (`None`: none recorded).
+    epoch_audio_layout: Option<Vec<String>>,
 }
 
 impl Session {
@@ -197,6 +212,10 @@ impl Session {
             saves: 0,
             video_pid: None,
             audio_pid: None,
+            ended: false,
+            delete_when_saved: None,
+            #[cfg(test)]
+            audio_gave_up: false,
         }));
         let mut session = Session {
             mode: cfg.capture_mode.clone(),
@@ -218,6 +237,7 @@ impl Session {
             graveyard: Vec::new(),
             last_housekeeping: Instant::now(),
             lists_size: 0,
+            epoch_audio_layout: None,
         };
         // Audio first: its pipe must exist before its ffmpeg starts.
         let _ = session.start_audio();
@@ -272,22 +292,38 @@ impl Session {
                     self.report = report;
                 }
             }
+            #[cfg(test)]
+            Command::FallBackToMonitor => {
+                self.stop_video();
+                self.after_video_exit(AfterExit::FallBackToMonitor, "test");
+            }
             Command::Stop => {}
         }
     }
 
+    /// Records `target` from now on. Only video restarts (keeping E and the buffer), except:
+    /// - after `Failed`, everything starts over in a new epoch;
+    /// - in `Process` audio mode a new game process id restarts audio too, clearing the
+    ///   buffer: the capture follows the game's process tree, and a restarted audio stream
+    ///   cannot be joined to the old one (accepted by the architect). `System` audio does not
+    ///   depend on the game's pid, so it keeps running.
+    ///
+    /// A new window gets window capture again after a Window-to-Monitor fallback, which
+    /// also ends a background pause (pausing exists only in Monitor mode).
     fn retarget(&mut self, target: CaptureTarget) {
         if target == self.cfg.target && self.failed.is_none() {
             return;
         }
         let new_process = target.pid != self.cfg.target.pid;
         self.cfg.target = target;
-        // A new window gets window capture again after a fallback.
         self.mode = self.cfg.capture_mode.clone();
+        if self.mode != CaptureMode::Monitor {
+            self.paused = false;
+        }
         self.video_restarts = VideoRestarts::default();
         self.video_restart_at = None;
-        if new_process || self.failed.is_some() {
-            // Audio follows the game's process: start over in a new epoch.
+        let audio_follows_pid = new_process && self.cfg.audio_mode == AudioMode::Process;
+        if audio_follows_pid || self.failed.is_some() {
             self.failed = None;
             self.audio_attempts = 0;
             self.restart_all(Duration::ZERO);
@@ -312,18 +348,46 @@ impl Session {
         }
     }
 
+    /// Applies new audio settings. A running capture takes them in place unless the slot
+    /// layout changes, which restarts both processes in a new epoch (clearing the buffer
+    /// once). With no audio running, a pending start uses the new settings, and otherwise
+    /// (never started, or given up) audio is started now: in the current epoch if its audio
+    /// segments have the same layout (or there are none), else in a new epoch (see
+    /// [`Session::begin_audio`]).
     fn update_audio(&mut self, settings: AudioSettings) {
         self.cfg.settings.audio = settings.clone();
         if self.failed.is_some() {
             return;
         }
-        if let Some(run) = &self.audio {
-            if run.capture.update(settings) {
-                return;
+        match &self.audio {
+            Some(run) if run.capture.update(settings) => {}
+            Some(_) => {
+                self.audio_attempts = 0;
+                self.restart_all(Duration::ZERO);
+            }
+            None if self.audio_start_at.is_some() => {}
+            None => {
+                self.audio_attempts = 0;
+                self.begin_audio();
             }
         }
-        self.audio_attempts = 0;
-        self.restart_all(Duration::ZERO);
+    }
+
+    /// Starts audio with the current settings when none is running. If the current epoch
+    /// already holds audio segments in another slot layout, one `audio.csv` would mix
+    /// stream counts, so this goes through the clear-and-new-epoch path instead (once:
+    /// the new epoch has no audio segments). A failed start is retried after the backoff.
+    fn begin_audio(&mut self) {
+        let wanted = slot_labels(self.cfg.audio_mode.clone(), &self.cfg.settings.audio);
+        if self
+            .epoch_audio_layout
+            .as_ref()
+            .is_some_and(|layout| *layout != wanted)
+        {
+            self.restart_all(Duration::ZERO);
+        } else if self.start_audio().is_err() {
+            self.schedule_audio_retry();
+        }
     }
 
     /// Notices exited processes and failed captures, starts what is due, and keeps the
@@ -352,9 +416,7 @@ impl Session {
         }
         if self.audio.is_none() && self.audio_start_at.is_some_and(|at| now >= at) {
             self.audio_start_at = None;
-            if self.start_audio().is_err() {
-                self.schedule_audio_retry();
-            }
+            self.begin_audio();
         }
         let lists_size = self.lists_size();
         if lists_size != self.lists_size
@@ -414,6 +476,10 @@ impl Session {
                 // Give up on audio for this session: keep recording video only.
                 self.stop_audio();
                 self.audio_start_at = None;
+                #[cfg(test)]
+                {
+                    lock(&self.view).audio_gave_up = true;
+                }
             }
         }
     }
@@ -439,6 +505,7 @@ impl Session {
         self.graveyard
             .push(std::mem::replace(&mut self.dir, dir.clone()));
         self.epoch = epoch;
+        self.epoch_audio_layout = None;
         lock(&self.view).buffer = dir;
         self.report = SourceReport::default();
         if audio_delay.is_zero() {
@@ -510,7 +577,12 @@ impl Session {
             on_report,
         )?;
         let labels = capture.labels();
-        debug_assert_eq!(labels, slot_labels(self.cfg.audio_mode.clone(), &settings));
+        let expected = slot_labels(self.cfg.audio_mode.clone(), &settings);
+        if labels != expected {
+            return Err(AppError::InvalidInput(format!(
+                "audio capture streams {labels:?}, expected {expected:?}"
+            )));
+        }
         let spec = AudioSpec {
             pipe,
             slots: labels.len() as u32,
@@ -519,10 +591,15 @@ impl Session {
             start_number: next_number(&self.dir, "a_"),
         };
         let child = FfmpegChild::spawn(&self.cfg.ffmpeg, &audio_args(&spec))?;
+        self.epoch_audio_layout = Some(labels.clone());
         {
             let mut view = lock(&self.view);
             view.labels = labels;
             view.audio_pid = Some(child.id());
+            #[cfg(test)]
+            {
+                view.audio_gave_up = false;
+            }
         }
         self.audio = Some(AudioRun { id, child, capture });
         self.audio_started = Instant::now();
@@ -560,16 +637,19 @@ impl Session {
 
     /// Deletes segments older than the clip length (plus a margin) and old epoch folders,
     /// unless a save is reading them.
+    /// Current-epoch segments go through [`delete_round`] (a capped batch under the `View`
+    /// lock); old epoch folders are deleted on a background thread.
     fn housekeeping(&mut self) {
-        let keep = {
+        let keep_seconds = {
             let view = lock(&self.view);
             if view.saves > 0 {
                 return;
             }
-            view.keep_seconds.saturating_add(KEEP_EXTRA_SECONDS)
+            view.keep_seconds
         };
-        trim(&self.dir, "v_", &video_segments(&self.dir), keep);
-        trim(&self.dir, "a_", &audio_segments(&self.dir), keep);
+        // Old epoch folders, on a background thread: no save held one at the check above,
+        // and a save that begins later reads only the current epoch.
+        delete_in_background(std::mem::take(&mut self.graveyard));
         // A finished run's list goes once all its segments have.
         let lists = video_lists(&self.dir);
         let current = self.video.as_ref().and(lists.last()).map(|(n, _)| *n);
@@ -581,9 +661,34 @@ impl Session {
                 let _ = std::fs::remove_file(list);
             }
         }
-        self.graveyard
-            .retain(|dir| std::fs::remove_dir_all(dir).is_err() && dir.exists());
+        let keep = keep_seconds.saturating_add(KEEP_EXTRA_SECONDS);
+        let mut victims = trim_victims(&self.dir, "v_", &video_segments(&self.dir), keep);
+        victims.extend(trim_victims(
+            &self.dir,
+            "a_",
+            &audio_segments(&self.dir),
+            keep,
+        ));
+        delete_round(&self.view, keep_seconds, &victims);
     }
+}
+
+/// Deletes up to [`DELETES_PER_ROUND`] of `victims` (chosen for `keep_seconds` without the
+/// lock) while holding the `View` lock, after re-checking that no save has begun and the
+/// clip length is unchanged: a save registers under that lock, so it either sees these
+/// files already gone (older than anything it needs) or this round deletes nothing.
+/// Returns how many were deleted.
+pub(crate) fn delete_round(view: &Mutex<View>, keep_seconds: u32, victims: &[PathBuf]) -> usize {
+    let view = lock(view);
+    if view.saves > 0 || view.keep_seconds != keep_seconds {
+        return 0;
+    }
+    let batch = &victims[..victims.len().min(DELETES_PER_ROUND)];
+    for file in batch {
+        let _ = std::fs::remove_file(file);
+    }
+    drop(view);
+    batch.len()
 }
 
 impl Drop for Session {

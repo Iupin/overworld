@@ -68,6 +68,92 @@ pub(crate) struct SaveRequest<'a> {
     pub clips_dir: Option<&'a Path>,
     pub clip_seconds: u32,
     pub thumbs_dir: &'a Path,
+    #[cfg(test)]
+    pub gate: Option<std::sync::Arc<SaveGate>>,
+}
+
+/// Test hook passed by every gated save once it has chosen its segments (before joining):
+/// it waits until `parties` saves have arrived and, for a holding gate, until the test
+/// releases it. Every wait gives up after [`GATE_TIMEOUT`] (recorded, so a test can fail
+/// instead of hanging).
+#[cfg(test)]
+pub(crate) struct SaveGate {
+    parties: u32,
+    needs_release: bool,
+    state: Mutex<GateState>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct GateState {
+    arrived: u32,
+    released: bool,
+    timed_out: bool,
+}
+
+#[cfg(test)]
+pub(crate) const GATE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[cfg(test)]
+impl SaveGate {
+    /// Holds one save until [`SaveGate::release`].
+    pub(crate) fn hold() -> SaveGate {
+        SaveGate::with(1, true)
+    }
+
+    /// Lets saves through only once `parties` of them are in progress at the same moment.
+    pub(crate) fn rendezvous(parties: u32) -> SaveGate {
+        SaveGate::with(parties, false)
+    }
+
+    fn with(parties: u32, needs_release: bool) -> SaveGate {
+        SaveGate {
+            parties,
+            needs_release,
+            state: Mutex::new(GateState::default()),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    fn pass(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.arrived += 1;
+        self.changed.notify_all();
+        let (mut state, wait) = self
+            .changed
+            .wait_timeout_while(state, GATE_TIMEOUT, |s| {
+                s.arrived < self.parties || (self.needs_release && !s.released)
+            })
+            .unwrap_or_else(|p| p.into_inner());
+        if wait.timed_out() {
+            state.timed_out = true;
+        }
+    }
+
+    /// Waits up to `timeout` for `n` saves to have arrived.
+    pub(crate) fn wait_arrived(&self, n: u32, timeout: Duration) -> bool {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, timeout, |s| s.arrived < n)
+            .unwrap_or_else(|p| p.into_inner());
+        state.arrived >= n
+    }
+
+    pub(crate) fn release(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.released = true;
+        self.changed.notify_all();
+    }
+
+    /// Whether a save gave up waiting (the rendezvous or release never happened).
+    pub(crate) fn timed_out(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .timed_out
+    }
 }
 
 /// Serialises choosing a free clip name and renaming onto it, so two saves in the same
@@ -103,7 +189,12 @@ pub(crate) fn save(req: &SaveRequest) -> Result<SavedClip> {
         &existing(video_segments(req.buffer)),
         &audio,
         req.clip_seconds,
-    )?;
+    );
+    #[cfg(test)]
+    if let Some(gate) = &req.gate {
+        gate.pass();
+    }
+    let plan = plan?;
 
     let clips_dir = req
         .clips_dir
@@ -124,7 +215,7 @@ pub(crate) fn save(req: &SaveRequest) -> Result<SavedClip> {
     let args = join_args(&plan.video, &plan.audio, &temp_path, labels, &mix);
     let out = child::run(req.ffmpeg, &args, Some(req.buffer), RUN_TIMEOUT)?;
     if !out.status.success() {
-        return Err(join_error(&folder, &out.stderr));
+        return Err(join_error(&folder, &temp_path, req.buffer, &out.stderr));
     }
 
     let path = {
@@ -169,18 +260,28 @@ fn wait_for_next_segment(buffer: &Path) {
     }
 }
 
-/// A failed join is the clips folder's fault when the folder is gone or ffmpeg could not
-/// write its output; otherwise it is an ffmpeg error.
-fn join_error(folder: &Path, stderr: &str) -> AppError {
-    const WRITE_ERRORS: [&str; 3] = [
-        "No space left on device",
-        "Permission denied",
-        "Error opening output",
-    ];
-    if !folder.is_dir() || WRITE_ERRORS.iter().any(|e| stderr.contains(e)) {
+/// A failed join is the clips folder's fault only when it concerns the output: the folder
+/// is gone, the disk is full, or ffmpeg could not open or write the temporary file. Anything
+/// else (typically a buffer segment that could not be read) is an ffmpeg error naming the
+/// buffer, so the user is not told the clips folder is unavailable when it is not.
+fn join_error(folder: &Path, temp: &Path, buffer: &Path, stderr: &str) -> AppError {
+    let temp_name = temp
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let about_output = |line: &str| {
+        line.contains("Error opening output")
+            || line.contains("No space left on device")
+            || (!temp_name.is_empty() && line.contains(&temp_name))
+    };
+    if !folder.is_dir() || stderr.lines().any(about_output) {
         AppError::ClipsDirUnavailable(folder.to_path_buf())
     } else {
-        AppError::Ffmpeg(format!("joining the clip failed: {}", last_lines(stderr)))
+        AppError::Ffmpeg(format!(
+            "could not join the clip from the recording buffer {}: {}",
+            buffer.display(),
+            last_lines(stderr)
+        ))
     }
 }
 
@@ -283,22 +384,81 @@ mod tests {
     }
 
     #[test]
+    fn join_errors_name_the_buffer_when_reading_it_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let (folder, buffer) = (dir.path(), Path::new(r"C:\buf\session-1-1\100"));
+        let temp = folder.join(".overworld-clip-1-1.tmp.mp4");
+        let input = "[concat @ 000] Error opening input v_000003.ts: Permission denied\n\
+                     Error opening input file concat:v_000003.ts|v_000004.ts.";
+        match join_error(folder, &temp, buffer, input) {
+            AppError::Ffmpeg(message) => {
+                assert!(message.contains(r"C:\buf\session-1-1\100"), "{message}")
+            }
+            other => panic!("reading the buffer blamed on the clips folder: {other:?}"),
+        }
+        let output = format!(
+            "[out#0/mp4 @ 000] Error opening output {}: Permission denied",
+            temp.display()
+        );
+        assert!(matches!(
+            join_error(folder, &temp, buffer, &output),
+            AppError::ClipsDirUnavailable(_)
+        ));
+        let full = "[mp4 @ 000] Error writing trailer: No space left on device";
+        assert!(matches!(
+            join_error(folder, &temp, buffer, full),
+            AppError::ClipsDirUnavailable(_)
+        ));
+    }
+
+    #[test]
+    fn plan_keeps_a_straddling_audio_segment_and_bounds_across_a_gap() {
+        // Video paused between 13 and 20 (Monitor mode in the background).
+        let video = vec![
+            seg("v_000001.ts", 11.0, 12.0),
+            seg("v_000002.ts", 12.0, 13.0),
+            seg("v_000003.ts", 20.0, 21.0),
+        ];
+        let audio: Vec<Segment> = (0..12)
+            .map(|i| seg(&format!("a_{i:06}.ts"), 10.4 + i as f64, 11.4 + i as f64))
+            .collect();
+        let plan = plan_join(&video, &audio, 2).unwrap();
+        assert_eq!(plan.video.len(), 2);
+        assert_eq!(
+            plan.duration_ms, 9000,
+            "bounds run from the first start to the last end"
+        );
+        assert_eq!(
+            plan.audio.first().unwrap().file,
+            PathBuf::from("a_000001.ts")
+        );
+        assert_eq!(
+            plan.audio.last().unwrap().file,
+            PathBuf::from("a_000010.ts")
+        );
+    }
+
+    #[test]
     fn join_errors_blame_the_folder_only_for_write_problems() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path();
+        let temp = folder.join("t.tmp.mp4");
+        let buffer = Path::new(r"C:\buf");
         assert!(matches!(
             join_error(
                 folder,
+                &temp,
+                buffer,
                 "[out] Error opening output x.mp4: No space left on device"
             ),
             AppError::ClipsDirUnavailable(_)
         ));
         assert!(matches!(
-            join_error(&folder.join("gone"), "whatever"),
+            join_error(&folder.join("gone"), &temp, buffer, "whatever"),
             AppError::ClipsDirUnavailable(_)
         ));
         assert!(matches!(
-            join_error(folder, "concat: v_1.ts: No such file"),
+            join_error(folder, &temp, buffer, "concat: v_1.ts: No such file"),
             AppError::Ffmpeg(_)
         ));
     }
