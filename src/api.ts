@@ -78,6 +78,7 @@ export const EVENTS = {
   clipSaved: "clip-saved",
   clipSaveFailed: "clip-save-failed",
   libraryChanged: "library-changed",
+  mainWindowShown: "main-window-shown",
 } as const;
 
 function subscribe<T>(event: string, handler: (payload: T) => void): Promise<UnlistenFn> {
@@ -94,6 +95,10 @@ export const onClipSaved = (handler: (clip: Clip) => void) => subscribe(EVENTS.c
 
 export const onClipSaveFailed = (handler: (failure: ClipSaveFailed) => void) =>
   subscribe(EVENTS.clipSaveFailed, handler);
+
+/** Whether the main window can be seen; WebView2 does not report hiding or minimising. */
+export const onMainWindowShown = (handler: (shown: boolean) => void) =>
+  subscribe<boolean>(EVENTS.mainWindowShown, handler);
 
 export const onLibraryChanged = (handler: () => void) =>
   subscribe<null>(EVENTS.libraryChanged, () => handler());

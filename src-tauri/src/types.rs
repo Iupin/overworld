@@ -20,6 +20,10 @@ pub mod events {
     pub const CLIP_SAVE_FAILED: &str = "clip-save-failed";
     /// Payload: `()`.
     pub const LIBRARY_CHANGED: &str = "library-changed";
+    /// Payload: `bool`, whether the main window can be seen (not hidden to the tray, not
+    /// minimised). WebView2 keeps `document.visibilityState` at "visible" in both cases, so
+    /// the interface pauses its timers and animations on this instead.
+    pub const MAIN_WINDOW_SHOWN: &str = "main-window-shown";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

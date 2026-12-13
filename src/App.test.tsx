@@ -20,6 +20,7 @@ vi.mock("./api", () => ({
   onClipSaved: vi.fn(),
   onClipSaveFailed: vi.fn(),
   onLibraryChanged: vi.fn(),
+  onMainWindowShown: vi.fn(),
   listAudioApps: vi.fn(),
   getAbout: vi.fn(),
   ignoreCurrentGame: vi.fn(),
@@ -47,6 +48,7 @@ import {
   onClipSaved,
   onClipSaveFailed,
   onLibraryChanged,
+  onMainWindowShown,
   onStatusChanged,
   onThemeChanged,
   rescanLibrary,
@@ -121,6 +123,7 @@ const liveTheme: Theme = { ...theme, gameId: null, accent: "#7aa2f7" };
 
 let statusHandler: (s: RecorderStatus) => void;
 let savedHandlers: ((c: Clip) => void)[] = [];
+let windowShownHandler: ((shown: boolean) => void) | null = null;
 let saveFailedHandler: (f: { message: string }) => void;
 let themeHandler: (t: Theme) => void;
 const unlistenStatus = vi.fn();
@@ -160,7 +163,14 @@ describe("App", () => {
         return () => {};
       });
     savedHandlers = [];
+    windowShownHandler = null;
     vi.mocked(onLibraryChanged).mockReset().mockResolvedValue(() => {});
+    vi.mocked(onMainWindowShown)
+      .mockReset()
+      .mockImplementation(async (h) => {
+        windowShownHandler = h;
+        return () => {};
+      });
     vi.mocked(applyTheme).mockReset();
     unlistenStatus.mockReset();
     unlistenTheme.mockReset();
@@ -268,6 +278,16 @@ describe("App", () => {
     render(<App />);
     await vi.waitFor(() => expect(applyTheme).toHaveBeenCalledWith(theme));
     expect(getTheme).toHaveBeenCalledWith(hades.id);
+  });
+
+  it("marks the page hidden while the app reports the window hidden or minimised", async () => {
+    render(<App />);
+    await vi.waitFor(() => expect(windowShownHandler).not.toBeNull());
+    expect(document.documentElement.hasAttribute("data-hidden")).toBe(false);
+    act(() => windowShownHandler?.(false));
+    expect(document.documentElement.hasAttribute("data-hidden")).toBe(true);
+    act(() => windowShownHandler?.(true));
+    expect(document.documentElement.hasAttribute("data-hidden")).toBe(false);
   });
 
   it("stops listening when unmounted", async () => {

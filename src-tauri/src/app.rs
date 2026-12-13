@@ -483,13 +483,25 @@ pub fn on_run_event(app: &AppHandle, event: RunEvent) {
     }
 }
 
-/// Closing the main window hides it; the app keeps running in the tray.
+/// Closing the main window hides it; the app keeps running in the tray. Hiding, minimising
+/// and restoring are reported to the interface ([`events::MAIN_WINDOW_SHOWN`]).
 pub fn on_window_event(window: &Window, event: &WindowEvent) {
-    if let WindowEvent::CloseRequested { api, .. } = event {
-        if window.label() == MAIN_WINDOW {
+    if window.label() != MAIN_WINDOW {
+        return;
+    }
+    match event {
+        WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
             let _ = window.hide();
+            let _ = window.emit(events::MAIN_WINDOW_SHOWN, false);
         }
+        // Minimising and restoring arrive as resizes.
+        WindowEvent::Resized(_) => {
+            if let (Ok(visible), Ok(minimized)) = (window.is_visible(), window.is_minimized()) {
+                let _ = window.emit(events::MAIN_WINDOW_SHOWN, visible && !minimized);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -503,6 +515,7 @@ pub fn show_main_window(app: &AppHandle) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+        let _ = window.emit(events::MAIN_WINDOW_SHOWN, true);
     }
 }
 

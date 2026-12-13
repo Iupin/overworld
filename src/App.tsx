@@ -9,6 +9,7 @@ import {
   onClipSaved,
   onClipSaveFailed,
   onStatusChanged,
+  onMainWindowShown,
   onThemeChanged,
 } from "./api";
 import Backdrop from "./components/Backdrop";
@@ -20,7 +21,7 @@ import Toasts, { type SavedToast } from "./components/Toasts";
 import TooltipLayer from "./components/TooltipLayer";
 import { errorMessage } from "./lib/errors";
 import { keepListening } from "./lib/listeners";
-import { onVisibilityChange } from "./lib/visibility";
+import { onVisibilityChange, setWindowShown } from "./lib/visibility";
 import { applyTheme } from "./theme";
 import type { RecorderStatus, Settings as AppSettings, Theme } from "./types";
 import About from "./views/About";
@@ -112,6 +113,7 @@ export default function App() {
         setSaveError(null);
         setSavedToast({ id: ++toastId, clipName: clip.name, gameName: clip.gameName });
       }),
+      onMainWindowShown(setWindowShown),
       onThemeChanged((t) => {
         themeEventSeen.current = true;
         if (railGameRef.current !== null) return;
