@@ -510,6 +510,9 @@ impl Session {
                 // Window capture does not work for this window: use its monitor instead.
                 crate::applog::warn("window capture keeps failing: falling back to monitor capture");
                 self.mode = CaptureMode::Monitor;
+                // Window capture, not the quality mode, may have been what failed: a working
+                // monitor run does not prove constant bitrate for later sessions.
+                self.constant_trial = false;
                 self.start_video_or_retry();
             }
             AfterExit::RetryIn(delay) => self.video_restart_at = Some(Instant::now() + delay),

@@ -223,9 +223,10 @@ chosen mode is cached with the encoder (a cache from an earlier version, without
 constant bitrate, but the app version in the cache key makes an update probe again anyway). While
 recording, a hardware encoder in its quality mode whose video process ends within 3 s switches the
 session to constant bitrate on the same encoder at once, before the retries, the monitor-capture
-fallback and the CPU fallback (logged). If that run lasts 3 s, later sessions of this app run start
-with constant bitrate; the cache on disk is not changed, so the next app run tries the quality
-mode once more.
+fallback and the CPU fallback (logged). If that run lasts 3 s in the same capture mode, later
+sessions of this app run start with constant bitrate (after a fall-back to monitor capture the
+cause is unclear, so only that session keeps constant bitrate); the cache on disk is not changed,
+so the next app run tries the quality mode once more.
 
 **Why.** Constant bitrate spends the same bits on a menu as on a firefight. The research measured
 19 % smaller Medium clips (14 % Low, 21 % High) at equal VMAF, with no encoder cost and no change

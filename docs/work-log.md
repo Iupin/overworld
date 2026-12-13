@@ -626,3 +626,34 @@ test playing silence. The owner's checks are M1–M10 in the manual checklist.
   in the real page; stops on section change, reload, minimise and close to tray; inline error for
   a microphone that is not connected.
 
+
+### Smaller clips, live video settings, microphone-test registration (2026-12-13)
+
+Requested by the owner after the encode research
+(`.superpowers/sdd/2026-12-12-overworld-clipper/encode-research.md`). See decisions, "Hardware
+encoders target a quality, capped at the old bitrate" and "Clip length applies at once; a
+video-setting change restarts the recording".
+
+- **Quality-targeted H.264.** NVENC records with `-rc vbr -cq 32/28/23 -b:v 0` (Low / Medium /
+  High) capped at the old bitrate (`-maxrate B -bufsize 2B`); AMF uses `-rc qvbr
+  -qvbr_quality_level` at the same levels and cap (untested on hardware). QSV keeps constant
+  bitrate (no capped quality mode is named by the bundled ffmpeg's help); the CPU encoder is
+  unchanged. Settings call the preset "Picture quality"; stored values are unchanged.
+- **Safety net.** The probe runs the real codec arguments and tries the quality mode, then
+  constant bitrate, before the next encoder; the mode is cached with the encoder. While
+  recording, an encoder that ends at once in its quality mode is switched to constant bitrate on
+  the same encoder before any other fallback; once proven, for the rest of the app run.
+- **Measured with the bundled ffmpeg and NVENC** (4 s of synthetic 1080p60 video through the
+  real arguments, 1-s segments and the save join, every frame decoded): an easy scene 37 %
+  smaller (6.28 MB vs 10.02 MB); full-screen noise, where both modes sit at the cap, 0.8 % larger
+  (12.25 MB vs 12.15 MB; 0.7 % over 10 s). The cap holds the average to about constant bitrate's,
+  not strictly below it.
+- **Video settings apply at once.** Changing frame rate, maximum height or picture quality while
+  a game is recorded restarts that recording with the new settings (one restart per save; none
+  without a running recording, before setup or after shutdown); a save in progress finishes on
+  the old footage. The app shows "Recording restarted with the new settings. The buffer starts
+  again from now." (new event `recording-restarted`), and the Recording settings say so.
+- **Microphone test:** it joins the mute board only after its devices have opened, so a hung
+  device open no longer makes guarded captures wait 250 ms; decisions.md now says that up to
+  about 25 ms of the test's sound can reach the System track if the test's thread stalls for
+  more than 250 ms.
