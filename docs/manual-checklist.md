@@ -28,7 +28,7 @@ profile then live there, and autostart is left alone). The log is
 | # | Step | Expected | Result |
 |---|------|----------|--------|
 | 5 | Start a Steam game | Within ~5 s the header shows `Buffering: <game>` and the colours change to the game's theme | NOT RUN — for the owner. The same path was run end to end with a test window of our own instead of a game (see "End-to-end test"): buffering ~2 s after the window appeared, first 1-s segment ~2.5 s |
-| 6 | Press the hotkey in game | The save sound plays; a (silent) notification may appear; the clip appears in the library and plays with sound | NOT RUN — for the owner. Saving through the same engine call the hotkey uses was run in the end-to-end test (clip written, added to the library) |
+| 6 | Press the hotkey in game | Overworld's save chime plays; the in-game card (N1) appears, or a (silent) notification when the card is off; the clip appears in the library and plays with sound | NOT RUN — for the owner. Saving through the same engine call the hotkey uses was run in the end-to-end test (clip written, added to the library) |
 | 7 | Change the clip length (e.g. 30 → 60 s) while a game runs, wait 60 s, save | The clip is ~60 s long | NOT RUN — for the owner. The wiring (`Recorder::set_clip_seconds` on change) is covered by the unit test `clip_length_applies_at_once_and_audio_goes_to_the_recorder` |
 | 8 | Change frame rate / maximum height / bitrate while a game runs | Takes effect at the next game start, not mid-game | NOT RUN — for the owner. Covered by unit test `quality_settings_apply_at_the_next_game_start` |
 | 9 | Alt-tab to other windows during recording, then save | Other windows never appear in the clip (window capture) | NOT RUN — for the owner |
@@ -87,6 +87,29 @@ there (every enabled text run at WCAG AA). What needs the real window is listed 
 | U6 | Press **Save clip** in the header during a game, and while idle; also press the hotkey during a game with the window open | A clip saves exactly as with the hotkey; a "Clip saved" message appears at the lower right and fades after a few seconds; a failed save shows "Clip not saved" there until dismissed; idle, the button is greyed out with a tooltip | NOT RUN — for the owner |
 | U7 | With a bright game artwork (snow, desert, a white logo) and a dark one, read the header, the sidebar counts, card dates and Settings notes | All text is easy to read; the logo or game name in the header is legible | NOT RUN — for the owner (measured in the harness; see above) |
 | U8 | In the player, switch a track off and on, also several times quickly | The video keeps its size and last picture with "Updating mix…" shown; afterwards it continues from the same point in the same paused/playing state; the final mix matches the last switch positions | NOT RUN — for the owner (covered by UI tests) |
+
+## Owner test 2 (2026-12-13)
+
+Checked in unit tests and the browser harness (screenshots in
+`.superpowers/sdd/2026-12-12-overworld-clipper/owner-test-2-shots/`). The app was not started
+in this round. Development runs can add `OVERWORLD_NO_DETECTION=1` (no detection, no
+recording) and, in a debug build, `OVERWORLD_DEBUG_NOTICE=1` (sample cards on the main monitor).
+
+| # | Step | Expected | Result |
+|---|------|----------|--------|
+| N1 | Save (hotkey, tray and header button) during a windowed or borderless game | A "Clip saved" card with the game's artwork, name and clip length appears at the top left of the game's screen in the game's colours, slides in, stays ~4 s, slides out; no Windows notification for that save | NOT RUN — for the owner |
+| N2 | While the card shows: keep playing, click where the card is, press Alt+Tab | The game keeps the focus and keyboard/mouse input (no flicker, no minimise); the click reaches the game; the card is not in the Alt-Tab list or the taskbar | NOT RUN — for the owner |
+| N3 | Save twice within two seconds | One card, updated, stays ~4 s after the second save | NOT RUN — for the owner |
+| N4 | Save a clip, then open it (and, with `forceLegacyCapture` on, a monitor-capture clip) | The card does not appear anywhere in the clip | NOT RUN — for the owner |
+| N5 | Game on a second monitor, and at 125 %/150 % display scaling | The card appears at the top left of the game's monitor, the right size and sharp | NOT RUN — for the owner |
+| N6 | Exclusive full-screen game | Known limit: no card (the sound still plays) | NOT RUN — for the owner |
+| N7 | Turn off "Show a notification over the game when a clip is saved"; save; also save with no game running | No card; the Windows notification as before | NOT RUN — for the owner |
+| N8 | Make a save fail during a game (for example unplug the clips drive) | A "Clip not saved" card with the reason, in the warning style | NOT RUN — for the owner |
+| N9 | Listen to the save sounds | Saved: a short, bright two-note rising chime, not harsh; failed: a lower falling pair; neither is a Windows sound; "Play a sound…" off silences both | NOT RUN — for the owner (files: `src-tauri/sounds/saved.wav`, `failed.wav`) |
+| N10 | While a game runs, pick another game in the sidebar and open one of its clips; then quit the game | The theme stays the running game's while it runs; after it quits, the picked game's theme fades in; starting a game switches to its theme at once | PARTLY VERIFIED — UI tests and harness shot `02-theme-lock-running-game-keeps-theme.png`; with a real game: NOT RUN — for the owner |
+| N11 | Look at the sidebar game tiles and the small game badge on clip cards | Games with artwork show it cropped to the tile; others show their initials | PARTLY VERIFIED — harness shots; in the installed app (asset protocol): NOT RUN — for the owner |
+| N12 | Library: in **Filter by tag** type part of a tag; pick a suggestion with the mouse, and with the arrow keys and Enter; clear the field; press Enter on text that is no tag | The list narrows while typing; a picked suggestion becomes a filter chip at once; clearing restores the list; Enter on unknown text does nothing else | PARTLY VERIFIED — UI tests; the real datalist pick in WebView2: NOT RUN — for the owner |
+| N13 | In the player, click the empty background beside the video and below the panels; drag from the video's scrubber out onto the background; click the background while the delete confirmation is open | A plain click returns to the library; the drag does not; with the confirmation open the click only closes the confirmation | PARTLY VERIFIED — UI tests; in the real window: NOT RUN — for the owner |
 
 ## Platform and hardware
 

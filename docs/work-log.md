@@ -570,3 +570,17 @@ undecorated window, the theme cross-fade with a real game, and the hover preview
 The app was not started in this round. Verification: `npm test` 211 passed (17 files); `npx tsc
 --noEmit` clean; `cargo test --lib` 470 passed, 50 ignored; `cargo clippy --all-targets` no
 warnings; `npm run tauri build` produced the installer.
+
+### Owner test 2 (2026-12-13)
+
+Theme lock while a game runs; own synthesised save sounds; the in-game "Clip saved" card (a
+separate topmost window, no focus, click-through, excluded from capture, top left of the
+game's monitor, game-themed, setting `ingameNotification`); artwork icons in the sidebar and
+on clip cards; the tag filter applies at once; a click on the player's empty background goes
+back; developer switch `OVERWORLD_NO_DETECTION`. See decisions, "Owner test 2".
+
+The app was not started: the owner's installed Overworld was running, so a development
+instance would have handed over to it (single instance). The card window was checked with
+unit tests (geometry, routing, content, theme choice, page behaviour) and harness screenshots
+of the real card page; its window behaviour (no activation, click-through, capture exclusion,
+transparency, placement, Alt-Tab) is in the manual checklist (N1–N8) for the owner.

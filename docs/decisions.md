@@ -1258,3 +1258,66 @@ as follows; the design and plan text were corrected to match where noted.
 - **Code signing.** None. The design's "read a certificate when present" was dropped by the owner's
   decision to ship unsigned.
 - **Update endpoint placeholder.** An empty `endpoints` list, not a placeholder string.
+
+---
+
+## Owner test 2 (2026-12-13): theme lock, own sounds, in-game card, artwork icons
+
+Requested by the owner after testing the refreshed UI, plus three later requests in the same
+round (tag filter, player background click).
+
+- **Theme lock.** "A game is running" means the recorder reports a game (buffering or paused)
+  or the engine's live theme is a game's (the engine emits a game's theme only while that game
+  is current, so this also covers a detected game that is not recorded: setup unfinished, no
+  encoder, a failed start). While so, the window shows that game's theme: the live theme when
+  it is that game's, else `getTheme(game)` (cache, else the engine's fetch); if that takes
+  longer than 400 ms the default theme stands in, so another game's theme never stays on. The
+  rail keeps filtering the library. With no game running the rail's game sets the theme, else
+  the live (default) theme. Done in the UI only; no command or event changed.
+- **Own save sounds.** Synthesised in `chime.rs` (no recorded or third-party audio):
+  saved = E6 then B6 85 ms later (1318.5 and 1975.5 Hz), a sine with quiet 2nd and 3rd
+  partials, 6 ms raised-cosine attack, exponential decay (τ 140 ms), 60 ms fade to zero,
+  0.55 s, peak −9 dBFS; failed = A4 then E4, 0.42 s, peak −10 dBFS. 48 kHz 16-bit mono WAVs
+  are committed (`src-tauri/sounds/`), embedded with `include_bytes!` and played with
+  `PlaySound(SND_MEMORY | SND_ASYNC | SND_NODEFAULT | SND_SYSTEM)`, which returns at once
+  (the save path never waits) and uses the system-sounds volume as before. Both Windows sound
+  events (Notification, Critical Stop) were replaced, since both were Windows defaults.
+- **In-game card.** A second Tauri window (`notice`, page `notice.html`, plain TypeScript
+  without React: about 6 kB of script and 6 kB of CSS), created hidden at startup and reused.
+  Built transparent, undecorated, shadowless, always on top, skip-taskbar, not focusable
+  (`WS_EX_NOACTIVATE`), content-protected (`WDA_EXCLUDEFROMCAPTURE`, so it is never in a clip,
+  also with monitor capture) and click-through (`set_ignore_cursor_events`); we add
+  `WS_EX_TOOLWINDOW` (not in Alt-Tab) and show it with `SetWindowPos(HWND_TOPMOST, …,
+  SWP_NOACTIVATE | SWP_SHOWWINDOW)` on the main thread, never `show()` (which activates).
+  Position: top left of the work area of the monitor holding the game's window (from
+  `MonitorFromWindow` on the capture target's handle; primary monitor as fallback) plus a
+  20 px margin, all scaled by that monitor's DPI; set twice so a DPI change on the move does not
+  leave it resized. The game is never touched: its window handle is only used to ask which
+  monitor it is on. Hidden 4.3 s after the last notice (3.6 s shown + exit animation); a newer
+  notice re-times it (generation counter). While hidden the page has no card, no animation and
+  no timer. Theme: the live theme when it is the clipped game's (what the main window shows),
+  else its cached theme, else the default; never a fetch on the save path. The window's
+  capability (`capabilities/notice.json`) grants only `core:event:allow-listen`/`unlisten`.
+  New setting `ingameNotification` (default on; absent in older files = on). Route: card when
+  the setting is on, a game is current and the window exists; then no Windows toast for that
+  save. Otherwise the toast as before. A save whose file was written but not added to the
+  library shows "Clip saved" with a short note on the card.
+  Known limit: shown over windowed and borderless games, not over exclusive full screen.
+- **Artwork icons.** The sidebar tiles and the clip card badge show the game's cover from its
+  cached theme (else its hero), `object-fit: cover`; the monogram stays as fallback (no
+  artwork, or the image fails to load). Read through the existing `getTheme(gameId)`, which for
+  a game that is not running only reads the theme cache (no network); one request per game,
+  shared by all its icons, asked again on rail reloads while still missing. The images live in
+  `theme-cache`, already in the asset scope (`allow_asset_dir` at startup and in
+  `assetProtocol.scope`) and allowed by the CSP (`img-src asset: http://asset.localhost`).
+- **Tag filter acts at once.** In the Library's filter field a picked suggestion (an input
+  event that is not typing, pasting or deleting and whose value equals a known tag; Chromium
+  reports a datalist pick as `insertReplacementText`) is added at once; typed text filters live
+  (clips with a tag containing it); Enter adds the known tag the text names exactly, or the
+  only one containing it, and otherwise does nothing. Clip tag editing is unchanged.
+- **Player background click.** A plain primary click whose press and release are both on the
+  player's empty background (the dialog, its body grid or the video stage, not the video, the
+  frame, the side panels or the heading) closes it. A press starting or ending elsewhere does
+  not count; an open delete confirmation is dismissed instead; with a menu open nothing closes.
+- **Developer switch `OVERWORLD_NO_DETECTION`.** Skips the encoder choice and the game watcher
+  for a test run (logged). Debug builds add `OVERWORLD_DEBUG_NOTICE` to show sample cards.

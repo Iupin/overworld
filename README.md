@@ -109,13 +109,16 @@ the buttons minimise, maximise or restore, and close). Closing hides the window 
 as before; **Quit** in the tray menu ends the app.
 
 - **The sidebar** on the left: **All clips**, one tile per game with its clip count (the
-  library only), and at the bottom **Library**, **Settings** and **About**. Point at a tile
-  for its name.
+  library only), and at the bottom **Library**, **Settings** and **About**. A game's tile
+  shows its artwork (the same pictures the theme uses), or its initials when it has none.
+  Point at a tile for its name.
 - **The header** at the top shows the game being recorded, its artwork or logo, the
   recording status, and the **Save clip** button with your hotkey. **Save clip** saves exactly
   like the hotkey and the tray menu; it is greyed out while nothing is being recorded.
 - **Colours** follow the current game: its artwork is shown blurred behind the whole window,
   darkened enough to keep text readable, and the colours fade over when the game changes.
+  While a game is running the window always wears that game's colours, also when you pick
+  another game in the sidebar; when no game runs, the game picked in the sidebar sets them.
 - **Pointing at a clip's thumbnail** for a moment plays a silent preview; moving the pointer
   across it scrubs through the clip. There is no preview when Windows' "Animation effects"
   are off.
@@ -152,13 +155,20 @@ without `.exe` (a full path is shortened to the file name). Remove it there to u
 Press the save hotkey while the game runs. Overworld saves the last N seconds (your clip
 length). If the recording holds less than N seconds, what exists is saved.
 
-- **A sound tells you the result.** A short sound plays when the clip is saved (the Windows
-  "Notification" sound in your sound scheme), and a different one when the save fails (the
-  Windows "Critical Stop" sound). Overworld plays these itself, so you hear them during a
-  full-screen game, when Windows hides notifications. Turn them off in Settings, **Recording**,
-  "Play a sound when a clip is saved".
-- **A notification** ("Clip saved — <game>", or why it failed) also appears, without a sound
-  of its own. Windows may hold it back while a game is in full screen.
+- **A sound tells you the result.** Overworld's own short, bright chime plays when the clip is
+  saved, and a lower, falling sound when the save fails (not the Windows sounds). You hear
+  them during a full-screen game, when Windows hides notifications. They play at your Windows
+  system-sounds volume. Turn them off in Settings, **Recording**, "Play a sound when a clip is
+  saved".
+- **A card over the game.** While a game runs, a small "Clip saved" card with the game's name,
+  artwork and clip length appears at the top left of the screen the game is on, in the game's
+  colours, for about four seconds (a failed save shows "Clip not saved" and why). It never
+  takes the focus from the game, lets clicks through, and is never recorded in clips. It
+  shows over windowed and borderless games, not over exclusive full screen. Turn it off in
+  Settings, **Recording**, "Show a notification over the game when a clip is saved".
+- **A notification** ("Clip saved — <game>", or why it failed), without a sound of its own,
+  appears instead when no game is running or the card is turned off. Windows may hold it back
+  while a game is in full screen.
 - **In the window**, a saved clip is announced for a few seconds in the lower-right corner. A
   failed save stays there until you dismiss it or the next clip is saved.
 
@@ -187,13 +197,17 @@ while the problem lasts. The header shows the same message.
 The **Library** shows your clips as a grid with a thumbnail, name, game, date, duration and
 tags. The game tiles in the sidebar choose one game's clips; **All clips** shows every clip.
 
-- **Play:** click a thumbnail to open the player.
+- **Play:** click a thumbnail to open the player. Back, Escape or a click on the empty
+  background around the video and panels returns to the library.
 - **Rename:** click the clip's name, type the new name and press Enter. The file on disk is
   renamed too. Escape or clicking elsewhere cancels.
 - **Tags:** type in a clip's **+ Tag** field. Tags are shared across clips and suggested as you
   type.
 - **Filter:** use **Search** for text in the name, and **Filter by tag** for one or more
-  tags. A clip must have all the selected tags.
+  tags. A clip must have all the selected tags. The tag filter acts at once: picking a
+  suggested tag adds it, and while you type, only clips with a tag containing the text are
+  shown (clear the field to drop that). Enter adds the tag you typed when it names a known
+  tag (or the only one that contains the text).
 - **Sort:** Newest, Oldest, Name (A–Z), Name (Z–A), Longest, Shortest.
 - **Show in folder:** the folder button on a clip opens File Explorer with the clip selected.
 - **Delete:** the bin button on every clip, the **Delete** button in the player, or the
@@ -278,6 +292,7 @@ name in that file.
 | Other applications (`audio.allowedApps`) | none | up to 6 exe names | Windows 11 only. The applications switched on; typed names get `.exe` added if missing. |
 | Start with Windows (`autostart`) | on | on, off | Starts minimised to the tray. |
 | Save sound (`saveSound`) | on | true, false | A short sound when a clip is saved, a different one when a save fails. Settings, Recording. |
+| In-game card (`ingameNotification`) | on | true, false | While a game runs, a "Clip saved" card over the game instead of a Windows notification. Settings, Recording. |
 | Manually added games (`manualGames`) | none | exe paths | |
 | Ignored executables (`ignoredExes`) | none | exe names | Never treated as games. Stored as the file name only, in lower case, with `.exe` added if missing; a full path you paste is shortened to its file name. |
 | Legacy capture (`forceLegacyCapture`) | off | true, false | Only in the settings file, for testing. Forces the Windows 10 path (monitor capture, all system sound). Needs an app restart. |
@@ -371,8 +386,11 @@ to.
   while the window does not change or is minimised. A clip saved during that time ends where
   the picture stopped. (Such a save is not refused: the "nothing new to save" refusal applies
   only after the recording has stopped because of an error.)
-- **The save sound depends on your Windows sound scheme.** If the scheme has no sound for
-  "Notification" or "Critical Stop", or system sounds are muted, the save is silent.
+- **The save sounds follow the system-sounds volume.** If system sounds are muted in the
+  Windows volume mixer, the save is silent.
+- **The in-game card does not show over exclusive full screen.** It is a separate window of
+  Overworld's own (nothing is added to the game), so Windows can only show it over windowed
+  and borderless games. In exclusive full screen you still hear the sound.
 - **Some application sound is not captured.** A chosen application is recorded together with
   every process it started, whatever their names. Sound played by a program it did not start
   (for example a separate background service) is not recorded. A chosen launcher that started
@@ -495,6 +513,20 @@ not a user setting. The log says when it is set.
 $env:OVERWORLD_DATA_DIR = "$env:TEMP\overworld-dev"
 npm run tauri dev
 ```
+
+### Switching game detection off for a test run
+
+Set `OVERWORLD_NO_DETECTION=1` as well (developer and testing switch, logged): the app then
+chooses no encoder and starts no game watcher, so nothing is detected or recorded in that run.
+In a debug build, `OVERWORLD_DEBUG_NOTICE=1` together with it shows a sample in-game card and a
+sample failure card on the main monitor a few seconds after start (`OVERWORLD_DEBUG_NOTICE=visible`
+also lets screenshots see the card, which is otherwise excluded from capture).
+
+### The save sounds
+
+`src-tauri/sounds/saved.wav` and `failed.wav` are synthesised by `src-tauri/src/chime.rs`;
+`cargo run --example gen_sounds` (in `src-tauri`) writes them again, and a unit test checks
+that the committed files match.
 
 ### Live tests (ignored by default)
 
