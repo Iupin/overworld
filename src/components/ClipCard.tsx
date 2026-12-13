@@ -1,15 +1,26 @@
-// A clip tile in the library grid: thumbnail (opens the player), click-to-rename name,
-// duration, date, tags, "Show in folder" and delete with confirmation. Right-click, the
-// Menu key, Shift+F10 or the "More" button open a menu with the same actions; Delete on the
-// focused card asks to delete it.
+// A clip tile in the library grid: thumbnail (opens the player) with a hover preview,
+// click-to-rename name, game and date, tags, "Show in folder" and delete with confirmation.
+// Right-click, the Menu key, Shift+F10 or the "More" button open a menu with the same
+// actions; Delete on the focused card asks to delete it.
 
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { useCallback, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
+import {
+  useCallback,
+  useRef,
+  useState,
+  type CSSProperties,
+  type FocusEvent,
+  type KeyboardEvent,
+  type MouseEvent,
+} from "react";
 import { deleteClip, renameClip, revealClip, setClipTags } from "../api";
 import { errorMessage } from "../lib/errors";
 import { formatDuration } from "../lib/filter";
 import type { Clip } from "../types";
 import ContextMenu, { type MenuItem } from "./ContextMenu";
+import { Monogram } from "./GameRail";
+import { useHoverPreview } from "./useHoverPreview";
+import { FolderIcon, MoreIcon, PlayIcon, TagIcon, TextIcon, TrashIcon } from "./Icons";
 import TagEditor from "./TagEditor";
 
 interface Props {
@@ -21,7 +32,15 @@ interface Props {
   onDeleted: (id: number) => void;
 }
 
-const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+const shortDate = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+  hour: "numeric",
+  minute: "2-digit",
+});
+const longDate = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+/** "Dec 12, 20:15"; the year only when it is not this year. */
+const formatDate = (d: Date) => (d.getFullYear() === new Date().getFullYear() ? shortDate : longDate).format(d);
 
 export default function ClipCard({ clip, allTags, onOpen, onChanged, onDeleted }: Props) {
   const [editing, setEditing] = useState<string | null>(null);
@@ -29,7 +48,9 @@ export default function ClipCard({ clip, allTags, onOpen, onChanged, onDeleted }
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null);
+  const [thumbFailed, setThumbFailed] = useState(false);
   const card = useRef<HTMLElement>(null);
+  const preview = useHoverPreview(clip.path, clip.durationMs);
 
   async function run<T>(action: () => Promise<T>): Promise<T | undefined> {
     setError(null);
@@ -75,6 +96,7 @@ export default function ClipCard({ clip, allTags, onOpen, onChanged, onDeleted }
   }
 
   async function confirmDelete() {
+    preview.stop();
     const done = await run(async () => {
       await deleteClip(clip.id);
       return true;
@@ -88,6 +110,11 @@ export default function ClipCard({ clip, allTags, onOpen, onChanged, onDeleted }
     card.current?.focus();
   }, []);
 
+  function open() {
+    preview.stop();
+    onOpen();
+  }
+
   function showInFolder() {
     void run(() => revealClip(clip.id));
   }
@@ -97,15 +124,16 @@ export default function ClipCard({ clip, allTags, onOpen, onChanged, onDeleted }
   }
 
   const menuItems: MenuItem[] = [
-    { label: "Play", onSelect: onOpen },
-    { label: "Rename", onSelect: () => setEditing(clip.name) },
-    { label: "Edit tags", onSelect: editTags },
-    { label: "Show in folder", onSelect: showInFolder },
-    { label: "Delete", onSelect: () => setConfirmingDelete(true), danger: true },
+    { label: "Play", onSelect: open, icon: <PlayIcon size={15} /> },
+    { label: "Rename", onSelect: () => setEditing(clip.name), icon: <TextIcon size={16} /> },
+    { label: "Edit tags", onSelect: editTags, icon: <TagIcon size={16} /> },
+    { label: "Show in folder", onSelect: showInFolder, icon: <FolderIcon size={16} /> },
+    { label: "Delete", onSelect: () => setConfirmingDelete(true), danger: true, icon: <TrashIcon size={16} /> },
   ];
 
   /** Opens the menu at the card's top-left corner (keyboard), or at `at` (pointer). */
   function openMenu(at?: { x: number; y: number }) {
+    preview.stop();
     if (at) {
       setMenuAt(at);
       return;
@@ -128,12 +156,27 @@ export default function ClipCard({ clip, allTags, onOpen, onChanged, onDeleted }
       openMenu();
     } else if (e.key === "Delete") {
       e.preventDefault();
+      preview.stop();
       setConfirmingDelete(true);
     } else if (e.key === "Enter") {
       e.preventDefault();
-      onOpen();
+      open();
     }
   }
+
+  // Keyboard focus on the card itself (or its thumbnail) plays the preview; focus inside
+  // the card's fields does not.
+  function onFocus(e: FocusEvent<HTMLElement>) {
+    if (e.target === e.currentTarget || (e.target as HTMLElement).classList.contains("ow-thumb")) {
+      if ((e.target as HTMLElement).matches?.(":focus-visible")) preview.startFromFocus();
+    }
+  }
+  function onBlur(e: FocusEvent<HTMLElement>) {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) preview.stopFocus();
+  }
+
+  const date = new Date(clip.createdAt * 1000);
+  const showThumb = clip.thumbnailPath && !thumbFailed;
 
   return (
     <article
@@ -143,19 +186,46 @@ export default function ClipCard({ clip, allTags, onOpen, onChanged, onDeleted }
       tabIndex={0}
       onContextMenu={onContextMenu}
       onKeyDown={onCardKey}
+      onFocus={onFocus}
+      onBlur={onBlur}
+      onPointerDown={preview.stop}
     >
-      <button type="button" className="ow-thumb" aria-label={`Play ${clip.name}`} onClick={onOpen}>
-        {clip.thumbnailPath && <img src={convertFileSrc(clip.thumbnailPath)} alt="" loading="lazy" />}
+      <button
+        type="button"
+        className={preview.active ? "ow-thumb is-previewing" : "ow-thumb"}
+        aria-label={`Play ${clip.name}`}
+        onClick={open}
+        onPointerEnter={preview.onPointerEnter}
+        onPointerMove={preview.onPointerMove}
+        onPointerLeave={preview.onPointerLeave}
+      >
+        {showThumb ? (
+          <img
+            src={convertFileSrc(clip.thumbnailPath as string)}
+            alt=""
+            loading="lazy"
+            onError={() => setThumbFailed(true)}
+          />
+        ) : (
+          <span className="ow-thumb-fallback" aria-hidden="true">
+            <PlayIcon size={36} />
+          </span>
+        )}
+        {preview.video}
+        <Monogram id={clip.gameId} name={clip.gameName} className="ow-thumb-game" />
+        <span className="ow-thumb-play" aria-hidden="true">
+          <PlayIcon size={18} />
+        </span>
         <span className="ow-duration">{formatDuration(clip.durationMs)}</span>
+        {preview.active && preview.mode === "scrub" && (
+          <span className="ow-scrub" aria-hidden="true" style={{ "--at": preview.at } as CSSProperties}>
+            <span />
+          </span>
+        )}
       </button>
       <div className="ow-card-body">
         {editing === null ? (
-          <button
-            type="button"
-            className="ow-clip-name"
-            title="Click to rename"
-            onClick={() => setEditing(clip.name)}
-          >
+          <button type="button" className="ow-clip-name" title="Click to rename" onClick={() => setEditing(clip.name)}>
             {clip.name}
           </button>
         ) : (
@@ -175,49 +245,77 @@ export default function ClipCard({ clip, allTags, onOpen, onChanged, onDeleted }
             }}
           />
         )}
-        <div className="ow-card-meta ow-muted">
-          <span>{clip.gameName}</span>
-          <time dateTime={new Date(clip.createdAt * 1000).toISOString()}>
-            {dateFormat.format(new Date(clip.createdAt * 1000))}
-          </time>
+        <div className="ow-card-meta">
+          <span className="ow-card-meta-text">
+            <span>{clip.gameName}</span>
+            <time dateTime={date.toISOString()} title={longDate.format(date)}>
+              {formatDate(date)}
+            </time>
+          </span>
         </div>
-        <TagEditor tags={clip.tags} suggestions={allTags} onChange={commitTags} label="Add tag" placeholder="Add tag" />
-        {confirmingDelete ? (
-          <div className="ow-card-actions" role="group" aria-label="Confirm delete">
+        <div className="ow-card-foot">
+          <TagEditor
+            tags={clip.tags}
+            suggestions={allTags}
+            onChange={commitTags}
+            label="Add tag"
+            placeholder="+ Tag"
+          />
+          {!confirmingDelete && (
+            <span className="ow-card-actions">
+              <button
+                type="button"
+                className="ow-icon-button"
+                aria-label="Show in folder"
+                data-tip="Show in folder"
+                onClick={showInFolder}
+              >
+                <FolderIcon size={17} />
+              </button>
+              <button
+                type="button"
+                className="ow-icon-button is-danger"
+                aria-label="Delete"
+                data-tip="Delete"
+                onClick={() => {
+                  preview.stop();
+                  setConfirmingDelete(true);
+                }}
+              >
+                <TrashIcon size={17} />
+              </button>
+              <button
+                type="button"
+                className="ow-icon-button ow-card-more"
+                aria-label={`More actions for ${clip.name}`}
+                aria-haspopup="menu"
+                data-tip="More actions"
+                onClick={(e) => {
+                  const box = e.currentTarget.getBoundingClientRect();
+                  openMenu({ x: box.left, y: box.bottom + 4 });
+                }}
+              >
+                <MoreIcon size={17} />
+              </button>
+            </span>
+          )}
+        </div>
+        {confirmingDelete && (
+          <div className="ow-confirm ow-confirm-danger ow-card-confirm" role="group" aria-label="Confirm delete">
             <span>Delete this clip? It goes to the Recycle Bin if the drive has one.</span>
-            <button
-              type="button"
-              className="ow-button ow-button-primary"
-              disabled={saving}
-              onClick={() => void confirmDelete()}
-            >
-              Delete
-            </button>
-            <button type="button" className="ow-button" onClick={() => setConfirmingDelete(false)}>
-              Cancel
-            </button>
-          </div>
-        ) : (
-          <div className="ow-card-actions">
-            <button type="button" className="ow-button" onClick={showInFolder}>
-              Show in folder
-            </button>
-            <button type="button" className="ow-button ow-button-danger" onClick={() => setConfirmingDelete(true)}>
-              Delete
-            </button>
-            <button
-              type="button"
-              className="ow-button ow-card-more"
-              aria-label={`More actions for ${clip.name}`}
-              aria-haspopup="menu"
-              title="More actions"
-              onClick={(e) => {
-                const box = e.currentTarget.getBoundingClientRect();
-                openMenu({ x: box.left, y: box.bottom + 4 });
-              }}
-            >
-              ⋯
-            </button>
+            <div className="ow-row">
+              <button type="button" className="ow-button ow-button-small" onClick={() => setConfirmingDelete(false)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="ow-button ow-button-small ow-button-danger-fill"
+                disabled={saving}
+                onClick={() => void confirmDelete()}
+              >
+                Delete
+              </button>
+            </div>
           </div>
         )}
         {menuAt && (

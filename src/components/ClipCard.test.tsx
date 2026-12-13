@@ -1,0 +1,185 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import type { Clip } from "../types";
+
+vi.mock("@tauri-apps/api/core", () => ({
+  convertFileSrc: (path: string) => `http://asset.localhost/${encodeURIComponent(path)}`,
+}));
+vi.mock("../api", () => ({
+  deleteClip: vi.fn(),
+  renameClip: vi.fn(),
+  revealClip: vi.fn(),
+  setClipTags: vi.fn(),
+}));
+
+import { PREVIEW_DELAY_MS } from "../lib/preview";
+import ClipCard from "./ClipCard";
+
+const clip = (id: number, name: string): Clip => ({
+  id,
+  path: `D:\\Clips\\Game\\${name}.mp4`,
+  gameId: "steam:1",
+  gameName: "Game",
+  name,
+  createdAt: 1_765_500_000,
+  durationMs: 30_000,
+  sizeBytes: 1_000,
+  thumbnailPath: `C:\\Data\\thumbs\\${id}.jpg`,
+  tags: [],
+  tracks: [],
+});
+
+function renderCards(...clips: Clip[]) {
+  return render(
+    <>
+      {clips.map((c) => (
+        <ClipCard key={c.id} clip={c} allTags={[]} onOpen={() => {}} onChanged={() => {}} onDeleted={() => {}} />
+      ))}
+    </>,
+  );
+}
+
+const thumb = (name: string) => screen.getByRole("button", { name: `Play ${name}` });
+const previewIn = (name: string) =>
+  screen.getByRole("article", { name }).querySelector<HTMLVideoElement>("video[data-preview]");
+
+function hover(name: string, clientX = 0) {
+  fireEvent.pointerEnter(thumb(name), { pointerType: "mouse", clientX });
+  act(() => {
+    vi.advanceTimersByTime(PREVIEW_DELAY_MS);
+  });
+}
+
+describe("ClipCard hover preview", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("starts a muted preview after a short hover and lets go of it when the pointer leaves", () => {
+    renderCards(clip(1, "Boss run"));
+    fireEvent.pointerEnter(thumb("Boss run"), { pointerType: "mouse" });
+    act(() => {
+      vi.advanceTimersByTime(PREVIEW_DELAY_MS - 50);
+    });
+    expect(previewIn("Boss run")).toBeNull();
+    act(() => {
+      vi.advanceTimersByTime(50);
+    });
+    const video = previewIn("Boss run");
+    expect(video).not.toBeNull();
+    expect(video?.muted).toBe(true);
+    expect(video?.getAttribute("src")).toBe(`http://asset.localhost/${encodeURIComponent("D:\\Clips\\Game\\Boss run.mp4")}`);
+    // The thumbnail stays underneath until the video has a frame.
+    expect(within(thumb("Boss run")).getByRole("presentation", { hidden: true })).toBeInTheDocument();
+
+    fireEvent.pointerLeave(thumb("Boss run"));
+    expect(previewIn("Boss run")).toBeNull();
+    expect(video?.hasAttribute("src")).toBe(false);
+  });
+
+  it("does not start when the pointer leaves before the delay", () => {
+    renderCards(clip(1, "Boss run"));
+    fireEvent.pointerEnter(thumb("Boss run"), { pointerType: "mouse" });
+    fireEvent.pointerLeave(thumb("Boss run"));
+    act(() => {
+      vi.advanceTimersByTime(PREVIEW_DELAY_MS * 2);
+    });
+    expect(previewIn("Boss run")).toBeNull();
+  });
+
+  it("keeps at most one preview video alive", () => {
+    renderCards(clip(1, "Boss run"), clip(2, "Chase"));
+    hover("Boss run");
+    expect(previewIn("Boss run")).not.toBeNull();
+    hover("Chase");
+    expect(previewIn("Chase")).not.toBeNull();
+    expect(previewIn("Boss run")).toBeNull();
+    expect(document.querySelectorAll("video")).toHaveLength(1);
+  });
+
+  it("scrubs to the pointer's position across the thumbnail", () => {
+    renderCards(clip(1, "Boss run"));
+    const button = thumb("Boss run");
+    vi.spyOn(button, "getBoundingClientRect").mockReturnValue({ left: 100, width: 200, top: 0, height: 112 } as DOMRect);
+    hover("Boss run", 100);
+    const video = previewIn("Boss run") as HTMLVideoElement;
+    Object.defineProperty(video, "readyState", { configurable: true, get: () => 4 });
+    Object.defineProperty(video, "duration", { configurable: true, get: () => 30 });
+    fireEvent.pointerMove(button, { clientX: 250 });
+    act(() => {
+      vi.advanceTimersByTime(20); // one animation frame
+    });
+    expect(video.currentTime).toBeCloseTo(22.5);
+  });
+
+  it("falls back to the thumbnail when the preview fails, and does not retry", () => {
+    renderCards(clip(1, "Boss run"));
+    hover("Boss run");
+    fireEvent.error(previewIn("Boss run") as HTMLVideoElement);
+    expect(previewIn("Boss run")).toBeNull();
+    fireEvent.pointerLeave(thumb("Boss run"));
+    hover("Boss run");
+    expect(previewIn("Boss run")).toBeNull();
+    expect(thumb("Boss run").querySelector("img")).not.toBeNull();
+  });
+
+  it("shows no preview when reduced motion is asked for", () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({ matches: query.includes("reduce"), media: query }));
+    try {
+      renderCards(clip(1, "Boss run"));
+      hover("Boss run");
+      expect(previewIn("Boss run")).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("shows no preview while the window is hidden, and stops one when it hides", () => {
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    renderCards(clip(1, "Boss run"));
+    hover("Boss run");
+    expect(previewIn("Boss run")).toBeNull();
+    fireEvent.pointerLeave(thumb("Boss run"));
+
+    visibility.mockReturnValue("visible");
+    hover("Boss run");
+    expect(previewIn("Boss run")).not.toBeNull();
+    visibility.mockReturnValue("hidden");
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(previewIn("Boss run")).toBeNull();
+  });
+
+  it("plays the preview when the card gets keyboard focus", () => {
+    renderCards(clip(1, "Boss run"));
+    const card = screen.getByRole("article", { name: "Boss run" });
+    const matches = Element.prototype.matches;
+    vi.spyOn(Element.prototype, "matches").mockImplementation(function (this: Element, selector: string) {
+      return selector === ":focus-visible" ? this === card : matches.call(this, selector);
+    });
+    act(() => card.focus());
+    act(() => {
+      vi.advanceTimersByTime(PREVIEW_DELAY_MS);
+    });
+    const video = previewIn("Boss run");
+    expect(video).not.toBeNull();
+    expect(video?.autoplay).toBe(true);
+    expect(video?.loop).toBe(true);
+    act(() => card.blur());
+    expect(previewIn("Boss run")).toBeNull();
+  });
+
+  it("stops the preview when the card is clicked", () => {
+    renderCards(clip(1, "Boss run"));
+    hover("Boss run");
+    fireEvent.pointerDown(thumb("Boss run"));
+    expect(previewIn("Boss run")).toBeNull();
+  });
+});

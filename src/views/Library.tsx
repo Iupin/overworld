@@ -11,6 +11,7 @@ import {
   rescanLibrary,
 } from "../api";
 import ClipCard from "../components/ClipCard";
+import { LibraryIcon, SearchIcon } from "../components/Icons";
 import Player from "../components/Player";
 import TagEditor from "../components/TagEditor";
 import { errorMessage } from "../lib/errors";
@@ -133,40 +134,56 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
   );
   const closePlayer = useCallback(() => setPlayingId(null), []);
 
+  const gameName = gameId === null ? null : (clips?.find((c) => c.gameId === gameId)?.gameName ?? null);
+  const count = shown.length;
+
   return (
     <section className="ow-library">
-      <h1 className="ow-view-title">Library</h1>
-      <div className="ow-toolbar" role="search" aria-label="Filters">
-        <input
-          className="ow-input ow-search"
-          type="search"
-          aria-label="Search"
-          placeholder="Search"
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-        />
-        <TagEditor
-          tags={filterTags}
-          suggestions={allTags}
-          onChange={(tags) => {
-            setFilterTags(tags);
-            return true;
-          }}
-          label="Filter by tag"
-          placeholder="Filter by tag"
-        />
-        <select
-          className="ow-input ow-sort"
-          aria-label="Sort"
-          value={sortIndex}
-          onChange={(e) => setSortIndex(Number(e.target.value))}
-        >
-          {SORTS.map((s, i) => (
-            <option key={s.label} value={i}>
-              {s.label}
-            </option>
-          ))}
-        </select>
+      <h1 className="ow-sr-only">Library</h1>
+      <div className="ow-library-head">
+        <div className="ow-library-title">
+          <h2>{gameName ?? "All clips"}</h2>
+          {clips !== null && clips.length > 0 && (
+            <span className="ow-library-count">
+              {count} {count === 1 ? "clip" : "clips"}
+            </span>
+          )}
+        </div>
+        <div className="ow-toolbar" role="search" aria-label="Filters">
+          <label className="ow-search-field">
+            <SearchIcon size={16} />
+            <input
+              className="ow-input ow-search"
+              type="search"
+              aria-label="Search"
+              placeholder="Search clips"
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+            />
+          </label>
+          <TagEditor
+            tags={filterTags}
+            suggestions={allTags}
+            onChange={(tags) => {
+              setFilterTags(tags);
+              return true;
+            }}
+            label="Filter by tag"
+            placeholder="Filter by tag"
+          />
+          <select
+            className="ow-input ow-sort"
+            aria-label="Sort"
+            value={sortIndex}
+            onChange={(e) => setSortIndex(Number(e.target.value))}
+          >
+            {SORTS.map((s, i) => (
+              <option key={s.label} value={i}>
+                {s.label}
+              </option>
+            ))}
+          </select>
+        </div>
       </div>
 
       {loadError && (
@@ -178,11 +195,19 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
       {clips === null ? (
         !loadError && <div aria-busy="true" />
       ) : clips.length === 0 ? (
-        <p className="ow-empty ow-muted">
-          No clips yet. Press {hotkey ?? "the save hotkey"} in a game to save one.
-        </p>
+        <div className="ow-empty">
+          <span className="ow-empty-icon" aria-hidden="true">
+            <LibraryIcon size={26} />
+          </span>
+          <p>No clips yet. Press {hotkey ?? "the save hotkey"} in a game to save one.</p>
+        </div>
       ) : shown.length === 0 ? (
-        <p className="ow-empty ow-muted">No clips match.</p>
+        <div className="ow-empty">
+          <span className="ow-empty-icon" aria-hidden="true">
+            <SearchIcon size={24} />
+          </span>
+          <p>No clips match.</p>
+        </div>
       ) : (
         <div className="ow-grid">
           {shown.map((clip) => (

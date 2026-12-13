@@ -1,0 +1,336 @@
+/* ---- Library: heading and filters, then the clip grid ---- */
+
+.ow-library-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--ow-space-3) var(--ow-space-4);
+  margin-bottom: var(--ow-space-5);
+}
+
+.ow-library-title {
+  display: flex;
+  align-items: baseline;
+  gap: var(--ow-space-2);
+  min-width: 0;
+  margin-right: auto;
+}
+.ow-library-title h2 {
+  margin: 0;
+  font-size: var(--ow-fs-xl);
+  font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ow-library-count {
+  color: var(--ow-text-muted);
+  font-size: var(--ow-fs-sm);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ow-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ow-space-2);
+}
+.ow-search {
+  width: 220px;
+}
+.ow-sort {
+  width: auto;
+}
+.ow-toolbar .ow-tags {
+  min-height: 34px;
+  padding: 0 6px;
+  border-radius: var(--ow-radius-sm);
+  border: 1px solid var(--ow-hairline-strong);
+  background: var(--ow-field);
+}
+.ow-toolbar .ow-tag-input {
+  border: 0;
+  width: 110px;
+}
+.ow-toolbar .ow-tag-input:focus {
+  width: 130px;
+}
+
+.ow-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--ow-space-3);
+  margin: var(--ow-space-10) auto;
+  max-width: 420px;
+  padding: var(--ow-space-8) var(--ow-space-6);
+  border-radius: var(--ow-radius-xl);
+  border: 1px dashed var(--ow-hairline-strong);
+  text-align: center;
+  color: var(--ow-text-muted);
+}
+.ow-empty-icon {
+  display: grid;
+  place-items: center;
+  width: 52px;
+  height: 52px;
+  border-radius: 16px;
+  background: var(--ow-accent-soft);
+  color: var(--ow-accent);
+}
+.ow-empty p {
+  margin: 0;
+}
+
+.ow-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  gap: var(--ow-space-5) var(--ow-space-4);
+}
+
+/* ---- Clip card ---- */
+
+.ow-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--ow-radius-lg);
+  border: 1px solid var(--ow-hairline);
+  background: var(--ow-glass-strong);
+  box-shadow: var(--ow-shadow-1), var(--ow-glass-sheen);
+  transition:
+    transform var(--ow-dur) var(--ow-ease),
+    box-shadow var(--ow-dur) var(--ow-ease),
+    border-color var(--ow-dur) var(--ow-ease);
+}
+.ow-card:hover,
+.ow-card:focus-within {
+  transform: translateY(-3px);
+  border-color: var(--ow-hairline-strong);
+  box-shadow: var(--ow-shadow-2), var(--ow-glass-sheen);
+}
+.ow-card:focus-visible {
+  box-shadow: var(--ow-focus-ring), var(--ow-shadow-2);
+}
+
+.ow-thumb {
+  position: relative;
+  display: block;
+  aspect-ratio: 16 / 9;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ow-radius-lg) var(--ow-radius-lg) 0 0;
+  overflow: hidden;
+  cursor: pointer;
+  background:
+    radial-gradient(80% 120% at 30% 0%, color-mix(in srgb, var(--ow-accent) 22%, transparent), transparent 70%),
+    color-mix(in srgb, var(--ow-dominant) 45%, var(--ow-surface));
+  isolation: isolate;
+}
+.ow-thumb:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--ow-accent);
+}
+.ow-thumb img,
+.ow-thumb video {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.ow-thumb img {
+  transition: transform var(--ow-dur-slow) var(--ow-ease);
+}
+.ow-card:hover .ow-thumb img {
+  transform: scale(1.03);
+}
+.ow-thumb video {
+  opacity: 0;
+  transition: opacity var(--ow-dur) linear;
+}
+.ow-thumb video.is-ready {
+  opacity: 1;
+}
+
+/* No thumbnail: the game's monogram, large and quiet. */
+.ow-thumb-fallback {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--ow-text-faint);
+  font-family: var(--ow-font-display);
+  font-size: 40px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+/* Overlays: a soft shade at the bottom for the badges, the game, the play hint, the scrub bar. */
+.ow-thumb::after {
+  content: "";
+  position: absolute;
+  inset: 45% 0 0;
+  z-index: 1;
+  background: linear-gradient(0deg, rgb(0 0 0 / 0.55), transparent);
+  pointer-events: none;
+}
+.ow-thumb-game {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 2;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  font-size: 10.5px;
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.4), inset 0 1px 0 rgb(255 255 255 / 0.18);
+}
+.ow-duration {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  z-index: 2;
+  padding: 2px 7px;
+  border-radius: var(--ow-radius-xs);
+  font-size: var(--ow-fs-2xs);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: #fff;
+  background: rgb(0 0 0 / 0.62);
+}
+.ow-thumb-play {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  color: #fff;
+  background: rgb(0 0 0 / 0.45);
+  border: 1px solid rgb(255 255 255 / 0.25);
+  opacity: 0;
+  transform: translate(-50%, -50%) scale(0.9);
+  transition:
+    opacity var(--ow-dur) var(--ow-ease),
+    transform var(--ow-dur) var(--ow-ease);
+  pointer-events: none;
+}
+.ow-card:hover .ow-thumb-play,
+.ow-thumb:focus-visible .ow-thumb-play {
+  opacity: 1;
+  transform: translate(-50%, -50%) scale(1);
+}
+.ow-thumb.is-previewing .ow-thumb-play {
+  opacity: 0;
+}
+.ow-scrub {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 3;
+  height: 3px;
+  background: rgb(255 255 255 / 0.18);
+}
+.ow-scrub > span {
+  display: block;
+  height: 100%;
+  width: calc(var(--at, 0) * 100%);
+  background: var(--ow-accent);
+}
+
+.ow-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: var(--ow-space-3) var(--ow-space-3) var(--ow-space-3) var(--ow-space-4);
+}
+
+.ow-clip-name {
+  padding: 0;
+  border: 0;
+  border-radius: var(--ow-radius-xs);
+  background: none;
+  text-align: left;
+  font-size: var(--ow-fs-base);
+  font-weight: 650;
+  cursor: text;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ow-clip-name:hover {
+  color: color-mix(in srgb, var(--ow-accent) 40%, var(--ow-text));
+}
+.ow-clip-name-input {
+  height: 26px;
+  padding: 0 6px;
+  font-weight: 650;
+  font-size: var(--ow-fs-base);
+}
+
+.ow-card-meta {
+  display: flex;
+  min-width: 0;
+  margin-top: -2px;
+  font-size: var(--ow-fs-xs);
+}
+.ow-card-foot {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--ow-space-2);
+  margin: 2px -6px 0 0;
+}
+.ow-card-foot .ow-tags {
+  flex: 1;
+  min-width: 0;
+  padding-top: 4px;
+}
+.ow-card-foot .ow-tag-input {
+  flex: none;
+  width: 74px;
+}
+.ow-card-foot .ow-tag-input:focus {
+  width: 120px;
+}
+.ow-card-meta-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ow-text-muted);
+}
+.ow-card-meta-text > span + time::before {
+  content: "·";
+  margin: 0 6px;
+}
+
+.ow-card-actions {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 1px;
+  opacity: 0.75;
+  transition: opacity var(--ow-dur) linear;
+}
+.ow-card:hover .ow-card-actions,
+.ow-card:focus-within .ow-card-actions {
+  opacity: 1;
+}
+
+.ow-card-confirm {
+  margin-top: 4px;
+}
+.ow-card-confirm .ow-row {
+  justify-content: flex-end;
+}
+.ow-card .ow-error {
+  margin-top: 4px;
+}
