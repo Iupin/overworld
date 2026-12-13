@@ -21,6 +21,13 @@ use tauri_plugin_global_shortcut::ShortcutState;
 
 /// Builds and runs the Tauri application. The updater is wired by a later task.
 pub fn run() {
+    if let Some(dir) = app::data_dir_override(std::env::var_os(app::DATA_DIR_ENV)) {
+        // The WebView2 profile follows the overridden data folder too. Set before any
+        // thread or webview exists.
+        if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
+            std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", dir.join("EBWebView"));
+        }
+    }
     let built = tauri::Builder::default()
         // First, so a second launch hands over to the running instance before anything else.
         .plugin(tauri_plugin_single_instance::init(app::on_second_instance))

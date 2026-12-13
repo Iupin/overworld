@@ -7,7 +7,7 @@
 //! recorder sits behind [`Recording`], so the logic is tested with fakes and, end to end,
 //! with the real recorder (see `e2e_tests`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -93,8 +93,12 @@ pub struct Engine<R: Recording> {
     current: Mutex<Option<Game>>,
     /// Why the last start failed; shown as the status until the next start or stop.
     start_error: Mutex<Option<String>>,
-    /// Ids of games whose theme is being fetched (one fetch per game at a time).
+    /// Ids of games whose theme the engine is fetching, so a second sighting does not
+    /// queue another fetch.
     theme_fetches: Mutex<HashSet<String>>,
+    /// One lock per game id, held around every theme fetch (the engine's and the UI's), so
+    /// two fetches of one game never write its cache folder at the same time.
+    theme_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// To the status thread, which calls `shell.status_changed` in order.
     statuses: Mutex<Sender<RecorderStatus>>,
     watcher: Mutex<Option<WatcherHandle>>,
@@ -137,6 +141,7 @@ impl<R: Recording> Engine<R> {
             current: Mutex::new(None),
             start_error: Mutex::new(None),
             theme_fetches: Mutex::new(HashSet::new()),
+            theme_locks: Mutex::new(HashMap::new()),
             statuses: Mutex::new(tx),
             watcher: Mutex::new(None),
         })
@@ -280,7 +285,7 @@ impl<R: Recording> Engine<R> {
             .name("overworld-theme".into())
             .spawn(move || {
                 let fetched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    (engine.fetch_theme)(&game)
+                    engine.theme_for_game(&game)
                 }));
                 lock(&engine.theme_fetches).remove(&game.id);
                 let theme = match fetched {
@@ -299,6 +304,17 @@ impl<R: Recording> Engine<R> {
             lock(&self.theme_fetches).remove(&id);
             applog::error(&format!("cannot start a theme fetch: {e}"));
         }
+    }
+
+    /// `game`'s theme, fetched under the game's lock: waits while another fetch of the same
+    /// game runs (the engine's after a game start, or another UI request).
+    pub fn theme_for_game(&self, game: &Game) -> Theme {
+        let game_lock = lock(&self.theme_locks)
+            .entry(game.id.clone())
+            .or_default()
+            .clone();
+        let _serialised = lock(&game_lock);
+        (self.fetch_theme)(game)
     }
 
     /// The watcher's foreground report: pauses or resumes monitor capture.
@@ -456,9 +472,13 @@ impl Engine<Recorder> {
     }
 }
 
-/// The app's theme fetch: [`theme::theme_for`] run to completion on the calling thread.
+/// The app's theme fetch: the cached theme if there is one (themes are cached only on
+/// definitive answers), else [`theme::theme_for`] run to completion on the calling thread.
 pub fn fetch_theme_blocking(cache_dir: PathBuf) -> ThemeFetch {
     Arc::new(move |game: &Game| {
+        if let Some(theme) = theme::cached(&game.id, &cache_dir) {
+            return theme;
+        }
         let theme = tauri::async_runtime::block_on(theme::theme_for(game, &cache_dir));
         let artwork = [&theme.hero_path, &theme.cover_path, &theme.logo_path]
             .iter()

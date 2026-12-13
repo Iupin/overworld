@@ -356,7 +356,13 @@ pub fn allow_asset_dir(app: &AppHandle, dir: &Path) {
 }
 
 /// Registers or removes the autostart entry (which starts the app with `--minimized`).
+/// Does nothing when [`DATA_DIR_ENV`] is set.
 pub fn apply_autostart(app: &AppHandle, enabled: bool) {
+    if data_dir_override(std::env::var_os(DATA_DIR_ENV)).is_some() {
+        // A development or test run must not change the installed app's autostart entry.
+        applog::info(&format!("autostart left unchanged ({DATA_DIR_ENV} is set)"));
+        return;
+    }
     let autolaunch = app.autolaunch();
     let result = if enabled {
         autolaunch.enable()
@@ -909,21 +915,22 @@ pub fn status(app: &AppHandle) -> Result<RecorderStatus> {
     Ok(state(app)?.engine.status())
 }
 
-/// The current game's theme (fetching artwork if needed), a cached theme for another game,
-/// or the default theme.
+/// The current game's theme (cached, else fetched; never alongside another fetch of that
+/// game), a cached theme for another game, or the default theme.
 pub async fn theme(app: &AppHandle, game_id: Option<String>) -> Result<Theme> {
     let Some(game_id) = game_id else {
         return Ok(theme::default_theme());
     };
-    let (current, cache_dir) = {
+    let (current, cache_dir, engine) = {
         let state = state(app)?;
         let current = state.engine.current_game().filter(|g| g.id == game_id);
-        (current, state.paths.theme_cache_dir.clone())
+        (current, state.paths.theme_cache_dir.clone(), state.engine.clone())
     };
-    Ok(match current {
-        Some(game) => theme::theme_for(&game, &cache_dir).await,
-        None => theme::cached(&game_id, &cache_dir).unwrap_or_else(theme::default_theme),
-    })
+    match current {
+        // Through the engine, so it never runs alongside the engine's fetch of this game.
+        Some(game) => blocking(move || Ok(engine.theme_for_game(&game))).await,
+        None => Ok(theme::cached(&game_id, &cache_dir).unwrap_or_else(theme::default_theme)),
+    }
 }
 
 /// Shows the folder picker without blocking any thread; `None` if cancelled.

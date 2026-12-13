@@ -347,6 +347,36 @@ fn two_sightings_of_a_game_never_fetch_its_theme_twice_at_once() {
 }
 
 #[test]
+fn a_theme_asked_for_by_the_ui_waits_for_the_running_fetch_of_that_game() {
+    let (f, release) = Fixture::gated();
+    let f = f.with_recorder();
+    f.engine.on_detect(started("steam:1", 7));
+    eventually("fetch running", || lock(&f.fetches.calls).len() == 1);
+    let engine = f.engine.clone();
+    let asked = std::thread::spawn(move || engine.theme_for_game(&game("steam:1")));
+    settle();
+    assert_eq!(lock(&f.fetches.calls).len(), 1, "the UI's fetch must wait");
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    let theme = asked.join().unwrap();
+    assert_eq!(theme.game_id.as_deref(), Some("steam:1"));
+    assert_eq!(*lock(&f.fetches.max_running), 1);
+}
+
+#[test]
+fn themes_of_different_games_are_fetched_independently() {
+    let f = Fixture::new();
+    assert_eq!(
+        f.engine.theme_for_game(&game("steam:1")).game_id.as_deref(),
+        Some("steam:1")
+    );
+    assert_eq!(
+        f.engine.theme_for_game(&game("steam:2")).game_id.as_deref(),
+        Some("steam:2")
+    );
+}
+
+#[test]
 fn a_slow_theme_for_a_stopped_game_does_not_replace_the_default() {
     let (f, release) = Fixture::gated();
     let f = f.with_recorder();
