@@ -169,33 +169,45 @@ fn describe_window(hwnd: windows::Win32::Foundation::HWND) -> Option<FoundWindow
     }
 }
 
-/// DXGI output indices by `HMONITOR`, kept until a monitor handle it has not seen appears.
+/// The longest a [`MonitorIndexCache`] is used before DXGI outputs are enumerated again, so
+/// that removed or re-ordered displays are picked up.
+const MONITOR_CACHE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// DXGI output indices by `HMONITOR`, as of the last enumeration.
 #[derive(Debug, Default)]
 struct MonitorIndexCache {
-    /// Every handle seen when the cache was built, with or without a DXGI output.
-    known: Vec<isize>,
     indices: Vec<(isize, u32)>,
+    /// When `indices` was enumerated; `None` before the first enumeration.
+    built_at: Option<std::time::Instant>,
 }
 
-impl MonitorIndexCache {
-    fn needs_rebuild(&self, seen: &[isize]) -> bool {
-        seen.iter().any(|monitor| !self.known.contains(monitor))
-    }
+/// Whether to enumerate DXGI outputs again: the cache was never built
+/// (`since_last_rebuild` is `None`), is older than [`MONITOR_CACHE_MAX_AGE`], or has no
+/// index for a monitor handle in `seen` (a new monitor, or one without a DXGI output at
+/// the last enumeration).
+fn needs_monitor_rebuild(
+    indices: &[(isize, u32)],
+    seen: &[isize],
+    since_last_rebuild: Option<std::time::Duration>,
+) -> bool {
+    since_last_rebuild.is_none_or(|elapsed| elapsed > MONITOR_CACHE_MAX_AGE)
+        || seen.iter().any(|monitor| !indices.iter().any(|(known, _)| known == monitor))
 }
 
 static MONITOR_INDEX_CACHE: std::sync::Mutex<Option<MonitorIndexCache>> =
     std::sync::Mutex::new(None);
 
-/// `(HMONITOR, output index)` pairs covering `seen`, enumerating DXGI outputs only when
-/// `seen` holds a monitor handle the cache does not know (monitors added or changed).
+/// `(HMONITOR, output index)` pairs covering `seen` where DXGI knows the monitor,
+/// enumerating DXGI outputs only when [`needs_monitor_rebuild`] says so.
 fn monitor_indices(seen: &[isize]) -> Vec<(isize, u32)> {
     let mut cache = MONITOR_INDEX_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let cache = cache.get_or_insert_with(MonitorIndexCache::default);
-    if cache.needs_rebuild(seen) {
-        let indices = dxgi_output_indices();
-        let mut known: Vec<isize> = indices.iter().map(|(monitor, _)| *monitor).collect();
-        known.extend_from_slice(seen);
-        *cache = MonitorIndexCache { known, indices };
+    let since_last_rebuild = cache.built_at.map(|built_at| built_at.elapsed());
+    if needs_monitor_rebuild(&cache.indices, seen, since_last_rebuild) {
+        *cache = MonitorIndexCache {
+            indices: dxgi_output_indices(),
+            built_at: Some(std::time::Instant::now()),
+        };
     }
     cache.indices.clone()
 }
@@ -278,6 +290,7 @@ fn process_exe(pid: u32, buffer: &mut [u16]) -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod detect_enumeration_tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     #[ignore = "prints this machine's windowed processes; run manually with --nocapture"]
@@ -293,13 +306,39 @@ mod detect_enumeration_tests {
         assert!(procs.iter().any(|p| p.window.is_none()));
     }
 
+    const FRESH: Option<Duration> = Some(Duration::from_secs(1));
+
     #[test]
-    fn monitor_cache_rebuilds_only_for_unknown_handles() {
-        let cache = MonitorIndexCache { known: vec![1, 2], indices: vec![(1, 0)] };
-        assert!(!cache.needs_rebuild(&[]));
-        assert!(!cache.needs_rebuild(&[1, 2]));
-        assert!(cache.needs_rebuild(&[1, 3]));
-        assert!(MonitorIndexCache::default().needs_rebuild(&[1]));
+    fn monitor_cache_is_kept_while_fresh_and_every_handle_has_an_index() {
+        let indices = [(1, 0), (2, 1)];
+        assert!(!needs_monitor_rebuild(&indices, &[], FRESH));
+        assert!(!needs_monitor_rebuild(&indices, &[1, 2], FRESH));
+        assert!(!needs_monitor_rebuild(&indices, &[2], Some(MONITOR_CACHE_MAX_AGE)));
+    }
+
+    #[test]
+    fn monitor_cache_rebuilds_for_an_unknown_handle() {
+        assert!(needs_monitor_rebuild(&[(1, 0)], &[1, 3], FRESH));
+    }
+
+    #[test]
+    fn monitor_cache_rebuilds_for_a_handle_without_an_index() {
+        // Handle 2 was seen at the last rebuild but had no DXGI output then.
+        assert!(needs_monitor_rebuild(&[(1, 0)], &[2], FRESH));
+    }
+
+    #[test]
+    fn monitor_cache_rebuilds_after_thirty_seconds() {
+        let stale = Some(MONITOR_CACHE_MAX_AGE + Duration::from_millis(1));
+        assert_eq!(MONITOR_CACHE_MAX_AGE, Duration::from_secs(30));
+        assert!(needs_monitor_rebuild(&[(1, 0)], &[1], stale));
+        assert!(needs_monitor_rebuild(&[(1, 0)], &[], stale));
+    }
+
+    #[test]
+    fn monitor_cache_that_was_never_built_rebuilds() {
+        assert!(needs_monitor_rebuild(&[], &[], None));
+        assert!(needs_monitor_rebuild(&[], &[1], None));
     }
 }
 

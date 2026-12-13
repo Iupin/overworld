@@ -1,0 +1,7 @@
+{
+	"FormatVersion": 0,
+	"AppCategories": [ "public", "engines", "applications" ],
+	"DisplayName": "Unreal Engine 5.4",
+	"InstallLocation": "C:\\Program Files\\Epic Games\\UE_5.4",
+	"AppName": "UE_5.4"
+}

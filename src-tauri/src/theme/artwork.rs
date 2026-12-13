@@ -57,11 +57,13 @@ pub(crate) fn search_match(json: &str, name: &str) -> SearchMatch {
     let Ok(search) = serde_json::from_str::<StoreSearch>(json) else {
         return SearchMatch::Unreadable;
     };
-    let wanted = normalise_name(name);
-    search
-        .items
-        .iter()
-        .find(|item| normalise_name(&item.name) == wanted)
+    // Punctuation-as-space matches first, then punctuation-removed ones.
+    [normalise_name as fn(&str) -> String, strip_punctuation]
+        .into_iter()
+        .find_map(|normalise| {
+            let wanted = normalise(name);
+            search.items.iter().find(|item| normalise(&item.name) == wanted)
+        })
         .map_or(SearchMatch::NoMatch, |item| SearchMatch::Found(item.id))
 }
 
@@ -76,7 +78,20 @@ fn normalise_name(name: &str) -> String {
     spaced.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The app id of the item whose name matches `name` exactly after normalising both.
+/// Lowercases, removes every character that is neither a letter, a digit nor whitespace,
+/// and collapses runs of whitespace: `"Assassin's Creed"` → `"assassins creed"`,
+/// `"Half-Life"` → `"halflife"`.
+fn strip_punctuation(name: &str) -> String {
+    let stripped: String = name
+        .chars()
+        .flat_map(char::to_lowercase)
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .collect();
+    stripped.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The app id of the item whose name matches `name` exactly after normalising both
+/// (punctuation as spaces, or else punctuation removed).
 pub fn parse_store_search(json: &str, name: &str) -> Option<u32> {
     match search_match(json, name) {
         SearchMatch::Found(id) => Some(id),
@@ -301,6 +316,22 @@ mod tests {
         assert_eq!(parse_store_search(json, "Elden Ring"), Some(1245620));
         assert_eq!(parse_store_search(json, "  ori and the will  of the wisps! "), Some(1057090));
         assert_eq!(parse_store_search(HADES_SEARCH, "Hades Star"), Some(755800));
+    }
+
+    #[test]
+    fn store_search_matches_names_equal_without_punctuation() {
+        let json = r#"{"total":2,"items":[
+            {"type":"app","name":"Assassins Creed","id":15100},
+            {"type":"app","name":"HalfLife","id":70}
+        ]}"#;
+        assert_eq!(parse_store_search(json, "Assassin's Creed"), Some(15100));
+        assert_eq!(parse_store_search(json, "Half-Life"), Some(70));
+        let reversed = r#"{"total":2,"items":[
+            {"type":"app","name":"Assassin's Creed","id":15100},
+            {"type":"app","name":"Half-Life","id":70}
+        ]}"#;
+        assert_eq!(parse_store_search(reversed, "Assassins Creed"), Some(15100));
+        assert_eq!(parse_store_search(reversed, "HalfLife"), Some(70));
     }
 
     #[test]

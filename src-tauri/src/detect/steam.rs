@@ -9,8 +9,8 @@ const REDISTRIBUTABLES_APP_ID: u32 = 228980;
 /// Manifests whose name starts with one of these are tools, not games.
 const NON_GAME_NAME_PREFIXES: [&str; 2] = ["Proton", "Steam Linux Runtime"];
 
-/// Library folders listed in `steamapps\libraryfolders.vdf`, in file order.
-/// A malformed file yields no folders.
+/// Library folders listed in `steamapps\libraryfolders.vdf`, in file order, normalised to
+/// backslash separators without a trailing one. A malformed file yields no folders.
 pub fn parse_library_folders(vdf: &str) -> Vec<PathBuf> {
     let root = parse_vdf(vdf);
     let Some(Vdf::Object(entries)) = root.as_ref().and_then(|root| root.get("libraryfolders"))
@@ -20,8 +20,8 @@ pub fn parse_library_folders(vdf: &str) -> Vec<PathBuf> {
     entries
         .iter()
         .filter_map(|(_, folder)| folder.get_str("path"))
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
+        .filter(|path| !path.trim().is_empty())
+        .map(super::normalise_dir)
         .collect()
 }
 
@@ -39,7 +39,9 @@ pub fn parse_app_manifest(acf: &str, library: &Path) -> Option<Game> {
     Some(Game {
         id: format!("steam:{app_id}"),
         name: name.to_string(),
-        install_dir: library.join("steamapps").join("common").join(install_dir),
+        install_dir: super::normalise_dir(
+            &library.join("steamapps").join("common").join(install_dir).to_string_lossy(),
+        ),
         source: GameSource::Steam,
         steam_app_id: Some(app_id),
     })
@@ -276,6 +278,26 @@ mod tests {
             libraries,
             vec![PathBuf::from(r"C:\Program Files (x86)\Steam"), PathBuf::from(r"D:\SteamLibrary")]
         );
+    }
+
+    #[test]
+    fn forward_slash_and_doubled_backslash_library_paths_are_normalised() {
+        let libraries = parse_library_folders(&fixture("libraryfolders_forward_slash.vdf"));
+        let raw: Vec<&std::ffi::OsStr> = libraries.iter().map(|p| p.as_os_str()).collect();
+        assert_eq!(
+            raw,
+            vec![r"c:\program files (x86)\steam", r"E:\Games\SteamLibrary", r"F:\Steam\Library"]
+        );
+    }
+
+    #[test]
+    fn game_in_forward_slash_library_has_a_backslash_install_dir() {
+        let library = &parse_library_folders(&fixture("libraryfolders_forward_slash.vdf"))[1];
+        let game = parse_app_manifest(&fixture("appmanifest_1145360.acf"), library).unwrap();
+        assert_eq!(game.install_dir.as_os_str(), r"E:\Games\SteamLibrary\steamapps\common\Hades");
+        let game =
+            parse_app_manifest(&fixture("appmanifest_1145360.acf"), Path::new("D:/Lib/")).unwrap();
+        assert_eq!(game.install_dir.as_os_str(), r"D:\Lib\steamapps\common\Hades");
     }
 
     #[test]
