@@ -303,7 +303,7 @@ name in that file.
 | Clip length (`clipSeconds`) | 30 | 15–300 seconds | Applies at once, also during a game. |
 | Maximum height (`maxHeight`) | 1440 | 720, 1080, 1440, 2160 | Window capture only. Applies at the next game start. |
 | Frame rate (`fps`) | 60 | 30, 60 | Applies at the next game start. |
-| Bitrate (`bitrate`) | Medium | Low, Medium, High | 12, 20 or 35 Mbit/s at 1080p and 60 fps, scaled by picture size, 0.6 times at 30 fps, never above 60 Mbit/s. Applies at the next game start. |
+| Picture quality (`bitrate`) | Medium | Low, Medium, High | NVIDIA and AMD encoders keep a picture quality and use only the data a scene needs, capped at 12, 20 or 35 Mbit/s at 1080p and 60 fps (scaled by picture size, 0.6 times at 30 fps, never above 60 Mbit/s), so calm scenes give smaller clips. Intel and the CPU encoder record at that bitrate. Applies at the next game start. |
 | Microphone (`audio.microphone`) | the Windows default, chosen at setup | a microphone, or none | |
 | Microphone volume (`audio.micVolume`) | 100 | 0–100 | Applies at once. |
 | Noise suppression (`audio.micNoiseSuppression`) | `off` | `off`, `on` | Applies at once. |
@@ -334,7 +334,8 @@ with the defaults for that session. A file that can be read but is damaged is ke
   - `library.db`: the clip library (names, tags, mix choices);
   - `thumbs\`: clip thumbnails;
   - `theme-cache\`: downloaded game artwork and colours;
-  - `encoder.json`: which encoder worked, so it is not tested again at every start;
+  - `encoder.json`: which encoder worked, and whether in its quality mode or at a constant
+    bitrate, so it is not tested again at every start;
   - `overworld.log` and `overworld.log.1`: the log;
   - `pending-repoints.json` and `move-in-progress.json`: present only if moving the clips
     folder was interrupted or partly failed. Overworld uses them to repair the library.
@@ -372,7 +373,10 @@ the log attached.
 
 **A "Recording stopped" notification.** The recording of the running game stopped because
 of an error, and the notification says why. The log has the details (ffmpeg's last lines).
-Recording starts again when the game restarts. If Overworld's hardware encoder keeps failing
+Recording starts again when the game restarts. If the hardware encoder stops at once in its
+quality mode (some older graphics cards or drivers), Overworld first switches that recording
+to a constant bitrate on the same encoder (the log says `retrying with constant bitrate`).
+If Overworld's hardware encoder keeps failing
 while recording, Overworld switches that recording to the CPU encoder once before it gives
 up (the log says `retrying with the CPU encoder`); if that works, it keeps using the CPU
 encoder until Overworld is restarted. Please report it with the log attached.

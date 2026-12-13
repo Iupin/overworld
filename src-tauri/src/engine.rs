@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::applog;
 use crate::detect::watcher::{self, WatcherHandle};
-use crate::encoder;
+use crate::encoder::{self, RateControl};
 use crate::error::{AppError, Result};
 use crate::platform;
 use crate::recorder::{Recorder, RecorderDeps, SavedClip};
@@ -656,22 +656,23 @@ fn choose_recorder(engine: &Arc<Engine<Recorder>>, init: RecorderInit) -> Option
         applog::warn("GPU driver version unknown: probing encoders without the cache");
     }
     let ffmpeg = init.ffmpeg.clone();
-    let chosen =
-        encoder::cached_or_select(
-            &init.encoder_cache,
-            &key,
-            |e| match encoder::probe_with_reason(&ffmpeg, e.clone()) {
-                Ok(()) => true,
-                Err(reason) => {
-                    applog::warn(&format!(
-                        "encoder {} rejected: {reason}",
-                        encoder::ffmpeg_name(e)
-                    ));
-                    false
-                }
-            },
-        );
-    let Some(chosen) = chosen else {
+    let chosen = encoder::cached_or_select(&init.encoder_cache, &key, |e, mode| {
+        match encoder::probe_with_reason(&ffmpeg, e.clone(), mode) {
+            Ok(()) => true,
+            Err(reason) => {
+                let what = match mode {
+                    RateControl::Quality => "its quality mode (trying constant bitrate next)",
+                    RateControl::Constant => "constant bitrate",
+                };
+                applog::warn(&format!(
+                    "encoder {} rejected in {what}: {reason}",
+                    encoder::ffmpeg_name(e)
+                ));
+                false
+            }
+        }
+    });
+    let Some((chosen, rate_control)) = chosen else {
         applog::error(&format!(
             "no working video encoder (ffmpeg: {}); probing again when a game starts",
             init.ffmpeg.display()
@@ -683,7 +684,7 @@ fn choose_recorder(engine: &Arc<Engine<Recorder>>, init: RecorderInit) -> Option
         (engine.settings)().force_legacy_capture,
     );
     applog::info(&format!(
-        "encoder chosen: {} (driver {driver:?}); capture {:?}, audio {:?}",
+        "encoder chosen: {} with {rate_control:?} rate control (driver {driver:?}); capture {:?}, audio {:?}",
         encoder::ffmpeg_name(chosen.clone()),
         modes.0,
         modes.1
@@ -692,6 +693,7 @@ fn choose_recorder(engine: &Arc<Engine<Recorder>>, init: RecorderInit) -> Option
         ffmpeg: init.ffmpeg,
         buffer_root: init.buffer_root,
         encoder: chosen,
+        rate_control,
         modes,
     };
     Some(Recorder::new(deps, engine.status_sink()))

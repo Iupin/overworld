@@ -13,6 +13,7 @@ use super::child::{ffmpeg_exe, process_alive};
 use super::supervisor::View;
 use super::*;
 use crate::audio::{slot_labels, SourceReport};
+use crate::encoder::RateControl;
 use crate::types::{GameSource, RecorderStatus};
 
 // ---- fixtures ----
@@ -72,15 +73,26 @@ fn recorder_with_encoder(
     modes: (CaptureMode, AudioMode),
     encoder: VideoEncoder,
 ) -> (Recorder, Statuses) {
+    recorder_with_source(root, audio, modes, encoder, RecordSource::Lavfi)
+}
+
+fn recorder_with_source(
+    root: &Path,
+    audio: Arc<dyn AudioBackend>,
+    modes: (CaptureMode, AudioMode),
+    encoder: VideoEncoder,
+    source: RecordSource,
+) -> (Recorder, Statuses) {
     let statuses: Statuses = Arc::default();
     let sink = statuses.clone();
     let deps = RecorderDeps {
         ffmpeg: ffmpeg_exe(),
         buffer_root: root.to_path_buf(),
         encoder,
+        rate_control: RateControl::Quality,
         modes,
     };
-    let recorder = Recorder::with_parts(deps, RecordSource::Lavfi, audio, move |s| {
+    let recorder = Recorder::with_parts(deps, source, audio, move |s| {
         lock(&sink).push(s)
     });
     (recorder, statuses)
@@ -362,6 +374,7 @@ fn start_with_a_missing_ffmpeg_fails_and_leaves_nothing() {
         ffmpeg: root.path().join("no-ffmpeg.exe"),
         buffer_root: root.path().to_path_buf(),
         encoder: VideoEncoder::Cpu,
+        rate_control: RateControl::Constant,
         modes: (CaptureMode::Window, AudioMode::Process),
     };
     let recorder = Recorder::with_parts(deps, RecordSource::Lavfi, Arc::new(NoAudio), |_| {});
@@ -1497,6 +1510,48 @@ fn a_failing_hardware_encoder_falls_back_to_cpu_for_the_rest_of_the_run() {
     assert_eq!(encoder_of(&recorder.status()), Some(VideoEncoder::Cpu));
     record_for(&recorder, &mut pids, 2.0);
     assert!(is_buffering(&recorder.status()));
+    recorder.stop();
+    pids.assert_all_gone();
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg for about 8 s"]
+fn a_rejected_quality_mode_falls_back_to_constant_bitrate_on_the_same_encoder_first() {
+    let root = tempfile::tempdir().unwrap();
+    let (recorder, statuses) = recorder_with_source(
+        &root.path().join("buffer"),
+        Arc::new(ToneAudio),
+        (CaptureMode::Window, AudioMode::Process),
+        VideoEncoder::Nvenc,
+        RecordSource::LavfiQualityRejected,
+    );
+    let mut pids = Pids::default();
+    let s = settings(30, &root.path().join("clips"), false);
+    recorder.start(game("Hades"), target(), &s).unwrap();
+    // The quality run ends at once; constant bitrate follows at once, with no retry wait.
+    assert!(
+        wait_for(&recorder, &mut pids, 4, |r| r
+            .buffer_dir()
+            .is_some_and(|d| !super::folder::video_segments(&d).is_empty())),
+        "no constant-bitrate recording: {:?}",
+        recorder.status()
+    );
+    // Proven after a few seconds, still on the same encoder (never the CPU one).
+    record_for(&recorder, &mut pids, 3.5);
+    assert!(recorder.uses_constant_fallback());
+    assert!(lock(&statuses)
+        .iter()
+        .all(|st| encoder_of(st).is_none_or(|e| e == VideoEncoder::Nvenc)
+            && !matches!(st, RecorderStatus::Failed { .. })));
+    let saved = recorder.save_clip(&s, &root.path().join("thumbs")).unwrap();
+    assert!(saved.duration_ms >= 2000, "{} ms", saved.duration_ms);
+    // The next session of this run starts with constant bitrate: its first video process
+    // keeps running.
+    recorder.start(game("Hades"), target(), &s).unwrap();
+    let first = recorder.pids().0;
+    record_for(&recorder, &mut pids, 1.5);
+    assert!(first.is_some() && recorder.pids().0 == first);
+    assert_eq!(encoder_of(&recorder.status()), Some(VideoEncoder::Nvenc));
     recorder.stop();
     pids.assert_all_gone();
 }

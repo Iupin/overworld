@@ -181,11 +181,12 @@ scales with pixels and would give about 80 Mbit/s at 4K Medium; the cap keeps fi
 
 **Cost.** Monitor capture on a 4K screen records at 4K, at no more than 60 Mbit/s.
 
-### Recorded format: SDR, H.264, 60 fps, about 20 Mbit/s at 1080p60
+### Recorded format: SDR, H.264, 60 fps, at most about 20 Mbit/s at 1080p60
 
-**Decision.** Defaults are H.264, 60 fps, height cap 1440, Medium bitrate (12,000 / 20,000 /
-35,000 kbps for Low / Medium / High at 1920x1080 and 60 fps, scaled linearly by pixel count and by
-0.6 at 30 fps), 30-second clips. Capture is 8-bit; HDR games are recorded as standard dynamic
+**Decision.** Defaults are H.264, 60 fps, height cap 1440, Medium quality (bitrate cap 12,000 /
+20,000 / 35,000 kbps for Low / Medium / High at 1920x1080 and 60 fps, scaled linearly by pixel
+count and by 0.6 at 30 fps; see the next decision for how the hardware encoders use it),
+30-second clips. Capture is 8-bit; HDR games are recorded as standard dynamic
 range.
 
 **Why.** These are the design's defaults. On HDR: no cheap GPU tone-mapping path exists in this
@@ -193,6 +194,55 @@ build on this machine. OpenCL and Vulkan cannot be derived from D3D11 here, and 
 are too slow at 1440p60 (ffmpeg research 7).
 
 **Cost.** What an HDR game looks like in an 8-bit capture is untested.
+
+### Hardware encoders target a quality, capped at the old bitrate
+
+**Decision.** The Low / Medium / High setting (stored as `bitrate`, values unchanged) now picks a
+constant-quality level with the old bitrate as a cap, following the encode research
+(`.superpowers/sdd/2026-12-12-overworld-clipper/encode-research.md`, recommendation (a)). B is the
+formula above (now the cap, still at most 60,000 kbit/s); Q is 32 / 28 / 23 for Low / Medium /
+High (`command::quality_level`).
+
+| Encoder | Arguments | State |
+|---|---|---|
+| NVENC | `-preset p4 -tune hq -rc vbr -cq Q -b:v 0 -maxrate {B}k -bufsize {2B}k -g {fps} -forced-idr 1` | measured (research; checked again below) |
+| AMF | `-usage transcoding -quality balanced -rc qvbr -qvbr_quality_level Q -b:v {B}k -maxrate {B}k -bufsize {2B}k -g {fps} -bf 0 -header_spacing {fps}` | **untested on hardware** |
+| QSV | unchanged constant bitrate (`-b:v B -maxrate B -bufsize 2B`) | unchanged |
+| CPU (`h264_mf`) | unchanged | unchanged |
+
+Everything else stays: 1-second keyframes and segments, the preset's B-frames on NVENC, `-bf 0`
+on AMF, the join. QSV keeps constant bitrate because the bundled ffmpeg's `-h encoder=h264_qsv`
+names no capped quality mode (only `look_ahead`, `vcm`, AVBR options); its ICQ mode has no cap and
+its QVBR mode is selected by an undocumented combination of options, which would need an Intel
+machine to confirm.
+
+**Safety net.** Each mode is an `encoder::RateControl`: `Quality` or `Constant` (the arguments of earlier
+versions). The encoder probe runs the real codec arguments (without the capture filters) and tries
+an encoder's quality mode first, then its constant-bitrate arguments, before the next encoder; the
+chosen mode is cached with the encoder (a cache from an earlier version, without a mode, means
+constant bitrate, but the app version in the cache key makes an update probe again anyway). While
+recording, a hardware encoder in its quality mode whose video process ends within 3 s switches the
+session to constant bitrate on the same encoder at once, before the retries, the monitor-capture
+fallback and the CPU fallback (logged). If that run lasts 3 s, later sessions of this app run start
+with constant bitrate; the cache on disk is not changed, so the next app run tries the quality
+mode once more.
+
+**Why.** Constant bitrate spends the same bits on a menu as on a firefight. The research measured
+19 % smaller Medium clips (14 % Low, 21 % High) at equal VMAF, with no encoder cost and no change
+for playback or sharing. A quick check with the bundled ffmpeg and NVENC (RTX 3080, 4 s of
+1080p60 synthetic video through the real arguments, segments and join, every frame decoded):
+an easy scene was 37 % smaller (6.28 MB vs 10.02 MB); a full-screen noise scene, where both modes
+sit at the cap, was 0.8 % larger (12.25 MB vs 12.15 MB).
+
+**Cost.** At the cap the quality mode is about the same size as constant bitrate, not strictly
+smaller: on the noise scene NVENC overshot its 20 Mbit/s target in both modes (21.8 Mbit/s over
+10 s) and the quality run ended 0.7–0.8 % larger (4 s and 10 s runs; `-bufsize {B}k` produced
+byte-identical output, so a smaller buffer does not help).
+Expect roughly 10–35 % smaller clips on real games, near 0 % on grain- or foliage-heavy ones. AMF
+QVBR's level scale is not the same as NVENC's `-cq`, so an AMD tester should calibrate Q: record
+the same few seconds at QVBR 23 / 28 / 32 and in constant bitrate 20 Mbit/s and compare size and
+picture; `-rc hqvbr` is the alternative if `qvbr` is rejected. A GPU that rejects the quality mode
+only while recording costs one failed start per app run.
 
 ---
 

@@ -528,9 +528,12 @@ export default function Settings({ settings, onChange, initialSection = "recordi
                   onChange={(v) => void setField("fps", Number(v))}
                 />
               </Setting>
-              <Setting label="Bitrate" description="Higher keeps more detail and makes larger files.">
+              <Setting
+                label="Picture quality"
+                description="Clips use only the data a scene needs for this quality, up to a cap for busy scenes. Higher keeps more detail and makes larger files."
+              >
                 <Segmented
-                  label="Bitrate"
+                  label="Picture quality"
                   name="settings-bitrate"
                   value={settings.bitrate}
                   options={BITRATES}

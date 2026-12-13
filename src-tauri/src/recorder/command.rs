@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use super::buffer::{concat_input, Segment};
-use crate::encoder::ffmpeg_name;
+use crate::encoder::{ffmpeg_name, has_quality_mode, RateControl};
 use crate::types::{BitratePreset, CaptureMode, CaptureTarget, VideoEncoder};
 
 /// One video process (research Decisions (a)/(b)). `epoch` is E in whole Unix seconds.
@@ -14,6 +14,8 @@ pub struct VideoSpec {
     pub fps: u32,
     pub max_height: u32,
     pub bitrate: BitratePreset,
+    /// Capped constant quality, or constant bitrate (see [`codec_args`]).
+    pub rate_control: RateControl,
     pub epoch: u64,
     pub buffer_dir: PathBuf,
     pub start_number: u64,
@@ -50,6 +52,7 @@ pub const MAX_BITRATE_KBPS: u32 = 60_000;
 
 /// Base 12000/20000/35000 kbit/s at 1920x1080@60, linear in pixels, x0.6 when
 /// `fps <= 30`, rounded. Not capped; [`video_args`] caps it at [`MAX_BITRATE_KBPS`].
+/// In the quality mode this is the cap (`-maxrate`); in constant bitrate the bitrate.
 pub fn bitrate_kbps(p: BitratePreset, w: u32, h: u32, fps: u32) -> u32 {
     let base = match p {
         BitratePreset::Low => 12000.0,
@@ -59,6 +62,17 @@ pub fn bitrate_kbps(p: BitratePreset, w: u32, h: u32, fps: u32) -> u32 {
     let pixels = f64::from(w) * f64::from(h) / (1920.0 * 1080.0);
     let rate = if fps <= 30 { 0.6 } else { 1.0 };
     (base * pixels * rate).round() as u32
+}
+
+/// The constant-quality level of `p` (NVENC `-cq`, AMF `-qvbr_quality_level`): 32 / 28 /
+/// 23 for Low / Medium / High (docs/research encode report, recommendation (c)). Quality
+/// does not depend on the size or frame rate; only the cap does.
+pub fn quality_level(p: BitratePreset) -> u32 {
+    match p {
+        BitratePreset::Low => 32,
+        BitratePreset::Medium => 28,
+        BitratePreset::High => 23,
+    }
 }
 
 /// Arguments for the video process: research Decisions (a) (window) or (b) (monitor),
@@ -99,7 +113,13 @@ pub fn video_args(spec: &VideoSpec) -> Vec<String> {
     args.extend(strings(&["-f", "lavfi", "-i"]));
     args.push(input);
     args.extend(strings(&["-map", "0:v:0", "-fps_mode", "passthrough"]));
-    args.extend(encoder_args(&spec.encoder, fps, b));
+    args.extend(encoder_args(
+        &spec.encoder,
+        fps,
+        b,
+        quality_level(spec.bitrate.clone()),
+        spec.rate_control,
+    ));
     args.extend(strings(&[
         "-force_key_frames",
         "expr:gte(t,n_forced*1)",
@@ -114,68 +134,92 @@ pub fn video_args(spec: &VideoSpec) -> Vec<String> {
     args
 }
 
-/// ENCODER ARGS of research Decisions (a), with `<B>` = `b` kbit/s and `60` = `fps`.
-/// amf and qsv are as the research table gives them, unverified on hardware.
-fn encoder_args(encoder: &VideoEncoder, fps: u32, b: u32) -> Vec<String> {
+/// `-vf <filters>` and the [`codec_args`] of research Decisions (a).
+fn encoder_args(encoder: &VideoEncoder, fps: u32, b: u32, q: u32, mode: RateControl) -> Vec<String> {
+    let chain = match encoder {
+        VideoEncoder::Nvenc | VideoEncoder::Amf => "",
+        VideoEncoder::Qsv => ",hwmap=derive_device=qsv,format=qsv,vpp_qsv=format=nv12",
+        VideoEncoder::Cpu => {
+            ",hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=tv,format=nv12"
+        }
+    };
+    let mut args = vec!["-vf".to_string(), format!("fps={fps}{chain}")];
+    args.extend(codec_args(encoder, fps, b, q, mode));
+    args
+}
+
+/// ENCODER ARGS of research Decisions (a) from `-c:v` on, with `60` = `fps`, `<B>` = `b`
+/// kbit/s and quality level `q` (see [`quality_level`]). Also run by the encoder probe.
+///
+/// - [`RateControl::Quality`] (docs/decisions.md, "Recorded format"): NVENC
+///   `-rc vbr -cq q -b:v 0` and AMF `-rc qvbr -qvbr_quality_level q`, both capped at
+///   `-maxrate B` with a `2B` buffer, so a clip never averages more than in constant
+///   bitrate. AMF is untested on hardware.
+/// - [`RateControl::Constant`]: constant bitrate `B` (`-b:v B -maxrate B -bufsize 2B`), the
+///   arguments of earlier versions.
+///
+/// QSV and the CPU encoder have no capped quality mode here and always use their
+/// constant-bitrate arguments (QSV and AMF as the research table gives them, unverified
+/// on hardware).
+pub(crate) fn codec_args(
+    encoder: &VideoEncoder,
+    fps: u32,
+    b: u32,
+    q: u32,
+    mode: RateControl,
+) -> Vec<String> {
     let name = ffmpeg_name(encoder.clone());
-    let (rate, buf, gop) = (
+    let (rate, buf, gop, q) = (
         format!("{b}k"),
         format!("{}k", 2 * u64::from(b)),
         fps.to_string(),
+        q.to_string(),
     );
-    let vf = |chain: &str| format!("fps={fps}{chain}");
+    let quality = mode == RateControl::Quality && has_quality_mode(encoder);
     let mut args: Vec<String> = Vec::new();
     let mut push = |items: &[&str]| args.extend(strings(items));
     match encoder {
-        VideoEncoder::Nvenc => push(&[
-            "-vf",
-            &vf(""),
-            "-c:v",
-            name,
-            "-preset",
-            "p4",
-            "-tune",
-            "hq",
-            "-rc",
-            "cbr",
-            "-b:v",
-            &rate,
-            "-maxrate",
-            &rate,
-            "-bufsize",
-            &buf,
-            "-g",
-            &gop,
-            "-forced-idr",
-            "1",
-        ]),
-        VideoEncoder::Amf => push(&[
-            "-vf",
-            &vf(""),
-            "-c:v",
-            name,
-            "-usage",
-            "transcoding",
-            "-quality",
-            "balanced",
-            "-rc",
-            "cbr",
-            "-b:v",
-            &rate,
-            "-maxrate",
-            &rate,
-            "-bufsize",
-            &buf,
-            "-g",
-            &gop,
-            "-bf",
-            "0",
-            "-header_spacing",
-            &gop,
-        ]),
+        VideoEncoder::Nvenc => {
+            push(&["-c:v", name, "-preset", "p4", "-tune", "hq"]);
+            if quality {
+                push(&["-rc", "vbr", "-cq", &q, "-b:v", "0"]);
+            } else {
+                push(&["-rc", "cbr", "-b:v", &rate]);
+            }
+            push(&[
+                "-maxrate",
+                &rate,
+                "-bufsize",
+                &buf,
+                "-g",
+                &gop,
+                "-forced-idr",
+                "1",
+            ]);
+        }
+        VideoEncoder::Amf => {
+            push(&["-c:v", name, "-usage", "transcoding", "-quality", "balanced"]);
+            if quality {
+                push(&["-rc", "qvbr", "-qvbr_quality_level", &q]);
+            } else {
+                push(&["-rc", "cbr"]);
+            }
+            push(&[
+                "-b:v",
+                &rate,
+                "-maxrate",
+                &rate,
+                "-bufsize",
+                &buf,
+                "-g",
+                &gop,
+                "-bf",
+                "0",
+                "-header_spacing",
+                &gop,
+            ]);
+        }
         VideoEncoder::Qsv => push(&[
-            "-vf",
-            &vf(",hwmap=derive_device=qsv,format=qsv,vpp_qsv=format=nv12"),
             "-c:v",
             name,
             "-preset",
@@ -193,18 +237,7 @@ fn encoder_args(encoder: &VideoEncoder, fps: u32, b: u32) -> Vec<String> {
             "-look_ahead",
             "0",
         ]),
-        VideoEncoder::Cpu => push(&[
-            "-vf",
-            &vf(",hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=tv,format=nv12"),
-            "-c:v",
-            name,
-            "-hw_encoding",
-            "0",
-            "-b:v",
-            &rate,
-            "-g",
-            &gop,
-        ]),
+        VideoEncoder::Cpu => push(&["-c:v", name, "-hw_encoding", "0", "-b:v", &rate, "-g", &gop]),
     }
     args
 }
@@ -480,6 +513,7 @@ fn path_arg(p: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoder::RateControl;
     use crate::types::BitratePreset::{High, Low, Medium};
     use crate::types::VideoEncoder::{Amf, Cpu, Nvenc, Qsv};
 
@@ -504,6 +538,7 @@ mod tests {
             fps: 60,
             max_height: 1440,
             bitrate: Medium,
+            rate_control: RateControl::Quality,
             epoch: EPOCH,
             buffer_dir: PathBuf::from(r"C:\Users\Ünï Name\AppData\Local\Overworld\buffer"),
             start_number: 1000,
@@ -624,9 +659,11 @@ mod tests {
             "-tune",
             "hq",
             "-rc",
-            "cbr",
+            "vbr",
+            "-cq",
+            "28",
             "-b:v",
-            "20000k",
+            "0",
             "-maxrate",
             "20000k",
             "-bufsize",
@@ -662,46 +699,141 @@ mod tests {
         assert_eq!(video_args(&spec), expected);
     }
 
+    /// The encoder arguments of `video_args` (after `-vf <filters>`, before the keyframes).
+    fn codec_part(args: &[String]) -> Vec<String> {
+        let from = args.iter().position(|a| a == "-c:v").unwrap();
+        let to = args.iter().position(|a| a == "-force_key_frames").unwrap();
+        args[from..to].to_vec()
+    }
+
+    fn spec_with(encoder: VideoEncoder, bitrate: BitratePreset, rate: RateControl) -> VideoSpec {
+        let mut spec = video_spec(CaptureMode::Window, encoder, 1920, 1080);
+        spec.bitrate = bitrate;
+        spec.rate_control = rate;
+        spec
+    }
+
+    fn words(text: &str) -> Vec<String> {
+        text.split_whitespace().map(String::from).collect()
+    }
+
     #[test]
-    fn video_args_encoder_sets_follow_the_research_table() {
-        let amf = video_args(&video_spec(CaptureMode::Window, Amf, 1920, 1080));
-        assert_eq!(after(&amf, "-vf"), "fps=60");
-        for (flag, value) in [
-            ("-usage", "transcoding"),
-            ("-quality", "balanced"),
-            ("-rc", "cbr"),
-            ("-b:v", "20000k"),
-            ("-maxrate", "20000k"),
-            ("-bufsize", "40000k"),
-            ("-g", "60"),
-            ("-bf", "0"),
-            ("-header_spacing", "60"),
-        ] {
-            assert!(has_pair(&amf, flag, value), "amf {flag} {value}");
+    fn quality_levels_follow_the_research_presets() {
+        assert_eq!(quality_level(High), 23);
+        assert_eq!(quality_level(Medium), 28);
+        assert_eq!(quality_level(Low), 32);
+    }
+
+    #[test]
+    fn nvenc_quality_mode_is_constant_quality_capped_at_the_preset_bitrate() {
+        for (preset, q, cap) in [(High, 23, 35000), (Medium, 28, 20000), (Low, 32, 12000)] {
+            let args = video_args(&spec_with(Nvenc, preset.clone(), RateControl::Quality));
+            assert_eq!(after(&args, "-vf"), "fps=60");
+            assert_eq!(
+                codec_part(&args),
+                words(&format!(
+                    "-c:v h264_nvenc -preset p4 -tune hq -rc vbr -cq {q} -b:v 0 \
+                     -maxrate {cap}k -bufsize {}k -g 60 -forced-idr 1",
+                    2 * cap
+                )),
+                "{preset:?}"
+            );
         }
-        let qsv = video_args(&video_spec(CaptureMode::Window, Qsv, 1920, 1080));
+    }
+
+    #[test]
+    fn amf_quality_mode_is_qvbr_capped_at_the_preset_bitrate() {
+        for (preset, q, cap) in [(High, 23, 35000), (Medium, 28, 20000), (Low, 32, 12000)] {
+            let args = video_args(&spec_with(Amf, preset.clone(), RateControl::Quality));
+            assert_eq!(after(&args, "-vf"), "fps=60");
+            assert_eq!(
+                codec_part(&args),
+                words(&format!(
+                    "-c:v h264_amf -usage transcoding -quality balanced -rc qvbr \
+                     -qvbr_quality_level {q} -b:v {cap}k -maxrate {cap}k -bufsize {}k -g 60 \
+                     -bf 0 -header_spacing 60",
+                    2 * cap
+                )),
+                "{preset:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn constant_mode_is_the_previous_constant_bitrate_command() {
+        for (preset, b) in [(High, 35000), (Medium, 20000), (Low, 12000)] {
+            let nvenc = video_args(&spec_with(Nvenc, preset.clone(), RateControl::Constant));
+            assert_eq!(
+                codec_part(&nvenc),
+                words(&format!(
+                    "-c:v h264_nvenc -preset p4 -tune hq -rc cbr -b:v {b}k -maxrate {b}k \
+                     -bufsize {}k -g 60 -forced-idr 1",
+                    2 * b
+                ))
+            );
+            let amf = video_args(&spec_with(Amf, preset.clone(), RateControl::Constant));
+            assert_eq!(
+                codec_part(&amf),
+                words(&format!(
+                    "-c:v h264_amf -usage transcoding -quality balanced -rc cbr -b:v {b}k \
+                     -maxrate {b}k -bufsize {}k -g 60 -bf 0 -header_spacing 60",
+                    2 * b
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn qsv_and_cpu_keep_their_constant_bitrate_arguments_in_either_mode() {
+        for preset in [High, Medium, Low] {
+            for enc in [Qsv, Cpu] {
+                let quality = video_args(&spec_with(enc.clone(), preset.clone(), RateControl::Quality));
+                let constant = video_args(&spec_with(enc.clone(), preset.clone(), RateControl::Constant));
+                assert_eq!(quality, constant, "{enc:?} {preset:?}");
+            }
+        }
+        let qsv = video_args(&spec_with(Qsv, Medium, RateControl::Quality));
         assert_eq!(
             after(&qsv, "-vf"),
             "fps=60,hwmap=derive_device=qsv,format=qsv,vpp_qsv=format=nv12"
         );
-        for (flag, value) in [
-            ("-preset", "medium"),
-            ("-b:v", "20000k"),
-            ("-maxrate", "20000k"),
-            ("-bufsize", "40000k"),
-            ("-g", "60"),
-            ("-forced_idr", "1"),
-            ("-look_ahead", "0"),
-        ] {
-            assert!(has_pair(&qsv, flag, value), "qsv {flag} {value}");
-        }
-        let cpu = video_args(&video_spec(CaptureMode::Window, Cpu, 1920, 1080));
+        assert_eq!(
+            codec_part(&qsv),
+            words(
+                "-c:v h264_qsv -preset medium -b:v 20000k -maxrate 20000k -bufsize 40000k \
+                 -g 60 -forced_idr 1 -look_ahead 0"
+            )
+        );
+        let cpu = video_args(&spec_with(Cpu, Medium, RateControl::Quality));
         assert_eq!(
             after(&cpu, "-vf"),
             "fps=60,hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=tv,format=nv12"
         );
-        assert!(has_pair(&cpu, "-b:v", "20000k") && has_pair(&cpu, "-g", "60"));
-        assert!(!cpu.iter().any(|a| a == "-maxrate"));
+        assert_eq!(
+            codec_part(&cpu),
+            words("-c:v h264_mf -hw_encoding 0 -b:v 20000k -g 60")
+        );
+    }
+
+    #[test]
+    fn the_quality_cap_is_the_constant_bitrate_for_every_size_and_rate() {
+        // A quality-mode clip may average at most what the constant-bitrate one did.
+        for (w, h, fps) in [(1920, 1080, 60), (2560, 1440, 30), (3840, 2160, 60), (1280, 720, 60)] {
+            for preset in [High, Medium, Low] {
+                for enc in [Nvenc, Amf] {
+                    let mut q = spec_with(enc.clone(), preset.clone(), RateControl::Quality);
+                    let mut c = spec_with(enc.clone(), preset.clone(), RateControl::Constant);
+                    for spec in [&mut q, &mut c] {
+                        spec.mode = CaptureMode::Monitor;
+                        spec.target = target(w, h);
+                        spec.fps = fps;
+                    }
+                    let (q, c) = (video_args(&q), video_args(&c));
+                    assert_eq!(after(&q, "-maxrate"), after(&c, "-b:v"), "{enc:?} {preset:?} {w}x{h}@{fps}");
+                    assert_eq!(after(&q, "-bufsize"), after(&c, "-bufsize"));
+                }
+            }
+        }
     }
 
     #[test]
@@ -734,7 +866,7 @@ mod tests {
             after(&args, "-i"),
             "gfxcapture=hwnd=197874:max_framerate=30:capture_cursor=0"
         );
-        assert_eq!(after(&args, "-b:v"), "12000k");
+        assert_eq!(after(&args, "-maxrate"), "12000k");
         spec.mode = CaptureMode::Monitor;
         assert_eq!(
             after(&video_args(&spec), "-i"),
@@ -749,7 +881,7 @@ mod tests {
             after(&big, "-i"),
             "gfxcapture=hwnd=197874:max_framerate=60:capture_cursor=0:width=2560:height=1440:resize_mode=scale_aspect"
         );
-        assert_eq!(after(&big, "-b:v"), "35556k");
+        assert_eq!(after(&big, "-maxrate"), "35556k");
         let fhd = video_args(&video_spec(CaptureMode::Window, Nvenc, 1920, 1080));
         assert!(!after(&fhd, "-i").contains("width="));
     }
@@ -765,7 +897,7 @@ mod tests {
             .iter()
             .any(|a| a.contains("gfxcapture") || a.contains("width=")));
         // 3840x2160 would ask for 80000 kbit/s; the bitrate is capped.
-        assert_eq!(after(&args, "-b:v"), "60000k");
+        assert_eq!(after(&args, "-b:v"), "0");
         assert_eq!(after(&args, "-maxrate"), "60000k");
         assert_eq!(after(&args, "-bufsize"), "120000k");
     }
@@ -1206,5 +1338,64 @@ At least one output file must be specified\r
             "thumb: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    /// Encodes `secs` s of `source` (1920x1080 at 60 fps) with NVENC in `mode` through the
+    /// real codec arguments, 1 s segments and the save join, checks that the clip decodes
+    /// with every frame, and returns its size in bytes.
+    fn nvenc_clip_size(dir: &Path, source: &str, mode: RateControl, secs: u32) -> u64 {
+        use crate::recorder::buffer::parse_segment_list;
+        std::fs::create_dir_all(dir).unwrap();
+        let cap = bitrate_kbps(Medium, 1920, 1080, 60);
+        let mut args = strings(&["-hide_banner", "-v", "error", "-f", "lavfi", "-i"]);
+        args.push(source.to_string());
+        args.extend(strings(&["-t", &secs.to_string(), "-map", "0:v:0", "-pix_fmt", "nv12"]));
+        args.extend(codec_args(&Nvenc, 60, cap, quality_level(Medium), mode));
+        args.extend(strings(&["-force_key_frames", "expr:gte(t,n_forced*1)", "-copyts"]));
+        args.extend(segment_args(dir, "video.csv", "v_%06d.ts", 1));
+        let out = run_ffmpeg(&args, dir);
+        assert!(out.status.success(), "{mode:?}: {}", String::from_utf8_lossy(&out.stderr));
+        let video = parse_segment_list(&std::fs::read_to_string(dir.join("video.csv")).unwrap());
+        assert_eq!(video.len(), secs as usize, "{video:?}");
+        let clip = dir.join("clip.mp4");
+        let out = run_ffmpeg(&join_args(&video, &[], &clip, &[], &[]), dir);
+        assert!(out.status.success(), "join: {}", String::from_utf8_lossy(&out.stderr));
+        // Plays back: every frame decodes.
+        let out = run_ffmpeg(
+            &strings(&["-hide_banner", "-v", "error", "-i", clip.to_str().unwrap(), "-map", "0:v:0", "-f", "framecrc", "-"]),
+            dir,
+        );
+        assert!(out.status.success(), "decode: {}", String::from_utf8_lossy(&out.stderr));
+        let frames = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .count();
+        assert_eq!(frames, 60 * secs as usize, "{mode:?}");
+        std::fs::metadata(&clip).unwrap().len()
+    }
+
+    #[test]
+    #[ignore = "runs the bundled ffmpeg with NVENC (about 1 s of GPU encoding)"]
+    fn bundled_nvenc_quality_mode_joins_plays_and_is_no_larger_than_constant_bitrate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let calm = "testsrc2=size=1920x1080:rate=60";
+        let busy = "testsrc2=size=1920x1080:rate=60,noise=alls=30:allf=t";
+        const SECS: u32 = 4;
+        let size = |name: &str, source: &str| {
+            let quality = nvenc_clip_size(&tmp.path().join(name).join("q"), source, RateControl::Quality, SECS);
+            let constant = nvenc_clip_size(&tmp.path().join(name).join("c"), source, RateControl::Constant, SECS);
+            println!(
+                "{name}: quality {quality} bytes, constant {constant} bytes ({:+.1} %)",
+                (quality as f64 / constant as f64 - 1.0) * 100.0
+            );
+            (quality as f64, constant as f64)
+        };
+        // Easy content: much smaller (measured -37 %).
+        let (quality, constant) = size("calm", calm);
+        assert!(quality < constant * 0.9, "calm: {quality} vs {constant}");
+        // Noise saturates both at the cap: about the same size (measured +0.7 to +0.8 %;
+        // NVENC overshoots its target by the same amount in both modes on this content).
+        let (quality, constant) = size("busy", busy);
+        assert!(quality <= constant * 1.02, "busy: {quality} vs {constant}");
     }
 }

@@ -133,6 +133,21 @@ M5, M7). Use headphones for M1–M4.
 | M9 | With a game recording, start the microphone test, then stop it | The recording keeps going (header still "Buffering", microphone symbol still shown); a clip saved afterwards has a normal Microphone track | NOT RUN — for the owner (the test opens its own capture; the recorder's stream is not touched by design) |
 | M10 | Switch on, as an allowed app, the program you started Overworld from (for example the Steam client, if you start Overworld through it); start a game, then the microphone test | Playback is muted with the note "Playback is muted while a recording could capture it…"; the meter still moves. Switch the app off again afterwards | NOT RUN — for the owner |
 
+## Smaller clips: quality-targeted encoding (2026-12-13)
+
+Compare against the previous installed version (keep one of its clips of each scene). The file
+size is in the library card; `ffmpeg -i clip.mp4` prints the bitrate.
+
+| # | Step | Expected | Result |
+|---|------|----------|--------|
+| Q1 | At Medium, record the same ~60 s of a **calm** scene (menu, slow walk, HUD) with the old and the new version; save both | The new clip is smaller, typically 15–35 %; never larger | PARTLY VERIFIED — bundled ffmpeg with NVENC on a synthetic easy scene through the real arguments, segments and join: 37 % smaller (unit test `bundled_nvenc_quality_mode_joins_plays_and_is_no_larger_than_constant_bitrate`); a real game: NOT RUN — for the owner |
+| Q2 | The same with a **busy** scene (foliage, particles, fast motion, film grain) | About the same size as before (at the cap); not noticeably larger | PARTLY VERIFIED — synthetic full-screen noise: +0.8 % (both modes saturate at the cap; see decisions.md); a real game: NOT RUN — for the owner |
+| Q3 | Play the old and the new clips of Q1/Q2 side by side in the app, also at Low and High | No visible loss of detail in the new clips | NOT RUN — for the owner (research: equal VMAF within 0.35 points) |
+| Q4 | Frame-time overlay in a demanding game for ~5 min each: recording off, old version, new version | Game frame times are the same with the old and the new version | NOT RUN — for the owner (research: no measurable encoder cost) |
+| Q5 | Look at the log after the first start of the new version | `encoder chosen: h264_nvenc with Quality rate control`; if the GPU rejects the quality mode, `rejected in its quality mode` then `with Constant rate control` | NOT RUN — for the owner |
+| Q6 | **AMD (untested on hardware):** start the new version on an AMD GPU, record and save | The log shows `h264_amf with Quality rate control` (or the quality mode rejected, then constant bitrate); the clip plays. **Calibrate:** record the same few seconds at Low / Medium / High (QVBR 32 / 28 / 23) and with the old version (constant bitrate), compare size and picture, and report; if `qvbr` is rejected, note the log lines (`-rc hqvbr` is the alternative to try) | NOT RUN — for the AMD tester |
+| Q7 | **Intel (untested on hardware):** the same on an Intel GPU | Unchanged from the old version: QSV keeps constant bitrate (`with Constant rate control`) | NOT RUN — for an Intel tester |
+
 ## Platform and hardware
 
 | # | Step | Expected | Result |

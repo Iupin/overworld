@@ -160,6 +160,12 @@ describe("Settings", () => {
     expect(lastUpdate()).toMatchObject({ maxHeight: 1080, fps: 30, bitrate: "high" });
   });
 
+  it("describes the quality levels as quality targets with a cap", () => {
+    renderSettings();
+    expect(screen.getByRole("radiogroup", { name: "Picture quality" })).toBeInTheDocument();
+    expect(screen.getByText(/only the data a scene needs for this quality, up to a cap/)).toBeInTheDocument();
+  });
+
   it("shows the value updateSettings returns", async () => {
     vi.mocked(updateSettings).mockImplementation(async (s) => ({ ...s, maxHeight: 720 }));
     const user = userEvent.setup();

@@ -24,6 +24,7 @@ use std::thread::JoinHandle;
 
 pub use save::{next_backoff, remix_clip};
 
+use crate::encoder::RateControl;
 use crate::error::{AppError, Result};
 use crate::types::{
     AudioMode, AudioSettings, CaptureMode, CaptureTarget, ClipTrack, Game, RecorderStatus,
@@ -37,6 +38,8 @@ pub struct RecorderDeps {
     pub ffmpeg: PathBuf,
     pub buffer_root: PathBuf,
     pub encoder: VideoEncoder,
+    /// The mode the encoder passed its probe in.
+    pub rate_control: RateControl,
     pub modes: (CaptureMode, AudioMode),
 }
 
@@ -57,9 +60,13 @@ pub struct SavedClip {
 pub enum RecordSource {
     /// The game's window, or its monitor (per the capture mode).
     Capture,
-    /// A real-time `testsrc` pattern (tests only).
+    /// A real-time `testsrc` pattern (tests only). A hardware encoder fails at once.
     #[cfg(test)]
     Lavfi,
+    /// As `Lavfi`, but a hardware encoder records in constant bitrate and fails at once in
+    /// its quality mode (tests only).
+    #[cfg(test)]
+    LavfiQualityRejected,
 }
 
 pub struct Recorder {
@@ -83,6 +90,9 @@ struct Inner {
     /// Set by a session whose hardware encoder failed and whose CPU fallback works: later
     /// sessions of this app run start with the CPU encoder.
     cpu_fallback: Arc<AtomicBool>,
+    /// Set by a session whose encoder rejected its quality mode and whose constant-bitrate
+    /// fallback works: later sessions of this app run start with constant bitrate.
+    constant_fallback: Arc<AtomicBool>,
     /// One-shot hook that holds the next save open after it selected its segments.
     #[cfg(test)]
     save_gate: Mutex<Option<(Arc<save::SaveGate>, u32)>>,
@@ -139,6 +149,7 @@ impl Recorder {
                 notify: Mutex::new(()),
                 sessions: AtomicU64::new(0),
                 cpu_fallback: Arc::new(AtomicBool::new(false)),
+                constant_fallback: Arc::new(AtomicBool::new(false)),
                 #[cfg(test)]
                 save_gate: Mutex::new(None),
             }),
@@ -167,6 +178,11 @@ impl Recorder {
         } else {
             inner.deps.encoder.clone()
         };
+        let rate_control = if inner.constant_fallback.load(Ordering::SeqCst) {
+            RateControl::Constant
+        } else {
+            inner.deps.rate_control
+        };
         let cfg = SessionConfig {
             ffmpeg: inner.deps.ffmpeg.clone(),
             encoder,
@@ -179,6 +195,8 @@ impl Recorder {
             settings: settings.clone(),
             dir: dir.clone(),
             cpu_fallback: inner.cpu_fallback.clone(),
+            rate_control,
+            constant_fallback: inner.constant_fallback.clone(),
         };
         let started = Session::start(cfg, tx.clone()).and_then(|(session, view)| {
             let status = session.status();
@@ -358,6 +376,12 @@ impl Recorder {
         if changed {
             (self.inner.on_status)(status);
         }
+    }
+
+    /// Whether a session of this recorder fell back to constant bitrate and proved it.
+    #[cfg(test)]
+    pub(crate) fn uses_constant_fallback(&self) -> bool {
+        self.inner.constant_fallback.load(Ordering::SeqCst)
     }
 
     /// `(video, audio)` ffmpeg process ids of the running session.
