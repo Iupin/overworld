@@ -31,6 +31,7 @@ use crate::error::{AppError, Result};
 use crate::hotkey;
 use crate::library::names::remove_stale_recorder_temps;
 use crate::library::{Library, NewClip};
+use crate::mic_session::MicSession;
 use crate::notice::{self, LiveTheme, Route};
 use crate::platform;
 use crate::library::FileProbe;
@@ -156,6 +157,8 @@ pub struct AppState {
     pending: PendingRepoints,
     /// Folders added to the webview's asset scope for library clips (lowercased).
     allowed_dirs: Mutex<std::collections::HashSet<String>>,
+    /// The microphone test of Settings → Audio.
+    pub mic: MicSession,
 }
 
 impl AppState {
@@ -180,6 +183,7 @@ impl AppState {
             scan_or_move: Mutex::new(()),
             journal: MoveJournal::default(),
             allowed_dirs: Mutex::new(std::collections::HashSet::new()),
+            mic: MicSession::default(),
         }
     }
 
@@ -514,18 +518,28 @@ pub fn apply_autostart(app: &AppHandle, enabled: bool) {
     }
 }
 
-/// The Tauri run-event hook: stops the watcher and the recording when the app exits.
+/// The Tauri run-event hook: stops the microphone test, the watcher and the recording when
+/// the app exits.
 pub fn on_run_event(app: &AppHandle, event: RunEvent) {
     if let RunEvent::Exit = event {
         applog::info("exiting");
         if let Ok(state) = state(app) {
+            state.mic.stop();
             state.engine.shutdown();
         }
     }
 }
 
+/// Stops the microphone test without waiting: the main window can no longer be seen.
+fn stop_mic_test_unseen(window: &Window) {
+    if let Ok(state) = state(window.app_handle()) {
+        state.mic.stop_detached();
+    }
+}
+
 /// Closing the main window hides it; the app keeps running in the tray. Hiding, minimising
-/// and restoring are reported to the interface ([`events::MAIN_WINDOW_SHOWN`]).
+/// and restoring are reported to the interface ([`events::MAIN_WINDOW_SHOWN`]). Hiding and
+/// minimising stop the microphone test.
 pub fn on_window_event(window: &Window, event: &WindowEvent) {
     if window.label() != MAIN_WINDOW {
         return;
@@ -533,15 +547,20 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
     match event {
         WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
+            stop_mic_test_unseen(window);
             let _ = window.hide();
             let _ = window.emit(events::MAIN_WINDOW_SHOWN, false);
         }
         // Minimising and restoring arrive as resizes.
         WindowEvent::Resized(_) => {
             if let (Ok(visible), Ok(minimized)) = (window.is_visible(), window.is_minimized()) {
+                if !visible || minimized {
+                    stop_mic_test_unseen(window);
+                }
                 let _ = window.emit(events::MAIN_WINDOW_SHOWN, visible && !minimized);
             }
         }
+        WindowEvent::Destroyed => stop_mic_test_unseen(window),
         _ => {}
     }
 }
@@ -1006,6 +1025,9 @@ fn commit_settings(
     })?;
     *lock(&state.settings) = next.clone();
     state.engine.settings_changed(previous, &next);
+    if next.audio != previous.audio {
+        state.mic.settings_changed(&next.audio);
+    }
     if next.setup_complete && (!previous.setup_complete || next.autostart != previous.autostart) {
         apply_autostart(app, next.autostart);
     }

@@ -11,6 +11,7 @@
 
 pub mod devices;
 pub mod dsp;
+pub mod mic_test;
 pub mod micfx;
 pub mod mixer;
 mod pipe;

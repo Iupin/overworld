@@ -26,6 +26,12 @@ pub mod events {
     pub const MAIN_WINDOW_SHOWN: &str = "main-window-shown";
     /// Payload: `InGameNotice`. Sent only to the in-game notification window.
     pub const INGAME_NOTICE: &str = "ingame-notice";
+    /// Payload: `MicLevel`, about 25 times a second while a microphone test runs. Sent only
+    /// to the main window.
+    pub const MIC_LEVEL: &str = "mic-level";
+    /// Payload: `MicTestEnded`, once when a microphone test ends (also when stopped). Sent
+    /// only to the main window.
+    pub const MIC_TEST_ENDED: &str = "mic-test-ended";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -284,6 +290,46 @@ pub struct About {
     pub legacy_capture: bool,
 }
 
+/// Payload of the `mic-level` event.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MicLevel {
+    /// The test this belongs to (as returned by `start_mic_test`).
+    pub id: u64,
+    /// Level after volume and noise suppression, before the gate: dBFS RMS over the last
+    /// 40 ms (a full-scale sine reads -3), -100 for silence.
+    pub db: f32,
+    /// Sample peak, held for a second then falling at 20 dB/s, dBFS.
+    pub peak_db: f32,
+    /// Whether the noise gate is open (always true with the gate off).
+    pub gate_open: bool,
+    /// Whether the sound is being played back (false while muted so that it cannot land
+    /// in a recording that captures all system sound).
+    pub playback: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum MicTestEndReason {
+    /// Stopped by the interface, a hidden window, the app quitting or a removed microphone
+    /// setting.
+    Stopped,
+    /// Ran for two minutes.
+    Timeout,
+    /// The microphone or the output failed; see `message`.
+    Error,
+}
+
+/// Payload of the `mic-test-ended` event.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MicTestEnded {
+    pub id: u64,
+    pub reason: MicTestEndReason,
+    /// For `error`: what happened, for the user.
+    pub message: Option<String>,
+}
+
 /// Payload of the `clip-save-failed` event.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -385,6 +431,25 @@ mod tests {
         assert_eq!(value["durationMs"], json!(30_000));
         assert_eq!(value["showMs"], json!(3600));
         assert_eq!(value["theme"]["gameId"], json!(null));
+    }
+
+    #[test]
+    fn mic_test_events_serialize_camel_case() {
+        let level = MicLevel { id: 2, db: -20.5, peak_db: -12.0, gate_open: true, playback: false };
+        assert_eq!(
+            serde_json::to_value(level).unwrap(),
+            json!({ "id": 2, "db": -20.5, "peakDb": -12.0, "gateOpen": true, "playback": false })
+        );
+        let ended = MicTestEnded {
+            id: 2,
+            reason: MicTestEndReason::Error,
+            message: Some("The microphone is not connected.".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(ended).unwrap(),
+            json!({ "id": 2, "reason": "error", "message": "The microphone is not connected." })
+        );
+        assert_eq!(serde_json::to_value(MicTestEndReason::Timeout).unwrap(), json!("timeout"));
     }
 
     #[test]

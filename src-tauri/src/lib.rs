@@ -12,6 +12,7 @@ pub mod engine;
 pub mod error;
 pub mod hotkey;
 pub mod library;
+pub mod mic_session;
 pub mod notice;
 pub mod platform;
 pub mod recorder;
@@ -75,6 +76,8 @@ pub fn run() {
             commands::reveal_clip,
             commands::rescan_library,
             commands::get_about,
+            commands::start_mic_test,
+            commands::stop_mic_test,
         ])
         .build(tauri::generate_context!());
     match built {

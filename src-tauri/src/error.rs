@@ -32,6 +32,10 @@ pub enum AppError {
     /// A save was asked for while another one (hotkey, tray or header button) is running.
     #[error("a clip is already being saved")]
     SaveInProgress,
+    /// The microphone test could not start; the message is for the user as it is (e.g.
+    /// "The microphone is not connected.").
+    #[error("{0}")]
+    MicTest(String),
 }
 
 pub type Result<T> = std::result::Result<T, AppError>;
@@ -51,6 +55,7 @@ impl AppError {
             AppError::NotImplemented => "notImplemented",
             AppError::RecordingOff(_) => "recordingOff",
             AppError::SaveInProgress => "saveInProgress",
+            AppError::MicTest(_) => "micTest",
         }
     }
 }
@@ -76,6 +81,12 @@ mod tests {
             value,
             json!({ "kind": "hotkeyTaken", "message": "hotkey Alt+F10 is already in use" })
         );
+    }
+
+    #[test]
+    fn mic_test_error_serializes_its_message_as_it_is() {
+        let value = serde_json::to_value(AppError::MicTest("Choose a microphone first.".into())).unwrap();
+        assert_eq!(value, json!({ "kind": "micTest", "message": "Choose a microphone first." }));
     }
 
     #[test]

@@ -135,3 +135,26 @@ pub async fn rescan_library(app: AppHandle) -> Result<Vec<Clip>> {
 pub async fn get_about(app: AppHandle) -> Result<About> {
     blocking(move || app::about(&app)).await
 }
+
+/// Starts the microphone test with the current settings (stopping one already running);
+/// resolves with its id once the microphone and the output are open. Its level arrives as
+/// `mic-level`, its end as `mic-test-ended`.
+#[tauri::command]
+pub async fn start_mic_test(app: AppHandle) -> Result<u64> {
+    blocking(move || {
+        let state = app::state(&app)?;
+        let audio = state.settings().audio;
+        state.mic.start(&app, &audio)
+    })
+    .await
+}
+
+/// Stops the microphone test; does nothing if none runs.
+#[tauri::command]
+pub async fn stop_mic_test(app: AppHandle) -> Result<()> {
+    blocking(move || {
+        app::state(&app)?.mic.stop();
+        Ok(())
+    })
+    .await
+}
