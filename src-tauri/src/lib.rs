@@ -16,10 +16,11 @@ pub mod recorder;
 pub mod settings;
 pub mod theme;
 pub mod types;
+pub mod updater;
 
 use tauri_plugin_global_shortcut::ShortcutState;
 
-/// Builds and runs the Tauri application. The updater is wired by a later task.
+/// Builds and runs the Tauri application.
 pub fn run() {
     if let Some(dir) = app::data_dir_override(std::env::var_os(app::DATA_DIR_ENV)) {
         // The WebView2 profile follows the overridden data folder too. Set before any
@@ -38,6 +39,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {

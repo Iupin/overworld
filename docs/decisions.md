@@ -572,16 +572,39 @@ contract explicit, and the UI self-sufficient, avoids stale views either way.
 
 ### Release shape
 
-**Decision (planned, not built).** An NSIS installer built by Tauri, installed per user without
-administrator rights. Auto-update through Tauri's updater with files hosted as GitHub Releases;
-the app asks before installing and never updates while recording. The build signs the installer
-when a code-signing certificate is provided and builds unsigned otherwise. The only network
-traffic is artwork lookups and update checks; no accounts, no telemetry.
+**Decision (built in Task 17).** An NSIS installer built by Tauri (`bundle.targets: ["nsis"]`, no
+MSI), installed per user without administrator rights (`installMode: currentUser`, into
+`%LOCALAPPDATA%\Overworld`, with a Start-menu and a desktop shortcut). The installer is **not
+code-signed**: the owner decided against buying a certificate, so the release workflow has no
+certificate steps or secrets. The only network traffic is artwork lookups and update checks; no
+accounts, no telemetry.
+
+Auto-update uses Tauri's updater with files hosted as GitHub Releases:
+
+- **Endpoint: one place, empty for now.** `plugins.updater.endpoints` in `src-tauri/tauri.conf.json`
+  is `[]` because the project has no repository yet. While it is empty no check runs and nothing is
+  logged as an error (one informational line). To turn updates on, put
+  `https://github.com/<OWNER>/<REPO>/releases/latest/download/latest.json` in that array.
+- **Signing key.** Update files are verified with a minisign key pair made by
+  `tauri signer generate` (no password). The public key is `plugins.updater.pubkey`; the private
+  key is kept outside the repository (`%USERPROFILE%\.tauri\overworld-updater.key` on the
+  development machine) and goes into the repository secret `TAURI_SIGNING_PRIVATE_KEY`.
+  `requireSignedVersion` is on, so a replayed manifest cannot pair a new version number with an
+  older signed installer. Losing the private key means installed copies can no longer be updated.
+- **When.** One check, 15 s after start-up, in the background. It is skipped while a game is being
+  recorded (`Buffering` or `Paused`; the gate `updater::should_check_updates`), asks
+  "Install / Later" before installing, checks the recording state again after the answer, and the
+  installer runs in passive mode, then the app restarts.
+- **Release workflow.** `.github/workflows/release.yml`, on a `v*` tag: fetch the pinned ffmpeg,
+  `cargo test`, `npm test`, `tauri build`, write `latest.json`, and attach the installer, its
+  `.sig` and `latest.json` to a draft release (published by hand). Actions are pinned by commit;
+  the workflow token is read-only except `contents: write` for the release job. Untested on GitHub.
 
 **Why.** No administrator rights keeps installation simple. Not updating mid-recording avoids
 losing a buffer.
 
-**Cost.** Until a certificate is obtained, Windows SmartScreen will warn on install.
+**Cost.** Windows SmartScreen shows an "unknown publisher" warning on install (accepted by the
+owner); users have to choose "More info", then "Run anyway".
 
 ### ffmpeg stays a separate executable with its licence shipped
 
@@ -591,7 +614,16 @@ About screen will carry the ffmpeg licence text, exact version and a link to the
 **Why.** This keeps the LGPL obligations simple and separate from the app's own licence, which is
 not chosen yet.
 
-**Cost.** The licence file must be added to the bundle (planned for the bundling task).
+**Done in Task 17.** `scripts/fetch-ffmpeg.ps1` extracts `LICENSE.txt` (the LGPL v3 text) from
+the same hash-checked archive as `ffmpeg.exe` into `src-tauri/resources/FFMPEG-LICENSE.txt`, which
+is committed (kept byte-for-byte by `.gitattributes`, since its SHA-256 is pinned) and installed as
+`<install folder>\resources\FFMPEG-LICENSE.txt`. About shows that text, the version reported by
+the bundled ffmpeg and the source link. `build.rs` stops the build with a pointer to the script
+when the sidecar or the licence file is missing. The script has an empty `$MirrorUrl` for a copy
+of the archive the project controls, tried with the same hash check when the primary URL fails.
+
+**Open point.** The LGPL v3 text incorporates the GPL v3 by reference, and the archive ships only
+the LGPL text; whether to also ship the GPL v3 text is for the legal check below.
 
 ---
 
@@ -621,8 +653,9 @@ These are stated plainly so that users and contributors are not surprised.
 
 ### Owed before public release
 
-- A code-signing certificate.
-- A repository for releases (and the updater's signing key pair, kept out of the repository).
+- A repository for releases; then the updater endpoint in `tauri.conf.json` and the
+  `TAURI_SIGNING_PRIVATE_KEY` secret (the key pair exists; see "Release shape").
+- No code-signing certificate will be bought (owner's decision): SmartScreen warns on install.
 - A choice of licence for the app itself.
 - A legal check on the H.264 and AAC encoders contained in the bundled ffmpeg binary. The binary
   contains `libopenh264` and an AAC encoder whether or not the app uses them.

@@ -36,6 +36,7 @@ use crate::theme;
 use crate::types::{
     events, About, CaptureMode, Clip, ClipSaveFailed, Game, RecorderStatus, Settings, Theme,
 };
+use crate::updater;
 
 /// Command-line argument the autostart entry passes: start in the tray.
 pub const MINIMIZED_ARG: &str = "--minimized";
@@ -49,11 +50,13 @@ const FFMPEG_DEV: &str = "binaries/ffmpeg-x86_64-pc-windows-msvc.exe";
 /// Source of the pinned ffmpeg build (scripts/fetch-ffmpeg.ps1).
 pub const FFMPEG_SOURCE_URL: &str =
     "https://github.com/FFmpeg/FFmpeg/tree/b19b76de5528db185d0887a931957afbb16d3194";
-/// Stand-in for the ffmpeg licence text until the bundling task ships the licence file.
-/// TODO(bundling task): replace [`ffmpeg_license_text`]'s body with the bundled file's text.
-pub const FFMPEG_LICENSE_PLACEHOLDER: &str = "FFmpeg is licensed under the GNU Lesser General \
-     Public License, version 3 (LGPL v3). Overworld runs an unmodified LGPL build of FFmpeg \
-     as a separate program. The full licence text is installed with Overworld.";
+/// Version of the pinned ffmpeg build (scripts/fetch-ffmpeg.ps1), as `ffmpeg -version`
+/// reports it.
+pub const FFMPEG_PINNED_VERSION: &str = "n9.1-7-gb19b76de55-20261130";
+/// The pinned build's licence text, relative to the resource folder (the install folder,
+/// or target\<profile> in development). Bundled through `bundle.resources` in
+/// tauri.conf.json; written by scripts/fetch-ffmpeg.ps1 from the verified archive.
+pub const FFMPEG_LICENSE_RESOURCE: &str = "resources/FFMPEG-LICENSE.txt";
 const NO_GAME_MESSAGE: &str = "No game is being recorded";
 /// Developer and testing switch, not a user setting: an environment variable that moves
 /// the app's data folder (settings, library, caches, log, the recording buffer and the
@@ -233,7 +236,7 @@ impl Shell for TauriShell {
 /// The Tauri `setup` hook. In order: data folder and log, settings, library, engine, tray
 /// and window (shown at once), hotkey and autostart (once setup is complete); then on a
 /// background thread: repairs left by an earlier move, encoder choice and recorder,
-/// library rescan, and the game watcher.
+/// library rescan, and the game watcher; and the update check (see `updater.rs`).
 pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle().clone();
     let overridden = data_dir_override(std::env::var_os(DATA_DIR_ENV));
@@ -331,10 +334,16 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
                     applog::warn(&format!("library repairs postponed: {e}"));
                 }
             }
+            let ffmpeg = ffmpeg_path();
+            applog::info(&format!(
+                "bundled ffmpeg: {}{}",
+                ffmpeg.display(),
+                if ffmpeg.is_file() { "" } else { " (missing)" }
+            ));
             engine::init_recorder(
                 &state.engine,
                 RecorderInit {
-                    ffmpeg: ffmpeg_path(),
+                    ffmpeg,
                     buffer_root: state.paths.buffer_root.clone(),
                     encoder_cache: state.paths.encoder_cache.clone(),
                     app_version: handle.package_info().version.to_string(),
@@ -346,6 +355,7 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
             state.engine.start_watcher(watcher::installed_games);
             applog::info("game watcher started");
         })?;
+    updater::check_in_background(app.handle());
     Ok(())
 }
 
@@ -967,17 +977,30 @@ pub fn about(app: &AppHandle) -> Result<About> {
         platform::modes_for_build(platform::windows_build(), settings.force_legacy_capture);
     Ok(About {
         app_version: app.package_info().version.to_string(),
-        ffmpeg_version: ffmpeg_version(&ffmpeg_path()).unwrap_or_else(|| "unknown".into()),
-        ffmpeg_license: ffmpeg_license_text(),
+        ffmpeg_version: ffmpeg_version(&ffmpeg_path()).unwrap_or_else(|| {
+            format!("{FFMPEG_PINNED_VERSION} (expected; the bundled ffmpeg could not be run)")
+        }),
+        ffmpeg_license: ffmpeg_license_text(app.path().resource_dir().ok().as_deref()),
         ffmpeg_source_url: FFMPEG_SOURCE_URL.to_string(),
         legacy_capture: capture == CaptureMode::Monitor,
     })
 }
 
-/// The ffmpeg licence text shown in About.
-/// TODO(bundling task): return the text of the licence file bundled with the installer.
-pub fn ffmpeg_license_text() -> String {
-    FFMPEG_LICENSE_PLACEHOLDER.to_string()
+/// The ffmpeg licence text shown in About: the bundled `FFMPEG-LICENSE.txt` (the LICENSE
+/// file of the pinned build) under `resource_dir`, the app's resource folder. If it cannot
+/// be read, a short notice naming the licence, the missing file and the source.
+pub fn ffmpeg_license_text(resource_dir: Option<&Path>) -> String {
+    resource_dir
+        .and_then(|dir| fs::read_to_string(dir.join(FFMPEG_LICENSE_RESOURCE)).ok())
+        .unwrap_or_else(|| {
+            format!(
+                "FFmpeg is licensed under the GNU Lesser General Public License, version 3 \
+                 (LGPL v3). Overworld runs an unmodified LGPL build of FFmpeg as a separate \
+                 program. The full licence text (FFMPEG-LICENSE.txt) could not be read from \
+                 the installation; see https://www.gnu.org/licenses/lgpl-3.0.txt. FFmpeg \
+                 source: {FFMPEG_SOURCE_URL}"
+            )
+        })
 }
 
 /// Runs the bundled ffmpeg with no console window and returns its output.
@@ -1343,6 +1366,63 @@ mod tests {
         assert!(not_added.contains(r"saved to E:\Clips\Hades\Hades 1.mp4"));
         assert!(not_added.contains("could not be added to the library"));
         assert!(not_added.contains("next rescan"));
+    }
+
+    #[test]
+    fn ffmpeg_licence_is_read_from_the_resource_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FFMPEG_LICENSE_RESOURCE);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "licence text\n").unwrap();
+        assert_eq!(ffmpeg_license_text(Some(dir.path())), "licence text\n");
+    }
+
+    #[test]
+    fn a_missing_licence_file_still_names_the_licence_and_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        for text in [ffmpeg_license_text(Some(dir.path())), ffmpeg_license_text(None)] {
+            assert!(text.contains("LGPL"), "{text}");
+            assert!(text.contains(FFMPEG_SOURCE_URL), "{text}");
+            assert!(text.contains("FFMPEG-LICENSE.txt"), "{text}");
+        }
+    }
+
+    /// The resource folder holds `resources/FFMPEG-LICENSE.txt` in a development build
+    /// (target\<profile>) and in an installed one (the install folder), as in the source
+    /// tree, so reading it from the source tree checks the same relative path.
+    #[test]
+    fn the_bundled_licence_is_the_lgpl_v3_text() {
+        let text = ffmpeg_license_text(Some(Path::new(env!("CARGO_MANIFEST_DIR"))));
+        assert!(
+            text.starts_with("                   GNU LESSER GENERAL PUBLIC LICENSE"),
+            "{}",
+            &text[..text.len().min(200)]
+        );
+        assert!(text.contains("Version 3, 29 June 2007"));
+    }
+
+    /// `tauri.conf.json` bundles the sidecar and the licence at the paths the app reads.
+    #[test]
+    fn bundle_config_matches_the_paths_the_app_uses() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let bundle = &conf["bundle"];
+        assert_eq!(bundle["externalBin"], serde_json::json!(["binaries/ffmpeg"]));
+        assert_eq!(bundle["resources"], serde_json::json!([FFMPEG_LICENSE_RESOURCE]));
+        assert_eq!(bundle["targets"], serde_json::json!(["nsis"]));
+        assert_eq!(bundle["windows"]["nsis"]["installMode"], "currentUser");
+        // Tauri names the sidecar `<externalBin>-<target triple>.exe` in the source tree
+        // and installs it as `ffmpeg.exe` beside the app.
+        assert_eq!(FFMPEG_DEV, "binaries/ffmpeg-x86_64-pc-windows-msvc.exe");
+        assert_eq!(FFMPEG_SIDECAR, "ffmpeg.exe");
+    }
+
+    #[test]
+    fn the_dev_sidecar_is_the_pinned_ffmpeg() {
+        assert_eq!(
+            ffmpeg_version(&ffmpeg_path()).as_deref(),
+            Some(FFMPEG_PINNED_VERSION)
+        );
     }
 
     #[test]

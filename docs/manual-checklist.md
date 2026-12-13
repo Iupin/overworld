@@ -69,6 +69,15 @@ profile then live there, and autostart is left alone). The log is
 | 29 | Second monitor: game on the second monitor | Recording follows the game's window | NOT RUN — for the owner |
 | 30 | No working encoder (e.g. ffmpeg missing) | Header shows `No working video encoder`; the probes run again in the background when the next game starts (and at the next app start); if an encoder then works, that game is recorded | VERIFIED in release smoke run 3 (no ffmpeg beside the exe): page text showed the message, the log showed each encoder rejected with its reason; nothing is cached for a failure (unit test `none_result_is_not_cached`) |
 
+## Installer and updates
+
+| # | Step | Expected | Result |
+|---|------|----------|--------|
+| 31 | Run `Overworld_<version>_x64-setup.exe` (from `npm run tauri build` or a release) | SmartScreen warns "unknown publisher" (the installer is unsigned by decision); after "Run anyway" it installs without an administrator prompt into `%LOCALAPPDATA%\Overworld` with a Start-menu entry | PARTLY VERIFIED (Task 17, 2026-12-13): silent install (`/S`) for the current user put `overworld.exe`, `ffmpeg.exe` (pinned hash) and `resources\FFMPEG-LICENSE.txt` in `%LOCALAPPDATA%\Overworld`, a Start-menu and a desktop shortcut, and an uninstall entry. The SmartScreen prompt (interactive, downloaded file only): NOT RUN — for the owner |
+| 32 | Start the installed app | Log: `bundled ffmpeg: <install folder>\ffmpeg.exe`, then `encoder chosen` | VERIFIED (Task 17, with `OVERWORLD_DATA_DIR` set): `bundled ffmpeg: C:\Users\…\AppData\Local\Overworld\ffmpeg.exe`, `encoder chosen: h264_nvenc` 0.7 s after start, `update checks off: no update endpoint is configured` |
+| 33 | About | ffmpeg version `n9.1-7-gb19b76de55-20261130`, the LGPL v3 text, the source link | PARTLY VERIFIED: the installed licence file and the installed ffmpeg's `-version` were checked, and the reading code is unit-tested against the same relative path. Looking at the About page: NOT RUN — for the owner |
+| 34 | Updates (once the endpoint is set and a newer release is published) | A prompt "Install / Later" ~15 s after start, never while a game is recorded; Install updates and restarts | NOT RUN — no repository yet |
+
 ## End-to-end test (no game)
 
 `cargo test --lib e2e -- --ignored --nocapture` (after `cargo build --example e2e_window`, or

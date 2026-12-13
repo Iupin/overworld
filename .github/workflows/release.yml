@@ -1,0 +1,115 @@
+# Builds the Windows installer for a version tag and attaches it, its updater signature and
+# the updater manifest (latest.json) to a DRAFT GitHub Release, to be checked and published
+# by hand.
+#
+# Unsigned build: there is no code-signing certificate, so Windows SmartScreen shows an
+# "unknown publisher" warning on install. The updater artifacts are signed with the
+# project's updater key (a minisign key, not a certificate) from the
+# TAURI_SIGNING_PRIVATE_KEY secret; its public key is in src-tauri/tauri.conf.json.
+#
+# Untested on GitHub (written before the repository existed).
+
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+# Least privilege: only creating the draft release needs write access, granted to that job.
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      RUST_TOOLCHAIN: "1.99"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Set up Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
+          rustup default $env:RUST_TOOLCHAIN
+          rustc --version
+
+      - name: Check the tag matches the app version
+        shell: pwsh
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if ("v$version" -ne $env:GITHUB_REF_NAME) {
+            throw "Tag $env:GITHUB_REF_NAME does not match the version $version in src-tauri/tauri.conf.json."
+          }
+
+      - name: Fetch the pinned ffmpeg
+        shell: pwsh
+        run: ./scripts/fetch-ffmpeg.ps1
+
+      - name: Install npm packages
+        run: npm ci
+
+      - name: Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+
+      - name: UI tests
+        run: npm test
+
+      - name: Build the installer
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: npm run tauri build
+
+      - name: Write latest.json
+        shell: pwsh
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $dir = 'src-tauri/target/release/bundle/nsis'
+          $installer = Get-ChildItem $dir -Filter "*_${version}_x64-setup.exe" | Select-Object -First 1
+          if ($null -eq $installer) { throw "No installer for version $version in $dir." }
+          $sig = "$($installer.FullName).sig"
+          if (-not (Test-Path $sig)) { throw "No updater signature $sig." }
+          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:GITHUB_REF_NAME/$($installer.Name)"
+          $manifest = [ordered]@{
+            version   = $version
+            notes     = "Overworld $version"
+            pub_date  = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            platforms = [ordered]@{
+              'windows-x86_64' = [ordered]@{
+                signature = (Get-Content $sig -Raw).Trim()
+                url       = $url
+              }
+            }
+          }
+          $manifest | ConvertTo-Json -Depth 5 | Set-Content -Path "$dir/latest.json" -Encoding utf8NoBOM
+          "INSTALLER=$($installer.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "INSTALLER_SIG=$sig" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "MANIFEST=$dir/latest.json" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Create the draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME `
+            --repo $env:GITHUB_REPOSITORY `
+            --draft `
+            --title "Overworld $env:GITHUB_REF_NAME" `
+            --notes "Unsigned Windows build: SmartScreen warns about an unknown publisher on install." `
+            $env:INSTALLER $env:INSTALLER_SIG $env:MANIFEST
