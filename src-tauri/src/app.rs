@@ -22,6 +22,7 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
 
 use crate::audio;
+use crate::clips_move::{self, same_path, LibraryMoves, MoveError, MoveJournal};
 use crate::encoder;
 use crate::error::{AppError, Result};
 use crate::hotkey;
@@ -80,8 +81,9 @@ impl AppPaths {
 }
 
 pub struct AppState {
-    /// Held only for quick reads and writes. Writers also hold `settings_write`.
-    pub settings: Mutex<Settings>,
+    /// Read with [`AppState::settings`]. Written only by `commit_settings`, under
+    /// `settings_write`. Held only for quick reads and writes.
+    settings: Mutex<Settings>,
     pub library: Library,
     /// Set once the encoder is known (see [`init_recorder`]), which can take a while.
     pub recorder: OnceLock<Recorder>,
@@ -92,6 +94,13 @@ pub struct AppState {
     settings_write: Mutex<()>,
     /// A hotkey or tray save is running; further presses are ignored until it ends.
     saving: AtomicBool,
+    /// A clips-folder move is running; a second one is refused as busy.
+    moving: AtomicBool,
+    /// Held by a clips-folder move for its whole length and by each library rescan, so a
+    /// rescan never runs while files are moving (it would see a moved file as gone).
+    scan_or_move: Mutex<()>,
+    /// Where moved clips went, for a save that finishes during a move.
+    journal: MoveJournal,
 }
 
 impl AppState {
@@ -104,6 +113,9 @@ impl AppState {
             paths,
             settings_write: Mutex::new(()),
             saving: AtomicBool::new(false),
+            moving: AtomicBool::new(false),
+            scan_or_move: Mutex::new(()),
+            journal: MoveJournal::default(),
         }
     }
 
@@ -249,6 +261,13 @@ pub fn init_recorder(app: &AppHandle) {
 
 /// Allows the webview's asset protocol to read files under `dir` (clips, thumbnails,
 /// artwork). Best effort: a failure only means images or videos do not show.
+///
+/// Scope notes (accepted):
+/// - The capability `dialog:allow-open` (capabilities/default.json, for the "Add game" exe
+///   picker) lets a file the user picks in that dialog be added to the asset scope by the
+///   dialog plugin. That only widens the scope through an explicit choice by the user.
+/// - Tauri's scope cannot remove a folder once allowed, so after a clips-folder move the
+///   old folder stays readable by the webview until the app restarts.
 pub fn allow_asset_dir(app: &AppHandle, dir: &Path) {
     if let Err(e) = app.asset_protocol_scope().allow_directory(dir, true) {
         eprintln!("cannot allow {} for the webview: {e}", dir.display());
@@ -405,15 +424,18 @@ pub fn trigger_save(app: &AppHandle) {
 /// `clip-save-failed` and shows a notification (`No game is being recorded` when idle).
 /// Blocks for the length of the save; call off the main thread.
 pub fn save_clip_flow(app: &AppHandle) -> Result<Clip> {
-    let result = state(app).and_then(|state| save_and_add(&state));
-    match &result {
+    let result = state(app)
+        .map_err(SaveFailure::NotSaved)
+        .and_then(|state| save_and_add(&state));
+    match result {
         Ok(clip) => {
-            let _ = app.emit(events::CLIP_SAVED, clip);
+            let _ = app.emit(events::CLIP_SAVED, &clip);
             let _ = app.emit(events::LIBRARY_CHANGED, ());
             notify_with_sound(app, &format!("Clip saved — {}", clip.game_name));
+            Ok(clip)
         }
-        Err(e) => {
-            let message = save_failure_message(e);
+        Err(failure) => {
+            let message = save_failure_message(&failure);
             let _ = app.emit(
                 events::CLIP_SAVE_FAILED,
                 ClipSaveFailed {
@@ -421,19 +443,45 @@ pub fn save_clip_flow(app: &AppHandle) -> Result<Clip> {
                 },
             );
             notify(app, &message);
+            Err(match failure {
+                SaveFailure::NotSaved(e) => e,
+                SaveFailure::NotAdded { .. } => AppError::Io(io::Error::other(message)),
+            })
         }
     }
-    result
 }
 
-fn save_and_add(state: &AppState) -> Result<Clip> {
-    let recorder = state.recorder().ok_or(AppError::NotRecording)?;
+/// Why a save did not produce a library clip.
+#[derive(Debug)]
+enum SaveFailure {
+    /// No clip file was written.
+    NotSaved(AppError),
+    /// The clip file exists at `path` but could not be added to the library.
+    NotAdded { path: PathBuf, error: AppError },
+}
+
+/// Saves a clip and adds it to the library. A clips-folder move may run meanwhile: the
+/// clip is added at the place its file is now (see [`MoveJournal`]), and no file moves
+/// while the row is added, so the row always points at the file.
+fn save_and_add(state: &AppState) -> std::result::Result<Clip, SaveFailure> {
+    let recorder = state
+        .recorder()
+        .ok_or(SaveFailure::NotSaved(AppError::NotRecording))?;
     let game = recorded_game(&recorder.status())
         .or_else(|| lock(&state.current_game).clone())
-        .ok_or(AppError::NotRecording)?;
+        .ok_or(SaveFailure::NotSaved(AppError::NotRecording))?;
     let settings = state.settings();
-    let saved = recorder.save_clip(&settings, &state.paths.thumbs_dir)?;
-    add_saved_clip(&state.library, &game, saved)
+    let mut saved = recorder
+        .save_clip(&settings, &state.paths.thumbs_dir)
+        .map_err(SaveFailure::NotSaved)?;
+    let written = saved.path.clone();
+    state.journal.with_current_path(&written, |current| {
+        saved.path = current.to_path_buf();
+        add_saved_clip(&state.library, &game, saved).map_err(|error| SaveFailure::NotAdded {
+            path: current.to_path_buf(),
+            error,
+        })
+    })
 }
 
 fn recorded_game(status: &RecorderStatus) -> Option<Game> {
@@ -446,14 +494,14 @@ fn recorded_game(status: &RecorderStatus) -> Option<Game> {
 }
 
 /// Adds a saved clip to the library. If a rescan already added the same file, that row is
+/// completed with the clip's game and tracks (see [`Library::complete_saved_clip`]) and
 /// returned instead of failing the save.
 pub fn add_saved_clip(library: &Library, game: &Game, saved: SavedClip) -> Result<Clip> {
-    let path = saved.path.clone();
     let name = saved
         .path
         .file_stem()
         .map_or_else(|| game.name.clone(), |s| s.to_string_lossy().into_owned());
-    let added = library.add_clip(NewClip {
+    let new_clip = NewClip {
         path: saved.path,
         game_id: game.id.clone(),
         game_name: game.name.clone(),
@@ -463,25 +511,29 @@ pub fn add_saved_clip(library: &Library, game: &Game, saved: SavedClip) -> Resul
         size_bytes: saved.size_bytes,
         thumbnail_path: saved.thumbnail,
         tracks: saved.tracks,
-    });
-    match added {
+    };
+    match library.add_clip(new_clip.clone()) {
         Ok(clip) => Ok(clip),
-        Err(e) => library
-            .list_clips()?
-            .into_iter()
-            .find(|c| same_path(&c.path, &path))
-            .ok_or(e),
+        Err(e) => match library.complete_saved_clip(&new_clip) {
+            Ok(Some(clip)) => Ok(clip),
+            _ => Err(e),
+        },
     }
 }
 
-fn save_failure_message(e: &AppError) -> String {
-    match e {
-        AppError::NotRecording => NO_GAME_MESSAGE.to_string(),
-        AppError::ClipsDirUnavailable(dir) => format!(
+fn save_failure_message(failure: &SaveFailure) -> String {
+    match failure {
+        SaveFailure::NotSaved(AppError::NotRecording) => NO_GAME_MESSAGE.to_string(),
+        SaveFailure::NotSaved(AppError::ClipsDirUnavailable(dir)) => format!(
             "Clip not saved: the clips folder {} is not available",
             dir.display()
         ),
-        other => format!("Clip not saved: {other}"),
+        SaveFailure::NotSaved(other) => format!("Clip not saved: {other}"),
+        SaveFailure::NotAdded { path, error } => format!(
+            "Clip saved to {} but it could not be added to the library ({error}). \
+             It will appear after the next rescan.",
+            path.display()
+        ),
     }
 }
 
@@ -533,26 +585,45 @@ pub fn update_settings(app: &AppHandle, incoming: Settings) -> Result<Settings> 
     commit_settings(app, &state, &previous, next)
 }
 
-/// Registers a changed hotkey, saves, publishes and applies `next`; on a failed save the
-/// previous hotkey is registered again. The caller holds `settings_write`.
+/// Registers a changed hotkey, then saves `next` to `settings_file`.
+/// - If registration fails (`HotkeyTaken`), nothing is saved, and `register` itself
+///   guarantees the previous hotkey stays registered.
+/// - If the save fails, the previous hotkey is registered again.
+///
+/// `register` is [`hotkey::register`] in the app; tests pass a fake.
+pub(crate) fn save_with_hotkey(
+    settings_file: &Path,
+    previous: &Settings,
+    next: &Settings,
+    register: &mut dyn FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    let hotkey_changed = next.setup_complete
+        && (!previous.setup_complete
+            || hotkey::parse(&previous.hotkey).ok() != hotkey::parse(&next.hotkey).ok());
+    if hotkey_changed {
+        register(&next.hotkey)?;
+    }
+    if let Err(e) = settings::save(settings_file, next) {
+        if hotkey_changed && previous.setup_complete {
+            let _ = register(&previous.hotkey);
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Registers a changed hotkey, saves, publishes and applies `next` (see
+/// [`save_with_hotkey`]). The only writer of `AppState::settings`. The caller holds
+/// `settings_write`.
 fn commit_settings(
     app: &AppHandle,
     state: &AppState,
     previous: &Settings,
     next: Settings,
 ) -> Result<Settings> {
-    let hotkey_changed = next.setup_complete
-        && (!previous.setup_complete
-            || hotkey::parse(&previous.hotkey).ok() != hotkey::parse(&next.hotkey).ok());
-    if hotkey_changed {
-        hotkey::register(app, &next.hotkey)?;
-    }
-    if let Err(e) = settings::save(&state.paths.settings_file, &next) {
-        if hotkey_changed && previous.setup_complete {
-            let _ = hotkey::register(app, &previous.hotkey);
-        }
-        return Err(e);
-    }
+    save_with_hotkey(&state.paths.settings_file, previous, &next, &mut |text| {
+        hotkey::register(app, text)
+    })?;
     *lock(&state.settings) = next.clone();
 
     if next.audio != previous.audio {
@@ -602,33 +673,107 @@ pub fn complete_setup(
 
 // ---- clips folder ----
 
-/// Switches the clips folder to `new_dir` (which must be writable). With `move_files`, the
-/// game folders (first-level folders holding `.mp4` files) move there first and the library
-/// follows them; otherwise the library is rescanned against the new folder.
+/// Marks a clips-folder move as running; dropping it clears the mark.
+struct MoveInProgress<'a>(&'a AtomicBool);
+
+impl Drop for MoveInProgress<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Switches the clips folder to `new_dir`, which must be writable. Only one move runs at
+/// a time; a second one gets a busy error.
+///
+/// With `move_files`, the game folders move there first, file by file, with the library
+/// following each file (see [`clips_move`]). `settings_write` is held only around the
+/// settings commit, not for the file move.
+/// - If the move fails, it is undone. If it cannot be fully undone, the clips folder still
+///   switches to `new_dir`, no rescan is run, and the error says that some clips remain
+///   in the old folder. Every row still points at its file, and no rescan treats either
+///   folder's clips as gone: rescans only drop rows under the current clips folder.
+/// - If the settings cannot be saved after a successful move, the move is undone.
+///
+/// A save during the move: its row is added at the place the file is at that moment, and
+/// no file moves while the row is added (see [`save_and_add`]). Rescans are skipped while
+/// the move runs. So the clip ends up in the library pointing at an existing file, in the
+/// old or the new folder.
 pub fn move_clips_dir(app: &AppHandle, new_dir: PathBuf, move_files: bool) -> Result<Settings> {
     if !settings::is_writable_dir(&new_dir) {
         return Err(AppError::ClipsDirUnavailable(new_dir));
     }
     let state = state(app)?;
-    let _write = lock(&state.settings_write);
-    let previous = state.settings();
-    let old_dir = previous.clips_dir.clone();
+    if state.moving.swap(true, Ordering::SeqCst) {
+        return Err(AppError::InvalidInput(
+            "the clips folder is already being moved; try again when that has finished".into(),
+        ));
+    }
+    let _moving = MoveInProgress(&state.moving);
+    // Waits for a rescan in progress; rescans started from now on are skipped.
+    let _no_rescans = lock(&state.scan_or_move);
+
+    let old_dir = state.settings().clips_dir;
     if old_dir
         .as_deref()
         .is_some_and(|old| same_path(old, &new_dir))
     {
-        return Ok(previous);
+        return Ok(state.settings());
     }
+    let ops = LibraryMoves(&state.library);
+    let mut moved = None;
+    let mut split = None;
     if move_files {
         if let Some(old) = old_dir.as_deref().filter(|old| old.is_dir()) {
-            let moved = move_game_folders(&state.library, old, &new_dir);
+            state.journal.clear();
+            let result = clips_move::move_game_folders(&ops, &state.journal, old, &new_dir);
             let _ = app.emit(events::LIBRARY_CHANGED, ());
-            moved?;
+            match result {
+                Ok(done) => moved = Some(done),
+                Err(MoveError::Unchanged(e)) => return Err(e),
+                Err(MoveError::Split(e)) => split = Some((old.to_path_buf(), e)),
+            }
         }
     }
-    let mut next = previous.clone();
-    next.clips_dir = Some(new_dir.clone());
-    let saved = commit_settings(app, &state, &previous, next)?;
+
+    let committed = {
+        let _write = lock(&state.settings_write);
+        let previous = state.settings();
+        let mut next = previous.clone();
+        next.clips_dir = Some(new_dir.clone());
+        commit_settings(app, &state, &previous, next)
+    };
+
+    if let Some((old, error)) = split {
+        let now = if committed.is_ok() { &new_dir } else { &old };
+        return Err(AppError::Io(io::Error::other(format!(
+            "Moving the clips failed ({error}) and could not be fully undone. Some clips \
+             remain in {} and others are in {}; the clips folder is now {}. Every clip is \
+             still in the library.",
+            old.display(),
+            new_dir.display(),
+            now.display()
+        ))));
+    }
+    let saved = match committed {
+        Ok(saved) => saved,
+        Err(e) => {
+            if let Some(done) = moved {
+                let left = done.undo(&ops, &state.journal);
+                let _ = app.emit(events::LIBRARY_CHANGED, ());
+                if left > 0 {
+                    return Err(AppError::Io(io::Error::other(format!(
+                        "The clips folder could not be switched ({e}), and {left} clips could \
+                         not be moved back; they remain in {} and are still in the library.",
+                        new_dir.display()
+                    ))));
+                }
+            }
+            return Err(e);
+        }
+    };
+    if let Some(done) = moved {
+        done.finish();
+    }
     let ffmpeg = ffmpeg_path();
     // The folder has switched either way; a failed rescan only delays the library.
     let rescanned = state
@@ -641,142 +786,6 @@ pub fn move_clips_dir(app: &AppHandle, new_dir: PathBuf, move_files: bool) -> Re
         let _ = app.emit(events::LIBRARY_CHANGED, ());
     }
     Ok(saved)
-}
-
-/// Moves each game folder of `old_dir` into `new_dir` (merging into a folder of the same
-/// name) and repoints the library at it. Nothing moves if a file already exists at a
-/// destination, or if one folder lies inside the other. A folder that fails part-way is
-/// moved back as far as possible and the error returned; folders moved before it stay
-/// moved (and repointed), so the library always matches the files.
-pub fn move_game_folders(library: &Library, old_dir: &Path, new_dir: &Path) -> Result<()> {
-    if is_within(new_dir, old_dir) || is_within(old_dir, new_dir) {
-        return Err(AppError::InvalidInput(format!(
-            "{} and {} must not be inside one another",
-            old_dir.display(),
-            new_dir.display()
-        )));
-    }
-    let folders = game_folders(old_dir)?;
-    for folder in &folders {
-        if let Some(name) = folder.file_name() {
-            if let Some(taken) = first_collision(folder, &new_dir.join(name))? {
-                return Err(AppError::InvalidInput(format!(
-                    "{} already exists",
-                    taken.display()
-                )));
-            }
-        }
-    }
-    for folder in folders {
-        let Some(name) = folder.file_name() else {
-            continue;
-        };
-        let target = new_dir.join(name);
-        let mut moved = Vec::new();
-        if let Err(e) = move_tree(&folder, &target, &mut moved) {
-            for (from, to) in moved.iter().rev() {
-                let _ = move_file(to, from);
-            }
-            return Err(e);
-        }
-        let _ = fs::remove_dir_all(&folder);
-        library.repoint(&folder, &target)?;
-    }
-    Ok(())
-}
-
-/// First-level folders of `dir` that directly contain at least one `.mp4` file.
-fn game_folders(dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut folders = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_dir() && contains_mp4(&path) {
-            folders.push(path);
-        }
-    }
-    Ok(folders)
-}
-
-fn contains_mp4(dir: &Path) -> bool {
-    fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
-        let p = e.path();
-        p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4"))
-    })
-}
-
-/// The first file under `src` whose counterpart under `dst` already exists.
-fn first_collision(src: &Path, dst: &Path) -> Result<Option<PathBuf>> {
-    if !dst.exists() {
-        return Ok(None);
-    }
-    for entry in fs::read_dir(src)? {
-        let path = entry?.path();
-        let Some(name) = path.file_name() else {
-            continue;
-        };
-        let counterpart = dst.join(name);
-        if path.is_dir() {
-            if let Some(hit) = first_collision(&path, &counterpart)? {
-                return Ok(Some(hit));
-            }
-        } else if counterpart.exists() {
-            return Ok(Some(counterpart));
-        }
-    }
-    Ok(None)
-}
-
-/// Moves every file under `src` to the same place under `dst`, recording each move.
-fn move_tree(src: &Path, dst: &Path, moved: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let path = entry?.path();
-        let Some(name) = path.file_name() else {
-            continue;
-        };
-        let target = dst.join(name);
-        if path.is_dir() {
-            move_tree(&path, &target, moved)?;
-        } else {
-            move_file(&path, &target)?;
-            moved.push((path, target));
-        }
-    }
-    Ok(())
-}
-
-/// Renames, or copies then deletes when the destination is on another drive. Never
-/// overwrites; a partial copy is removed.
-fn move_file(from: &Path, to: &Path) -> Result<()> {
-    if to.exists() {
-        return Err(AppError::InvalidInput(format!(
-            "{} already exists",
-            to.display()
-        )));
-    }
-    if fs::rename(from, to).is_ok() {
-        return Ok(());
-    }
-    if let Err(e) = fs::copy(from, to) {
-        let _ = fs::remove_file(to);
-        return Err(e.into());
-    }
-    fs::remove_file(from).map_err(AppError::from)
-}
-
-/// Whether `inner` is `outer` or below it, comparing case-insensitively as Windows does.
-fn is_within(inner: &Path, outer: &Path) -> bool {
-    let key = |p: &Path| -> Vec<String> {
-        p.components()
-            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
-            .collect()
-    };
-    let (inner, outer) = (key(inner), key(outer));
-    inner.len() >= outer.len() && inner[..outer.len()] == outer[..]
-}
-
-fn same_path(a: &Path, b: &Path) -> bool {
-    is_within(a, b) && is_within(b, a)
 }
 
 // ---- library ----
@@ -800,10 +809,17 @@ pub fn set_clip_mix(app: &AppHandle, id: i64, tracks: &[u32]) -> Result<Clip> {
 }
 
 /// Reconciles the library with the clips folder; emits `library-changed` if it changed.
-/// Without a clips folder there is nothing to scan.
+/// Without a clips folder there is nothing to scan. While the clips folder is being moved
+/// the rescan is skipped (the move rescans when it ends) and the clips are listed as they
+/// are.
 pub fn rescan_library(app: &AppHandle) -> Result<Vec<Clip>> {
     let state = state(app)?;
-    if let Some(dir) = state.settings().clips_dir {
+    let gate = match state.scan_or_move.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    };
+    if let (Some(_gate), Some(dir)) = (gate, state.settings().clips_dir) {
         let ffmpeg = ffmpeg_path();
         if state
             .library
@@ -1045,9 +1061,87 @@ mod tests {
         let library = Library::open_in_memory().unwrap();
         assert!(library.rescan(dir.path(), |_| Some(30_000)).unwrap());
         let existing = library.list_clips().unwrap();
+        assert!(existing[0].tracks.is_empty());
         let clip = add_saved_clip(&library, &game(), saved(&path)).unwrap();
         assert_eq!(clip.id, existing[0].id);
         assert_eq!(library.list_clips().unwrap().len(), 1);
+        // Completed so the mix can be changed later.
+        assert_eq!(clip.tracks.len(), 2);
+        assert_eq!(clip.game_id, "steam:1145360");
+    }
+
+    fn file_settings(dir: &Path, hotkey: &str) -> (PathBuf, Settings) {
+        let file = dir.join("settings.json");
+        let s = Settings {
+            setup_complete: true,
+            hotkey: hotkey.into(),
+            ..Settings::default()
+        };
+        settings::save(&file, &s).unwrap();
+        (file, s)
+    }
+
+    #[test]
+    fn taken_hotkey_saves_nothing_and_registers_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, previous) = file_settings(dir.path(), "Alt+F10");
+        let next = Settings {
+            hotkey: "Ctrl+F9".into(),
+            clip_seconds: 90,
+            ..previous.clone()
+        };
+        let mut calls = Vec::new();
+        let result = save_with_hotkey(&file, &previous, &next, &mut |h| {
+            calls.push(h.to_string());
+            Err(AppError::HotkeyTaken(h.to_string()))
+        });
+        assert!(
+            matches!(result, Err(AppError::HotkeyTaken(_))),
+            "{result:?}"
+        );
+        // Only the new key was tried; `hotkey::register` leaves the previous one registered
+        // when it fails, and nothing here unregisters it.
+        assert_eq!(calls, vec!["Ctrl+F9".to_string()]);
+        assert_eq!(settings::load(&file), previous, "saved settings unchanged");
+    }
+
+    #[test]
+    fn failed_save_registers_the_previous_hotkey_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, previous) = file_settings(dir.path(), "Alt+F10");
+        // A folder where the file should be: the save fails.
+        let unwritable = dir.path().join("as-folder");
+        fs::create_dir_all(unwritable.join("x")).unwrap();
+        let next = Settings {
+            hotkey: "Ctrl+F9".into(),
+            ..previous.clone()
+        };
+        let mut calls = Vec::new();
+        let result = save_with_hotkey(&unwritable, &previous, &next, &mut |h| {
+            calls.push(h.to_string());
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, vec!["Ctrl+F9".to_string(), "Alt+F10".to_string()]);
+    }
+
+    #[test]
+    fn unchanged_hotkey_is_not_registered_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, previous) = file_settings(dir.path(), "Alt+F10");
+        let next = Settings {
+            hotkey: "alt+f10".into(),
+            clip_seconds: 60,
+            ..previous.clone()
+        };
+        let mut calls = 0;
+        save_with_hotkey(&file, &previous, &next, &mut |_| {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, 0);
+        assert_eq!(settings::load(&file).clip_seconds, 60);
     }
 
     #[test]
@@ -1125,13 +1219,22 @@ mod tests {
     #[test]
     fn failure_messages() {
         assert_eq!(
-            save_failure_message(&AppError::NotRecording),
+            save_failure_message(&SaveFailure::NotSaved(AppError::NotRecording)),
             "No game is being recorded"
         );
-        assert!(
-            save_failure_message(&AppError::ClipsDirUnavailable(PathBuf::from(r"E:\Clips")))
-                .contains(r"E:\Clips")
-        );
+        let unavailable = save_failure_message(&SaveFailure::NotSaved(
+            AppError::ClipsDirUnavailable(PathBuf::from(r"E:\Clips")),
+        ));
+        assert!(unavailable.starts_with("Clip not saved"), "{unavailable}");
+        assert!(unavailable.contains(r"E:\Clips"));
+        let not_added = save_failure_message(&SaveFailure::NotAdded {
+            path: PathBuf::from(r"E:\Clips\Hades\Hades 1.mp4"),
+            error: AppError::InvalidInput("database is locked".into()),
+        });
+        assert!(!not_added.contains("not saved"), "{not_added}");
+        assert!(not_added.contains(r"saved to E:\Clips\Hades\Hades 1.mp4"));
+        assert!(not_added.contains("could not be added to the library"));
+        assert!(not_added.contains("next rescan"));
     }
 
     #[test]
@@ -1151,78 +1254,5 @@ mod tests {
         assert_eq!(parse_duration_ms(stderr), Some(70_250));
         assert_eq!(parse_duration_ms("  Duration: N/A, bitrate: N/A"), None);
         assert_eq!(parse_duration_ms("nothing"), None);
-    }
-
-    #[test]
-    fn game_folders_move_and_the_library_follows() {
-        let old = tempfile::tempdir().unwrap();
-        let new = tempfile::tempdir().unwrap();
-        let clip = clip_file(old.path(), "Hades", "Hades 1.mp4");
-        clip_file(old.path(), "东方", "东方 1.mp4");
-        fs::create_dir_all(old.path().join("Unrelated")).unwrap();
-        fs::write(old.path().join("Unrelated").join("notes.txt"), b"x").unwrap();
-        let library = Library::open_in_memory().unwrap();
-        library.rescan(old.path(), |_| Some(1000)).unwrap();
-
-        move_game_folders(&library, old.path(), new.path()).unwrap();
-
-        assert!(!clip.exists());
-        assert!(new.path().join("Hades").join("Hades 1.mp4").is_file());
-        assert!(new.path().join("东方").join("东方 1.mp4").is_file());
-        assert!(
-            old.path().join("Unrelated").join("notes.txt").is_file(),
-            "non-game folder stays"
-        );
-        let paths: Vec<PathBuf> = library
-            .list_clips()
-            .unwrap()
-            .into_iter()
-            .map(|c| c.path)
-            .collect();
-        assert_eq!(paths.len(), 2);
-        assert!(paths.iter().all(|p| p.starts_with(new.path())), "{paths:?}");
-    }
-
-    #[test]
-    fn move_merges_into_an_existing_game_folder_but_never_overwrites() {
-        let old = tempfile::tempdir().unwrap();
-        let new = tempfile::tempdir().unwrap();
-        clip_file(old.path(), "Hades", "Hades 1.mp4");
-        clip_file(new.path(), "Hades", "Hades 2.mp4");
-        let library = Library::open_in_memory().unwrap();
-        move_game_folders(&library, old.path(), new.path()).unwrap();
-        assert!(new.path().join("Hades").join("Hades 1.mp4").is_file());
-        assert!(new.path().join("Hades").join("Hades 2.mp4").is_file());
-
-        let old = tempfile::tempdir().unwrap();
-        let original = clip_file(old.path(), "Hades", "Hades 2.mp4");
-        let err = move_game_folders(&library, old.path(), new.path()).unwrap_err();
-        assert!(matches!(err, AppError::InvalidInput(_)), "{err:?}");
-        assert!(original.is_file(), "nothing moved on a collision");
-    }
-
-    #[test]
-    fn move_into_own_subfolder_is_rejected() {
-        let old = tempfile::tempdir().unwrap();
-        clip_file(old.path(), "Hades", "Hades 1.mp4");
-        let library = Library::open_in_memory().unwrap();
-        let inner = old.path().join("Sub");
-        assert!(matches!(
-            move_game_folders(&library, old.path(), &inner),
-            Err(AppError::InvalidInput(_))
-        ));
-    }
-
-    #[test]
-    fn path_comparison_ignores_case() {
-        assert!(same_path(Path::new(r"C:\Clips"), Path::new(r"c:\clips")));
-        assert!(is_within(
-            Path::new(r"C:\Clips\Hades"),
-            Path::new(r"C:\clips")
-        ));
-        assert!(!is_within(
-            Path::new(r"C:\ClipsOld"),
-            Path::new(r"C:\Clips")
-        ));
     }
 }

@@ -3,7 +3,10 @@
 //! Strings are what the UI's `formatHotkey` (src/components/HotkeyInput.tsx) produces:
 //! modifiers `Ctrl`, `Alt`, `Shift`, `Super` (the Windows key) in any order, then one key
 //! named as `KeyboardEvent.key` names it (`F10`, `S`, `7`, `ArrowUp`, `PageDown`, `Space`,
-//! `-`, ...). A key without a modifier is accepted only for F1-F24, so a bare letter can
+//! `-`, ...), or for numpad keys as `KeyboardEvent.code` names them (`Numpad0`-`Numpad9`,
+//! `NumpadAdd`, `NumpadSubtract`, `NumpadMultiply`, `NumpadDivide`, `NumpadDecimal`), so
+//! they register the numpad key, not the top-row one. A key without a modifier is
+//! accepted only for F1-F24, so a bare letter can
 //! never hijack typing in every program. Matching is case-insensitive and tolerates spaces.
 
 use std::sync::Mutex;
@@ -189,6 +192,9 @@ fn key_code(name: &str) -> Option<Code> {
     {
         return (1..=24).contains(&n).then(|| FUNCTION_KEYS[n - 1]);
     }
+    if let Some(rest) = lower.strip_prefix("numpad") {
+        return numpad_code(rest);
+    }
     let code = match lower.as_str() {
         "arrowup" => Code::ArrowUp,
         "arrowdown" => Code::ArrowDown,
@@ -208,6 +214,38 @@ fn key_code(name: &str) -> Option<Code> {
         "printscreen" => Code::PrintScreen,
         "pause" => Code::Pause,
         "scrolllock" => Code::ScrollLock,
+        _ => return None,
+    };
+    Some(code)
+}
+
+const NUMPAD_DIGITS: [Code; 10] = [
+    Code::Numpad0,
+    Code::Numpad1,
+    Code::Numpad2,
+    Code::Numpad3,
+    Code::Numpad4,
+    Code::Numpad5,
+    Code::Numpad6,
+    Code::Numpad7,
+    Code::Numpad8,
+    Code::Numpad9,
+];
+
+/// `Numpad0`-`Numpad9`, `NumpadAdd`, `NumpadSubtract`, `NumpadMultiply`, `NumpadDivide` and
+/// `NumpadDecimal` (as `KeyboardEvent.code` names them), given the lowercased part after
+/// `numpad`.
+fn numpad_code(rest: &str) -> Option<Code> {
+    let mut chars = rest.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        return c.to_digit(10).map(|d| NUMPAD_DIGITS[d as usize]);
+    }
+    let code = match rest {
+        "add" => Code::NumpadAdd,
+        "subtract" => Code::NumpadSubtract,
+        "multiply" => Code::NumpadMultiply,
+        "divide" => Code::NumpadDivide,
+        "decimal" => Code::NumpadDecimal,
         _ => return None,
     };
     Some(code)
@@ -328,6 +366,24 @@ mod tests {
             ok("Ctrl+Shift++"),
             Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Equal)
         );
+    }
+
+    #[test]
+    fn numpad_keys_are_their_own_keys() {
+        let ctrl = |code| Shortcut::new(Some(Modifiers::CONTROL), code);
+        assert_eq!(ok("Ctrl+Numpad0"), ctrl(Code::Numpad0));
+        assert_eq!(ok("Ctrl+Numpad9"), ctrl(Code::Numpad9));
+        assert_eq!(
+            ok("Alt+NumpadAdd"),
+            Shortcut::new(Some(Modifiers::ALT), Code::NumpadAdd)
+        );
+        assert_eq!(ok("Ctrl+NumpadSubtract"), ctrl(Code::NumpadSubtract));
+        assert_eq!(ok("Ctrl+NumpadMultiply"), ctrl(Code::NumpadMultiply));
+        assert_eq!(ok("Ctrl+NumpadDivide"), ctrl(Code::NumpadDivide));
+        assert_eq!(ok("Ctrl+NumpadDecimal"), ctrl(Code::NumpadDecimal));
+        assert_ne!(ok("Ctrl+Numpad1"), ok("Ctrl+1"));
+        rejected("Numpad5");
+        rejected("Ctrl+Numpad10");
     }
 
     #[test]
