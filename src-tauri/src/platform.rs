@@ -467,3 +467,45 @@ mod capability_tests {
 }
 
 // ---- end capability (audio) ----
+
+// ---- monitor size (recorder) ----
+
+/// Native size in pixels of DXGI output `output_index` (the index `ddagrab` takes as
+/// `output_idx`, on the first adapter that has such an output), rotation applied. `None`
+/// if there is no such output.
+pub fn monitor_size(output_index: u32) -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+
+    // SAFETY: DXGI enumeration; each failure ends that level of the loop.
+    unsafe {
+        let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
+        let mut adapter_index = 0;
+        while let Ok(adapter) = factory.EnumAdapters1(adapter_index) {
+            if let Ok(desc) = adapter.EnumOutputs(output_index).and_then(|o| o.GetDesc()) {
+                let r = desc.DesktopCoordinates;
+                let (w, h) = (r.right - r.left, r.bottom - r.top);
+                if let (Ok(w), Ok(h)) = (u32::try_from(w), u32::try_from(h)) {
+                    if w > 0 && h > 0 {
+                        return Some((w, h));
+                    }
+                }
+            }
+            adapter_index += 1;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod monitor_size_tests {
+    #[test]
+    #[ignore = "reads this machine's displays; run with --ignored --nocapture"]
+    fn first_monitor_has_a_size() {
+        let size = super::monitor_size(0);
+        println!("output 0: {size:?}");
+        assert!(size.is_some_and(|(w, h)| w >= 640 && h >= 480));
+        assert_eq!(super::monitor_size(99), None);
+    }
+}
+
+// ---- end monitor size (recorder) ----

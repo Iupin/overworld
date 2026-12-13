@@ -1,1 +1,760 @@
-//! Supervising the ffmpeg sidecar process.
+//! One recording session: the video and audio ffmpeg processes, the audio capture feeding
+//! the audio process, and the rolling buffer they write, all owned by one session thread.
+//!
+//! Rules (research "Decisions for Tasks 4-6, 17"): both processes share the session's epoch
+//! E. Only the video process is restarted for a retarget, a window size change, a
+//! foreground pause/resume (Monitor mode) or a video crash; it keeps E and the buffer and
+//! continues the segment numbering. If the audio process or capture fails, or the audio
+//! slot layout changes, both stop, the buffer is cleared, and both start again with a new E
+//! (in a new folder). The thread never holds a lock while it waits on a process.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use super::audio_source::{AudioBackend, AudioHandle};
+use super::child::FfmpegChild;
+use super::command::{audio_args, video_args, AudioSpec, VideoSpec};
+use super::folder::{
+    audio_segments, next_number, read_list, trim, video_list_name, video_lists, video_segments,
+    AUDIO_LIST,
+};
+use super::save::next_backoff;
+use super::RecordSource;
+use crate::audio::{self, slot_labels, SourceReport};
+use crate::error::Result;
+use crate::types::{
+    AudioMode, AudioSettings, CaptureMode, CaptureTarget, Game, RecorderStatus, Settings,
+    VideoEncoder,
+};
+
+/// A window-capture run that exits sooner than this counts as an early exit; two in a row
+/// switch the session to Monitor capture.
+const EARLY_EXIT: Duration = Duration::from_secs(3);
+const EARLY_EXITS_FOR_FALLBACK: u32 = 2;
+/// A process that ran this long has its restart backoff reset.
+const STABLE_RUN: Duration = Duration::from_secs(30);
+/// Segments kept beyond the clip length.
+const KEEP_EXTRA_SECONDS: u32 = 5;
+/// Housekeeping runs at least this often, and also as soon as a segment list grows (so a
+/// closed segment never waits a whole tick to push an old one out).
+const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(1);
+const LOOP_POLL: Duration = Duration::from_millis(100);
+
+// ---- video restarts ----
+
+/// What to do after the video process exited on its own.
+#[derive(Debug, PartialEq)]
+enum AfterExit {
+    FallBackToMonitor,
+    RetryIn(Duration),
+    GiveUp,
+}
+
+/// Counts video exits for the restart backoff and the window-capture fallback.
+#[derive(Debug, Default, PartialEq)]
+struct VideoRestarts {
+    /// Window-capture runs in a row that ended within [`EARLY_EXIT`].
+    early_exits: u32,
+    /// Restarts since the last stable run.
+    attempts: u32,
+}
+
+impl VideoRestarts {
+    /// A run that lasted `age` exited. Window capture that exits early twice in a row falls
+    /// back to Monitor capture (counters reset); otherwise retry after the backoff.
+    fn on_exit(&mut self, window_capture: bool, age: Duration) -> AfterExit {
+        if age >= STABLE_RUN {
+            self.attempts = 0;
+        }
+        if age >= EARLY_EXIT || !window_capture {
+            self.early_exits = 0;
+        } else {
+            self.early_exits += 1;
+            if self.early_exits >= EARLY_EXITS_FOR_FALLBACK {
+                *self = VideoRestarts::default();
+                return AfterExit::FallBackToMonitor;
+            }
+        }
+        self.retry()
+    }
+
+    /// The next backoff step, or `GiveUp` after the last.
+    fn retry(&mut self) -> AfterExit {
+        match next_backoff(self.attempts) {
+            Some(delay) => {
+                self.attempts += 1;
+                AfterExit::RetryIn(delay)
+            }
+            None => AfterExit::GiveUp,
+        }
+    }
+}
+
+// ---- what saves and the public API see ----
+
+/// The session's state shared with saves; locked only briefly.
+pub(crate) struct View {
+    pub game: Game,
+    /// The folder of the current epoch.
+    pub buffer: PathBuf,
+    /// Slot labels of the running audio; empty while recording video only.
+    pub labels: Vec<String>,
+    /// The clip length housekeeping keeps (plus [`KEEP_EXTRA_SECONDS`]).
+    pub keep_seconds: u32,
+    /// Saves in progress; housekeeping deletes nothing while there are any.
+    pub saves: u32,
+    pub video_pid: Option<u32>,
+    pub audio_pid: Option<u32>,
+}
+
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub(crate) enum Command {
+    Retarget(CaptureTarget),
+    Foreground(bool),
+    UpdateAudio(AudioSettings),
+    /// A report from audio run `.0`.
+    Report(u64, SourceReport),
+    Stop,
+}
+
+/// Everything a session is started with.
+pub(crate) struct SessionConfig {
+    pub ffmpeg: PathBuf,
+    pub encoder: VideoEncoder,
+    pub capture_mode: CaptureMode,
+    pub audio_mode: AudioMode,
+    pub source: RecordSource,
+    pub audio: Arc<dyn AudioBackend>,
+    pub game: Game,
+    pub target: CaptureTarget,
+    pub settings: Settings,
+    /// The session's folder; each epoch gets a folder inside it.
+    pub dir: PathBuf,
+}
+
+struct VideoRun {
+    child: FfmpegChild,
+}
+
+struct AudioRun {
+    id: u64,
+    child: FfmpegChild,
+    /// Declared after `child`: dropped (pipe closed) after ffmpeg has stopped.
+    capture: Box<dyn AudioHandle>,
+}
+
+/// Unique audio run ids, also used to make pipe names unique.
+static AUDIO_RUNS: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) struct Session {
+    cfg: SessionConfig,
+    view: Arc<Mutex<View>>,
+    commands: Sender<Command>,
+    /// The capture mode in use (Monitor after a window-capture fallback).
+    mode: CaptureMode,
+    video_restarts: VideoRestarts,
+    epoch: u64,
+    dir: PathBuf,
+    video: Option<VideoRun>,
+    video_restart_at: Option<Instant>,
+    audio: Option<AudioRun>,
+    audio_start_at: Option<Instant>,
+    audio_attempts: u32,
+    audio_started: Instant,
+    report: SourceReport,
+    paused: bool,
+    failed: Option<String>,
+    /// Folders of earlier epochs, deleted when no save is using them.
+    graveyard: Vec<PathBuf>,
+    last_housekeeping: Instant,
+    /// Total size of the segment lists at the last housekeeping.
+    lists_size: u64,
+}
+
+impl Session {
+    /// Creates the folders and starts audio (video-only if it cannot start) and video.
+    /// Errors if the buffer folder cannot be made or the video process cannot start.
+    pub(crate) fn start(
+        cfg: SessionConfig,
+        commands: Sender<Command>,
+    ) -> Result<(Session, Arc<Mutex<View>>)> {
+        let epoch = unix_seconds();
+        let dir = cfg.dir.join(epoch.to_string());
+        std::fs::create_dir_all(&dir)?;
+        let view = Arc::new(Mutex::new(View {
+            game: cfg.game.clone(),
+            buffer: dir.clone(),
+            labels: Vec::new(),
+            keep_seconds: cfg.settings.clip_seconds,
+            saves: 0,
+            video_pid: None,
+            audio_pid: None,
+        }));
+        let mut session = Session {
+            mode: cfg.capture_mode.clone(),
+            cfg,
+            view: view.clone(),
+            commands,
+            video_restarts: VideoRestarts::default(),
+            epoch,
+            dir,
+            video: None,
+            video_restart_at: None,
+            audio: None,
+            audio_start_at: None,
+            audio_attempts: 0,
+            audio_started: Instant::now(),
+            report: SourceReport::default(),
+            paused: false,
+            failed: None,
+            graveyard: Vec::new(),
+            last_housekeeping: Instant::now(),
+            lists_size: 0,
+        };
+        // Audio first: its pipe must exist before its ffmpeg starts.
+        let _ = session.start_audio();
+        session.start_video()?;
+        Ok((session, view))
+    }
+
+    /// Runs until `Stop` or until every sender is gone, publishing status changes. Every
+    /// process and the capture are stopped when the session is dropped.
+    pub(crate) fn run(mut self, commands: Receiver<Command>, publish: &dyn Fn(RecorderStatus)) {
+        loop {
+            match commands.recv_timeout(LOOP_POLL) {
+                Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+                Ok(command) => self.handle(command),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            self.poll();
+            publish(self.status());
+        }
+    }
+
+    pub(crate) fn status(&self) -> RecorderStatus {
+        let game = self.cfg.game.clone();
+        if let Some(message) = &self.failed {
+            RecorderStatus::Failed {
+                message: message.clone(),
+            }
+        } else if self.paused {
+            RecorderStatus::Paused { game }
+        } else {
+            RecorderStatus::Buffering {
+                game,
+                encoder: self.cfg.encoder.clone(),
+                audio: self.audio.is_some() && self.report.any_audio,
+                mic_live: self.audio.is_some() && self.report.mic_live,
+                missing_audio: if self.audio.is_some() {
+                    self.report.missing.clone()
+                } else {
+                    Vec::new()
+                },
+            }
+        }
+    }
+
+    fn handle(&mut self, command: Command) {
+        match command {
+            Command::Retarget(target) => self.retarget(target),
+            Command::Foreground(foreground) => self.set_foreground(foreground),
+            Command::UpdateAudio(settings) => self.update_audio(settings),
+            Command::Report(id, report) => {
+                if self.audio.as_ref().is_some_and(|run| run.id == id) {
+                    self.report = report;
+                }
+            }
+            Command::Stop => {}
+        }
+    }
+
+    fn retarget(&mut self, target: CaptureTarget) {
+        if target == self.cfg.target && self.failed.is_none() {
+            return;
+        }
+        let new_process = target.pid != self.cfg.target.pid;
+        self.cfg.target = target;
+        // A new window gets window capture again after a fallback.
+        self.mode = self.cfg.capture_mode.clone();
+        self.video_restarts = VideoRestarts::default();
+        self.video_restart_at = None;
+        if new_process || self.failed.is_some() {
+            // Audio follows the game's process: start over in a new epoch.
+            self.failed = None;
+            self.audio_attempts = 0;
+            self.restart_all(Duration::ZERO);
+        } else {
+            self.stop_video();
+            self.start_video_or_retry();
+        }
+    }
+
+    fn set_foreground(&mut self, foreground: bool) {
+        if self.mode != CaptureMode::Monitor || self.failed.is_some() {
+            return;
+        }
+        if !foreground && !self.paused {
+            self.paused = true;
+            self.stop_video();
+            self.video_restart_at = None;
+        } else if foreground && self.paused {
+            self.paused = false;
+            self.video_restarts.attempts = 0;
+            self.start_video_or_retry();
+        }
+    }
+
+    fn update_audio(&mut self, settings: AudioSettings) {
+        self.cfg.settings.audio = settings.clone();
+        if self.failed.is_some() {
+            return;
+        }
+        if let Some(run) = &self.audio {
+            if run.capture.update(settings) {
+                return;
+            }
+        }
+        self.audio_attempts = 0;
+        self.restart_all(Duration::ZERO);
+    }
+
+    /// Notices exited processes and failed captures, starts what is due, and keeps the
+    /// buffer trimmed.
+    fn poll(&mut self) {
+        let now = Instant::now();
+        if let Some(run) = &mut self.video {
+            if let Some(exit) = run.child.exited() {
+                let message = format!("{exit}: {}", run.child.stderr_tail());
+                let age = run.child.age();
+                self.video = None;
+                lock(&self.view).video_pid = None;
+                self.on_video_exit(age, &message);
+            }
+        }
+        if self.video.is_none() && self.video_restart_at.is_some_and(|at| now >= at) {
+            self.video_restart_at = None;
+            self.start_video_or_retry();
+        }
+        let audio_failure = self
+            .audio
+            .as_mut()
+            .and_then(|run| run.child.exited().or_else(|| run.capture.failure()));
+        if audio_failure.is_some() {
+            self.on_audio_failure();
+        }
+        if self.audio.is_none() && self.audio_start_at.is_some_and(|at| now >= at) {
+            self.audio_start_at = None;
+            if self.start_audio().is_err() {
+                self.schedule_audio_retry();
+            }
+        }
+        let lists_size = self.lists_size();
+        if lists_size != self.lists_size
+            || now.duration_since(self.last_housekeeping) >= HOUSEKEEPING_INTERVAL
+        {
+            self.last_housekeeping = now;
+            self.lists_size = lists_size;
+            self.housekeeping();
+        }
+    }
+
+    fn on_video_exit(&mut self, age: Duration, message: &str) {
+        let window_capture =
+            self.mode == CaptureMode::Window && self.cfg.source == RecordSource::Capture;
+        let next = self.video_restarts.on_exit(window_capture, age);
+        self.after_video_exit(next, message);
+    }
+
+    fn after_video_exit(&mut self, next: AfterExit, message: &str) {
+        match next {
+            AfterExit::FallBackToMonitor => {
+                // Window capture does not work for this window: use its monitor instead.
+                self.mode = CaptureMode::Monitor;
+                self.start_video_or_retry();
+            }
+            AfterExit::RetryIn(delay) => self.video_restart_at = Some(Instant::now() + delay),
+            AfterExit::GiveUp => self.fail(format!("video capture keeps failing ({message})")),
+        }
+    }
+
+    fn start_video_or_retry(&mut self) {
+        if let Err(err) = self.start_video() {
+            let next = self.video_restarts.retry();
+            self.after_video_exit(next, &err.to_string());
+        }
+    }
+
+    /// Stops everything and reports `Failed`; a retarget starts over.
+    fn fail(&mut self, message: String) {
+        self.stop_video();
+        self.stop_audio();
+        self.video_restart_at = None;
+        self.audio_start_at = None;
+        self.failed = Some(message);
+    }
+
+    fn on_audio_failure(&mut self) {
+        if self.audio_started.elapsed() >= STABLE_RUN {
+            self.audio_attempts = 0;
+        }
+        match next_backoff(self.audio_attempts) {
+            Some(delay) => {
+                self.audio_attempts += 1;
+                self.restart_all(delay);
+            }
+            None => {
+                // Give up on audio for this session: keep recording video only.
+                self.stop_audio();
+                self.audio_start_at = None;
+            }
+        }
+    }
+
+    /// After audio failed to start: try again after the next backoff delay, or give up and
+    /// record video only.
+    fn schedule_audio_retry(&mut self) {
+        self.audio_start_at = next_backoff(self.audio_attempts).map(|delay| Instant::now() + delay);
+        self.audio_attempts = self.audio_attempts.saturating_add(1);
+    }
+
+    /// Stops both processes, moves to a new epoch (clearing the buffer), starts video now
+    /// and audio after `audio_delay`.
+    fn restart_all(&mut self, audio_delay: Duration) {
+        self.stop_video();
+        self.stop_audio();
+        let epoch = unix_seconds().max(self.epoch + 1);
+        let dir = self.cfg.dir.join(epoch.to_string());
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            self.fail(format!("cannot create the buffer folder: {err}"));
+            return;
+        }
+        self.graveyard
+            .push(std::mem::replace(&mut self.dir, dir.clone()));
+        self.epoch = epoch;
+        lock(&self.view).buffer = dir;
+        self.report = SourceReport::default();
+        if audio_delay.is_zero() {
+            if self.start_audio().is_err() {
+                self.schedule_audio_retry();
+            }
+        } else {
+            self.audio_start_at = Some(Instant::now() + audio_delay);
+        }
+        self.video_restart_at = None;
+        if !self.paused {
+            self.start_video_or_retry();
+        }
+    }
+
+    fn start_video(&mut self) -> Result<()> {
+        if self.paused {
+            return Ok(());
+        }
+        let start_number = next_number(&self.dir, "v_");
+        let spec = VideoSpec {
+            mode: self.mode.clone(),
+            target: self.capture_target(),
+            encoder: self.cfg.encoder.clone(),
+            fps: self.cfg.settings.fps,
+            max_height: self.cfg.settings.max_height,
+            bitrate: self.cfg.settings.bitrate.clone(),
+            epoch: self.epoch,
+            buffer_dir: self.dir.clone(),
+            start_number,
+        };
+        let mut args = video_args(&spec);
+        set_segment_list(&mut args, &self.dir.join(video_list_name(start_number)));
+        if self.cfg.source != RecordSource::Capture {
+            args = test_source_args(args, self.cfg.settings.fps);
+        }
+        let child = FfmpegChild::spawn(&self.cfg.ffmpeg, &args)?;
+        lock(&self.view).video_pid = Some(child.id());
+        self.video = Some(VideoRun { child });
+        Ok(())
+    }
+
+    /// The target, with the monitor's native size in Monitor mode (detection reports the
+    /// window's client size; the bitrate must follow what `ddagrab` records).
+    fn capture_target(&self) -> CaptureTarget {
+        let mut target = self.cfg.target.clone();
+        if self.mode == CaptureMode::Monitor && self.cfg.source == RecordSource::Capture {
+            if let Some((width, height)) = crate::platform::monitor_size(target.monitor_index) {
+                (target.width, target.height) = (width, height);
+            }
+        }
+        target
+    }
+
+    fn start_audio(&mut self) -> Result<()> {
+        let id = AUDIO_RUNS.fetch_add(1, Ordering::SeqCst);
+        let pipe = audio::pipe_name((u64::from(std::process::id()) << 32) | (id & 0xffff_ffff));
+        // Sending on the channel never blocks, as `on_report` must not.
+        let sender = self.commands.clone();
+        let on_report = Box::new(move |report| {
+            let _ = sender.send(Command::Report(id, report));
+        });
+        let settings = self.cfg.settings.audio.clone();
+        let capture = self.cfg.audio.start(
+            self.cfg.audio_mode.clone(),
+            self.cfg.target.pid,
+            settings.clone(),
+            &pipe,
+            on_report,
+        )?;
+        let labels = capture.labels();
+        debug_assert_eq!(labels, slot_labels(self.cfg.audio_mode.clone(), &settings));
+        let spec = AudioSpec {
+            pipe,
+            slots: labels.len() as u32,
+            epoch: self.epoch,
+            buffer_dir: self.dir.clone(),
+            start_number: next_number(&self.dir, "a_"),
+        };
+        let child = FfmpegChild::spawn(&self.cfg.ffmpeg, &audio_args(&spec))?;
+        {
+            let mut view = lock(&self.view);
+            view.labels = labels;
+            view.audio_pid = Some(child.id());
+        }
+        self.audio = Some(AudioRun { id, child, capture });
+        self.audio_started = Instant::now();
+        Ok(())
+    }
+
+    fn stop_video(&mut self) {
+        if let Some(run) = self.video.take() {
+            run.child.stop();
+        }
+        lock(&self.view).video_pid = None;
+    }
+
+    fn stop_audio(&mut self) {
+        if let Some(run) = self.audio.take() {
+            run.child.stop();
+            drop(run.capture);
+        }
+        {
+            let mut view = lock(&self.view);
+            view.labels = Vec::new();
+            view.audio_pid = None;
+        }
+        self.report = SourceReport::default();
+    }
+
+    /// Bytes in the current epoch's segment lists (a cheap "did a segment close" check).
+    fn lists_size(&self) -> u64 {
+        let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+        let video = video_lists(&self.dir)
+            .last()
+            .map_or(0, |(_, list)| size(list));
+        video + size(&self.dir.join(AUDIO_LIST))
+    }
+
+    /// Deletes segments older than the clip length (plus a margin) and old epoch folders,
+    /// unless a save is reading them.
+    fn housekeeping(&mut self) {
+        let keep = {
+            let view = lock(&self.view);
+            if view.saves > 0 {
+                return;
+            }
+            view.keep_seconds.saturating_add(KEEP_EXTRA_SECONDS)
+        };
+        trim(&self.dir, "v_", &video_segments(&self.dir), keep);
+        trim(&self.dir, "a_", &audio_segments(&self.dir), keep);
+        // A finished run's list goes once all its segments have.
+        let lists = video_lists(&self.dir);
+        let current = self.video.as_ref().and(lists.last()).map(|(n, _)| *n);
+        for (number, list) in lists {
+            let all_gone = read_list(&list)
+                .iter()
+                .all(|s| !self.dir.join(&s.file).exists());
+            if Some(number) != current && all_gone {
+                let _ = std::fs::remove_file(list);
+            }
+        }
+        self.graveyard
+            .retain(|dir| std::fs::remove_dir_all(dir).is_err() && dir.exists());
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop_video();
+        self.stop_audio();
+    }
+}
+
+/// Points `-segment_list` at `list`: each video run gets its own list, because ffmpeg
+/// starts a run's list afresh.
+fn set_segment_list(args: &mut [String], list: &Path) {
+    if let Some(i) = args.iter().position(|a| a == "-segment_list") {
+        if let Some(value) = args.get_mut(i + 1) {
+            *value = list.to_string_lossy().into_owned();
+        }
+    }
+}
+
+/// Test source: the window or monitor input becomes a real-time `testsrc` and the encoder a
+/// software one, keeping the epoch, keyframe and segment arguments.
+fn test_source_args(args: Vec<String>, fps: u32) -> Vec<String> {
+    let input = args.iter().position(|a| a == "-i").map(|i| i + 1);
+    let encoder = args.iter().position(|a| a == "-vf");
+    let keyframes = args.iter().position(|a| a == "-force_key_frames");
+    let (Some(input), Some(encoder), Some(keyframes)) = (input, encoder, keyframes) else {
+        return args;
+    };
+    let mut out: Vec<String> = args[..encoder].to_vec();
+    out[input] = format!("testsrc=size=320x240:rate={fps},realtime");
+    for a in [
+        "-vf",
+        &format!("fps={fps}"),
+        "-c:v",
+        "mpeg2video",
+        "-g",
+        &fps.to_string(),
+        "-b:v",
+        "2000k",
+    ] {
+        out.push(a.to_string());
+    }
+    out.extend_from_slice(&args[keyframes..]);
+    out
+}
+
+fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_crashes_back_off_then_give_up() {
+        let mut r = VideoRestarts::default();
+        let long = Duration::from_secs(10);
+        assert_eq!(
+            r.on_exit(true, long),
+            AfterExit::RetryIn(Duration::from_secs(1))
+        );
+        assert_eq!(
+            r.on_exit(true, long),
+            AfterExit::RetryIn(Duration::from_secs(2))
+        );
+        assert_eq!(
+            r.on_exit(false, Duration::from_millis(1)),
+            AfterExit::RetryIn(Duration::from_secs(4))
+        );
+        assert_eq!(r.on_exit(true, long), AfterExit::GiveUp);
+    }
+
+    #[test]
+    fn a_stable_run_resets_the_backoff() {
+        let mut r = VideoRestarts {
+            early_exits: 0,
+            attempts: 3,
+        };
+        assert_eq!(
+            r.on_exit(true, STABLE_RUN),
+            AfterExit::RetryIn(Duration::from_secs(1))
+        );
+    }
+
+    #[test]
+    fn two_early_window_exits_in_a_row_fall_back_to_monitor() {
+        let mut r = VideoRestarts::default();
+        let early = Duration::from_millis(500);
+        assert_eq!(
+            r.on_exit(true, early),
+            AfterExit::RetryIn(Duration::from_secs(1))
+        );
+        assert_eq!(r.on_exit(true, early), AfterExit::FallBackToMonitor);
+        assert_eq!(r, VideoRestarts::default());
+        // Not in a row: a run of 3 s or more in between.
+        assert_eq!(
+            r.on_exit(true, early),
+            AfterExit::RetryIn(Duration::from_secs(1))
+        );
+        assert_eq!(
+            r.on_exit(true, EARLY_EXIT),
+            AfterExit::RetryIn(Duration::from_secs(2))
+        );
+        assert_eq!(
+            r.on_exit(true, early),
+            AfterExit::RetryIn(Duration::from_secs(4))
+        );
+        // Monitor capture (or a test source) never falls back.
+        let mut m = VideoRestarts::default();
+        assert_eq!(
+            m.on_exit(false, early),
+            AfterExit::RetryIn(Duration::from_secs(1))
+        );
+        assert_eq!(
+            m.on_exit(false, early),
+            AfterExit::RetryIn(Duration::from_secs(2))
+        );
+    }
+
+    #[test]
+    fn each_video_run_gets_its_own_list() {
+        let mut args: Vec<String> = [
+            "-segment_list",
+            r"C:\b\video.csv",
+            "-segment_start_number",
+            "7",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        set_segment_list(&mut args, &Path::new(r"C:\b").join(video_list_name(7)));
+        assert_eq!(args[1], r"C:\b\video-000007.csv");
+    }
+
+    #[test]
+    fn test_source_keeps_epoch_keyframes_and_segments() {
+        use crate::types::{BitratePreset, CaptureMode};
+        let spec = VideoSpec {
+            mode: CaptureMode::Window,
+            target: CaptureTarget {
+                pid: 1,
+                hwnd: 2,
+                monitor_index: 0,
+                exe: PathBuf::from("g.exe"),
+                width: 1920,
+                height: 1080,
+            },
+            encoder: VideoEncoder::Nvenc,
+            fps: 30,
+            max_height: 1440,
+            bitrate: BitratePreset::Medium,
+            epoch: 1_797_000_000,
+            buffer_dir: PathBuf::from(r"C:\b"),
+            start_number: 4,
+        };
+        let args = test_source_args(video_args(&spec), 30);
+        let joined = args.join(" ");
+        assert!(
+            joined.contains(
+                "-itsoffset -1797000000 -f lavfi -i testsrc=size=320x240:rate=30,realtime"
+            ),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("-vf fps=30 -c:v mpeg2video -g 30 -b:v 2000k -force_key_frames"),
+            "{joined}"
+        );
+        assert!(joined.contains("-segment_start_number 4"));
+        assert!(!joined.contains("nvenc") && !joined.contains("gfxcapture"));
+    }
+}

@@ -44,8 +44,12 @@ pub fn output_size(w: u32, h: u32, max_height: u32) -> (u32, u32) {
     (nw as u32, nh)
 }
 
+/// The highest video bitrate ever requested (kbit/s): a 4K monitor capture at Medium
+/// would otherwise ask for 80 Mbit/s.
+pub const MAX_BITRATE_KBPS: u32 = 60_000;
+
 /// Base 12000/20000/35000 kbit/s at 1920x1080@60, linear in pixels, x0.6 when
-/// `fps <= 30`, rounded.
+/// `fps <= 30`, rounded. Not capped; [`video_args`] caps it at [`MAX_BITRATE_KBPS`].
 pub fn bitrate_kbps(p: BitratePreset, w: u32, h: u32, fps: u32) -> u32 {
     let base = match p {
         BitratePreset::Low => 12000.0,
@@ -60,7 +64,8 @@ pub fn bitrate_kbps(p: BitratePreset, w: u32, h: u32, fps: u32) -> u32 {
 /// Arguments for the video process: research Decisions (a) (window) or (b) (monitor),
 /// then the segment arguments of (d). The rates and GOP that the research shows as `60`
 /// follow `spec.fps`. The bitrate is computed for the recorded size (the capped window
-/// size, or the target's size for a monitor, which is recorded at native size).
+/// size, or the target's size for a monitor, which is recorded at native size), capped at
+/// [`MAX_BITRATE_KBPS`].
 pub fn video_args(spec: &VideoSpec) -> Vec<String> {
     let fps = spec.fps;
     let (w, h) = (spec.target.width, spec.target.height);
@@ -87,7 +92,7 @@ pub fn video_args(spec: &VideoSpec) -> Vec<String> {
             (w, h),
         ),
     };
-    let b = bitrate_kbps(spec.bitrate.clone(), out_w, out_h, fps);
+    let b = bitrate_kbps(spec.bitrate.clone(), out_w, out_h, fps).min(MAX_BITRATE_KBPS);
 
     let mut args = strings(&["-hide_banner", "-nostats", "-loglevel", "info"]);
     args.extend(epoch_args(spec.epoch));
@@ -276,7 +281,9 @@ fn segment_args(buffer_dir: &Path, list: &str, pattern: &str, start_number: u64)
 
 /// Save: research Decisions (e). Run with the buffer folder as working directory (the
 /// inputs are bare file names). `labels` are the K source titles in slot order; `mix`
-/// holds 1-based track numbers. With no audio segments the clip is video-only.
+/// holds 1-based track numbers; entries outside `1..=labels.len()` and repeats are ignored.
+/// With no audio segments the clip is video-only. The caller must pass at least one video
+/// segment (an empty `concat:` input fails).
 pub fn join_args(
     video: &[Segment],
     audio: &[Segment],
@@ -295,7 +302,7 @@ pub fn join_args(
         args.push("-i".into());
         args.push(concat_input(audio));
         args.push("-filter_complex".into());
-        args.push(mix_filter(1, 0, mix));
+        args.push(mix_filter(1, 0, &valid_mix(mix, labels.len())));
         args.extend(strings(&["-map", "0:v:0", "-map", "[mix]"]));
         for k in 0..labels.len() {
             args.push("-map".into());
@@ -319,13 +326,14 @@ pub fn join_args(
 }
 
 /// Re-mix a saved clip (`a:0` = old mix, `a:1..a:K` = sources): research Decisions (k).
-/// The copied source tracks keep their own `handler_name`; `labels` gives K.
+/// The copied source tracks keep their own `handler_name`; `labels` gives K. Entries of
+/// `mix` outside `1..=K` and repeats are ignored, so the old mix is never mixed in.
 pub fn remix_args(clip: &Path, out: &Path, labels: &[String], mix: &[u32]) -> Vec<String> {
     let k = labels.len();
     let mut args = strings(&["-hide_banner", "-v", "error", "-y", "-i"]);
     args.push(path_arg(clip));
     args.push("-filter_complex".into());
-    args.push(mix_filter(0, 1, mix));
+    args.push(mix_filter(0, 1, &valid_mix(mix, k)));
     args.extend(strings(&["-map", "0:v:0", "-map", "[mix]"]));
     for t in 1..=k {
         args.push("-map".into());
@@ -341,7 +349,19 @@ pub fn remix_args(clip: &Path, out: &Path, labels: &[String], mix: &[u32]) -> Ve
     args
 }
 
-/// The `[mix]` filter over the 1-based tracks in `mix`. Track `t` is `[<input>:a:<t-1+base>]`:
+/// The entries of `mix` in `1..=tracks`, first occurrence of each, in order.
+fn valid_mix(mix: &[u32], tracks: usize) -> Vec<u32> {
+    let mut valid: Vec<u32> = Vec::new();
+    for &t in mix {
+        let in_range = t >= 1 && usize::try_from(t).is_ok_and(|t| t <= tracks);
+        if in_range && !valid.contains(&t) {
+            valid.push(t);
+        }
+    }
+    valid
+}
+
+/// The `[mix]` filter over the 1-based tracks in `mix` (all in range, see [`valid_mix`]). Track `t` is `[<input>:a:<t-1+base>]`:
 /// base 0 for the segments (slot k = `1:a:k`), base 1 for a saved clip (slot k = `0:a:k+1`).
 fn mix_filter(input: u32, base: u32, mix: &[u32]) -> String {
     let pad = |t: u32| format!("[{input}:a:{}]", (t + base).saturating_sub(1));
@@ -729,7 +749,38 @@ mod tests {
         assert!(!args
             .iter()
             .any(|a| a.contains("gfxcapture") || a.contains("width=")));
-        assert_eq!(after(&args, "-b:v"), "80000k");
+        // 3840x2160 would ask for 80000 kbit/s; the bitrate is capped.
+        assert_eq!(after(&args, "-b:v"), "60000k");
+        assert_eq!(after(&args, "-maxrate"), "60000k");
+        assert_eq!(after(&args, "-bufsize"), "120000k");
+    }
+
+    #[test]
+    fn mix_entries_outside_the_tracks_are_ignored() {
+        let video = segs("v", 1, &[(1.0, 2.0)]);
+        let audio = segs("a", 1, &[(0.9, 2.1)]);
+        let l = labels(&["Game", "Microphone"]);
+        let join = |mix: &[u32]| {
+            let args = join_args(&video, &audio, Path::new("o.mp4"), &l, mix);
+            after(&args, "-filter_complex").to_string()
+        };
+        assert_eq!(join(&[0, 2, 5]), "[1:a:1]anull[mix]");
+        assert_eq!(join(&[0]), "[1:a:0]volume=0[mix]");
+        assert_eq!(join(&[3, 9]), "[1:a:0]volume=0[mix]");
+        assert!(join(&[1, 1, 2]).starts_with("[1:a:0][1:a:1]amix=inputs=2:"));
+
+        let clip = Path::new("c.mp4");
+        let remix = |mix: &[u32]| {
+            let args = remix_args(clip, Path::new("o.mp4"), &l, mix);
+            after(&args, "-filter_complex").to_string()
+        };
+        // Track 0 would be the old mix (`0:a:0`): never referenced.
+        assert_eq!(remix(&[0]), "[0:a:1]volume=0[mix]");
+        assert_eq!(remix(&[0, 2]), "[0:a:2]anull[mix]");
+        assert_eq!(remix(&[3]), "[0:a:1]volume=0[mix]");
+        for mix in [&[0][..], &[0, 1][..], &[0, 3][..], &[7][..]] {
+            assert!(!remix(mix).contains("[0:a:0]"), "{mix:?}");
+        }
     }
 
     // ---- audio_args ----

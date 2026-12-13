@@ -20,7 +20,8 @@ const SUM_TOLERANCE: f64 = 1e-6;
 ///
 /// ffmpeg always writes `0.000000` as the start of each run's first line. Such a line
 /// (start 0, and 0 is not after the previous end minus 2 s, or there is no previous line)
-/// gets `start = end - 1.0`, clamped so it is not before the previous end (or 0).
+/// gets `start = end - 1.0`, clamped so it is not before the previous end (or 0), and
+/// never after its own end (a wall clock that stepped back).
 pub fn parse_segment_list(csv: &str) -> Vec<Segment> {
     let mut out: Vec<Segment> = Vec::new();
     for line in csv.lines() {
@@ -30,7 +31,7 @@ pub fn parse_segment_list(csv: &str) -> Vec<Segment> {
         let prev_end = out.last().map(|s| s.end);
         let run_start = start == 0.0 && prev_end.is_none_or(|p| start <= p - 2.0);
         if run_start {
-            start = (end - 1.0).max(prev_end.unwrap_or(0.0));
+            start = (end - 1.0).max(prev_end.unwrap_or(0.0)).min(end);
         }
         out.push(Segment {
             file: PathBuf::from(file),
@@ -183,6 +184,17 @@ mod tests {
         let csv = "v_000001.ts,5.0,6.0\nv_000002.ts,6.0,8.4\nv_001000.ts,0.000000,9.0\n";
         let list = parse_segment_list(csv);
         assert_eq!(list[2].start, 8.4);
+    }
+
+    #[test]
+    fn parse_never_gives_a_repaired_start_after_its_end() {
+        // The wall clock stepped back: the new run's first segment ends before the
+        // previous one did.
+        let csv = "v_000001.ts,5.0,6.0\nv_000002.ts,6.0,8.4\nv_001000.ts,0.000000,8.0\n";
+        let list = parse_segment_list(csv);
+        assert_eq!(list.len(), 3);
+        assert!(list[2].start <= list[2].end, "{:?}", list[2]);
+        assert_eq!(list[2].start, 8.0);
     }
 
     #[test]
