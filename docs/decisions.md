@@ -222,11 +222,23 @@ an encoder's quality mode first, then its constant-bitrate arguments, before the
 chosen mode is cached with the encoder (a cache from an earlier version, without a mode, means
 constant bitrate, but the app version in the cache key makes an update probe again anyway).
 Constant bitrate is cached only when the quality probe was *rejected* (`encoder::is_encoder_rejection`:
-ffmpeg's "Error while opening encoder" / "Could not open encoder", NVENC's `InitializeEncoder
-failed`, AMF's `Init() failed`; not `OpenEncodeSessionEx`, which is the session limit or no
-device, and not a timeout). After any other quality-probe failure the session records in constant
-bitrate, nothing is cached, and the quality mode is probed again in the background at each game
-start until it works; then it is cached and used from the next recording.
+ffmpeg's "Error while opening encoder", NVENC's `InitializeEncoder failed`, AMF's `Init() failed`;
+not "Could not open encoder before EOF", which means the input ended before a frame reached the
+encoder; not `OpenEncodeSessionEx`, which is the session limit or no device; and not a timeout).
+After any other quality-probe failure the session records in constant bitrate, nothing is cached,
+and the quality mode is probed again in the background, but only while nothing records: after
+each game stop, one probe at a time, until it works; then it is cached and used from the next
+recording. A probe never runs next to a live encoder, because the failure that arms it is most
+likely the encoder session limit and the probe could take the live encoder's slot. A start
+(game start, settings restart, re-probe start) first cancels a running probe: its ffmpeg is
+killed within one 50 ms poll and its result is ignored, then the live encoder starts. Waiting
+for the probe instead could delay the start by up to its 10 s timeout and lose that much of the
+recording; killing it only defers the probe to the next stop.
+
+*Repeated full probes (accepted).* Because nothing is cached after a transient quality failure,
+each app start runs the whole probe sequence again (that encoder's quality probe, then its
+constant-bitrate probe: up to 20 s on a busy GPU) in addition to the probes after game stops. It
+runs in the background and stops once the quality mode works or is rejected.
 
 While recording, a quality-mode video run of NVENC or AMF counts as a rejection only if it ends
 within 3 s **and** its stderr shows one of those encoder-open errors **and** no quality-mode run
@@ -273,6 +285,13 @@ only while recording costs one failed start per app run.
 - *Module cycle*: `encoder` uses `recorder::command::codec_args` (so the probe runs the real
   arguments) while the recorder uses `encoder` types. Rust allows it; splitting the argument
   builder into its own module is a refactor for later.
+- *Lost game stop and the foreground (Monitor capture)*: the engine forgets the remembered
+  foreground when another game starts, but the watcher forgets its own copy only on its own
+  `GameStopped`. If a stop were lost between them, the engine would treat the new game as in
+  front while the watcher, still holding "in the background", would not report again, so a
+  Monitor capture could start unpaused in the background until the next focus change. This
+  needs a lost event and Monitor mode; having the watcher re-report the foreground after every
+  `GameStarted` would close it, and is left for later.
 - *Probe worst case*: six probes (NVENC and AMF in two modes, QSV, CPU) at up to 10 s each is
   about 60 s on a machine where everything hangs. It runs in the background, once per driver and
   app version.

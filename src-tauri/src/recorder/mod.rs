@@ -43,18 +43,25 @@ pub struct RecorderDeps {
     pub modes: (CaptureMode, AudioMode),
     /// Set when constant bitrate was chosen only because the quality probe failed for a
     /// reason other than a rejection (a timeout, the session limit): probes the quality mode
-    /// again; true if it works now. Run in the background at each start until it succeeds,
-    /// after which later sessions use the quality mode.
+    /// again; true if it works now. Run in the background only while nothing records (see
+    /// [`Recorder::reprobe_when_idle`]) until it succeeds, after which later sessions use the
+    /// quality mode.
     pub quality_reprobe: Option<QualityReprobe>,
 }
 
-/// See [`RecorderDeps::quality_reprobe`]. Blocks for up to one probe (about 10 s at most).
-pub type QualityReprobe = Arc<dyn Fn() -> bool + Send + Sync>;
+/// See [`RecorderDeps::quality_reprobe`]. Blocks for up to one probe (about 10 s at most);
+/// must give up within a moment once its flag is set (a recording is starting).
+pub type QualityReprobe = Arc<dyn Fn(&AtomicBool) -> bool + Send + Sync>;
+
+/// A quality re-probe in progress.
+struct ReprobeRun {
+    cancel: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
 
 /// What a save gets while a replacing start has ended the old session and the new one is
 /// not yet running.
-pub const RESTARTING_MESSAGE: &str =
-    "Recording is restarting with the new settings. Try again in a moment.";
+pub const RESTARTING_MESSAGE: &str = "Recording is restarting. Try again in a moment.";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SavedClip {
@@ -111,8 +118,8 @@ struct Inner {
     quality_proven: Arc<AtomicBool>,
     /// The quality re-probe (see [`RecorderDeps::quality_reprobe`]) succeeded.
     quality_restored: Arc<AtomicBool>,
-    /// A quality re-probe is running.
-    reprobing: Arc<AtomicBool>,
+    /// The quality re-probe in progress, if any. Written under `control`.
+    reprobe: Mutex<Option<ReprobeRun>>,
     /// One-shot hook that holds the next save open after it selected its segments.
     #[cfg(test)]
     save_gate: Mutex<Option<(Arc<save::SaveGate>, u32)>>,
@@ -175,7 +182,7 @@ impl Recorder {
                 constant_fallback: Arc::new(AtomicBool::new(false)),
                 quality_proven: Arc::new(AtomicBool::new(false)),
                 quality_restored: Arc::new(AtomicBool::new(false)),
-                reprobing: Arc::new(AtomicBool::new(false)),
+                reprobe: Mutex::new(None),
                 #[cfg(test)]
                 save_gate: Mutex::new(None),
             }),
@@ -201,6 +208,8 @@ impl Recorder {
     ) -> Result<()> {
         let inner = &self.inner;
         let _control = lock(&inner.control);
+        // The live encoder must not compete with a probe for an encoder session.
+        self.cancel_reprobe();
         // Its own statement: the state lock must not be held while the old session ends.
         let old = {
             let mut state = lock(&inner.state);
@@ -212,9 +221,6 @@ impl Recorder {
         }
         let result = self.start_session(game, target, settings, game_is_foreground);
         lock(&inner.state).restarting = false;
-        if result.is_ok() {
-            self.reprobe_quality_in_background();
-        }
         result
     }
 
@@ -231,28 +237,46 @@ impl Recorder {
         }
     }
 
-    /// Runs the quality re-probe on a thread of its own, if one is set, has not yet
-    /// succeeded and is not already running. Its result applies from the next start.
-    fn reprobe_quality_in_background(&self) {
+    /// Nothing records now (the game has stopped): runs the quality re-probe on a thread of
+    /// its own, if one is set, has not yet succeeded, is not already running and no session
+    /// exists. A start cancels it first (see [`Recorder::cancel_reprobe`]); its result
+    /// applies from the next start.
+    pub fn reprobe_when_idle(&self) {
         let inner = &self.inner;
+        let _control = lock(&inner.control);
         let Some(reprobe) = inner.deps.quality_reprobe.clone() else {
             return;
         };
-        if inner.quality_restored.load(Ordering::SeqCst) || inner.reprobing.swap(true, Ordering::SeqCst) {
+        if inner.quality_restored.load(Ordering::SeqCst) || lock(&inner.state).session.is_some() {
             return;
         }
-        let (restored, reprobing) = (inner.quality_restored.clone(), inner.reprobing.clone());
+        let mut slot = lock(&inner.reprobe);
+        if slot.as_ref().is_some_and(|run| !run.thread.is_finished()) {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (restored, flag) = (inner.quality_restored.clone(), cancel.clone());
         let spawned = std::thread::Builder::new()
             .name("overworld-quality-probe".into())
             .spawn(move || {
-                let works = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reprobe())).unwrap_or(false);
-                if works {
+                let works = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reprobe(&flag)))
+                    .unwrap_or(false);
+                // A cancelled probe proves nothing, whatever it answered.
+                if works && !flag.load(Ordering::SeqCst) {
                     restored.store(true, Ordering::SeqCst);
                 }
-                reprobing.store(false, Ordering::SeqCst);
             });
-        if spawned.is_err() {
-            inner.reprobing.store(false, Ordering::SeqCst);
+        *slot = spawned.ok().map(|thread| ReprobeRun { cancel, thread });
+    }
+
+    /// Cancels a running quality re-probe and waits for it to end (its ffmpeg is killed
+    /// within one poll, about 50 ms). Called under `control` before a start, so a live encoder
+    /// never opens while a probe holds an encoder session; and by `stop`.
+    fn cancel_reprobe(&self) {
+        let run = lock(&self.inner.reprobe).take();
+        if let Some(run) = run {
+            run.cancel.store(true, Ordering::SeqCst);
+            let _ = run.thread.join();
         }
     }
 
@@ -360,6 +384,7 @@ impl Recorder {
     /// if a save is still reading the buffer, the last such save deletes it when it ends.
     pub fn stop(&self) {
         let _control = lock(&self.inner.control);
+        self.cancel_reprobe();
         let session = lock(&self.inner.state).session.take();
         if let Some(session) = session {
             end_session(session);

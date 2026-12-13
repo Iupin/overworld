@@ -172,6 +172,9 @@ impl Recording for FakeRecorder {
         self.note("stop".into());
         *lock(&self.status) = None;
     }
+    fn idle(&self) {
+        self.note("idle".into());
+    }
     fn set_foreground(&self, game_is_foreground: bool) {
         self.note(format!("foreground {game_is_foreground}"));
     }
@@ -335,7 +338,7 @@ fn game_stop_stops_the_recorder_clears_the_game_and_shows_the_default_theme() {
     f.engine.on_detect(started("steam:1", 7));
     eventually("game theme", || !f.shell.themes().is_empty());
     f.engine.on_detect(DetectEvent::GameStopped);
-    assert_eq!(f.calls(), ["start steam:1 pid 7 fps 60", "stop"]);
+    assert_eq!(f.calls(), ["start steam:1 pid 7 fps 60", "stop", "idle"]);
     assert_eq!(f.engine.current_game(), None);
     assert_eq!(f.shell.themes(), [Some("steam:1".to_string()), None]);
     assert_eq!(f.engine.status(), RecorderStatus::Idle);
@@ -1114,4 +1117,18 @@ fn a_failed_session_revived_by_a_target_change_uses_the_current_video_settings()
     f.engine
         .on_detect(DetectEvent::TargetChanged { target: target(8) });
     assert_eq!(f.calls()[1..], ["start steam:1 pid 8 fps 30"]);
+}
+
+#[test]
+fn a_game_stop_lets_the_recorder_do_its_idle_work_after_the_recording_ended() {
+    let f = recording();
+    f.engine.on_detect(DetectEvent::GameStopped);
+    assert_eq!(f.calls()[1..], ["stop", "idle"]);
+}
+
+#[test]
+fn shutdown_stops_without_idle_work() {
+    let f = recording();
+    f.engine.shutdown();
+    assert_eq!(f.calls()[1..], ["stop"]);
 }

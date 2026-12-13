@@ -9,6 +9,7 @@ use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -101,12 +102,14 @@ impl From<std::result::Result<(), String>> for ProbeResult {
 
 /// Whether ffmpeg's output (or a failure reason holding its last lines) says the encoder
 /// refused its parameters when it was opened: NVENC `InitializeEncoder failed`, or ffmpeg's
-/// generic "Error while opening encoder" / "Could not open encoder" (also AMF's
+/// generic "Error while opening encoder" (also AMF's
 /// `Init() failed`). Not when the encoder session itself could not be opened
 /// (`OpenEncodeSessionEx`, e.g. the session limit or no device), and not a timeout, a missing
 /// encoder or a capture failure.
 pub fn is_encoder_rejection(output: &str) -> bool {
-    let opened = ["InitializeEncoder failed", "Error while opening encoder", "Could not open encoder", "Init() failed"]
+    // Not "Could not open encoder": ffmpeg also prints "Could not open encoder before EOF" when
+    // the input ends before a frame reaches the encoder (a capture that died).
+    let opened = ["InitializeEncoder failed", "Error while opening encoder", "Init() failed"]
         .iter()
         .any(|marker| output.contains(marker));
     opened && !output.contains("OpenEncodeSessionEx") && !output.starts_with("no result within")
@@ -183,7 +186,18 @@ pub fn probe_with_ffmpeg(ffmpeg: &Path, e: VideoEncoder, mode: RateControl) -> b
 /// last lines ffmpeg wrote to stderr, a timeout, or why ffmpeg could not be started. For
 /// the log, so that a field report of an AMD or Intel machine can be diagnosed.
 pub fn probe_with_reason(ffmpeg: &Path, e: VideoEncoder, mode: RateControl) -> Result<(), String> {
-    run_probe(ffmpeg, &probe_args(e, mode), PROBE_TIMEOUT)
+    run_probe(ffmpeg, &probe_args(e, mode), PROBE_TIMEOUT, None)
+}
+
+/// [`probe_with_reason`] that kills its ffmpeg and returns `Err("cancelled")` within one poll
+/// (50 ms) once `cancel` is set.
+pub fn probe_with_reason_cancellable(
+    ffmpeg: &Path,
+    e: VideoEncoder,
+    mode: RateControl,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    run_probe(ffmpeg, &probe_args(e, mode), PROBE_TIMEOUT, Some(cancel))
 }
 
 /// How many trailing non-empty stderr lines a failure reason keeps.
@@ -212,7 +226,13 @@ pub fn cache_key(driver_version: &str, app_version: &str) -> String {
 }
 
 /// Runs `program args` hidden, stderr kept; `Ok` only on exit code 0 before `timeout`.
-fn run_probe(program: &Path, args: &[String], timeout: Duration) -> Result<(), String> {
+fn run_probe(
+    program: &Path,
+    args: &[String],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
+    let cancelled = || cancel.is_some_and(|c| c.load(Ordering::SeqCst));
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -232,7 +252,7 @@ fn run_probe(program: &Path, args: &[String], timeout: Duration) -> Result<(), S
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => thread::sleep(PROBE_POLL),
+            Ok(None) if Instant::now() < deadline && !cancelled() => thread::sleep(PROBE_POLL),
             // Timed out, or the status could not be read: stop our own child and fail.
             _ => {
                 let _ = child.kill();
@@ -243,6 +263,9 @@ fn run_probe(program: &Path, args: &[String], timeout: Duration) -> Result<(), S
     };
     // The pipe closes once the child has exited, so this join does not hang.
     let stderr = reader.and_then(|r| r.join().ok()).unwrap_or_default();
+    if status.is_none() && cancelled() {
+        return Err("cancelled".into());
+    }
     match status {
         Some(status) if status.success() => Ok(()),
         Some(status) => Err(failure_reason(status.code(), &stderr)),
@@ -256,7 +279,7 @@ fn run_probe(program: &Path, args: &[String], timeout: Duration) -> Result<(), S
 
 /// Runs `program args` hidden; true only on exit code 0 before `timeout`.
 fn succeeds_within(program: &Path, args: &[String], timeout: Duration) -> bool {
-    run_probe(program, args, timeout).is_ok()
+    run_probe(program, args, timeout, None).is_ok()
 }
 
 /// On-disk cache of the last selection.
@@ -467,6 +490,11 @@ mod tests {
             "[gfxcapture @ 0] Window closed | Error during demuxing: I/O error"
         ));
         assert!(!is_encoder_rejection(""));
+        // The input ended before a frame reached the encoder: a capture that died, not a
+        // rejection.
+        assert!(!is_encoder_rejection(
+            "[vost#0:0/h264_nvenc] Could not open encoder before EOF | Nothing was written into output file"
+        ));
     }
 
     #[test]
@@ -663,7 +691,7 @@ mod tests {
             .into_iter()
             .map(|a| if a == "h264_nvenc" { "no_such_encoder".into() } else { a })
             .collect();
-        let reason = run_probe(&bundled_ffmpeg(), &args, PROBE_TIMEOUT).unwrap_err();
+        let reason = run_probe(&bundled_ffmpeg(), &args, PROBE_TIMEOUT, None).unwrap_err();
         assert!(reason.contains("no_such_encoder"), "{reason}");
         assert!(reason.starts_with("exit code"), "{reason}");
         println!("{reason}");

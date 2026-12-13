@@ -400,18 +400,34 @@ fn a_save_while_a_start_replaces_the_session_says_the_recording_is_restarting() 
 }
 
 /// A recorder that chose constant bitrate after a transient quality-probe failure, with a
-/// re-probe answering `works` and counting its calls.
-fn reprobing_recorder(root: &Path, works: bool) -> (Recorder, Arc<std::sync::atomic::AtomicU32>) {
+/// re-probe answering `works` and counting its calls. With `hold`, the re-probe runs until it
+/// is cancelled (and then still answers `works`, which must be ignored).
+fn reprobing_recorder(root: &Path, works: bool, hold: bool) -> (Recorder, Arc<std::sync::atomic::AtomicU32>) {
+    reprobing_recorder_with(root.join("no-ffmpeg.exe"), root, works, hold)
+}
+
+fn reprobing_recorder_with(
+    ffmpeg: PathBuf,
+    root: &Path,
+    works: bool,
+    hold: bool,
+) -> (Recorder, Arc<std::sync::atomic::AtomicU32>) {
     let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let counter = calls.clone();
     let deps = RecorderDeps {
-        ffmpeg: root.join("no-ffmpeg.exe"),
+        ffmpeg,
         buffer_root: root.to_path_buf(),
         encoder: VideoEncoder::Nvenc,
         rate_control: RateControl::Constant,
         modes: (CaptureMode::Window, AudioMode::Process),
-        quality_reprobe: Some(Arc::new(move || {
+        quality_reprobe: Some(Arc::new(move |cancel: &AtomicBool| {
             counter.fetch_add(1, Ordering::SeqCst);
+            if hold {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !cancel.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
             works
         })),
     };
@@ -429,34 +445,84 @@ fn wait_until_true(what: impl Fn() -> bool) -> bool {
     true
 }
 
+fn probe_running(recorder: &Recorder) -> bool {
+    lock(&recorder.inner.reprobe).as_ref().is_some_and(|run| !run.thread.is_finished())
+}
+
 #[test]
-fn a_transient_quality_probe_failure_is_probed_again_and_applies_from_the_next_start() {
+fn a_transient_quality_probe_failure_is_probed_again_when_idle_and_applies_from_the_next_start() {
     let root = tempfile::tempdir().unwrap();
-    let (recorder, calls) = reprobing_recorder(root.path(), true);
+    let (recorder, calls) = reprobing_recorder(root.path(), true, false);
     assert_eq!(recorder.next_rate_control(), RateControl::Constant);
-    recorder.reprobe_quality_in_background();
+    recorder.reprobe_when_idle();
     assert!(wait_until_true(|| recorder.next_rate_control() == RateControl::Quality));
     // Once it worked it is not probed again.
-    recorder.reprobe_quality_in_background();
+    recorder.reprobe_when_idle();
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]
-fn a_quality_re_probe_that_fails_again_keeps_constant_bitrate_and_tries_at_the_next_start() {
+fn a_quality_re_probe_that_fails_again_keeps_constant_bitrate_and_tries_at_the_next_stop() {
     let root = tempfile::tempdir().unwrap();
-    let (recorder, calls) = reprobing_recorder(root.path(), false);
-    recorder.reprobe_quality_in_background();
-    assert!(wait_until_true(|| calls.load(Ordering::SeqCst) == 1 && !recorder.inner.reprobing.load(Ordering::SeqCst)));
+    let (recorder, calls) = reprobing_recorder(root.path(), false, false);
+    recorder.reprobe_when_idle();
+    assert!(wait_until_true(|| calls.load(Ordering::SeqCst) == 1 && !probe_running(&recorder)));
     assert_eq!(recorder.next_rate_control(), RateControl::Constant);
-    recorder.reprobe_quality_in_background();
+    recorder.reprobe_when_idle();
     assert!(wait_until_true(|| calls.load(Ordering::SeqCst) == 2));
+}
+
+#[test]
+fn only_one_quality_re_probe_runs_at_a_time() {
+    let root = tempfile::tempdir().unwrap();
+    let (recorder, calls) = reprobing_recorder(root.path(), false, true);
+    recorder.reprobe_when_idle();
+    assert!(wait_until_true(|| calls.load(Ordering::SeqCst) == 1));
+    recorder.reprobe_when_idle();
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    recorder.stop();
+    assert!(!probe_running(&recorder), "stop cancels the probe and waits for it");
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg for about 2 s"]
+fn no_quality_re_probe_runs_while_a_recording_is_active() {
+    let root = tempfile::tempdir().unwrap();
+    let (recorder, calls) = reprobing_recorder_with(ffmpeg_exe(), &root.path().join("buffer"), true, false);
+    let s = settings(30, &root.path().join("clips"), false);
+    recorder.start(game("Skyward Test"), target(), &s).unwrap();
+    recorder.reprobe_when_idle();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "no probe while the live encoder runs");
+    recorder.stop();
+    recorder.reprobe_when_idle();
+    assert!(wait_until_true(|| calls.load(Ordering::SeqCst) == 1));
+}
+
+#[test]
+fn a_start_during_a_quality_re_probe_cancels_it_first_and_ignores_its_result() {
+    let root = tempfile::tempdir().unwrap();
+    let (recorder, calls) = reprobing_recorder(root.path(), true, true);
+    recorder.reprobe_when_idle();
+    assert!(wait_until_true(|| calls.load(Ordering::SeqCst) == 1 && probe_running(&recorder)));
+    let begun = Instant::now();
+    // The ffmpeg is missing, so the start itself fails; the probe must be gone before it.
+    let _ = recorder.start(game("Skyward Test"), target(), &settings(30, &root.path().join("clips"), false));
+    assert!(begun.elapsed() < Duration::from_secs(2), "the start waited only for the cancel");
+    assert!(!probe_running(&recorder));
+    assert_eq!(
+        recorder.next_rate_control(),
+        RateControl::Constant,
+        "a cancelled probe proves nothing"
+    );
 }
 
 #[test]
 fn a_proven_constant_fallback_wins_over_a_restored_quality_mode() {
     let root = tempfile::tempdir().unwrap();
-    let (recorder, _) = reprobing_recorder(root.path(), true);
+    let (recorder, _) = reprobing_recorder(root.path(), true, false);
     recorder.inner.quality_restored.store(true, Ordering::SeqCst);
     recorder.inner.constant_fallback.store(true, Ordering::SeqCst);
     assert_eq!(recorder.next_rate_control(), RateControl::Constant);

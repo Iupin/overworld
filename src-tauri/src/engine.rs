@@ -62,6 +62,9 @@ pub trait Recording: Send + Sync + 'static {
     ) -> Result<()>;
     fn retarget(&self, target: CaptureTarget) -> Result<()>;
     fn stop(&self);
+    /// Nothing records now (after a game stop): a moment for background work that needs the
+    /// encoder, which a start cancels.
+    fn idle(&self);
     fn set_foreground(&self, game_is_foreground: bool);
     fn set_clip_seconds(&self, seconds: u32);
     fn update_audio(&self, audio: AudioSettings);
@@ -83,6 +86,9 @@ impl Recording for Recorder {
     }
     fn stop(&self) {
         Recorder::stop(self);
+    }
+    fn idle(&self) {
+        Recorder::reprobe_when_idle(self);
     }
     fn set_foreground(&self, game_is_foreground: bool) {
         Recorder::set_foreground(self, game_is_foreground);
@@ -495,6 +501,7 @@ impl<R: Recording> Engine<R> {
         applog::info("game stopped");
         if let Some(recorder) = self.recorder() {
             recorder.stop();
+            recorder.idle();
         }
         if lock(&self.start_error).take().is_some() {
             self.publish(self.status());
@@ -792,7 +799,16 @@ fn choose_recorder(engine: &Arc<Engine<Recorder>>, init: RecorderInit) -> Option
         && lock(&transient).contains(&encoder::ffmpeg_name(chosen.clone()));
     let quality_reprobe: Option<crate::recorder::QualityReprobe> = retry_quality.then(|| {
         let (ffmpeg, cache, encoder) = (init.ffmpeg.clone(), init.encoder_cache.clone(), chosen.clone());
-        Arc::new(move || match encoder::probe_with_reason(&ffmpeg, encoder.clone(), RateControl::Quality) {
+        Arc::new(move |cancel: &std::sync::atomic::AtomicBool| match encoder::probe_with_reason_cancellable(
+            &ffmpeg,
+            encoder.clone(),
+            RateControl::Quality,
+            cancel,
+        ) {
+            Err(reason) if cancel.load(Ordering::SeqCst) => {
+                applog::info(&format!("quality re-probe stopped: a recording is starting ({reason})"));
+                false
+            }
             Ok(()) => {
                 applog::info(&format!(
                     "{} works in its quality mode now: using it from the next recording",
