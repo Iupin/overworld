@@ -1,0 +1,301 @@
+// Captures the preview harness to PNG screenshots with the Edge already on this machine,
+// driven over the DevTools protocol (real mouse and keyboard input, so :hover and
+// :focus-visible are the browser's own). Starts the harness's Vite server and the browser
+// itself and stops both when done.
+//
+//   node preview/shoot.mjs <output folder> [name filter]
+
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createServer } from "vite";
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+const out = process.argv[2] ?? join(root, "preview", "shots");
+const filter = process.argv[3] ? new RegExp(process.argv[3]) : null;
+const EDGE = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
+const PORT = 9333;
+
+// ---- the sample clip (generated, not committed) ----
+const sample = join(root, "preview", "public", "sample.webm");
+if (!existsSync(sample)) {
+  mkdirSync(join(root, "preview", "public"), { recursive: true });
+  const ffmpeg = join(root, "src-tauri", "binaries", "ffmpeg-x86_64-pc-windows-msvc.exe");
+  spawnSync(
+    ffmpeg,
+    [
+      "-hide_banner", "-loglevel", "error", "-y",
+      "-f", "lavfi", "-i", "gradients=s=1280x720:c0=0x1d2b64:c1=0xf8cdda:c2=0xff8c42:c3=0x3a1c71:n=4:speed=0.03:d=12:r=30,drawgrid=w=160:h=90:t=1:c=white@0.12",
+      "-f", "lavfi", "-i", "sine=f=330:d=12",
+      "-c:v", "libsvtav1", "-preset", "10", "-crf", "40", "-pix_fmt", "yuv420p", "-c:a", "libopus", "-b:a", "48k", sample,
+    ],
+    { stdio: "inherit" },
+  );
+}
+
+// ---- scenes ----
+const S = { default: 1280, wide: 1920, narrow: 960 };
+const size = (w) => (w === 1920 ? [1920, 1080] : w === 960 ? [960, 600] : [1280, 800]);
+const click = (selector) => ({ do: "click", selector });
+const hover = (selector, fx = 0.5) => ({ do: "hover", selector, fx });
+const wait = (ms) => ({ do: "wait", ms });
+const evaluate = (js) => ({ do: "eval", js });
+const key = (k, times = 1, shift = false) => ({ do: "key", key: k, times, shift });
+
+const scenes = [];
+const scene = (name, query, opts = {}) => scenes.push({ name, query, width: S.default, actions: [], ...opts });
+const sectionTab = (label) => ({ do: "clickText", selector: "[role=tab]", text: label });
+
+for (const w of [1280, 1920, 960]) {
+  scene(`library-default-${w}`, "theme=default", { width: w });
+  scene(`library-bright-${w}`, "theme=bright", { width: w });
+  scene(`library-dark-${w}`, "theme=dark", { width: w });
+}
+scene("library-hover-preview-1280", "theme=bright", { actions: [hover(".ow-card:nth-child(3) .ow-thumb", 0.62), wait(1800), hover(".ow-card:nth-child(3) .ow-thumb", 0.64), wait(600)] });
+scene("library-hover-preview-dark-1280", "theme=dark", { actions: [hover(".ow-card:nth-child(1) .ow-thumb", 0.3), wait(1800), hover(".ow-card:nth-child(1) .ow-thumb", 0.32), wait(600)] });
+scene("library-context-menu-1280", "theme=dark", { actions: [{ do: "rightclick", selector: ".ow-card:nth-child(2) .ow-thumb", fx: 0.6, fy: 0.5 }, wait(300)] });
+scene("library-context-menu-960", "theme=bright", { width: 960, actions: [{ do: "rightclick", selector: ".ow-card:nth-child(3) .ow-thumb", fx: 0.8, fy: 0.6 }, wait(300)] });
+scene("library-game-selected-1280", "theme=default", { actions: [click(".ow-game"), wait(1200)] });
+scene("library-empty-1280", "theme=default&clips=empty");
+scene("focus-card-1280", "theme=bright", { actions: [evaluate("document.querySelector('.ow-sort').focus()"), key("Tab"), wait(400)] });
+scene("focus-titlebar-button-1280", "theme=dark", { actions: [evaluate("document.activeElement.blur()"), key("Tab"), wait(300)] });
+scene("focus-sidebar-tile-1280", "theme=dark", { actions: [evaluate("document.querySelector('.ow-caption-close').focus()"), key("Tab"), key("Tab"), wait(300)] });
+for (const w of [1280, 1920, 960]) {
+  scene(`player-${w}`, "theme=bright", { width: w, actions: [click(".ow-card:nth-child(1) .ow-thumb"), wait(1500), evaluate("const v=document.querySelector('.ow-player-video'); v.pause(); v.currentTime=4.2;"), wait(700)] });
+}
+scene("player-dark-1280", "theme=dark", { actions: [click(".ow-card:nth-child(3) .ow-thumb"), wait(1500), evaluate("const v=document.querySelector('.ow-player-video'); v.pause(); v.currentTime=7;"), wait(700)] });
+scene("player-mix-updating-1280", "theme=bright&mix=pending", {
+  actions: [click(".ow-card:nth-child(1) .ow-thumb"), wait(1500), evaluate("const v=document.querySelector('.ow-player-video'); v.pause(); v.currentTime=4.2;"), wait(700), { do: "clickText", selector: ".ow-track", text: "Microphone" }, wait(500)],
+});
+scene("player-delete-confirm-1280", "theme=dark", { actions: [click(".ow-card:nth-child(3) .ow-thumb"), wait(1200), { do: "clickText", selector: ".ow-player-actions button", text: "Delete" }, wait(300)] });
+for (const [label, id] of [["Recording", "recording"], ["Audio", "audio"], ["Games", "games"], ["Hotkey", "hotkey"], ["Storage", "storage"], ["About", "about"]]) {
+  scene(`settings-${id}-1280`, "theme=bright", { actions: [click(".ow-rail-settings"), wait(400), sectionTab(label), wait(800)] });
+}
+scene("settings-audio-dark-1920", "theme=dark", { width: 1920, actions: [click(".ow-rail-settings"), wait(400), sectionTab("Audio"), wait(800)] });
+scene("settings-recording-960", "theme=default", { width: 960, actions: [click(".ow-rail-settings"), wait(600)] });
+scene("settings-audio-960", "theme=default", { width: 960, actions: [click(".ow-rail-settings"), wait(400), sectionTab("Audio"), wait(800)] });
+scene("about-1280", "theme=dark", { actions: [click(".ow-rail-about"), wait(800)] });
+scene("about-960", "theme=default", { width: 960, actions: [click(".ow-rail-about"), wait(800)] });
+scene("setup-1280", "setup=1", { ready: ".ow-setup-card" });
+scene("setup-960", "setup=1", { width: 960, ready: ".ow-setup-card" });
+scene("error-toast-saved-1280", "theme=bright", { actions: [evaluate("window.__harness.savedClip()"), wait(600)] });
+scene("error-toast-save-failed-1280", "theme=dark", { actions: [evaluate("window.__harness.saveFailed('No game is being recorded. Start a game, then press the hotkey again.')"), wait(600)] });
+scene("error-recorder-failed-1280", "theme=default&status=failed");
+scene("error-recorder-failed-960", "theme=default&status=failed", { width: 960 });
+scene("error-clips-folder-unavailable-1280", "theme=default&clips=unavailable");
+scene("hero-paused-1280", "theme=dark&status=paused");
+scene("hero-dont-record-confirm-1280", "theme=bright", { actions: [{ do: "clickText", selector: ".ow-hero-actions button", text: "Don't record this" }, wait(400)] });
+scene("hero-save-disabled-tooltip-1280", "theme=default", { actions: [hover(".ow-hero-actions [data-tip]"), wait(900)] });
+// Legibility check: each of these also writes <name>-notext.png (all text hidden) and <name>.json
+// (boxes of text runs), so preview/contrast.py can measure text against the real background.
+for (const t of ["bright", "dark", "default"]) {
+  scene(`contrast-${t}-library`, `theme=${t}`, { contrast: true });
+  scene(`contrast-${t}-settings`, `theme=${t}`, { contrast: true, actions: [click(".ow-rail-settings"), wait(400), sectionTab("Audio"), wait(800)] });
+}
+scene("sidebar-tooltip-1280", "theme=dark", { actions: [hover(".ow-game"), wait(900)] });
+
+// ---- DevTools protocol ----
+class Cdp {
+  constructor(url) {
+    this.ws = new WebSocket(url);
+    this.id = 0;
+    this.pending = new Map();
+    this.listeners = new Map();
+    this.ws.onmessage = (m) => {
+      const msg = JSON.parse(typeof m.data === "string" ? m.data : m.data.toString());
+      if (msg.id && this.pending.has(msg.id)) {
+        const { resolve, reject } = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        msg.error ? reject(new Error(msg.error.message)) : resolve(msg.result);
+      } else if (msg.method) this.listeners.get(msg.method)?.forEach((f) => f(msg.params));
+    };
+    this.open = new Promise((r) => (this.ws.onopen = r));
+  }
+  send(method, params = {}) {
+    const id = ++this.id;
+    this.ws.send(JSON.stringify({ id, method, params }));
+    return new Promise((resolve, reject) => this.pending.set(id, { resolve, reject }));
+  }
+  once(method) {
+    return new Promise((resolve) => {
+      const set = this.listeners.get(method) ?? new Set();
+      const f = (p) => {
+        set.delete(f);
+        resolve(p);
+      };
+      set.add(f);
+      this.listeners.set(method, set);
+    });
+  }
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function evalJs(cdp, expression) {
+  const r = await cdp.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+  if (r.exceptionDetails) throw new Error(`${expression}: ${r.exceptionDetails.exception?.description ?? r.exceptionDetails.text}`);
+  return r.result.value;
+}
+
+async function rectOf(cdp, selector, text) {
+  const js = `(() => { const all = [...document.querySelectorAll(${JSON.stringify(selector)})];
+    const el = ${text ? `all.find(e => e.textContent.includes(${JSON.stringify(text)}))` : "all[0]"};
+    if (!el) return null; el.scrollIntoView({ block: "nearest" }); const r = el.getBoundingClientRect();
+    return { x: r.left, y: r.top, w: r.width, h: r.height }; })()`;
+  const r = await evalJs(cdp, js);
+  if (!r) throw new Error(`no element for ${selector} ${text ?? ""}`);
+  return r;
+}
+
+async function mouse(cdp, type, x, y, button = "none", clickCount = 0) {
+  await cdp.send("Input.dispatchMouseEvent", { type, x, y, button, clickCount });
+}
+
+async function run(cdp, a) {
+  switch (a.do) {
+    case "wait":
+      return sleep(a.ms);
+    case "eval":
+      return evalJs(cdp, a.js);
+    case "hover": {
+      const r = await rectOf(cdp, a.selector);
+      return mouse(cdp, "mouseMoved", r.x + r.w * a.fx, r.y + r.h * 0.5);
+    }
+    case "click":
+    case "clickText": {
+      const r = await rectOf(cdp, a.selector, a.text);
+      const x = r.x + r.w / 2;
+      const y = r.y + r.h / 2;
+      await mouse(cdp, "mouseMoved", x, y);
+      await mouse(cdp, "mousePressed", x, y, "left", 1);
+      return mouse(cdp, "mouseReleased", x, y, "left", 1);
+    }
+    case "rightclick": {
+      const r = await rectOf(cdp, a.selector);
+      const x = r.x + r.w * a.fx;
+      const y = r.y + r.h * a.fy;
+      await mouse(cdp, "mouseMoved", x, y);
+      await mouse(cdp, "mousePressed", x, y, "right", 1);
+      return mouse(cdp, "mouseReleased", x, y, "right", 1);
+    }
+    case "key":
+      for (let i = 0; i < a.times; i++) {
+        const base = { key: a.key, code: a.key, windowsVirtualKeyCode: a.key === "Tab" ? 9 : 0, modifiers: a.shift ? 8 : 0 };
+        await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", ...base });
+        await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", ...base });
+      }
+      return undefined;
+    default:
+      throw new Error(`unknown action ${a.do}`);
+  }
+}
+
+// Text runs in the hero and the view: element boxes with their own text and computed colour.
+const TEXT_BOXES = `(() => {
+  const out = [];
+  for (const el of document.querySelectorAll(".ow-hero *, .ow-main *, .ow-sidebar *, .ow-titlebar *")) {
+    const own = [...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim());
+    if (!own) continue;
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    if (!r.width || !r.height || cs.visibility === "hidden" || r.bottom < 0 || r.top > innerHeight) continue;
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const t = range.getBoundingClientRect();
+    out.push({ text: el.textContent.trim().slice(0, 40), disabled: !!el.closest("button:disabled, input:disabled"), cls: el.className && String(el.className), color: cs.color, size: parseFloat(cs.fontSize), weight: Number(cs.fontWeight) || 400,
+      x: Math.max(0, Math.round(t.left)), y: Math.max(0, Math.round(t.top)), w: Math.round(Math.min(t.width, innerWidth - t.left)), h: Math.round(Math.min(t.height, innerHeight - t.top)) });
+  }
+  return out;
+})()`;
+const HIDE_TEXT = `(() => {
+  const s = document.createElement("style");
+  s.textContent = "*, *::placeholder { color: transparent !important; text-shadow: none !important; caret-color: transparent !important; } .ow-hero-logo { visibility: hidden !important; }";
+  document.head.append(s);
+  return true;
+})()`;
+
+// ---- main ----
+mkdirSync(out, { recursive: true });
+const server = await createServer({ configFile: join(root, "vite.preview.config.ts"), logLevel: "warn" });
+await server.listen();
+const profile = mkdtempSync(join(tmpdir(), "ow-shoot-"));
+const edge = spawn(
+  EDGE,
+  [
+    "--headless=new",
+    `--remote-debugging-port=${PORT}`,
+    `--user-data-dir=${profile}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--hide-scrollbars",
+    "--mute-audio",
+    "--force-device-scale-factor=1",
+    "--autoplay-policy=no-user-gesture-required",
+    "about:blank",
+  ],
+  { stdio: "ignore" },
+);
+const failures = [];
+try {
+  let pages = null;
+  for (let i = 0; i < 50 && !pages; i++) {
+    await sleep(200);
+    pages = await fetch(`http://127.0.0.1:${PORT}/json/list`).then((r) => r.json()).catch(() => null);
+  }
+  const page = pages?.find((p) => p.type === "page");
+  if (!page) throw new Error("Edge did not start");
+  const cdp = new Cdp(page.webSocketDebuggerUrl);
+  await cdp.open;
+  await cdp.send("Page.enable");
+  await cdp.send("Runtime.enable");
+  const consoleErrors = [];
+  cdp.listeners.set("Runtime.exceptionThrown", new Set([(p) => consoleErrors.push(p.exceptionDetails?.exception?.description ?? "exception")]));
+
+  for (const s of scenes) {
+    if (filter && !filter.test(s.name)) continue;
+    const [w, h] = size(s.width);
+    try {
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: 1, mobile: false });
+      const loaded = cdp.once("Page.loadEventFired");
+      await cdp.send("Page.navigate", { url: `http://localhost:1431/?${s.query}` });
+      await loaded;
+      const ready = s.ready ?? ".ow-shell .ow-card, .ow-shell .ow-empty, .ow-shell [role=alert], .ow-setup-card";
+      for (let i = 0; i < 100; i++) {
+        if (await evalJs(cdp, `!!document.querySelector(${JSON.stringify(ready)})`)) break;
+        await sleep(100);
+      }
+      await evalJs(cdp, "document.fonts.ready.then(() => true)");
+      await mouse(cdp, "mouseMoved", w - 5, h - 5);
+      await sleep(900); // theme cross-fade and view animation
+      for (const a of s.actions) await run(cdp, a);
+      const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
+      writeFileSync(join(out, `${s.name}.png`), Buffer.from(shot.data, "base64"));
+      console.log(`shot ${s.name}`);
+      if (s.contrast) {
+        const boxes = await evalJs(cdp, TEXT_BOXES);
+        writeFileSync(join(out, `${s.name}.json`), JSON.stringify(boxes, null, 1));
+        await evalJs(cdp, HIDE_TEXT);
+        await sleep(300);
+        const bare = await cdp.send("Page.captureScreenshot", { format: "png" });
+        writeFileSync(join(out, `${s.name}-notext.png`), Buffer.from(bare.data, "base64"));
+      }
+    } catch (e) {
+      failures.push(`${s.name}: ${e.message}`);
+      console.error(`FAILED ${s.name}: ${e.message}`);
+    }
+  }
+  if (consoleErrors.length) console.error(`page exceptions:\n${consoleErrors.join("\n")}`);
+  cdp.ws.close();
+} finally {
+  edge.kill();
+  await server.close();
+  await sleep(500);
+  try {
+    rmSync(profile, { recursive: true, force: true });
+  } catch {
+    // Edge may still hold the profile for a moment; it is a temp folder.
+  }
+}
+if (failures.length) process.exitCode = 1;
