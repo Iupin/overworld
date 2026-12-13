@@ -1,0 +1,8 @@
+﻿{
+	"FormatVersion": 0,
+	"AppCategories": [ "public", "games", "applications" ],
+	"DisplayName": "Rocket League",
+	"InstallLocation": "C:\\Program Files\\Epic Games\\rocketleague",
+	"AppName": "Sugar",
+	"MainGameAppName": "Sugar"
+}

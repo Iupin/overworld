@@ -1,0 +1,8 @@
+{
+	"FormatVersion": 0,
+	"AppCategories": [ "public", "addons", "applications" ],
+	"DisplayName": "Fortnite - Save the World",
+	"InstallLocation": "C:\\Program Files\\Epic Games\\Fortnite",
+	"AppName": "FortniteSTW",
+	"MainGameAppName": "Fortnite"
+}
