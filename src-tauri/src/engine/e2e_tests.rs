@@ -43,6 +43,7 @@ fn window_exe() -> PathBuf {
 struct RecordingShell {
     statuses: Mutex<Vec<(Instant, RecorderStatus)>>,
     themes: Mutex<Vec<Option<String>>>,
+    stopped: Mutex<Vec<String>>,
 }
 
 impl Shell for RecordingShell {
@@ -51,6 +52,9 @@ impl Shell for RecordingShell {
     }
     fn theme_changed(&self, theme: &Theme) {
         lock(&self.themes).push(theme.game_id.clone());
+    }
+    fn recording_stopped(&self, reason: &str) {
+        lock(&self.stopped).push(reason.to_string());
     }
 }
 
@@ -310,6 +314,8 @@ fn e2e_watcher_engine_recorder_save_and_stop_with_a_real_window() {
         "ffmpeg pids used: {pids:?}; closed -> all gone within {:?}",
         closed_at.elapsed()
     );
+    let stopped = lock(&shell.stopped).clone();
+    assert!(stopped.is_empty(), "no failure expected: {stopped:?}");
     engine.shutdown();
     let _ = to_first_segment;
 }

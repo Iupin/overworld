@@ -295,6 +295,7 @@ mod tests {
                 mic_volume: 100,
                 allowed_apps: Vec::new(),
             },
+            save_sound: true,
         }
     }
 

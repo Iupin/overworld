@@ -53,6 +53,8 @@ export interface Settings {
   ignoredExes: string[];
   forceLegacyCapture: boolean;
   audio: AudioSettings;
+  /** Play a short sound when a clip is saved or a save fails. Absent = true. */
+  saveSound?: boolean;
 }
 
 export interface AudioSettings {
@@ -149,7 +151,9 @@ export type AppErrorKind =
   | "notRecording"
   | "clipsDirUnavailable"
   | "hotkeyTaken"
-  | "notImplemented";
+  | "notImplemented"
+  /** Recording is off; the message says why (e.g. "Finish setup first"). */
+  | "recordingOff";
 
 /** What a rejected command promise carries (Rust `AppError`). */
 export interface AppError {

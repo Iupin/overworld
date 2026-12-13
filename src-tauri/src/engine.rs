@@ -39,6 +39,9 @@ pub trait Shell: Send + Sync + 'static {
     fn status_changed(&self, status: &RecorderStatus);
     /// Called when the live theme changes (a game's theme, or the default after a stop).
     fn theme_changed(&self, theme: &Theme);
+    /// Called from the status thread once when the status turns `Failed` (not again while
+    /// it stays failed): tells the user that recording stopped and why.
+    fn recording_stopped(&self, reason: &str);
 }
 
 /// The recorder operations the engine uses ([`Recorder`] in the app; fakes in tests).
@@ -141,6 +144,9 @@ impl<R: Recording> Engine<R> {
                 for status in rx {
                     log_status(last.as_ref(), &status);
                     forward.status_changed(&status);
+                    if let Some(reason) = newly_failed(last.as_ref(), &status) {
+                        forward.recording_stopped(reason);
+                    }
                     last = Some(status);
                 }
             });
@@ -244,6 +250,32 @@ impl<R: Recording> Engine<R> {
             .map_or(RecorderStatus::Idle, Recording::status)
     }
 
+    /// Whether a save can be attempted now, else why not, for the message the user sees:
+    /// - before first-run setup completes: "Finish setup first";
+    /// - with a game current but recording off (no working encoder, or the start failed):
+    ///   "Recording is off: <why>";
+    /// - with no recorder and no game: `NotRecording`.
+    ///
+    /// Otherwise the recorder decides (see `Recorder::save_clip`).
+    pub fn check_can_save(&self, settings: &Settings) -> Result<()> {
+        if !settings.setup_complete {
+            return Err(AppError::RecordingOff("Finish setup first".into()));
+        }
+        let game_current = self.current_game().is_some();
+        if game_current && self.no_encoder.load(Ordering::SeqCst) {
+            return Err(AppError::RecordingOff(format!(
+                "Recording is off: {NO_ENCODER_MESSAGE}"
+            )));
+        }
+        if let Some(message) = lock(&self.start_error).clone().filter(|_| game_current) {
+            return Err(AppError::RecordingOff(format!("Recording is off: {message}")));
+        }
+        if self.recorder().is_none() {
+            return Err(AppError::NotRecording);
+        }
+        Ok(())
+    }
+
     /// Handles one watcher event. Events may arrive out of order (a watcher iteration that
     /// panicked can lose one): a stop or retarget with no current game does nothing, and a
     /// start while another game is current replaces it.
@@ -311,9 +343,13 @@ impl<R: Recording> Engine<R> {
             applog::info("not recording: the app is shutting down");
             return;
         }
-        let had_error = lock(&self.start_error).take().is_some();
         // Read now, so frame rate, height and bitrate changes apply from this start.
         let settings = (self.settings)();
+        if !settings.setup_complete {
+            applog::info("not recording: first-run setup is not complete; recording starts when it is");
+            return;
+        }
+        let had_error = lock(&self.start_error).take().is_some();
         if let Err(e) = recorder.start(game, target, &settings) {
             let message = format!("Recording could not start: {e}");
             applog::error(&message);
@@ -442,10 +478,22 @@ impl<R: Recording> Engine<R> {
     /// Applies a settings change to a running recording: the clip length at once, audio
     /// sources through the recorder (which restarts only for a new slot layout). Frame
     /// rate, height and bitrate apply at the next game start, which reads the settings.
+    ///
+    /// When first-run setup completes while a game is current, that game's recording starts
+    /// (nothing is recorded before setup is complete).
     pub fn settings_changed(&self, previous: &Settings, next: &Settings) {
         let Some(recorder) = self.recorder() else {
             return;
         };
+        if next.setup_complete && !previous.setup_complete {
+            let _lifecycle = lock(&self.lifecycle);
+            let game = self.current_game();
+            let target = lock(&self.target).clone();
+            if let (Some(game), Some(target)) = (game, target) {
+                applog::info(&format!("setup complete; recording {}", game.name));
+                self.start_recording(recorder, game, target);
+            }
+        }
         if next.clip_seconds != previous.clip_seconds {
             recorder.set_clip_seconds(next.clip_seconds);
         }
@@ -483,6 +531,16 @@ impl<R: Recording> Engine<R> {
         if let Some(recorder) = self.recorder() {
             recorder.stop();
         }
+    }
+}
+
+/// The reason of `status` if it is a failure that `last` was not (so a failure is reported
+/// once, not again while it lasts).
+fn newly_failed<'a>(last: Option<&RecorderStatus>, status: &'a RecorderStatus) -> Option<&'a str> {
+    match (last, status) {
+        (Some(RecorderStatus::Failed { .. }), _) => None,
+        (_, RecorderStatus::Failed { message }) => Some(message),
+        _ => None,
     }
 }
 
@@ -594,8 +652,10 @@ fn choose_recorder(engine: &Arc<Engine<Recorder>>, init: RecorderInit) -> Option
 
 impl Engine<Recorder> {
     /// Saves the last `settings.clip_seconds` of the recording: the game it belongs to and
-    /// the saved clip. `NotRecording` when nothing is recorded.
+    /// the saved clip. Refused as [`Engine::check_can_save`] says; `NotRecording` when
+    /// nothing is recorded.
     pub fn save_clip(&self, settings: &Settings, thumbs_dir: &Path) -> Result<(Game, SavedClip)> {
+        self.check_can_save(settings)?;
         let recorder = self.recorder().ok_or(AppError::NotRecording)?;
         let game = match recorder.status() {
             RecorderStatus::Buffering { game, .. } | RecorderStatus::Paused { game } => Some(game),

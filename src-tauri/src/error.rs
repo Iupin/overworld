@@ -25,6 +25,10 @@ pub enum AppError {
     HotkeyTaken(String),
     #[error("not implemented")]
     NotImplemented,
+    /// Nothing can be saved because recording is off; the message says why and is shown
+    /// to the user as it is (e.g. "Finish setup first").
+    #[error("{0}")]
+    RecordingOff(String),
 }
 
 pub type Result<T> = std::result::Result<T, AppError>;
@@ -42,6 +46,7 @@ impl AppError {
             AppError::ClipsDirUnavailable(_) => "clipsDirUnavailable",
             AppError::HotkeyTaken(_) => "hotkeyTaken",
             AppError::NotImplemented => "notImplemented",
+            AppError::RecordingOff(_) => "recordingOff",
         }
     }
 }
@@ -73,6 +78,12 @@ mod tests {
     fn not_implemented_serializes() {
         let value = serde_json::to_value(AppError::NotImplemented).unwrap();
         assert_eq!(value, json!({ "kind": "notImplemented", "message": "not implemented" }));
+    }
+
+    #[test]
+    fn recording_off_serializes_its_message_as_it_is() {
+        let value = serde_json::to_value(AppError::RecordingOff("Finish setup first".into())).unwrap();
+        assert_eq!(value, json!({ "kind": "recordingOff", "message": "Finish setup first" }));
     }
 
     #[test]

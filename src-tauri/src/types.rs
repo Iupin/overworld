@@ -98,6 +98,9 @@ pub struct Settings {
     pub ignored_exes: Vec<String>,
     pub force_legacy_capture: bool,
     pub audio: AudioSettings,
+    /// Play a short sound when a clip is saved or a save fails (default true; absent in
+    /// files from older versions).
+    pub save_sound: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

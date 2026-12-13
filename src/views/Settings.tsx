@@ -563,6 +563,14 @@ export default function Settings({ settings, onChange }: Props) {
           />
           Start with Windows
         </label>
+        <label className="ow-check">
+          <input
+            type="checkbox"
+            checked={settings.saveSound ?? true}
+            onChange={(e) => void setField("saveSound", e.target.checked)}
+          />
+          Play a sound when a clip is saved (or a save fails)
+        </label>
 
         <div className="ow-field">
           <span className="ow-label">Manually added games</span>

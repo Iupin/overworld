@@ -18,6 +18,7 @@ vi.mock("./api", () => ({
   rescanLibrary: vi.fn(),
   deleteClip: vi.fn(),
   onClipSaved: vi.fn(),
+  onClipSaveFailed: vi.fn(),
   onLibraryChanged: vi.fn(),
   listAudioApps: vi.fn(),
   getAbout: vi.fn(),
@@ -41,6 +42,7 @@ import {
   listMicrophones,
   listTags,
   onClipSaved,
+  onClipSaveFailed,
   onLibraryChanged,
   onStatusChanged,
   onThemeChanged,
@@ -113,6 +115,8 @@ const haloTheme: Theme = { ...theme, gameId: "steam:1240440", accent: "#44aa66" 
 const liveTheme: Theme = { ...theme, gameId: null, accent: "#7aa2f7" };
 
 let statusHandler: (s: RecorderStatus) => void;
+let savedHandlers: ((c: Clip) => void)[] = [];
+let saveFailedHandler: (f: { message: string }) => void;
 let themeHandler: (t: Theme) => void;
 const unlistenStatus = vi.fn();
 const unlistenTheme = vi.fn();
@@ -138,7 +142,19 @@ describe("App", () => {
     ]);
     vi.mocked(listTags).mockReset().mockResolvedValue([]);
     vi.mocked(rescanLibrary).mockReset().mockResolvedValue([hadesClip, haloClip]);
-    vi.mocked(onClipSaved).mockReset().mockResolvedValue(() => {});
+    vi.mocked(onClipSaved)
+      .mockReset()
+      .mockImplementation(async (h) => {
+        savedHandlers.push(h);
+        return () => {};
+      });
+    vi.mocked(onClipSaveFailed)
+      .mockReset()
+      .mockImplementation(async (h) => {
+        saveFailedHandler = h;
+        return () => {};
+      });
+    savedHandlers = [];
     vi.mocked(onLibraryChanged).mockReset().mockResolvedValue(() => {});
     vi.mocked(applyTheme).mockReset();
     unlistenStatus.mockReset();
@@ -162,6 +178,24 @@ describe("App", () => {
     render(<App />);
     expect(await screen.findByRole("button", { name: "Finish" })).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Library" })).not.toBeInTheDocument();
+  });
+
+  it("shows a failed save until it is dismissed or a clip is saved", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("heading", { name: "Library" });
+    await vi.waitFor(() => expect(onClipSaveFailed).toHaveBeenCalled());
+
+    act(() => saveFailedHandler({ message: "Recording is off: No working video encoder" }));
+    const banner = await screen.findByRole("alert");
+    expect(banner).toHaveTextContent("Recording is off: No working video encoder");
+    await user.click(within(banner).getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByText(/No working video encoder/)).not.toBeInTheDocument();
+
+    act(() => saveFailedHandler({ message: "Finish setup first" }));
+    expect(await screen.findByText("Finish setup first")).toBeInTheDocument();
+    act(() => savedHandlers.forEach((h) => h(hadesClip)));
+    await vi.waitFor(() => expect(screen.queryByText("Finish setup first")).not.toBeInTheDocument());
   });
 
   it("renders the Library when setup is complete", async () => {

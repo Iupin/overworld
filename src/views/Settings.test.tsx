@@ -400,6 +400,16 @@ describe("Settings", () => {
     expect(updateSettings).not.toHaveBeenCalled();
   });
 
+  it("turns the save sound off and on", async () => {
+    const user = userEvent.setup();
+    renderSettings();
+    const sound = screen.getByLabelText("Play a sound when a clip is saved (or a save fails)");
+    // Absent in settings from older versions: on.
+    expect(sound).toBeChecked();
+    await user.click(sound);
+    await vi.waitFor(() => expect(lastUpdate()?.saveSound).toBe(false));
+  });
+
   it("adds and removes ignored executables", async () => {
     const user = userEvent.setup();
     renderSettings();

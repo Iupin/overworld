@@ -56,6 +56,8 @@ fn theme_of(id: &str) -> Theme {
 enum Shown {
     Status(RecorderStatus),
     Theme(Option<String>),
+    /// A "Recording stopped" notice with its reason.
+    Stopped(String),
 }
 
 #[derive(Default)]
@@ -75,6 +77,9 @@ impl Shell for FakeShell {
     fn theme_changed(&self, theme: &Theme) {
         lock(&self.shown).push(Shown::Theme(theme.game_id.clone()));
     }
+    fn recording_stopped(&self, reason: &str) {
+        lock(&self.shown).push(Shown::Stopped(reason.to_string()));
+    }
 }
 
 impl FakeShell {
@@ -86,7 +91,16 @@ impl FakeShell {
             .into_iter()
             .filter_map(|s| match s {
                 Shown::Theme(t) => Some(t),
-                Shown::Status(_) => None,
+                _ => None,
+            })
+            .collect()
+    }
+    fn stopped(&self) -> Vec<String> {
+        self.shown()
+            .into_iter()
+            .filter_map(|s| match s {
+                Shown::Stopped(reason) => Some(reason),
+                _ => None,
             })
             .collect()
     }
@@ -95,7 +109,7 @@ impl FakeShell {
             .into_iter()
             .filter_map(|s| match s {
                 Shown::Status(s) => Some(s),
-                Shown::Theme(_) => None,
+                _ => None,
             })
             .collect()
     }
@@ -188,7 +202,7 @@ impl Fixture {
             gate: Mutex::new(gate),
             ..Fetches::default()
         });
-        let settings = Arc::new(Mutex::new(Settings::default()));
+        let settings = Arc::new(Mutex::new(complete_settings()));
         let source = settings.clone();
         let counter = fetches.clone();
         let fetch: ThemeFetch = Arc::new(move |g: &Game| {
@@ -228,6 +242,14 @@ impl Fixture {
             .recorder()
             .map(|r| lock(&r.calls).clone())
             .unwrap_or_default()
+    }
+}
+
+/// Settings after first-run setup (recording only starts once setup is complete).
+fn complete_settings() -> Settings {
+    Settings {
+        setup_complete: true,
+        ..Settings::default()
     }
 }
 
@@ -712,4 +734,102 @@ fn shutdown_stops_the_recording() {
     f.engine.on_detect(started("steam:1", 7));
     f.engine.shutdown();
     assert_eq!(f.calls().last().map(String::as_str), Some("stop"));
+}
+
+fn failed(message: &str) -> RecorderStatus {
+    RecorderStatus::Failed {
+        message: message.into(),
+    }
+}
+
+#[test]
+fn a_failure_is_reported_once_while_it_lasts_and_again_after_a_recovery() {
+    let f = Fixture::new();
+    let sink = f.engine.status_sink();
+    sink(buffering("steam:1"));
+    sink(failed("video capture keeps failing (exit code 1)"));
+    sink(failed("still failing"));
+    sink(RecorderStatus::Idle);
+    sink(failed("Recording could not start: ffmpeg.exe is missing"));
+    eventually("all shown", || f.shell.statuses().len() == 5);
+    assert_eq!(
+        f.shell.stopped(),
+        [
+            "video capture keeps failing (exit code 1)",
+            "Recording could not start: ffmpeg.exe is missing"
+        ]
+    );
+}
+
+#[test]
+fn nothing_is_recorded_before_setup_and_recording_starts_when_setup_completes() {
+    let f = Fixture::new().with_recorder();
+    lock(&f.settings).setup_complete = false;
+    f.engine.on_detect(started("steam:1", 7));
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+    let previous = lock(&f.settings).clone();
+    let next = Settings {
+        setup_complete: true,
+        ..previous.clone()
+    };
+    *lock(&f.settings) = next.clone();
+    f.engine.settings_changed(&previous, &next);
+    assert_eq!(f.calls(), ["start steam:1 pid 7 fps 60"]);
+    // Later settings changes do not start it again.
+    f.engine.settings_changed(&next, &next);
+    assert_eq!(f.calls().len(), 1);
+}
+
+#[test]
+fn completing_setup_without_a_game_starts_nothing() {
+    let f = Fixture::new().with_recorder();
+    let previous = Settings::default();
+    f.engine.settings_changed(&previous, &complete_settings());
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+}
+
+#[test]
+fn a_save_before_setup_asks_to_finish_setup_first() {
+    let f = Fixture::new().with_recorder();
+    let result = f.engine.check_can_save(&Settings::default());
+    assert!(
+        matches!(&result, Err(AppError::RecordingOff(m)) if m == "Finish setup first"),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_save_without_a_working_encoder_says_why_recording_is_off() {
+    let f = Fixture::new();
+    f.engine.set_no_encoder();
+    let settings = complete_settings();
+    let idle = f.engine.check_can_save(&settings);
+    assert!(matches!(idle, Err(AppError::NotRecording)), "{idle:?}");
+    f.engine.on_detect(started("steam:1", 7));
+    let playing = f.engine.check_can_save(&settings);
+    assert!(
+        matches!(&playing, Err(AppError::RecordingOff(m)) if m == "Recording is off: No working video encoder"),
+        "{playing:?}"
+    );
+}
+
+#[test]
+fn a_save_after_a_failed_start_says_why_recording_is_off() {
+    let f = Fixture::new().with_recorder();
+    if let Some(r) = f.engine.recorder() {
+        r.fail_start.store(true, Ordering::SeqCst);
+    }
+    f.engine.on_detect(started("steam:1", 7));
+    let result = f.engine.check_can_save(&complete_settings());
+    assert!(
+        matches!(&result, Err(AppError::RecordingOff(m)) if m.starts_with("Recording is off: Recording could not start") && m.contains("ffmpeg.exe is missing")),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_save_while_recording_normally_is_allowed() {
+    let f = Fixture::new().with_recorder();
+    f.engine.on_detect(started("steam:1", 7));
+    assert!(f.engine.check_can_save(&complete_settings()).is_ok());
 }

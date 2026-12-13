@@ -28,6 +28,7 @@ use crate::detect::watcher;
 use crate::engine::{self, Engine, RecorderInit, Shell};
 use crate::error::{AppError, Result};
 use crate::hotkey;
+use crate::library::names::remove_stale_recorder_temps;
 use crate::library::{Library, NewClip};
 use crate::platform;
 use crate::recorder::{self, command::probe_titles_args, Recorder, SavedClip};
@@ -58,6 +59,8 @@ pub const FFMPEG_PINNED_VERSION: &str = "n9.1-7-gb19b76de55-20261130";
 /// tauri.conf.json; written by scripts/fetch-ffmpeg.ps1 from the verified archive.
 pub const FFMPEG_LICENSE_RESOURCE: &str = "resources/FFMPEG-LICENSE.txt";
 const NO_GAME_MESSAGE: &str = "No game is being recorded";
+/// Title of the notification shown when the recorder fails.
+const RECORDING_STOPPED_TITLE: &str = "Recording stopped";
 /// Developer and testing switch, not a user setting: an environment variable that moves
 /// the app's data folder (settings, library, caches, log, the recording buffer and the
 /// WebView2 profile) elsewhere, so a development or test run shares nothing with the
@@ -231,6 +234,10 @@ impl Shell for TauriShell {
     fn theme_changed(&self, theme: &Theme) {
         let _ = self.app.emit(events::THEME_CHANGED, theme);
     }
+
+    fn recording_stopped(&self, reason: &str) {
+        notify_titled(&self.app, RECORDING_STOPPED_TITLE, reason);
+    }
 }
 
 /// The Tauri `setup` hook. In order: data folder and log, settings, library, engine, tray
@@ -332,6 +339,17 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
                     .repair(&LibraryMoves(&state.library), clips_dir.as_deref())
                 {
                     applog::warn(&format!("library repairs postponed: {e}"));
+                }
+                // This process has just started, so any recorder temporary file in the
+                // clips folder is a leftover of an earlier run (e.g. a crash mid-save).
+                if let Some(dir) = &clips_dir {
+                    let removed = remove_stale_recorder_temps(dir, std::process::id());
+                    if removed > 0 {
+                        applog::info(&format!(
+                            "deleted {removed} leftover temporary clip file(s) in {}",
+                            dir.display()
+                        ));
+                    }
                 }
             }
             let ffmpeg = ffmpeg_path();
@@ -468,22 +486,20 @@ pub fn tooltip_for(status: &RecorderStatus) -> String {
     }
 }
 
-fn notify(app: &AppHandle, body: &str) {
-    let _ = app
-        .notification()
-        .builder()
-        .title(APP_NAME)
-        .body(body)
-        .show();
+/// Shows a Windows notification titled "Overworld". Notifications are silent: the save
+/// result has its own sound (see [`play_save_sound`]), which Windows does not suppress
+/// during full-screen games the way it suppresses toasts.
+pub(crate) fn notify(app: &AppHandle, body: &str) {
+    notify_titled(app, APP_NAME, body);
 }
 
-fn notify_with_sound(app: &AppHandle, body: &str) {
+/// A silent notification (no sound set: the toast carries `<audio silent="true"/>`).
+fn notify_titled(app: &AppHandle, title: &str, body: &str) {
     let _ = app
         .notification()
         .builder()
-        .title(APP_NAME)
+        .title(title)
         .body(body)
-        .sound("Default")
         .show();
 }
 
@@ -511,18 +527,23 @@ pub fn trigger_save(app: &AppHandle) {
 }
 
 /// Saves the last N seconds and adds the clip to the library, then emits `clip-saved` and
-/// `library-changed` and shows a notification with a sound. On failure emits
-/// `clip-save-failed` and shows a notification (`No game is being recorded` when idle).
-/// Blocks for the length of the save; call off the main thread.
+/// `library-changed`, plays the save sound and shows a (silent) notification. On failure
+/// emits `clip-save-failed`, plays the failure sound and shows a notification (`No game is
+/// being recorded` when idle). Blocks for the length of the save; call off the main thread.
 pub fn save_clip_flow(app: &AppHandle) -> Result<Clip> {
-    let result = state(app)
+    let state = state(app);
+    let sound_on = state.as_ref().map_or(true, |s| s.settings().save_sound);
+    let result = state
         .map_err(SaveFailure::NotSaved)
         .and_then(|state| save_and_add(&state));
+    if let Some(alias) = save_sound_alias(sound_on, &result) {
+        platform::play_sound_alias(alias);
+    }
     match result {
         Ok(clip) => {
             let _ = app.emit(events::CLIP_SAVED, &clip);
             let _ = app.emit(events::LIBRARY_CHANGED, ());
-            notify_with_sound(app, &format!("Clip saved — {}", clip.game_name));
+            notify(app, &format!("Clip saved — {}", clip.game_name));
             Ok(clip)
         }
         Err(failure) => {
@@ -603,9 +624,32 @@ pub fn add_saved_clip(library: &Library, game: &Game, saved: SavedClip) -> Resul
     }
 }
 
+/// Windows sound event played when a clip is saved (in the default scheme "Windows Notify
+/// System Generic").
+const SAVED_SOUND: &str = "SystemNotification";
+/// Played when a save fails: a distinct event ("Critical Stop", "Windows Foreground").
+const SAVE_FAILED_SOUND: &str = "SystemHand";
+
+/// The sound for a save's outcome, if sounds are on: the saved sound whenever the clip file
+/// exists (also when only adding it to the library failed: the footage is safe), the
+/// failure sound when no clip was written.
+fn save_sound_alias<T>(
+    sound_on: bool,
+    result: &std::result::Result<T, SaveFailure>,
+) -> Option<&'static str> {
+    sound_on.then_some(match result {
+        Ok(_) | Err(SaveFailure::NotAdded { .. }) => SAVED_SOUND,
+        Err(SaveFailure::NotSaved(_)) => SAVE_FAILED_SOUND,
+    })
+}
+
 fn save_failure_message(failure: &SaveFailure) -> String {
     match failure {
         SaveFailure::NotSaved(AppError::NotRecording) => NO_GAME_MESSAGE.to_string(),
+        SaveFailure::NotSaved(AppError::RecordingOff(message)) => message.clone(),
+        SaveFailure::NotSaved(AppError::ClipsDirUnavailable(dir)) if dir.as_os_str().is_empty() => {
+            "Clip not saved: no clips folder is set".to_string()
+        }
         SaveFailure::NotSaved(AppError::ClipsDirUnavailable(dir)) => format!(
             "Clip not saved: the clips folder {} is not available",
             dir.display()
@@ -1368,6 +1412,44 @@ mod tests {
         assert!(not_added.contains(r"saved to E:\Clips\Hades\Hades 1.mp4"));
         assert!(not_added.contains("could not be added to the library"));
         assert!(not_added.contains("next rescan"));
+    }
+
+    #[test]
+    fn recording_off_messages_are_shown_as_they_are() {
+        for message in [
+            "Finish setup first",
+            "Recording is off: No working video encoder",
+            "Recording has stopped — nothing new to save: video capture keeps failing",
+        ] {
+            assert_eq!(
+                save_failure_message(&SaveFailure::NotSaved(AppError::RecordingOff(
+                    message.into()
+                ))),
+                message
+            );
+        }
+        let no_folder = save_failure_message(&SaveFailure::NotSaved(
+            AppError::ClipsDirUnavailable(PathBuf::new()),
+        ));
+        assert_eq!(no_folder, "Clip not saved: no clips folder is set");
+    }
+
+    #[test]
+    fn save_sounds_are_distinct_and_follow_the_setting() {
+        let saved: std::result::Result<(), SaveFailure> = Ok(());
+        let failed: std::result::Result<(), SaveFailure> =
+            Err(SaveFailure::NotSaved(AppError::NotRecording));
+        let not_added: std::result::Result<(), SaveFailure> = Err(SaveFailure::NotAdded {
+            path: PathBuf::from(r"E:\Clips\Hades\Hades 1.mp4"),
+            error: AppError::InvalidInput("database is locked".into()),
+        });
+        assert_eq!(save_sound_alias(true, &saved), Some(SAVED_SOUND));
+        assert_eq!(save_sound_alias(true, &failed), Some(SAVE_FAILED_SOUND));
+        assert_ne!(SAVED_SOUND, SAVE_FAILED_SOUND);
+        // The file exists: the footage is safe.
+        assert_eq!(save_sound_alias(true, &not_added), Some(SAVED_SOUND));
+        assert_eq!(save_sound_alias(false, &saved), None);
+        assert_eq!(save_sound_alias(false, &failed), None);
     }
 
     #[test]

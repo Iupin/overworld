@@ -45,6 +45,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, Result};
+use crate::library::names::is_recorder_temp;
 use crate::library::Library;
 use crate::types::Settings;
 
@@ -1044,15 +1045,6 @@ fn list_files(src: &Path, dst: &Path, plan: &mut Vec<(PathBuf, PathBuf)>) -> Res
         }
     }
     Ok(())
-}
-
-/// `.overworld-<...>.tmp.mp4`, a clip or remix still being written.
-fn is_recorder_temp(path: &Path) -> bool {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    name.starts_with(".overworld-") && name.ends_with(".tmp.mp4")
 }
 
 /// Removes `dir` and its subfolders, deepest first, as far as they are empty.

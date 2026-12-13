@@ -12,12 +12,16 @@ use super::command::{join_args, remix_args, thumbnail_args};
 use super::folder::{audio_segments, video_segments};
 use super::SavedClip;
 use crate::error::{AppError, Result};
-use crate::library::names::{clip_file_stem, sanitize_file_name, unique_path};
+use crate::library::names::{clip_file_stem, recorder_temp_name, sanitize_file_name, unique_path};
 use crate::types::ClipTrack;
 
 /// How long a save waits for the segment being written to close.
 const GROW_TIMEOUT: Duration = Duration::from_millis(2500);
 const GROW_POLL: Duration = Duration::from_millis(100);
+/// Footage of a stopped recorder older than this (by the newest video segment's last write)
+/// is not saved: segments are 1 s long and a save waits up to 2.5 s for the next one, so a
+/// working recording is never this far behind.
+pub(crate) const STALE_AFTER: Duration = Duration::from_secs(10);
 /// Upper bound for one join, remix or thumbnail run.
 const RUN_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -68,6 +72,8 @@ pub(crate) struct SaveRequest<'a> {
     pub clips_dir: Option<&'a Path>,
     pub clip_seconds: u32,
     pub thumbs_dir: &'a Path,
+    /// Why the recording has stopped (the session's `Failed` reason); `None` while it runs.
+    pub stopped: Option<&'a str>,
     #[cfg(test)]
     pub gate: Option<std::sync::Arc<SaveGate>>,
 }
@@ -161,10 +167,10 @@ impl SaveGate {
 static NAME_LOCK: Mutex<()> = Mutex::new(());
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// A unique temporary file name for this process (`<prefix>-<pid>-<n>.tmp.mp4`).
-fn temp_name(prefix: &str) -> String {
+/// A unique temporary file name for this process (see [`recorder_temp_name`]).
+fn temp_name(kind: &str) -> String {
     let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
-    format!(".overworld-{prefix}-{}-{n}.tmp.mp4", std::process::id())
+    recorder_temp_name(kind, std::process::id(), n)
 }
 
 /// Removes the temporary file unless it was renamed.
@@ -179,17 +185,18 @@ impl Drop for TempFile {
 }
 
 pub(crate) fn save(req: &SaveRequest) -> Result<SavedClip> {
-    wait_for_next_segment(req.buffer);
+    // A stopped recording writes no new segment to wait for.
+    if req.stopped.is_none() {
+        wait_for_next_segment(req.buffer);
+    }
+    let video = existing(video_segments(req.buffer));
+    check_fresh(req.stopped, newest_segment_age(&video))?;
     let audio = if req.labels.is_empty() {
         Vec::new()
     } else {
         existing(audio_segments(req.buffer))
     };
-    let plan = plan_join(
-        &existing(video_segments(req.buffer)),
-        &audio,
-        req.clip_seconds,
-    );
+    let plan = plan_join(&video, &audio, req.clip_seconds);
     #[cfg(test)]
     if let Some(gate) = &req.gate {
         gate.pass();
@@ -245,6 +252,26 @@ pub(crate) fn save(req: &SaveRequest) -> Result<SavedClip> {
             })
             .collect(),
     })
+}
+
+/// Refuses to present old footage as a new clip: only when the recording has `stopped`
+/// (failed) and its newest video segment was last written more than [`STALE_AFTER`] ago
+/// (or there is none). A running recording always saves, also when its picture is old: a
+/// static or minimised window writes no new segments in window-capture mode.
+pub(crate) fn check_fresh(stopped: Option<&str>, newest_age: Option<Duration>) -> Result<()> {
+    match stopped {
+        Some(reason) if newest_age.is_none_or(|age| age > STALE_AFTER) => Err(
+            AppError::RecordingOff(format!("Recording has stopped — nothing new to save: {reason}")),
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// How long ago the last of `segments` (in order) was last written; `None` if there is
+/// none or its time cannot be read.
+pub(crate) fn newest_segment_age(segments: &[Segment]) -> Option<Duration> {
+    let modified = std::fs::metadata(&segments.last()?.file).ok()?.modified().ok()?;
+    Some(modified.elapsed().unwrap_or(Duration::ZERO))
 }
 
 /// Waits until the video list has more segments than now (the segment being written has
@@ -466,8 +493,56 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_recorder_refuses_only_old_footage() {
+        let reason = "video capture keeps failing (exit code 1)";
+        let fresh = Some(Duration::from_secs(2));
+        let old = Some(STALE_AFTER + Duration::from_secs(1));
+        // Running normally: always saved, even an old picture (a static or minimised window
+        // writes no segments in window-capture mode).
+        assert!(check_fresh(None, old).is_ok());
+        assert!(check_fresh(None, None).is_ok());
+        // Stopped: recent footage is still saved, old footage is refused with the reason.
+        assert!(check_fresh(Some(reason), fresh).is_ok());
+        for age in [old, None] {
+            match check_fresh(Some(reason), age) {
+                Err(AppError::RecordingOff(message)) => assert_eq!(
+                    message,
+                    format!("Recording has stopped — nothing new to save: {reason}")
+                ),
+                other => panic!("old footage of a stopped recorder saved: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn newest_segment_age_reads_the_last_existing_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("v_000002.ts");
+        std::fs::write(&file, b"x").unwrap();
+        let segments = vec![
+            Segment {
+                file: dir.path().join("v_000001.ts"),
+                start: 0.0,
+                end: 1.0,
+            },
+            Segment {
+                file,
+                start: 1.0,
+                end: 2.0,
+            },
+        ];
+        let age = newest_segment_age(&segments).unwrap();
+        assert!(age < Duration::from_secs(5), "{age:?}");
+        assert_eq!(newest_segment_age(&[]), None);
+    }
+
+    #[test]
     fn temp_names_are_unique() {
         assert_ne!(temp_name("clip"), temp_name("clip"));
         assert!(temp_name("clip").ends_with(".tmp.mp4"));
+        for kind in crate::library::names::RECORDER_TEMP_KINDS {
+            let name = temp_name(kind);
+            assert!(crate::library::names::is_recorder_temp(Path::new(&name)), "{name}");
+        }
     }
 }

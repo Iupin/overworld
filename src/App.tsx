@@ -1,7 +1,15 @@
 // Routing between Setup | Library | Settings | About, and the header with the recorder status.
 
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
-import { getSettings, getStatus, getTheme, onStatusChanged, onThemeChanged } from "./api";
+import {
+  getSettings,
+  getStatus,
+  getTheme,
+  onClipSaved,
+  onClipSaveFailed,
+  onStatusChanged,
+  onThemeChanged,
+} from "./api";
 import { errorMessage } from "./lib/errors";
 import { keepListening } from "./lib/listeners";
 import GameRail from "./components/GameRail";
@@ -25,6 +33,9 @@ export default function App() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [status, setStatus] = useState<RecorderStatus | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
+  // The last failed save (hotkey, tray or button), shown until dismissed or a clip is saved.
+  // Windows may hide the toast during a game; this stays.
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [view, setView] = useState<View>("library");
   // Once an event has arrived, the initial fetch is stale and must not overwrite it.
   const statusEventSeen = useRef(false);
@@ -66,6 +77,8 @@ export default function App() {
         statusEventSeen.current = true;
         setStatus(s);
       }),
+      onClipSaveFailed((f) => setSaveError(f.message)),
+      onClipSaved(() => setSaveError(null)),
       onThemeChanged((t) => {
         themeEventSeen.current = true;
         if (railGameRef.current !== null) return;
@@ -112,7 +125,12 @@ export default function App() {
 
   return (
     <div className="ow-shell">
-      <Header status={status} statusError={statusError} />
+      <Header
+        status={status}
+        statusError={statusError}
+        saveError={saveError}
+        onDismissSaveError={() => setSaveError(null)}
+      />
       <nav className="ow-rail" aria-label="Main">
         {NAV.map(({ view: v, label }) => (
           <Fragment key={v}>
@@ -155,9 +173,13 @@ function statusText(s: RecorderStatus): string {
 function Header({
   status,
   statusError,
+  saveError,
+  onDismissSaveError,
 }: {
   status: RecorderStatus | null;
   statusError: string | null;
+  saveError: string | null;
+  onDismissSaveError: () => void;
 }) {
   const buffering = status?.state === "buffering" ? status : null;
   const text = status ? statusText(status) : statusError;
@@ -186,6 +208,14 @@ function Header({
           </span>
         )}
       </div>
+      {saveError && (
+        <p className="ow-error ow-save-error" role="alert">
+          <span>{saveError}</span>
+          <button type="button" className="ow-button" onClick={onDismissSaveError}>
+            Dismiss
+          </button>
+        </p>
+      )}
     </header>
   );
 }

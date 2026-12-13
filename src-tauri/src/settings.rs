@@ -30,6 +30,7 @@ impl Default for Settings {
             ignored_exes: Vec::new(),
             force_legacy_capture: false,
             audio: AudioSettings::default(),
+            save_sound: true,
         }
     }
 }
@@ -195,6 +196,7 @@ mod tests {
         assert!(s.manual_games.is_empty());
         assert!(s.ignored_exes.is_empty());
         assert!(!s.force_legacy_capture);
+        assert!(s.save_sound);
         assert_eq!(
             s.audio,
             AudioSettings {

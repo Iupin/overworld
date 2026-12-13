@@ -246,7 +246,8 @@ impl Recorder {
     /// Saves the last `settings.clip_seconds` to
     /// `<clips_dir>\<game>\<game> YYYY-MM-DD HH-mm-ss.mp4` with a thumbnail in `thumbs_dir`.
     /// `NotRecording` when idle; `ClipsDirUnavailable` when the folder cannot be created or
-    /// written (recording continues either way). A save that has begun completes even if
+    /// written (recording continues either way); `RecordingOff` when the session has failed
+    /// and its newest footage is older than `save::STALE_AFTER`. A save that has begun completes even if
     /// the recording is stopped or replaced meanwhile. What housekeeping keeps is set by
     /// `start` and [`Recorder::set_clip_seconds`], not by this call.
     pub fn save_clip(&self, settings: &Settings, thumbs_dir: &Path) -> Result<SavedClip> {
@@ -257,6 +258,11 @@ impl Recorder {
                 .as_ref()
                 .map(|s| s.view.clone())
                 .ok_or(AppError::NotRecording)?
+        };
+        // A failed session keeps its buffer but records nothing new (see `save::check_fresh`).
+        let stopped = match self.status() {
+            RecorderStatus::Failed { message } => Some(message),
+            _ => None,
         };
         let (buffer, labels, game_name) = register_save(&view)?;
         let _guard = SaveGuard(&view);
@@ -270,6 +276,7 @@ impl Recorder {
             clips_dir: settings.clips_dir.as_deref(),
             clip_seconds: settings.clip_seconds,
             thumbs_dir,
+            stopped: stopped.as_deref(),
             #[cfg(test)]
             gate,
         })

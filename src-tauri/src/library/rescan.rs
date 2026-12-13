@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::db::{delete_unused_tags, insert_clip, path_text, Library, NewClip};
-use super::names::sanitize_file_name;
+use super::names::{is_recorder_temp, sanitize_file_name};
 use crate::error::Result;
 
 impl Library {
@@ -167,8 +167,8 @@ impl ClipFile {
     }
 }
 
-/// `.mp4` files (any case) directly inside the first-level subfolders of `clips_dir`.
-/// Unreadable subfolders are skipped; an unreadable `clips_dir` is an error.
+/// `.mp4` files (any case) directly inside the first-level subfolders of `clips_dir`,
+/// except the recorder's temporary files (see [`is_recorder_temp`]). Unreadable subfolders are skipped; an unreadable `clips_dir` is an error.
 fn clip_files(clips_dir: &Path) -> Result<Vec<ClipFile>> {
     let mut found = Vec::new();
     for entry in fs::read_dir(clips_dir)? {
@@ -189,7 +189,7 @@ fn clip_files(clips_dir: &Path) -> Result<Vec<ClipFile>> {
             let is_mp4 = path
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
-            if is_mp4 && path.is_file() {
+            if is_mp4 && !is_recorder_temp(&path) && path.is_file() {
                 found.push(ClipFile {
                     path,
                     folder: folder.clone(),
@@ -303,6 +303,20 @@ mod tests {
         );
 
         assert!(!lib.rescan(dir.path(), no_probe).unwrap());
+    }
+
+    #[test]
+    fn rescan_does_not_add_the_recorders_temporary_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let hades = dir.path().join("Hades");
+        fs::create_dir_all(&hades).unwrap();
+        fs::write(hades.join(".overworld-clip-4242-0.tmp.mp4"), b"x").unwrap();
+        fs::write(hades.join(".overworld-remix-4242-1.tmp.mp4"), b"x").unwrap();
+        fs::write(hades.join("real.mp4"), b"x").unwrap();
+        assert!(lib.rescan(dir.path(), no_probe).unwrap());
+        let names: Vec<String> = lib.list_clips().unwrap().into_iter().map(|c| c.name).collect();
+        assert_eq!(names, ["real"]);
     }
 
     #[test]

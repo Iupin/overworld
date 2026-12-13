@@ -509,3 +509,22 @@ mod monitor_size_tests {
 }
 
 // ---- end monitor size (recorder) ----
+
+// ---- feedback sounds (saves) ----
+
+/// Plays the Windows sound event `alias` (e.g. `SystemNotification`) without waiting: the
+/// call returns at once and the sound plays on a winmm thread. Uses the system-sounds
+/// volume; silent if the user's sound scheme has no sound for the event. Toasts are muted
+/// by Windows during full-screen games; this sound is not. Best effort.
+pub fn play_sound_alias(alias: &str) {
+    use windows::core::HSTRING;
+    use windows::Win32::Media::Audio::{
+        PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT, SND_SYSTEM,
+    };
+    let name = HSTRING::from(alias);
+    // SAFETY: `name` is a NUL-terminated wide string that outlives the call; with
+    // SND_ASYNC winmm copies what it needs before returning.
+    let _ = unsafe { PlaySoundW(&name, None, SND_ALIAS | SND_ASYNC | SND_NODEFAULT | SND_SYSTEM) };
+}
+
+// ---- end feedback sounds (saves) ----
