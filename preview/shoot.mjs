@@ -95,6 +95,18 @@ for (const t of ["bright", "dark", "default"]) {
   scene(`contrast-${t}-settings`, `theme=${t}`, { contrast: true, actions: [click(".ow-rail-settings"), wait(400), sectionTab("Audio"), wait(800)] });
 }
 scene("sidebar-tooltip-1280", "theme=dark", { actions: [hover(".ow-game"), wait(900)] });
+// Owner test 2: in-game card, theme lock, artwork icons, tag filter, player background click.
+const notice = (name, query) => scene(name, query, { path: "notice.html", ready: ".harness-ready", actions: [wait(900)] });
+notice("01-ingame-card-saved-bright", "theme=bright&kind=saved");
+scene("02-theme-lock-running-game-keeps-theme", "theme=bright", { actions: [{ do: "clickText", selector: ".ow-game", text: "Night Harbor" }, wait(1400)] });
+scene("03-sidebar-artwork-icons-dark", "theme=dark");
+notice("ingame-card-saved-dark", "theme=dark&kind=saved");
+notice("ingame-card-failed-bright", "theme=bright&kind=failed");
+notice("ingame-card-failed-dark", "theme=dark&kind=failed");
+notice("ingame-card-saved-default-theme", "theme=default&kind=saved");
+scene("theme-unlocked-no-game-follows-rail", "theme=default", { actions: [{ do: "clickText", selector: ".ow-game", text: "Night Harbor" }, wait(1400)] });
+scene("sidebar-artwork-icons-bright", "theme=bright");
+scene("tag-filter-live-typing", "theme=dark", { actions: [click(".ow-toolbar .ow-tag-input"), { do: "type", text: "fun" }, wait(500)] });
 
 // ---- DevTools protocol ----
 class Cdp {
@@ -180,6 +192,8 @@ async function run(cdp, a) {
       await mouse(cdp, "mousePressed", x, y, "right", 1);
       return mouse(cdp, "mouseReleased", x, y, "right", 1);
     }
+    case "type":
+      return cdp.send("Input.insertText", { text: a.text });
     case "key":
       for (let i = 0; i < a.times; i++) {
         const base = { key: a.key, code: a.key, windowsVirtualKeyCode: a.key === "Tab" ? 9 : 0, modifiers: a.shift ? 8 : 0 };
@@ -259,7 +273,7 @@ try {
     try {
       await cdp.send("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: 1, mobile: false });
       const loaded = cdp.once("Page.loadEventFired");
-      await cdp.send("Page.navigate", { url: `http://localhost:1431/?${s.query}` });
+      await cdp.send("Page.navigate", { url: `http://localhost:1431/${s.path ?? ""}?${s.query}` });
       await loaded;
       const ready = s.ready ?? ".ow-shell .ow-card, .ow-shell .ow-empty, .ow-shell [role=alert], .ow-setup-card";
       for (let i = 0; i < 100; i++) {

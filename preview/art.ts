@@ -58,6 +58,38 @@ export const brightLogo = svg(
   </g>`,
 );
 
+/** Portrait cover art (600x900) for the bright game: sun over dunes, a runner's silhouette. */
+export const brightCover = svg(
+  600,
+  900,
+  `<defs>
+    <linearGradient id="c" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ff7a18"/><stop offset="0.55" stop-color="#ffb547"/><stop offset="1" stop-color="#7a2e00"/>
+    </linearGradient>
+  </defs>
+  <rect width="600" height="900" fill="url(#c)"/>
+  <circle cx="300" cy="360" r="150" fill="#fff4c9" opacity="0.9"/>
+  <path d="M0 640 Q 160 560 300 620 T 600 600 V900 H0Z" fill="#5a1f00"/>
+  <path d="M290 520 l18 0 l10 40 l22 30 l-12 6 l-22 -26 l-14 40 l-14 -4 l10 -48 z" fill="#2b0d00"/>`,
+);
+
+/** Portrait cover art for the dark game: a lighthouse beam over night water. */
+export const darkCover = svg(
+  600,
+  900,
+  `<defs>
+    <linearGradient id="d" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#05041a"/><stop offset="0.6" stop-color="#1b1450"/><stop offset="1" stop-color="#3a1f78"/>
+    </linearGradient>
+  </defs>
+  <rect width="600" height="900" fill="url(#d)"/>
+  <path d="M330 300 L600 180 L600 300 Z" fill="#ffe9a8" opacity="0.35"/>
+  <rect x="300" y="300" width="40" height="300" fill="#e8e4ff"/>
+  <rect x="300" y="380" width="40" height="30" fill="#c0392b"/>
+  <circle cx="320" cy="300" r="22" fill="#ffd36e"/>
+  <path d="M0 640 H600 V900 H0Z" fill="#0a0826"/>`,
+);
+
 const palettes = [
   ["#ff9f43", "#ee5253", "#341f97"],
   ["#48dbfb", "#0abde3", "#222f3e"],

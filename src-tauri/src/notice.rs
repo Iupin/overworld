@@ -31,7 +31,7 @@ pub const WINDOW_LABEL: &str = "notice";
 const PAGE: &str = "notice.html";
 /// Size of the window in logical pixels: the card plus room for its shadow.
 pub const LOGICAL_WIDTH: i32 = 400;
-pub const LOGICAL_HEIGHT: i32 = 120;
+pub const LOGICAL_HEIGHT: i32 = 140;
 /// Distance from the monitor's top-left corner (work area), in logical pixels.
 pub const LOGICAL_MARGIN: i32 = 20;
 /// How long the card stays before it animates out.
@@ -329,19 +329,19 @@ mod tests {
 
     #[test]
     fn top_left_with_the_margin_at_100_percent() {
-        assert_eq!(popup_rect(FULL_HD, 96), (20, 20, 400, 120));
+        assert_eq!(popup_rect(FULL_HD, 96), (20, 20, 400, 140));
     }
 
     #[test]
     fn scaled_for_the_monitor_dpi() {
         // 150 %: everything 1.5 times larger, in physical pixels.
-        assert_eq!(popup_rect(Rect { left: 0, top: 0, right: 3840, bottom: 2100 }, 144), (30, 30, 600, 180));
+        assert_eq!(popup_rect(Rect { left: 0, top: 0, right: 3840, bottom: 2100 }, 144), (30, 30, 600, 210));
     }
 
     #[test]
     fn on_a_monitor_left_of_or_above_the_primary() {
         let left = Rect { left: -2560, top: -200, right: 0, bottom: 1240 };
-        assert_eq!(popup_rect(left, 120), (-2535, -175, 500, 150));
+        assert_eq!(popup_rect(left, 120), (-2535, -175, 500, 175));
     }
 
     #[test]

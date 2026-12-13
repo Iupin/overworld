@@ -7,7 +7,7 @@
 // Fictional games only; all artwork is generated (art.ts).
 
 import type { About, AudioApp, AudioDevice, Clip, GameCount, RecorderStatus, Settings, Theme } from "../src/types";
-import { brightHero, brightLogo, darkHero, thumbnail } from "./art";
+import { brightCover, brightHero, brightLogo, darkCover, darkHero, thumbnail } from "./art";
 
 export const params = new URLSearchParams(location.search);
 const param = (name: string, fallback: string) => params.get(name) ?? fallback;
@@ -17,6 +17,8 @@ export const assets: Record<string, string> = {
   "fixture:hero-bright": brightHero,
   "fixture:hero-dark": darkHero,
   "fixture:logo-bright": brightLogo,
+  "fixture:cover-bright": brightCover,
+  "fixture:cover-dark": darkCover,
 };
 for (let i = 0; i < 16; i++) assets[`fixture:thumb-${i}`] = thumbnail(i);
 
@@ -44,7 +46,7 @@ const THEMES: Record<string, Theme> = {
     surface: "#2a1f0b",
     text: "#f2f2f2",
     heroPath: "fixture:hero-bright",
-    coverPath: null,
+    coverPath: "fixture:cover-bright",
     logoPath: "fixture:logo-bright",
   },
   dark: {
@@ -54,10 +56,12 @@ const THEMES: Record<string, Theme> = {
     surface: "#0c0a1d",
     text: "#f2f2f2",
     heroPath: "fixture:hero-dark",
-    coverPath: null,
+    coverPath: "fixture:cover-dark",
     logoPath: null,
   },
 };
+
+export const themeNamed = (name: string): Theme => THEMES[name] ?? THEMES.default;
 
 export const theme = (gameId: string | null): Theme => {
   if (gameId === GAMES.ember.id) return THEMES.bright;

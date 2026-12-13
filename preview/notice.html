@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Overworld in-game card preview</title>
+    <style>
+      html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+      .game { position: fixed; inset: 0; background-size: cover; background-position: center; }
+      /* The notification window: 400x140 at the monitor's top left plus the 20 px margin. */
+      .window { position: fixed; left: 20px; top: 20px; width: 400px; height: 140px; border: 0; background: transparent; }
+    </style>
+  </head>
+  <body>
+    <div class="game" id="game"></div>
+    <iframe class="window" id="window" src="./notice-frame.html" title="in-game card" allowtransparency="true"></iframe>
+    <script type="module" src="./notice-host.ts"></script>
+  </body>
+</html>

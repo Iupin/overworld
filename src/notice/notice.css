@@ -9,6 +9,8 @@ html.ow-notice-page,
   overflow: hidden;
   /* The window is shown with a new theme each time: no cross-fade from the last one. */
   transition: none;
+  /* Not "dark" (tokens.css): a dark colour scheme can give the page an opaque canvas. */
+  color-scheme: normal;
 }
 .ow-notice-page body {
   padding: 10px 16px 22px 10px;
@@ -32,7 +34,7 @@ html.ow-notice-page,
   border-radius: var(--ow-radius-lg);
   border: 1px solid var(--ow-hairline-strong);
   background: color-mix(in srgb, var(--ow-surface) 90%, var(--ow-dominant));
-  box-shadow: var(--ow-glass-sheen), 0 10px 24px rgb(0 0 0 / 0.45), 0 2px 6px rgb(0 0 0 / 0.3);
+  box-shadow: var(--ow-glass-sheen), 0 6px 16px rgb(0 0 0 / 0.42), 0 1px 4px rgb(0 0 0 / 0.3);
   color: var(--ow-text);
   animation: ow-notice-in var(--ow-dur-slow) var(--ow-ease) both;
 }
