@@ -42,6 +42,9 @@ const KEEP_EXTRA_SECONDS: u32 = 5;
 /// closed segment never waits a whole tick to push an old one out).
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(1);
 const LOOP_POLL: Duration = Duration::from_millis(100);
+/// Most current-epoch files deleted per housekeeping round (under the `View` lock); a
+/// larger backlog (e.g. after lowering the clip length) is worked off over later rounds.
+pub(crate) const DELETES_PER_ROUND: usize = 16;
 
 // ---- video restarts ----
 
@@ -112,6 +115,9 @@ pub(crate) struct View {
     pub ended: bool,
     /// The session folder, left for the last running save to delete.
     pub delete_when_saved: Option<PathBuf>,
+    /// Audio gave up for this session after its restarts failed (tests only).
+    #[cfg(test)]
+    pub audio_gave_up: bool,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -184,6 +190,8 @@ pub(crate) struct Session {
     last_housekeeping: Instant,
     /// Total size of the segment lists at the last housekeeping.
     lists_size: u64,
+    /// Slot labels of the audio segments in the current epoch (`None`: none recorded).
+    epoch_audio_layout: Option<Vec<String>>,
 }
 
 impl Session {
@@ -206,6 +214,8 @@ impl Session {
             audio_pid: None,
             ended: false,
             delete_when_saved: None,
+            #[cfg(test)]
+            audio_gave_up: false,
         }));
         let mut session = Session {
             mode: cfg.capture_mode.clone(),
@@ -227,6 +237,7 @@ impl Session {
             graveyard: Vec::new(),
             last_housekeeping: Instant::now(),
             lists_size: 0,
+            epoch_audio_layout: None,
         };
         // Audio first: its pipe must exist before its ffmpeg starts.
         let _ = session.start_audio();
@@ -339,9 +350,10 @@ impl Session {
 
     /// Applies new audio settings. A running capture takes them in place unless the slot
     /// layout changes, which restarts both processes in a new epoch (clearing the buffer
-    /// once). With no audio running, nothing is cleared: a pending start uses the new
-    /// settings, and otherwise (never started, or given up) audio is started now in the
-    /// current epoch.
+    /// once). With no audio running, a pending start uses the new settings, and otherwise
+    /// (never started, or given up) audio is started now: in the current epoch if its audio
+    /// segments have the same layout (or there are none), else in a new epoch (see
+    /// [`Session::begin_audio`]).
     fn update_audio(&mut self, settings: AudioSettings) {
         self.cfg.settings.audio = settings.clone();
         if self.failed.is_some() {
@@ -356,10 +368,25 @@ impl Session {
             None if self.audio_start_at.is_some() => {}
             None => {
                 self.audio_attempts = 0;
-                if self.start_audio().is_err() {
-                    self.schedule_audio_retry();
-                }
+                self.begin_audio();
             }
+        }
+    }
+
+    /// Starts audio with the current settings when none is running. If the current epoch
+    /// already holds audio segments in another slot layout, one `audio.csv` would mix
+    /// stream counts, so this goes through the clear-and-new-epoch path instead (once:
+    /// the new epoch has no audio segments). A failed start is retried after the backoff.
+    fn begin_audio(&mut self) {
+        let wanted = slot_labels(self.cfg.audio_mode.clone(), &self.cfg.settings.audio);
+        if self
+            .epoch_audio_layout
+            .as_ref()
+            .is_some_and(|layout| *layout != wanted)
+        {
+            self.restart_all(Duration::ZERO);
+        } else if self.start_audio().is_err() {
+            self.schedule_audio_retry();
         }
     }
 
@@ -389,9 +416,7 @@ impl Session {
         }
         if self.audio.is_none() && self.audio_start_at.is_some_and(|at| now >= at) {
             self.audio_start_at = None;
-            if self.start_audio().is_err() {
-                self.schedule_audio_retry();
-            }
+            self.begin_audio();
         }
         let lists_size = self.lists_size();
         if lists_size != self.lists_size
@@ -451,6 +476,10 @@ impl Session {
                 // Give up on audio for this session: keep recording video only.
                 self.stop_audio();
                 self.audio_start_at = None;
+                #[cfg(test)]
+                {
+                    lock(&self.view).audio_gave_up = true;
+                }
             }
         }
     }
@@ -476,6 +505,7 @@ impl Session {
         self.graveyard
             .push(std::mem::replace(&mut self.dir, dir.clone()));
         self.epoch = epoch;
+        self.epoch_audio_layout = None;
         lock(&self.view).buffer = dir;
         self.report = SourceReport::default();
         if audio_delay.is_zero() {
@@ -561,10 +591,15 @@ impl Session {
             start_number: next_number(&self.dir, "a_"),
         };
         let child = FfmpegChild::spawn(&self.cfg.ffmpeg, &audio_args(&spec))?;
+        self.epoch_audio_layout = Some(labels.clone());
         {
             let mut view = lock(&self.view);
             view.labels = labels;
             view.audio_pid = Some(child.id());
+            #[cfg(test)]
+            {
+                view.audio_gave_up = false;
+            }
         }
         self.audio = Some(AudioRun { id, child, capture });
         self.audio_started = Instant::now();
@@ -602,11 +637,8 @@ impl Session {
 
     /// Deletes segments older than the clip length (plus a margin) and old epoch folders,
     /// unless a save is reading them.
-    ///
-    /// The victims are chosen without the lock, then deleted while holding the `View` lock
-    /// after re-checking that no save has begun and the clip length has not changed since
-    /// they were chosen: a save registers under that lock, so it either sees the files
-    /// already gone (they were older than anything it needs) or stops this round.
+    /// Current-epoch segments go through [`delete_round`] (a capped batch under the `View`
+    /// lock); old epoch folders are deleted outside it.
     fn housekeeping(&mut self) {
         let keep_seconds = {
             let view = lock(&self.view);
@@ -615,6 +647,21 @@ impl Session {
             }
             view.keep_seconds
         };
+        // Old epoch folders, outside the lock: no save held one at the check above, and a
+        // save that begins later reads only the current epoch.
+        self.graveyard
+            .retain(|dir| std::fs::remove_dir_all(dir).is_err() && dir.exists());
+        // A finished run's list goes once all its segments have.
+        let lists = video_lists(&self.dir);
+        let current = self.video.as_ref().and(lists.last()).map(|(n, _)| *n);
+        for (number, list) in lists {
+            let all_gone = read_list(&list)
+                .iter()
+                .all(|s| !self.dir.join(&s.file).exists());
+            if Some(number) != current && all_gone {
+                let _ = std::fs::remove_file(list);
+            }
+        }
         let keep = keep_seconds.saturating_add(KEEP_EXTRA_SECONDS);
         let mut victims = trim_victims(&self.dir, "v_", &video_segments(&self.dir), keep);
         victims.extend(trim_victims(
@@ -623,31 +670,26 @@ impl Session {
             &audio_segments(&self.dir),
             keep,
         ));
-        // A finished run's list goes once all its segments have.
-        let lists = video_lists(&self.dir);
-        let current = self.video.as_ref().and(lists.last()).map(|(n, _)| *n);
-        let mut lists_to_remove = Vec::new();
-        for (number, list) in lists {
-            let all_gone = read_list(&list).iter().all(|s| {
-                let file = self.dir.join(&s.file);
-                !file.exists() || victims.contains(&file)
-            });
-            if Some(number) != current && all_gone {
-                lists_to_remove.push(list);
-            }
-        }
-
-        let view = lock(&self.view);
-        if view.saves > 0 || view.keep_seconds != keep_seconds {
-            return;
-        }
-        for file in victims.iter().chain(&lists_to_remove) {
-            let _ = std::fs::remove_file(file);
-        }
-        self.graveyard
-            .retain(|dir| std::fs::remove_dir_all(dir).is_err() && dir.exists());
-        drop(view);
+        delete_round(&self.view, keep_seconds, &victims);
     }
+}
+
+/// Deletes up to [`DELETES_PER_ROUND`] of `victims` (chosen for `keep_seconds` without the
+/// lock) while holding the `View` lock, after re-checking that no save has begun and the
+/// clip length is unchanged: a save registers under that lock, so it either sees these
+/// files already gone (older than anything it needs) or this round deletes nothing.
+/// Returns how many were deleted.
+pub(crate) fn delete_round(view: &Mutex<View>, keep_seconds: u32, victims: &[PathBuf]) -> usize {
+    let view = lock(view);
+    if view.saves > 0 || view.keep_seconds != keep_seconds {
+        return 0;
+    }
+    let batch = &victims[..victims.len().min(DELETES_PER_ROUND)];
+    for file in batch {
+        let _ = std::fs::remove_file(file);
+    }
+    drop(view);
+    batch.len()
 }
 
 impl Drop for Session {

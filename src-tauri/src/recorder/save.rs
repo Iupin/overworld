@@ -68,6 +68,26 @@ pub(crate) struct SaveRequest<'a> {
     pub clips_dir: Option<&'a Path>,
     pub clip_seconds: u32,
     pub thumbs_dir: &'a Path,
+    #[cfg(test)]
+    pub gate: Option<std::sync::Arc<SaveGate>>,
+}
+
+/// Test hook: a save waits at `entered` once it has chosen its segments, then at
+/// `release` before joining them.
+#[cfg(test)]
+pub(crate) struct SaveGate {
+    pub entered: std::sync::Barrier,
+    pub release: std::sync::Barrier,
+}
+
+#[cfg(test)]
+impl SaveGate {
+    pub(crate) fn new() -> SaveGate {
+        SaveGate {
+            entered: std::sync::Barrier::new(2),
+            release: std::sync::Barrier::new(2),
+        }
+    }
 }
 
 /// Serialises choosing a free clip name and renaming onto it, so two saves in the same
@@ -103,7 +123,13 @@ pub(crate) fn save(req: &SaveRequest) -> Result<SavedClip> {
         &existing(video_segments(req.buffer)),
         &audio,
         req.clip_seconds,
-    )?;
+    );
+    #[cfg(test)]
+    if let Some(gate) = &req.gate {
+        gate.entered.wait();
+        gate.release.wait();
+    }
+    let plan = plan?;
 
     let clips_dir = req
         .clips_dir
