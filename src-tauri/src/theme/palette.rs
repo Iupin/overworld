@@ -20,7 +20,7 @@ const GREY_CHROMA: u8 = 32;
 /// The accent must be at least this far (RGB distance) from the dominant colour.
 const ACCENT_MIN_DISTANCE: f64 = 100.0;
 /// The accent bucket must hold at least 1 / ACCENT_MIN_SHARE of the pixels, to ignore noise.
-const ACCENT_MIN_SHARE: u32 = 200;
+const ACCENT_MIN_SHARE: u64 = 200;
 /// Surface lightness ceiling (HSL).
 const SURFACE_MAX_LIGHTNESS: f64 = 0.12;
 /// WCAG AA contrast for normal text.
@@ -88,7 +88,7 @@ pub fn extract(img: &RgbImage) -> (Rgb, Rgb) {
         bucket.sum[1] += g as u64;
         bucket.sum[2] += b as u64;
     }
-    let total = sample.width() * sample.height();
+    let total = sample.width() as u64 * sample.height() as u64;
     let used: Vec<(u32, Rgb)> = buckets.iter().filter(|b| b.count > 0).map(|b| (b.count, b.mean())).collect();
 
     let dominant = used
@@ -101,7 +101,7 @@ pub fn extract(img: &RgbImage) -> (Rgb, Rgb) {
 
     let accent = used
         .iter()
-        .filter(|(count, c)| count * ACCENT_MIN_SHARE >= total && distance(*c, dominant) >= ACCENT_MIN_DISTANCE)
+        .filter(|(count, c)| *count as u64 * ACCENT_MIN_SHARE >= total && distance(*c, dominant) >= ACCENT_MIN_DISTANCE)
         .max_by_key(|(count, c)| (chroma(*c), *count))
         .map(|(_, c)| *c)
         .unwrap_or(dominant);

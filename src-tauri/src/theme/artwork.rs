@@ -42,52 +42,110 @@ struct StoreItem {
     name: String,
 }
 
-/// The app id of the exact (case-insensitive) name match, else of the first result.
-pub fn parse_store_search(json: &str, name: &str) -> Option<u32> {
-    let search: StoreSearch = serde_json::from_str(json).ok()?;
-    let wanted = name.trim().to_lowercase();
+/// What a store-search reply says about a name.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SearchMatch {
+    /// An item whose normalised name equals the normalised wanted name.
+    Found(u32),
+    /// A well-formed reply with no matching item (definitive).
+    NoMatch,
+    /// Not a store-search reply at all (e.g. an error page served with 200): transient.
+    Unreadable,
+}
+
+pub(crate) fn search_match(json: &str, name: &str) -> SearchMatch {
+    let Ok(search) = serde_json::from_str::<StoreSearch>(json) else {
+        return SearchMatch::Unreadable;
+    };
+    let wanted = normalise_name(name);
     search
         .items
         .iter()
-        .find(|item| item.name.trim().to_lowercase() == wanted)
-        .or_else(|| search.items.first())
-        .map(|item| item.id)
+        .find(|item| normalise_name(&item.name) == wanted)
+        .map_or(SearchMatch::NoMatch, |item| SearchMatch::Found(item.id))
+}
+
+/// Lowercases, turns every character that is not a letter or digit (punctuation, ™ ® ©)
+/// into a space, and collapses runs of whitespace: `"ELDEN RING™"` → `"elden ring"`.
+fn normalise_name(name: &str) -> String {
+    let spaced: String = name
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect();
+    spaced.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The app id of the item whose name matches `name` exactly after normalising both.
+pub fn parse_store_search(json: &str, name: &str) -> Option<u32> {
+    match search_match(json, name) {
+        SearchMatch::Found(id) => Some(id),
+        SearchMatch::NoMatch | SearchMatch::Unreadable => None,
+    }
+}
+
+/// Outcome of one download. Crate-private so that "the server says it does not exist"
+/// can never be confused with a local I/O error.
+#[derive(Debug)]
+pub(crate) enum Download {
+    /// The body was written to the destination.
+    Saved,
+    /// HTTP 404/410: the resource does not exist (definitive).
+    Missing,
+    /// Anything else (network, non-2xx status, local write): worth retrying.
+    Failed(AppError),
 }
 
 /// Downloads `url` to `dest` (written via a `.part` file, then renamed).
-///
-/// HTTP 404/410 is reported as [`not_found_error`] (permanent: the resource does not
-/// exist); every other failure is `AppError::Network` (transient: retry later).
-pub async fn fetch_to(url: &str, dest: &Path) -> Result<()> {
-    let network = |e: reqwest::Error| AppError::Network(e.to_string());
-    let client = reqwest::Client::builder()
-        .timeout(FETCH_TIMEOUT)
-        .user_agent(USER_AGENT)
-        .build()
-        .map_err(network)?;
-    let response = client.get(url).send().await.map_err(network)?;
+pub(crate) async fn download(url: &str, dest: &Path) -> Download {
+    let network = |e: reqwest::Error| Download::Failed(AppError::Network(e.to_string()));
+    let client = match reqwest::Client::builder().timeout(FETCH_TIMEOUT).user_agent(USER_AGENT).build() {
+        Ok(client) => client,
+        Err(e) => return network(e),
+    };
+    let response = match client.get(url).send().await {
+        Ok(response) => response,
+        Err(e) => return network(e),
+    };
     let status = response.status();
     if status == StatusCode::NOT_FOUND || status == StatusCode::GONE {
-        return Err(not_found_error(url));
+        return Download::Missing;
     }
     if !status.is_success() {
-        return Err(AppError::Network(format!("HTTP {status} from {url}")));
+        return Download::Failed(AppError::Network(format!("HTTP {status} from {url}")));
     }
-    let body = response.bytes().await.map_err(network)?;
+    let body = match response.bytes().await {
+        Ok(body) => body,
+        Err(e) => return network(e),
+    };
+    match save_body(&body, dest).await {
+        Ok(()) => Download::Saved,
+        Err(e) => Download::Failed(e.into()),
+    }
+}
+
+/// Writes `body` to `dest` through `dest.part`, replacing any existing `dest`. On failure
+/// the `.part` file is removed.
+async fn save_body(body: &[u8], dest: &Path) -> io::Result<()> {
     let part = dest.with_extension("part");
-    tokio::fs::write(&part, &body).await?;
-    tokio::fs::rename(&part, dest).await?;
-    Ok(())
+    let saved = match tokio::fs::write(&part, body).await {
+        Ok(()) => tokio::fs::rename(&part, dest).await,
+        Err(e) => Err(e),
+    };
+    if saved.is_err() {
+        let _ = tokio::fs::remove_file(&part).await;
+    }
+    saved
 }
 
-/// The error for "this URL does not exist" (HTTP 404/410): an `Io` error of kind `NotFound`.
-pub fn not_found_error(url: &str) -> AppError {
-    AppError::Io(io::Error::new(io::ErrorKind::NotFound, format!("not found: {url}")))
-}
-
-/// True for a permanent "does not exist" failure, false for one worth retrying.
-pub fn is_not_found(err: &AppError) -> bool {
-    matches!(err, AppError::Io(e) if e.kind() == io::ErrorKind::NotFound)
+/// Downloads `url` to `dest`; 10 s timeout, User-Agent "Overworld". HTTP 404/410 and every
+/// other failure are errors here; [`download`] keeps them apart.
+pub async fn fetch_to(url: &str, dest: &Path) -> Result<()> {
+    match download(url, dest).await {
+        Download::Saved => Ok(()),
+        Download::Missing => Err(AppError::Network(format!("not found: {url}"))),
+        Download::Failed(e) => Err(e),
+    }
 }
 
 /// The exe's main icon as an image of its opaque pixels, or `None` if it has none.
@@ -228,14 +286,28 @@ mod tests {
     }
 
     #[test]
-    fn store_search_prefers_exact_case_insensitive_match() {
+    fn store_search_picks_the_exact_match_even_when_it_is_not_first() {
         assert_eq!(parse_store_search(HADES_SEARCH, "hades"), Some(1145360));
         assert_eq!(parse_store_search(HADES_SEARCH, "HADES II"), Some(1145350));
     }
 
     #[test]
-    fn store_search_falls_back_to_first_result() {
-        assert_eq!(parse_store_search(HADES_SEARCH, "Hades Something"), Some(1145350));
+    fn store_search_normalises_symbols_punctuation_and_spaces() {
+        let json = r#"{"total":2,"items":[
+            {"type":"app","name":"Hades II","id":1145350},
+            {"type":"app","name":"ELDEN RING™","id":1245620},
+            {"type":"app","name":"Ori and the Will of the Wisps","id":1057090}
+        ]}"#;
+        assert_eq!(parse_store_search(json, "Elden Ring"), Some(1245620));
+        assert_eq!(parse_store_search(json, "  ori and the will  of the wisps! "), Some(1057090));
+        assert_eq!(parse_store_search(HADES_SEARCH, "Hades Star"), Some(755800));
+    }
+
+    #[test]
+    fn store_search_without_a_match_is_none_even_with_results() {
+        // The first result is a different game; nothing matches, so no fallback to it.
+        assert_eq!(parse_store_search(HADES_SEARCH, "Hades Something"), None);
+        assert_eq!(search_match(HADES_SEARCH, "Hades Something"), SearchMatch::NoMatch);
     }
 
     #[test]
@@ -245,9 +317,29 @@ mod tests {
     }
 
     #[test]
-    fn not_found_is_distinguished_from_network_errors() {
-        assert!(is_not_found(&not_found_error("https://example.invalid/x")));
-        assert!(!is_not_found(&AppError::Network("timed out".into())));
+    fn empty_results_are_definitive_but_unreadable_replies_are_not() {
+        assert_eq!(search_match(r#"{"total":0,"items":[]}"#, "Hades"), SearchMatch::NoMatch);
+        assert_eq!(search_match("<html>Sign in to the Wi-Fi</html>", "Hades"), SearchMatch::Unreadable);
+        assert_eq!(search_match(r#"{"error":"rate limited"}"#, "Hades"), SearchMatch::Unreadable);
+    }
+
+    #[tokio::test]
+    async fn failed_save_leaves_no_part_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // The destination is an existing folder, so the rename over it fails.
+        let dest = dir.path().join("hero.jpg");
+        std::fs::create_dir(&dest).unwrap();
+        assert!(save_body(b"bytes", &dest).await.is_err());
+        assert!(!dest.with_extension("part").exists());
+    }
+
+    #[tokio::test]
+    async fn save_overwrites_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("hero.jpg");
+        save_body(b"old", &dest).await.unwrap();
+        save_body(b"new", &dest).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
     }
 
     #[test]

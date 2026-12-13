@@ -8,6 +8,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 
 use crate::error::Result;
+use artwork::{Download, SearchMatch};
 use crate::types::{Game, Theme};
 use palette::Rgb;
 
@@ -32,21 +33,25 @@ pub fn default_theme() -> Theme {
 }
 
 /// The game's theme, from its Steam artwork, else its exe icon, else the default colours.
-/// Never errors. Cached under `cache_dir` unless it fell back because of a network failure.
+/// Never errors. Cached under `cache_dir` unless a download failed transiently.
 pub async fn theme_for(game: &Game, cache_dir: &Path) -> Theme {
     theme_for_with(game, cache_dir, |url: String, dest: PathBuf| async move {
-        artwork::fetch_to(&url, &dest).await
+        artwork::download(&url, &dest).await
     })
     .await
 }
 
-/// [`theme_for`] with the download step injected: `fetch(url, dest)` must write the body
-/// of `url` to `dest`, failing with `artwork::not_found_error` when the URL does not exist.
+/// [`theme_for`] with the download step injected: `fetch(url, dest)` writes the body of
+/// `url` to `dest` and reports `Saved`, `Missing` (HTTP 404/410) or `Failed` (retry later).
 /// Store-search JSON also goes through `fetch` (to a file in the game's cache folder).
-pub async fn theme_for_with<F, Fut>(game: &Game, cache_dir: &Path, fetch: F) -> Theme
+///
+/// The theme is cached only when nothing failed transiently; otherwise it is returned
+/// (pointing at whatever did download) but `theme.json` is not written, so the next
+/// sighting retries.
+pub(crate) async fn theme_for_with<F, Fut>(game: &Game, cache_dir: &Path, fetch: F) -> Theme
 where
     F: Fn(String, PathBuf) -> Fut,
-    Fut: Future<Output = Result<()>>,
+    Fut: Future<Output = Download>,
 {
     let dir = cache_dir.join(cache_key(&game.id));
     let mut network_failed = false;
@@ -82,18 +87,21 @@ where
         }
     }
 
-    // Palette from the hero, else the cover. An undecodable file is dropped.
+    // Every downloaded file must be an image; a body that is not (an error or sign-in
+    // page served with 200) is a transient failure. The palette comes from the hero,
+    // else the cover.
     let mut colours = None;
-    for slot in paths.iter_mut().take(2) {
-        if let Some(path) = slot.clone() {
-            colours = blocking(move || image_colours(&path)).await;
-            if colours.is_some() {
-                break;
+    for (index, slot) in paths.iter_mut().enumerate() {
+        let Some(path) = slot.clone() else { continue };
+        let want_palette = index < 2 && colours.is_none();
+        match blocking(move || check_image(&path, want_palette)).await {
+            Some(palette) => colours = colours.or(palette),
+            None => {
+                remove_quietly(slot);
+                network_failed = true;
             }
-            remove_quietly(slot);
         }
     }
-    let from_artwork = colours.is_some();
     if colours.is_none() {
         colours = icon_colours(&game.install_dir).await;
     }
@@ -107,17 +115,18 @@ where
         theme.surface = palette::to_hex(surface);
         theme.text = palette::to_hex(text);
     }
+    let nothing_downloaded = paths.iter().all(Option::is_none);
+    [theme.hero_path, theme.cover_path, theme.logo_path] = paths;
 
-    if from_artwork || !network_failed {
-        [theme.hero_path, theme.cover_path, theme.logo_path] = paths;
+    if !network_failed {
         // A theme that cannot be cached is still usable; it is rebuilt next time.
         let _ = write_cache(&dir, &theme);
-    } else {
-        // Fell back because of a network failure: leave nothing behind so the next
-        // sighting retries from scratch.
-        paths.iter_mut().for_each(remove_quietly);
+    } else if nothing_downloaded {
+        // Not cached, so the next sighting retries; leave no empty folder behind.
         let _ = fs::remove_dir(&dir);
     }
+    // Otherwise the files that did download stay (the returned theme points at them) and
+    // are overwritten by the retry; only theme.json is withheld.
     theme
 }
 
@@ -142,12 +151,12 @@ enum Fetched<T> {
 async fn fetch_file<F, Fut>(fetch: &F, url: String, dest: PathBuf) -> Fetched<PathBuf>
 where
     F: Fn(String, PathBuf) -> Fut,
-    Fut: Future<Output = Result<()>>,
+    Fut: Future<Output = Download>,
 {
     match fetch(url, dest.clone()).await {
-        Ok(()) => Fetched::Got(dest),
-        Err(e) if artwork::is_not_found(&e) => Fetched::Missing,
-        Err(_) => Fetched::Failed,
+        Download::Saved => Fetched::Got(dest),
+        Download::Missing => Fetched::Missing,
+        Download::Failed(_) => Fetched::Failed,
     }
 }
 
@@ -155,15 +164,17 @@ where
 async fn search_app_id<F, Fut>(fetch: &F, name: &str, dir: &Path) -> Fetched<u32>
 where
     F: Fn(String, PathBuf) -> Fut,
-    Fut: Future<Output = Result<()>>,
+    Fut: Future<Output = Download>,
 {
     match fetch_file(fetch, artwork::store_search_url(name), dir.join(SEARCH_FILE)).await {
         Fetched::Got(path) => {
             let json = fs::read_to_string(&path);
             let _ = fs::remove_file(&path);
-            match json.ok().and_then(|j| artwork::parse_store_search(&j, name)) {
-                Some(id) => Fetched::Got(id),
-                None => Fetched::Missing,
+            let Ok(json) = json else { return Fetched::Failed };
+            match artwork::search_match(&json, name) {
+                SearchMatch::Found(id) => Fetched::Got(id),
+                SearchMatch::NoMatch => Fetched::Missing,
+                SearchMatch::Unreadable => Fetched::Failed,
             }
         }
         Fetched::Missing => Fetched::Missing,
@@ -171,10 +182,20 @@ where
     }
 }
 
-/// Palette of an image file, detecting the format from its contents.
-fn image_colours(path: &Path) -> Option<(Rgb, Rgb)> {
-    let image = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
-    Some(palette::extract(&image.to_rgb8()))
+/// Checks that a downloaded file is an image (format detected from its contents).
+/// `None`: not an image. `Some(palette)`: an image, with its palette when `want_palette`
+/// (which also requires it to decode fully).
+fn check_image(path: &Path, want_palette: bool) -> Option<Option<(Rgb, Rgb)>> {
+    // `ImageReader::new` (unlike `open`) does not fall back to the file extension, so a
+    // non-image body saved as `logo.png` is not taken for a PNG.
+    let file = std::io::BufReader::new(fs::File::open(path).ok()?);
+    let reader = image::ImageReader::new(file).with_guessed_format().ok()?;
+    reader.format()?;
+    if !want_palette {
+        return Some(None);
+    }
+    let image = reader.decode().ok()?;
+    Some(Some(palette::extract(&image.to_rgb8())))
 }
 
 /// Palette of the exe's icon, when `install_dir` is an `.exe` file (manual games).
@@ -201,9 +222,11 @@ fn remove_quietly(slot: &mut Option<PathBuf>) {
 fn write_cache(dir: &Path, theme: &Theme) -> Result<()> {
     let json = serde_json::to_vec_pretty(theme).map_err(std::io::Error::from)?;
     let part = dir.join(format!("{THEME_FILE}.part"));
-    fs::write(&part, json)?;
-    fs::rename(&part, dir.join(THEME_FILE))?;
-    Ok(())
+    let written = fs::write(&part, json).and_then(|()| fs::rename(&part, dir.join(THEME_FILE)));
+    if written.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    Ok(written?)
 }
 
 /// Folder name for a game id: a readable, filesystem-safe prefix plus a stable hash of the
@@ -275,27 +298,59 @@ mod tests {
         assert_eq!((t.hero_path, t.cover_path, t.logo_path), (None, None, None));
     }
 
+    /// What the fake network answers for a URL.
+    #[derive(Clone, Copy)]
+    enum Reply {
+        Png([u8; 3]),
+        Body(&'static str),
+        Missing,
+        Offline,
+    }
+
+    const HADES_SEARCH: &str =
+        r#"{"total":2,"items":[{"type":"app","name":"Hades II","id":1145350},{"type":"app","name":"Hades","id":1145360}]}"#;
+
+    /// A fetch closure answering from `script`, never touching the network.
+    fn scripted(script: impl Fn(&str) -> Reply) -> impl Fn(String, PathBuf) -> std::future::Ready<Download> {
+        move |url: String, dest: PathBuf| {
+            std::future::ready(match script(&url) {
+                Reply::Png(colour) => {
+                    write_png(&dest, colour);
+                    Download::Saved
+                }
+                Reply::Body(body) => {
+                    std::fs::write(&dest, body).unwrap();
+                    Download::Saved
+                }
+                Reply::Missing => Download::Missing,
+                Reply::Offline => Download::Failed(AppError::Network("offline".into())),
+            })
+        }
+    }
+
+    fn is_hero(url: &str) -> bool {
+        url.ends_with("library_hero.jpg")
+    }
+
+    fn is_logo(url: &str) -> bool {
+        url.ends_with("logo.png")
+    }
+
     #[tokio::test]
     async fn cached_round_trips_a_theme_written_by_theme_for() {
         let cache = tempfile::tempdir().unwrap();
         let requested = Mutex::new(Vec::new());
-        let theme = theme_for_with(&steam_game(), cache.path(), |url: String, dest: PathBuf| {
-            requested.lock().unwrap().push(url.clone());
-            async move {
-                if url.ends_with("logo.png") {
-                    return Err(artwork::not_found_error(&url));
-                }
-                write_png(&dest, [200, 30, 30]);
-                Ok(())
-            }
-        })
-        .await;
+        let fetch = scripted(|url| {
+            requested.lock().unwrap().push(url.to_string());
+            if is_logo(url) { Reply::Missing } else { Reply::Png([200, 30, 30]) }
+        });
+        let theme = theme_for_with(&steam_game(), cache.path(), fetch).await;
 
         assert_eq!(theme.game_id.as_deref(), Some("steam:1145360"));
         assert_ne!(theme.dominant, default_theme().dominant);
         assert!(theme.hero_path.as_ref().is_some_and(|p| p.is_file()));
         assert!(theme.cover_path.as_ref().is_some_and(|p| p.is_file()));
-        assert_eq!(theme.logo_path, None);
+        assert_eq!(theme.logo_path, None, "a 404 logo is definitively absent");
         assert!(requested.lock().unwrap().iter().all(|u| u.contains("1145360")));
 
         assert_eq!(cached("steam:1145360", cache.path()), Some(theme));
@@ -306,22 +361,11 @@ mod tests {
     async fn non_steam_game_uses_store_search_through_the_same_fetch() {
         let cache = tempfile::tempdir().unwrap();
         let requested = Mutex::new(Vec::new());
-        let theme = theme_for_with(&epic_game(), cache.path(), |url: String, dest: PathBuf| {
-            requested.lock().unwrap().push(url.clone());
-            async move {
-                if url.contains("storesearch") {
-                    std::fs::write(
-                        &dest,
-                        r#"{"total":2,"items":[{"type":"app","name":"Hades II","id":1145350},{"type":"app","name":"Hades","id":1145360}]}"#,
-                    )
-                    .unwrap();
-                } else {
-                    write_png(&dest, [20, 30, 90]);
-                }
-                Ok(())
-            }
-        })
-        .await;
+        let fetch = scripted(|url| {
+            requested.lock().unwrap().push(url.to_string());
+            if url.contains("storesearch") { Reply::Body(HADES_SEARCH) } else { Reply::Png([20, 30, 90]) }
+        });
+        let theme = theme_for_with(&epic_game(), cache.path(), fetch).await;
 
         let requested = requested.into_inner().unwrap();
         assert!(requested[0].contains("storesearch"));
@@ -332,13 +376,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn store_search_without_an_exact_match_fetches_no_artwork() {
+        let cache = tempfile::tempdir().unwrap();
+        let mut game = epic_game();
+        game.name = "Hades Something".into();
+        let requested = Mutex::new(Vec::new());
+        let fetch = scripted(|url| {
+            requested.lock().unwrap().push(url.to_string());
+            if url.contains("storesearch") { Reply::Body(HADES_SEARCH) } else { Reply::Png([20, 30, 90]) }
+        });
+        let theme = theme_for_with(&game, cache.path(), fetch).await;
+
+        assert_eq!(requested.into_inner().unwrap().len(), 1, "only the search is requested");
+        assert_default_colours(&theme);
+        assert_eq!(cached("epic:Hades", cache.path()), Some(theme), "no match is definitive");
+    }
+
+    #[tokio::test]
     async fn fetch_failure_gives_default_colours_and_writes_nothing() {
         let cache = tempfile::tempdir().unwrap();
         for game in [steam_game(), epic_game()] {
-            let theme = theme_for_with(&game, cache.path(), |_url: String, _dest: PathBuf| async {
-                Err(AppError::Network("offline".into()))
-            })
-            .await;
+            let theme = theme_for_with(&game, cache.path(), scripted(|_| Reply::Offline)).await;
             assert_default_colours(&theme);
             assert_eq!(theme.game_id.as_deref(), Some(game.id.as_str()));
             assert_eq!(cached(&game.id, cache.path()), None);
@@ -347,12 +405,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn partial_network_failure_is_returned_but_not_cached_and_retry_succeeds() {
+        let cache = tempfile::tempdir().unwrap();
+        let fetch = scripted(|url| if is_hero(url) { Reply::Offline } else { Reply::Png([200, 30, 30]) });
+        let theme = theme_for_with(&steam_game(), cache.path(), fetch).await;
+
+        assert_ne!(theme.dominant, default_theme().dominant, "colours from the cover");
+        assert_eq!(theme.hero_path, None);
+        assert!(theme.cover_path.as_ref().is_some_and(|p| p.is_file()), "returned paths must exist");
+        assert!(theme.logo_path.as_ref().is_some_and(|p| p.is_file()), "returned paths must exist");
+        assert_eq!(cached("steam:1145360", cache.path()), None, "retry on next sighting");
+
+        let retried = theme_for_with(&steam_game(), cache.path(), scripted(|_| Reply::Png([20, 30, 90]))).await;
+        assert!(retried.hero_path.as_ref().is_some_and(|p| p.is_file()));
+        assert_eq!(cached("steam:1145360", cache.path()), Some(retried.clone()));
+        assert_ne!(retried.dominant, theme.dominant, "retry overwrote the earlier files");
+    }
+
+    #[tokio::test]
+    async fn undecodable_hero_counts_as_a_transient_failure() {
+        let cache = tempfile::tempdir().unwrap();
+        let fetch = scripted(|url| if is_hero(url) { Reply::Body("<html>proxy error</html>") } else { Reply::Png([200, 30, 30]) });
+        let theme = theme_for_with(&steam_game(), cache.path(), fetch).await;
+
+        assert_ne!(theme.dominant, default_theme().dominant, "colours from the cover");
+        assert_eq!(theme.hero_path, None);
+        assert_eq!(cached("steam:1145360", cache.path()), None);
+    }
+
+    #[tokio::test]
+    async fn logo_that_is_not_an_image_counts_as_a_transient_failure() {
+        let cache = tempfile::tempdir().unwrap();
+        let fetch = scripted(|url| if is_logo(url) { Reply::Body("<html>rate limited</html>") } else { Reply::Png([200, 30, 30]) });
+        let theme = theme_for_with(&steam_game(), cache.path(), fetch).await;
+
+        assert_eq!(theme.logo_path, None);
+        assert_eq!(cached("steam:1145360", cache.path()), None);
+    }
+
+    #[tokio::test]
+    async fn unparseable_search_reply_counts_as_a_transient_failure() {
+        let cache = tempfile::tempdir().unwrap();
+        let fetch = scripted(|url| {
+            if url.contains("storesearch") { Reply::Body("<html>Sign in to the Wi-Fi</html>") } else { Reply::Png([200, 30, 30]) }
+        });
+        let theme = theme_for_with(&epic_game(), cache.path(), fetch).await;
+
+        assert_default_colours(&theme);
+        assert_eq!(cached("epic:Hades", cache.path()), None);
+    }
+
+    #[tokio::test]
     async fn no_artwork_anywhere_caches_the_default_so_it_is_not_refetched() {
         let cache = tempfile::tempdir().unwrap();
-        let theme = theme_for_with(&steam_game(), cache.path(), |url: String, _dest: PathBuf| async move {
-            Err(artwork::not_found_error(&url))
-        })
-        .await;
+        let theme = theme_for_with(&steam_game(), cache.path(), scripted(|_| Reply::Missing)).await;
         assert_default_colours(&theme);
         assert_eq!(theme.game_id.as_deref(), Some("steam:1145360"));
         assert_eq!(cached("steam:1145360", cache.path()), Some(theme));
@@ -368,15 +474,8 @@ mod tests {
             source: GameSource::Manual,
             steam_app_id: None,
         };
-        let theme = theme_for_with(&game, cache.path(), |url: String, dest: PathBuf| async move {
-            if url.contains("storesearch") {
-                std::fs::write(&dest, r#"{"total":0,"items":[]}"#).unwrap();
-                Ok(())
-            } else {
-                Err(artwork::not_found_error(&url))
-            }
-        })
-        .await;
+        let fetch = scripted(|url| if url.contains("storesearch") { Reply::Body(r#"{"total":0,"items":[]}"#) } else { Reply::Missing });
+        let theme = theme_for_with(&game, cache.path(), fetch).await;
         assert_ne!(theme.dominant, default_theme().dominant, "icon colours expected");
         assert_eq!(cached(&game.id, cache.path()), Some(theme));
     }
