@@ -20,7 +20,7 @@ game by anyone.
 What has been verified, all on one development machine (an NVIDIA RTX 3080 system on
 Windows 11):
 
-- Unit tests: 419 Rust tests and 147 interface tests pass.
+- Unit tests: 465 Rust tests and 204 interface tests pass.
 - Live tests against the bundled ffmpeg: recording, saving, re-mixing, restarts, saves while
   stopping, long and non-ASCII paths, and audio capture through Windows.
 - An end-to-end test with real window capture and real audio capture. It uses a small test
@@ -102,11 +102,30 @@ minimised to the tray.
 
 ## Everyday use
 
+### The window
+
+Overworld draws its own title bar (drag it to move the window, double-click it to maximise;
+the buttons minimise, maximise or restore, and close). Closing hides the window to the tray,
+as before; **Quit** in the tray menu ends the app.
+
+- **The sidebar** on the left: **All clips**, one tile per game with its clip count (the
+  library only), and at the bottom **Library**, **Settings** and **About**. Point at a tile
+  for its name.
+- **The header** at the top shows the game being recorded, its artwork or logo, the
+  recording status, and the **Save clip** button with your hotkey. **Save clip** saves exactly
+  like the hotkey and the tray menu; it is greyed out while nothing is being recorded.
+- **Colours** follow the current game: its artwork is shown blurred behind the whole window,
+  darkened enough to keep text readable, and the colours fade over when the game changes.
+- **Pointing at a clip's thumbnail** for a moment plays a silent preview; moving the pointer
+  across it scrubs through the clip. There is no preview when Windows' "Animation effects"
+  are off.
+- **Messages** about a saved or failed clip appear in the window's lower-right corner.
+
 ### Games are detected automatically
 
 Overworld knows the games installed through **Steam** and the **Epic Games Launcher**. It
 checks running programs every 2 seconds. When a game with a visible window is running, the
-header shows `Buffering: <game>` and recording starts. When the game exits, recording stops
+header shows the game's name with **Buffering**, and recording starts. When the game exits, recording stops
 and the rolling recording is deleted.
 
 A game that is already running when Overworld starts is recorded too; you do not have to
@@ -119,11 +138,11 @@ until it exits.
 ### Adding a game by hand
 
 For games from other launchers (GOG, the Xbox app, and so on) or games without a launcher:
-open **Settings**, go to **Games and startup**, click **Add game** and choose the game's
+open **Settings**, go to **Games**, click **Add game** and choose the game's
 `.exe` file.
 
 If Overworld treats a program as a game that is not one (a launcher or an overlay tool, for
-example), click **Don't record this** next to the status in the header while it is detected,
+example), click **Don't record this** under **Save clip** in the header while it is detected,
 and confirm: recording stops within a few seconds and that program is never treated as a game
 again. You can also type its name under **Ignored executables** in the same section, with or
 without `.exe` (a full path is shortened to the file name). Remove it there to undo.
@@ -136,12 +155,12 @@ length). If the recording holds less than N seconds, what exists is saved.
 - **A sound tells you the result.** A short sound plays when the clip is saved (the Windows
   "Notification" sound in your sound scheme), and a different one when the save fails (the
   Windows "Critical Stop" sound). Overworld plays these itself, so you hear them during a
-  full-screen game, when Windows hides notifications. Turn them off in Settings, **Games and
-  startup**, "Play a sound when a clip is saved".
+  full-screen game, when Windows hides notifications. Turn them off in Settings, **Recording**,
+  "Play a sound when a clip is saved".
 - **A notification** ("Clip saved — <game>", or why it failed) also appears, without a sound
   of its own. Windows may hold it back while a game is in full screen.
-- **A failed save** is also shown at the top of the Overworld window until you dismiss it or
-  the next clip is saved.
+- **In the window**, a saved clip is announced for a few seconds in the lower-right corner. A
+  failed save stays there until you dismiss it or the next clip is saved.
 
 Why a save can fail, and what the message says:
 
@@ -166,18 +185,18 @@ while the problem lasts. The header shows the same message.
 ### The library
 
 The **Library** shows your clips as a grid with a thumbnail, name, game, date, duration and
-tags. The list on the left shows your games; choose one to see only its clips.
+tags. The game tiles in the sidebar choose one game's clips; **All clips** shows every clip.
 
 - **Play:** click a thumbnail to open the player.
 - **Rename:** click the clip's name, type the new name and press Enter. The file on disk is
   renamed too. Escape or clicking elsewhere cancels.
-- **Tags:** type in "Add tag" on a clip. Tags are shared across clips and suggested as you
+- **Tags:** type in a clip's **+ Tag** field. Tags are shared across clips and suggested as you
   type.
 - **Filter:** use **Search** for text in the name, and **Filter by tag** for one or more
   tags. A clip must have all the selected tags.
 - **Sort:** Newest, Oldest, Name (A–Z), Name (Z–A), Longest, Shortest.
-- **Show in folder:** opens File Explorer with the clip selected.
-- **Delete:** the **Delete** button on every clip, the **Delete** button in the player, or the
+- **Show in folder:** the folder button on a clip opens File Explorer with the clip selected.
+- **Delete:** the bin button on every clip, the **Delete** button in the player, or the
   Delete key on a selected clip. It asks for confirmation, then deletes the clip. The file goes
   to the Recycle Bin if its drive has one.
 - **Clip menu:** right-click a clip, or press the Menu key or Shift+F10 on a selected clip, or
@@ -198,8 +217,10 @@ be played" and shows the file's path.
 
 ### Changing a clip's mix
 
-In the player, **Audio in this clip** lists the clip's source tracks with a tick box each.
-Untick a source to remove it from the mix; tick it to put it back. Only the mix track is
+In the player, **Audio tracks** lists the clip's source tracks with a switch each. Switch a
+source off to remove it from the mix; switch it on to put it back. While the mix is rebuilt
+the video keeps its place and size and shows "Updating mix…"; playback continues from the same
+point afterwards. Only the mix track is
 rebuilt. The video and the source tracks are not changed, so you can always change your mind.
 New clips mix every source.
 
@@ -211,11 +232,13 @@ New clips mix every source.
   at once.
 - **Other applications** (Windows 11 only): up to 6 programs whose sound is also recorded,
   for example a voice-chat app. Settings, Audio lists every program that has sound on any
-  output device, programs playing right now first (marked "playing"); the list refreshes by
-  itself while Settings is open. Tick a program to record it; untick it to stop. A program
+  output device, programs playing right now first (marked "playing"). The list refreshes by
+  itself while Settings is open and the window is visible; it is re-sorted only when you open
+  the section, so rows do not move under the pointer. Switch a program on to record it; switch
+  it off to stop. A program
   that is not listed can be added by typing its exe name (for example `discord.exe`). Nothing
-  but the game and the microphone is recorded unless you tick it. A ticked application that
-  starts or quits during a game is picked up or dropped within a few seconds. A ticked
+  but the game and the microphone is recorded unless you switch it on. A chosen application that
+  starts or quits during a game is picked up or dropped within a few seconds. A chosen
   application is recorded with all the processes it starts, whatever their names.
 
 A saved clip contains:
@@ -252,9 +275,9 @@ name in that file.
 | Bitrate (`bitrate`) | Medium | Low, Medium, High | 12, 20 or 35 Mbit/s at 1080p and 60 fps, scaled by picture size, 0.6 times at 30 fps, never above 60 Mbit/s. Applies at the next game start. |
 | Microphone (`audio.microphone`) | the Windows default, chosen at setup | a microphone, or none | |
 | Microphone volume (`audio.micVolume`) | 100 | 0–100 | Applies at once. |
-| Other applications (`audio.allowedApps`) | none | up to 6 exe names | Windows 11 only. The ticked applications; typed names get `.exe` added if missing. |
+| Other applications (`audio.allowedApps`) | none | up to 6 exe names | Windows 11 only. The applications switched on; typed names get `.exe` added if missing. |
 | Start with Windows (`autostart`) | on | on, off | Starts minimised to the tray. |
-| Save sound (`saveSound`) | on | true, false | A short sound when a clip is saved, a different one when a save fails. Settings, Games and startup. |
+| Save sound (`saveSound`) | on | true, false | A short sound when a clip is saved, a different one when a save fails. Settings, Recording. |
 | Manually added games (`manualGames`) | none | exe paths | |
 | Ignored executables (`ignoredExes`) | none | exe names | Never treated as games. Stored as the file name only, in lower case, with `.exe` added if missing; a full path you paste is shortened to its file name. |
 | Legacy capture (`forceLegacyCapture`) | off | true, false | Only in the settings file, for testing. Forces the Windows 10 path (monitor capture, all system sound). Needs an app restart. |
@@ -326,12 +349,12 @@ file at the path shown still exists and that its drive is connected.
 **No audio, or a "Missing: Microphone" chip.** Check that the microphone is plugged in and
 selected in Settings, Audio. If it was unplugged, plug it back in; it is retried every few
 seconds. If the saved microphone is not connected, Settings shows "Saved microphone (not
-connected)". If a ticked application's sound is missing, see "Known limitations". On
+connected)". If a chosen application's sound is missing, see "Known limitations". On
 Windows 10, clips contain
 all system sound and individual applications cannot be chosen.
 
 **A game is not detected.** Overworld detects Steam and Epic games, and games you add by
-hand. Add the game's exe in Settings, Games and startup, **Add game**. Check that the exe is
+hand. Add the game's exe in Settings, Games, **Add game**. Check that the exe is
 not under **Ignored executables**. The game needs a visible window. Games protected by some
 anti-cheat systems may hide their program path from other programs; Overworld cannot detect
 those (see "Known limitations").
@@ -350,12 +373,12 @@ to.
   only after the recording has stopped because of an error.)
 - **The save sound depends on your Windows sound scheme.** If the scheme has no sound for
   "Notification" or "Critical Stop", or system sounds are muted, the save is silent.
-- **Some application sound is not captured.** A ticked application is recorded together with
+- **Some application sound is not captured.** A chosen application is recorded together with
   every process it started, whatever their names. Sound played by a program it did not start
-  (for example a separate background service) is not recorded. A ticked launcher that started
+  (for example a separate background service) is not recorded. A chosen launcher that started
   the game is not recorded through the process that started the game, since that would
-  record the game twice; the game's sound is in the Game track. A ticked program started by
-  another ticked program is recorded in the track of the one that started it.
+  record the game twice; the game's sound is in the Game track. A chosen program started by
+  another chosen program is recorded in the track of the one that started it.
 - **Monitor capture** (Windows 10, or the fallback when window capture fails for a game)
   records the whole monitor at its native size, with no height cap. It pauses while the
   game is not the window in front, so other windows are not recorded. Its audio is all

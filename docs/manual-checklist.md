@@ -70,6 +70,23 @@ profile then live there, and autostart is left alone). The log is
 | 25 | Move the clips folder (with and without moving files) | Clips follow; the library points at the new files |
 | 25a | Change the clips folder with **Don't move**, restart Overworld, play an old clip | It plays (it does not show a blank player) | NOT RUN — for the owner. The folder list is unit-tested (`playable_folders_are_the_existing_parents_of_the_clips_game_folders`) | NOT RUN — for the owner |
 
+## Interface (UI refresh, 2026-12-13)
+
+The layout was checked in a browser harness with mocked app calls (screenshots at 1280×800,
+1920×1080 and 960×600). Text contrast over a very bright and a very dark artwork was measured
+there (every enabled text run at WCAG AA). What needs the real window is listed here.
+
+| # | Step | Expected | Result |
+|---|------|----------|--------|
+| U1 | Drag the window by its title bar; double-click the title bar; drag it to the top edge and to a side edge; press Win+Left/Right/Up | It moves; double-click maximises and restores; edge drags snap (full screen, half screen); Win+arrows snap | NOT RUN — for the owner |
+| U2 | Resize the window from each edge and corner; check the outline | Every edge and corner resizes (down to 900×600); the window has the Windows 11 shadow, border and rounded corners | NOT RUN — for the owner |
+| U3 | Title bar buttons: minimise, maximise (icon changes to restore), restore, close; then Open from the tray | Each does what it says; close hides the window to the tray (the app keeps recording), it does not quit; Tab reaches the buttons with a visible focus ring and each shows its name on hover | NOT RUN — for the owner |
+| U4 | Start a game with artwork while the window is open; quit it; start another | The header and the blurred backdrop fade to the game's colours and artwork (about 0.7 s), and back to the default when it exits; no flash | NOT RUN — for the owner |
+| U5 | Hover a clip thumbnail for half a second; move the pointer across it; leave; hover another; hide the window to the tray while a preview plays | A silent preview starts and follows the pointer; it stops on leaving; only one plays at a time; hiding the window stops it. With Windows "Animation effects" off, no preview starts | NOT RUN — for the owner |
+| U6 | Press **Save clip** in the header during a game, and while idle; also press the hotkey during a game with the window open | A clip saves exactly as with the hotkey; a "Clip saved" message appears at the lower right and fades after a few seconds; a failed save shows "Clip not saved" there until dismissed; idle, the button is greyed out with a tooltip | NOT RUN — for the owner |
+| U7 | With a bright game artwork (snow, desert, a white logo) and a dark one, read the header, the sidebar counts, card dates and Settings notes | All text is easy to read; the logo or game name in the header is legible | NOT RUN — for the owner (measured in the harness; see above) |
+| U8 | In the player, switch a track off and on, also several times quickly | The video keeps its size and last picture with "Updating mix…" shown; afterwards it continues from the same point in the same paused/playing state; the final mix matches the last switch positions | NOT RUN — for the owner (covered by UI tests) |
+
 ## Platform and hardware
 
 | # | Step | Expected | Result |

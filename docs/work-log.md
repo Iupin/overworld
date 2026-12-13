@@ -503,3 +503,39 @@ Checked and left unchanged: the game capture already used the include mode; Syst
 unchanged; a retarget resets the video restart counters, so window-capture failures on a tiny
 window do not reach the CPU-encoder fallback once the target moves to a normal window.
 
+## 2026-12-13 — Owner's second real-game test; UI refresh (on `shell`)
+
+**Second real-game test.** The owner tested again with a build containing the audio fixes and
+reported that the allowed-app audio fix works: application tracks now carry the chosen
+application's sound.
+
+**UI refresh.** The interface was restyled to a modern desktop look, without behaviour changes
+(design: `docs/superpowers/specs/2026-12-13-ui-refresh-design.md`; decision: "UI refresh" in
+`docs/decisions.md`):
+
+- design tokens derived from the four theme variables, theme cross-fade, the game's artwork as a
+  blurred backdrop under a scrim, the app's own title bar (`decorations: false`, `shadow: true`,
+  four window permissions added);
+- a header with the current game, status and a **Save clip** button (the existing
+  `save_clip_now` flow), an icon sidebar with game tiles and clip counts;
+- clip cards with a hover preview that scrubs with the pointer;
+- the player as a full view with a track mixer; a mix change keeps the video's size and last
+  picture and shows "Updating mix…";
+- Settings in sections (Recording, Audio, Games, Hotkey, Storage, About);
+- in-window toasts for saved and failed clips; animations and the applications refresh pause
+  while the window is hidden; reduced motion is respected.
+
+Review leftovers fixed in the same work: the applications list has an in-flight guard, ignores
+late answers and keeps its order while it is hovered or focused (it is re-sorted when the section
+opens); a rejected ignored-executable or application name stays in its field; a mix error in the
+player is labelled as a mix error even while the delete confirmation is open; a right-click
+inside an open clip menu no longer moves the menu.
+
+A preview harness (`preview/`, run with `node preview/shoot.mjs <folder>`) renders the real
+interface in headless Edge with mocked Tauri calls and generated artwork, and captures the
+screenshots used to review the work; `preview/contrast.py` measures text contrast from them.
+
+Verification: `npm test` 204 passed (17 files); `npm run build` succeeded; `cargo test` 465
+passed, 50 ignored; `cargo clippy --all-targets` no warnings. Not verified on screen: window
+drag, snap and edge resize of the undecorated window, the theme cross-fade with a real game,
+and the hover preview in WebView2 (manual checklist U1–U8).

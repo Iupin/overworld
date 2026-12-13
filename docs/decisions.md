@@ -1026,6 +1026,58 @@ installed app's profile or its autostart entry.
   never appears as a recording error. Settings keeps load errors for microphones, applications and
   About separate from update errors.
 
+### UI refresh: themed backdrop, own title bar, tokens on top of the theme (2026-12-13)
+
+**Decision.** The interface was restyled without changing what it does:
+
+- **Tokens on top of the theme.** The four theme variables (`--ow-dominant`, `--ow-accent`,
+  `--ow-surface`, `--ow-text`) and `--ow-hero` stay the only inputs from Rust. Everything else
+  (muted and faint text, hairlines, glass panels, focus ring, shadows, radii, spacing, type
+  scale, motion durations) is derived from them in `src/styles/tokens.css`. The four colours are
+  registered with `@property`, so a theme change cross-fades (700 ms) instead of jumping.
+- **Exceptions to the colour rule.** Status colours that must mean the same thing on every
+  theme are fixed: danger red (the close button, delete confirmation), a "playing" green and a
+  warning salmon. Game monograms (games without artwork) get a hue from a hash of the game id,
+  at a lightness low enough for white initials to meet 4.5:1.
+- **Backdrop.** The hero artwork, blurred once, fills the window behind everything, under a
+  scrim of the surface colour (74 % at the top to 86 % at the bottom). Two layers swap so the
+  artwork also cross-fades. Panels are translucent fills, not `backdrop-filter`, so nothing
+  re-blurs while scrolling. Legibility was measured, not assumed: a harness script hides all
+  text, captures the background, and compares each text run with the brightest background
+  pixels under it, on a very bright and a very dark artwork. Every enabled text run meets WCAG AA.
+- **Own title bar.** `decorations: false` with `shadow: true` (which keeps the Windows 11 border,
+  rounded corners and edge resize on an undecorated window). The bar is a drag region
+  (`data-tauri-drag-region`, double-click maximises) with minimise, maximise/restore and close
+  buttons. Close calls the window's `close()`, which raises the same `CloseRequested` event as
+  before, so the window still hides to the tray. Only the four window permissions this needs
+  were added to the capability.
+- **Header, sidebar, views.** A header shows the current game, its status and a **Save clip**
+  button that calls the existing `save_clip_now` command (the tray's flow); an icon sidebar
+  replaces the game list; Settings is split into sections with a keyboard-operable tab list; the
+  player is a full view with a track mixer; save results appear as in-window toasts.
+- **Mix changes keep the player's shape.** The video frame takes its aspect ratio from the
+  clip's video metadata (16:9 until it is known; the library does not store dimensions), and
+  the last frame is drawn into a canvas before the file is released, so the frame neither
+  collapses nor goes black while the mix is rebuilt.
+- **Hover preview.** After 450 ms the thumbnail is replaced by a muted video that follows the
+  pointer. The video is loaded only then, released when the pointer leaves, and only one exists
+  at a time. None with reduced motion, a hidden window, or after a load error.
+- **Nothing runs while hidden.** Animations pause and the applications list stops refreshing
+  when the window is hidden (`visibilitychange`); reduced motion turns transitions off.
+- **No dependencies.** No UI library, CSS framework, web font or icon font: system fonts
+  (Segoe UI Variable) and inline SVG icons.
+
+**Why.** The owner asked for a modern desktop look. Keeping the theme variables as the only
+input keeps the Rust contract and the contrast guarantees of the palette code unchanged; the
+title bar makes the themed backdrop reach the top edge.
+
+**Cost.** About 2,500 lines of CSS in seven files and new components. With `decorations: false`
+the window loses the native caption, so Windows 11's snap-layout flyout on the maximise button
+is not offered (snapping by dragging to the screen edges and Win+arrow keys still works). The
+blurred backdrop costs one blurred layer drawn once per theme change. A preview harness
+(`preview/`, `vite.preview.config.ts`) renders the real interface with mocked Tauri calls for
+screenshots; it is not part of the production bundle.
+
 ---
 
 ## Licensing and release
