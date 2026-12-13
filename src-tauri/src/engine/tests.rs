@@ -459,6 +459,50 @@ fn a_re_probe_that_ends_after_the_game_stopped_starts_nothing() {
 }
 
 #[test]
+fn a_re_probe_that_ends_after_shutdown_starts_nothing() {
+    let f = Fixture::new();
+    let (release, gate) = mpsc::sync_channel(0);
+    let probes = Reprobes::new(&[true], Some(gate));
+    probes.install(&f.engine);
+    f.engine.set_no_encoder();
+
+    f.engine.on_detect(started("steam:1", 7));
+    eventually("re-probe running", || probes.calls() == 1);
+    f.engine.shutdown();
+    release.send(()).unwrap();
+    eventually("re-probe finished", || !f.engine.probing.load(Ordering::SeqCst));
+    settle();
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+}
+
+#[test]
+fn a_game_current_when_the_recorder_arrives_is_recorded_at_its_latest_target() {
+    let f = Fixture::new();
+    // The game is seen while the encoder is still being chosen.
+    f.engine.on_detect(started("steam:1", 7));
+    f.engine
+        .on_detect(DetectEvent::TargetChanged { target: target(8) });
+    f.engine.set_recorder(FakeRecorder::default());
+    assert_eq!(f.calls(), ["start steam:1 pid 8 fps 60"]);
+    assert_eq!(f.engine.status(), buffering("steam:1"));
+}
+
+#[test]
+fn a_recorder_arriving_after_the_game_stopped_or_after_shutdown_starts_nothing() {
+    let f = Fixture::new();
+    f.engine.on_detect(started("steam:1", 7));
+    f.engine.on_detect(DetectEvent::GameStopped);
+    f.engine.set_recorder(FakeRecorder::default());
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+
+    let g = Fixture::new();
+    g.engine.on_detect(started("steam:1", 7));
+    g.engine.shutdown();
+    g.engine.set_recorder(FakeRecorder::default());
+    assert!(g.calls().is_empty(), "{:?}", g.calls());
+}
+
+#[test]
 fn foreground_reports_go_to_the_recorder() {
     let f = Fixture::new().with_recorder();
     f.engine.on_detect(started("steam:1", 7));

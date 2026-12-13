@@ -99,6 +99,8 @@ pub struct Engine<R: Recording> {
     /// the watcher's thread, the end of a re-probe on its own), so they never interleave.
     /// Taken before `current`.
     lifecycle: Mutex<()>,
+    /// Set by [`Engine::shutdown`] (under lifecycle): no recording starts after it.
+    shut_down: AtomicBool,
     /// The game the watcher last reported as started. Also held while a theme is emitted,
     /// so a theme for a game that has stopped is never emitted after the default theme.
     current: Mutex<Option<Game>>,
@@ -154,6 +156,7 @@ impl<R: Recording> Engine<R> {
             reprobe: Mutex::new(None),
             probing: AtomicBool::new(false),
             lifecycle: Mutex::new(()),
+            shut_down: AtomicBool::new(false),
             current: Mutex::new(None),
             target: Mutex::new(None),
             start_error: Mutex::new(None),
@@ -177,10 +180,29 @@ impl<R: Recording> Engine<R> {
         let _ = lock(&self.statuses).send(status);
     }
 
-    /// Installs the recorder (once; later calls are ignored).
+    /// Installs the recorder (once; later calls are ignored). If a game is already current
+    /// (seen while the encoder was being chosen), it is recorded at its latest target, so
+    /// a first start does not depend on the watcher starting after the encoder choice.
     pub fn set_recorder(&self, recorder: R) {
+        let _lifecycle = lock(&self.lifecycle);
+        self.install_recorder(recorder);
+    }
+
+    /// [`Engine::set_recorder`] for a caller that holds `lifecycle`.
+    fn install_recorder(&self, recorder: R) {
         if self.recorder.set(recorder).is_err() {
             applog::warn("the recorder was already set");
+            return;
+        }
+        self.no_encoder.store(false, Ordering::SeqCst);
+        if self.shut_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let game = self.current_game();
+        let target = lock(&self.target).clone();
+        if let (Some(recorder), Some(game), Some(target)) = (self.recorder(), game, target) {
+            applog::info(&format!("encoder ready; recording {}", game.name));
+            self.start_recording(recorder, game, target);
         }
     }
 
@@ -277,7 +299,7 @@ impl<R: Recording> Engine<R> {
         } else if self.no_encoder.load(Ordering::SeqCst) {
             self.reprobe_in_background();
         } else {
-            applog::warn("not recording yet: the encoder is still being chosen");
+            applog::info("not recording yet: the encoder is still being chosen; recording starts when it is");
         }
         drop(lifecycle);
         self.request_theme(game);
@@ -285,6 +307,10 @@ impl<R: Recording> Engine<R> {
 
     /// Starts recording `game`, showing why if that fails. The caller holds `lifecycle`.
     fn start_recording(&self, recorder: &R, game: Game, target: CaptureTarget) {
+        if self.shut_down.load(Ordering::SeqCst) {
+            applog::info("not recording: the app is shutting down");
+            return;
+        }
         let had_error = lock(&self.start_error).take().is_some();
         // Read now, so frame rate, height and bitrate changes apply from this start.
         let settings = (self.settings)();
@@ -335,18 +361,10 @@ impl<R: Recording> Engine<R> {
             applog::warn("still no working video encoder; probing again at the next game start");
             return;
         };
-        self.set_recorder(recorder);
-        self.no_encoder.store(false, Ordering::SeqCst);
-        let game = self.current_game();
-        let target = lock(&self.target).clone();
-        match (self.recorder(), game, target) {
-            (Some(recorder), Some(game), Some(target)) => {
-                applog::info(&format!("an encoder works now; recording {}", game.name));
-                self.start_recording(recorder, game, target);
-            }
-            _ => applog::info("an encoder works now"),
-        }
+        applog::info("an encoder works now");
+        self.install_recorder(recorder);
         self.publish(self.status());
+
     }
 
     fn game_stopped(&self) {
@@ -455,9 +473,13 @@ impl<R: Recording> Engine<R> {
     }
 
     /// Stops the watcher (waiting for its poll in progress), then the recording.
+    /// After this no recording starts, also not from a re-probe that ends later.
     pub fn shutdown(&self) {
+        // Before taking `lifecycle`: the watcher's poll in progress may be waiting for it.
         let watcher = lock(&self.watcher).take();
         drop(watcher);
+        let _lifecycle = lock(&self.lifecycle);
+        self.shut_down.store(true, Ordering::SeqCst);
         if let Some(recorder) = self.recorder() {
             recorder.stop();
         }

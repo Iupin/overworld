@@ -13,7 +13,10 @@ fn check_fetched_files() {
         .collect();
     if !missing.is_empty() {
         eprintln!();
-        eprintln!("error: the bundled ffmpeg is missing: src-tauri/{}", missing.join(", src-tauri/"));
+        eprintln!(
+            "error: files fetched by scripts/fetch-ffmpeg.ps1 are missing: src-tauri/{}",
+            missing.join(", src-tauri/")
+        );
         eprintln!("       Run scripts/fetch-ffmpeg.ps1 from the repository root first:");
         eprintln!("         powershell -ExecutionPolicy Bypass -File scripts/fetch-ffmpeg.ps1");
         eprintln!("       It downloads the pinned ffmpeg build, checks its SHA-256 and puts");

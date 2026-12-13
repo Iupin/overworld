@@ -352,6 +352,8 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
             if setup_complete {
                 rescan_in_background(&handle);
             }
+            // After the encoder choice (not required: a game seen earlier is recorded once
+            // the recorder is set, see `Engine::set_recorder`).
             state.engine.start_watcher(watcher::installed_games);
             applog::info("game watcher started");
         })?;
@@ -1387,11 +1389,11 @@ mod tests {
         }
     }
 
-    /// The resource folder holds `resources/FFMPEG-LICENSE.txt` in a development build
-    /// (target\<profile>) and in an installed one (the install folder), as in the source
-    /// tree, so reading it from the source tree checks the same relative path.
+    /// Checks the licence text committed in the source tree (`src-tauri/resources`), read
+    /// through the same relative path the app uses under its resource folder (target\<profile>
+    /// in development, the install folder when installed).
     #[test]
-    fn the_bundled_licence_is_the_lgpl_v3_text() {
+    fn the_committed_licence_in_the_source_tree_is_the_lgpl_v3_text() {
         let text = ffmpeg_license_text(Some(Path::new(env!("CARGO_MANIFEST_DIR"))));
         assert!(
             text.starts_with("                   GNU LESSER GENERAL PUBLIC LICENSE"),

@@ -5,26 +5,29 @@
 //! `https://github.com/<OWNER>/<REPO>/releases/latest/download/latest.json`). The public key
 //! that verifies update signatures is `plugins.updater.pubkey` there. While no endpoint is
 //! set, no check runs and nothing is reported as an error.
-
 //!
-//! The check runs once, in the background, shortly after start-up; it asks before
-//! installing, and neither checks nor installs while a game is being recorded.
+//! The check runs once, in the background, shortly after start-up. It asks before
+//! installing, and never closes the app for an install while a game is being recorded: the
+//! recording state is checked before the check, after the user's answer, and again after
+//! the download, right before the installer takes over (a download can take a while).
 
+use std::io;
 use std::time::Duration;
 
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-use tauri_plugin_updater::UpdaterExt;
+use tauri_plugin_updater::{Update, Updater, UpdaterExt};
 
 use crate::app;
 use crate::applog;
+use crate::error::{AppError, Result};
 use crate::types::RecorderStatus;
 
 /// How long after start-up the check waits, so it never competes with start-up work.
 const STARTUP_DELAY: Duration = Duration::from_secs(15);
 
-/// Whether an update check may run now: only with an endpoint, and never while a game is
-/// being recorded (`Buffering` or `Paused`), so an update never costs a recording.
+/// Whether an update check (or install) may run now: only with an endpoint, and never while
+/// a game is being recorded (`Buffering` or `Paused`), so an update never costs a recording.
 pub fn should_check_updates(status: &RecorderStatus, endpoint: Option<&str>) -> bool {
     let has_endpoint = endpoint.is_some_and(|e| !e.trim().is_empty());
     let recording = matches!(
@@ -45,6 +48,73 @@ pub fn configured_endpoint(updater_config: Option<&serde_json::Value>) -> Option
         .map(str::to_string)
 }
 
+/// How an update run ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// A game was being recorded before the check: nothing was asked.
+    Skipped,
+    NoUpdate,
+    /// The user chose "Later".
+    Declined,
+    /// A game was being recorded after the answer or after the download: not installed
+    /// (the downloaded bytes are dropped; the next start offers the update again).
+    Postponed,
+    /// The installer was started (on Windows it closes the app).
+    Installed,
+}
+
+/// The steps of an update run: the plugin and the dialog in the app, fakes in tests.
+trait UpdateSteps {
+    /// The recorder status now.
+    fn status(&self) -> RecorderStatus;
+    /// The version of an available update, if any.
+    async fn check(&mut self) -> Result<Option<String>>;
+    /// Whether the user wants `version` installed now.
+    async fn ask(&mut self, version: &str) -> bool;
+    /// Downloads (and keeps) the update found by `check`.
+    async fn download(&mut self) -> Result<Vec<u8>>;
+    /// Verifies and runs the installer.
+    fn install(&mut self, bytes: Vec<u8>) -> Result<()>;
+}
+
+/// Whether no game is being recorded now (see [`should_check_updates`]).
+fn no_recording(steps: &impl UpdateSteps, endpoint: &str) -> bool {
+    should_check_updates(&steps.status(), Some(endpoint))
+}
+
+/// One update run: check, ask, download, then install only if no game is being recorded
+/// at each of those points.
+async fn run_update(steps: &mut impl UpdateSteps, endpoint: &str) -> Result<Outcome> {
+    if !no_recording(&*steps, endpoint) {
+        applog::info("update check skipped: a game is being recorded");
+        return Ok(Outcome::Skipped);
+    }
+    let Some(version) = steps.check().await? else {
+        applog::info("no update available");
+        return Ok(Outcome::NoUpdate);
+    };
+    applog::info(&format!("update {version} available"));
+    if !steps.ask(&version).await {
+        applog::info("update postponed by the user");
+        return Ok(Outcome::Declined);
+    }
+    // A game may have started while the question was open.
+    if !no_recording(&*steps, endpoint) {
+        applog::info("update postponed: a game is being recorded");
+        return Ok(Outcome::Postponed);
+    }
+    let bytes = steps.download().await?;
+    // And during the download, which can take a while: the installer would close the app.
+    if !no_recording(&*steps, endpoint) {
+        applog::info("update postponed: a game is being recorded");
+        // The bytes are dropped; the next start offers the update again.
+        return Ok(Outcome::Postponed);
+    }
+    applog::info(&format!("installing update {version}"));
+    steps.install(bytes)?;
+    Ok(Outcome::Installed)
+}
+
 /// Starts the start-up update check on the async runtime. Without an endpoint it does
 /// nothing (one informational log line).
 pub fn check_in_background(app: &AppHandle) {
@@ -56,24 +126,16 @@ pub fn check_in_background(app: &AppHandle) {
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(STARTUP_DELAY).await;
-        if let Err(e) = check_and_offer(&handle, &endpoint).await {
-            applog::warn(&format!("update check failed: {e}"));
+        match check_and_offer(&handle, &endpoint).await {
+            Ok(Outcome::Installed) => handle.restart(),
+            Ok(_) => {}
+            Err(e) => applog::warn(&format!("update check failed: {e}")),
         }
     });
 }
 
-/// The recorder status now (`Idle` if the app state is not there yet).
-fn current_status(app: &AppHandle) -> RecorderStatus {
-    app::state(app).map_or(RecorderStatus::Idle, |s| s.engine.status())
-}
-
-/// Checks for an update and, if there is one, asks the user; installs (and restarts) only
-/// if they agree and no game is being recorded by then.
-async fn check_and_offer(app: &AppHandle, endpoint: &str) -> Result<(), String> {
-    if !should_check_updates(&current_status(app), Some(endpoint)) {
-        applog::info("update check skipped: a game is being recorded");
-        return Ok(());
-    }
+/// [`run_update`] with the plugin and the app's dialog.
+async fn check_and_offer(app: &AppHandle, endpoint: &str) -> Result<Outcome> {
     let exit_handle = app.clone();
     let updater = app
         .updater_builder()
@@ -84,27 +146,61 @@ async fn check_and_offer(app: &AppHandle, endpoint: &str) -> Result<(), String> 
             }
         })
         .build()
-        .map_err(|e| e.to_string())?;
-    let Some(update) = updater.check().await.map_err(|e| e.to_string())? else {
-        applog::info("no update available");
-        return Ok(());
+        .map_err(update_error)?;
+    let mut steps = PluginSteps {
+        app,
+        updater,
+        update: None,
     };
-    applog::info(&format!("update {} available", update.version));
-    if !ask_to_install(app, &update.version).await {
-        applog::info("update postponed by the user");
-        return Ok(());
+    run_update(&mut steps, endpoint).await
+}
+
+fn update_error(e: tauri_plugin_updater::Error) -> AppError {
+    AppError::Network(format!("update: {e}"))
+}
+
+struct PluginSteps<'a> {
+    app: &'a AppHandle,
+    updater: Updater,
+    /// The update `check` found.
+    update: Option<Update>,
+}
+
+impl PluginSteps<'_> {
+    fn found(&self) -> Result<&Update> {
+        self.update
+            .as_ref()
+            .ok_or_else(|| AppError::InvalidInput("no update was found to install".into()))
     }
-    // A game may have started while the question was open.
-    if !should_check_updates(&current_status(app), Some(endpoint)) {
-        applog::info("update postponed: a game is being recorded");
-        return Ok(());
+}
+
+impl UpdateSteps for PluginSteps<'_> {
+    fn status(&self) -> RecorderStatus {
+        // `Idle` if the app state is not there yet.
+        app::state(self.app).map_or(RecorderStatus::Idle, |s| s.engine.status())
     }
-    applog::info(&format!("installing update {}", update.version));
-    update
-        .download_and_install(|_, _| {}, || {})
-        .await
-        .map_err(|e| e.to_string())?;
-    app.restart();
+
+    async fn check(&mut self) -> Result<Option<String>> {
+        self.update = self.updater.check().await.map_err(update_error)?;
+        Ok(self.update.as_ref().map(|u| u.version.clone()))
+    }
+
+    async fn ask(&mut self, version: &str) -> bool {
+        ask_to_install(self.app, version).await
+    }
+
+    async fn download(&mut self) -> Result<Vec<u8>> {
+        self.found()?
+            .download(|_, _| {}, || {})
+            .await
+            .map_err(update_error)
+    }
+
+    fn install(&mut self, bytes: Vec<u8>) -> Result<()> {
+        self.found()?
+            .install(bytes)
+            .map_err(|e| AppError::Io(io::Error::other(format!("update install: {e}"))))
+    }
 }
 
 /// Asks whether to install `version` now; false if the dialog cannot be shown.
@@ -146,6 +242,119 @@ mod tests {
             source: GameSource::Steam,
             steam_app_id: Some(1145360),
         }
+    }
+
+    fn buffering() -> RecorderStatus {
+        RecorderStatus::Buffering {
+            game: game(),
+            encoder: VideoEncoder::Nvenc,
+            audio: true,
+            mic_live: false,
+            missing_audio: vec![],
+        }
+    }
+
+    /// Update steps from a script: the recorder status at each `status()` call in turn
+    /// (the last one repeats), an available version, the user's answer.
+    struct FakeSteps {
+        statuses: Vec<RecorderStatus>,
+        version: Option<String>,
+        answer: bool,
+        calls: Vec<String>,
+        status_reads: std::cell::Cell<usize>,
+    }
+
+    impl FakeSteps {
+        fn new(statuses: Vec<RecorderStatus>, answer: bool) -> Self {
+            FakeSteps {
+                statuses,
+                version: Some("0.2.0".into()),
+                answer,
+                calls: Vec::new(),
+                status_reads: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl UpdateSteps for FakeSteps {
+        fn status(&self) -> RecorderStatus {
+            let read = self.status_reads.get();
+            self.status_reads.set(read + 1);
+            let i = read.min(self.statuses.len().saturating_sub(1));
+            self.statuses.get(i).cloned().unwrap_or(RecorderStatus::Idle)
+        }
+        async fn check(&mut self) -> Result<Option<String>> {
+            self.calls.push("check".into());
+            Ok(self.version.clone())
+        }
+        async fn ask(&mut self, version: &str) -> bool {
+            self.calls.push(format!("ask {version}"));
+            self.answer
+        }
+        async fn download(&mut self) -> Result<Vec<u8>> {
+            self.calls.push("download".into());
+            Ok(vec![1, 2, 3])
+        }
+        fn install(&mut self, bytes: Vec<u8>) -> Result<()> {
+            self.calls.push(format!("install {} bytes", bytes.len()));
+            Ok(())
+        }
+    }
+
+    fn run(steps: &mut FakeSteps) -> Outcome {
+        tauri::async_runtime::block_on(run_update(steps, ENDPOINT)).unwrap()
+    }
+
+    fn steps_only(steps: &FakeSteps) -> Vec<String> {
+        steps.calls.clone()
+    }
+
+    #[test]
+    fn idle_after_the_download_installs() {
+        let mut steps = FakeSteps::new(vec![RecorderStatus::Idle], true);
+        assert_eq!(run(&mut steps), Outcome::Installed);
+        assert_eq!(
+            steps_only(&steps),
+            ["check", "ask 0.2.0", "download", "install 3 bytes"]
+        );
+    }
+
+    #[test]
+    fn a_game_started_during_the_download_postpones_the_install() {
+        for during in [buffering(), RecorderStatus::Paused { game: game() }] {
+            // Idle before the check and after the answer; recording once downloaded.
+            let mut steps = FakeSteps::new(
+                vec![RecorderStatus::Idle, RecorderStatus::Idle, during],
+                true,
+            );
+            assert_eq!(run(&mut steps), Outcome::Postponed);
+            assert_eq!(steps_only(&steps), ["check", "ask 0.2.0", "download"]);
+        }
+    }
+
+    #[test]
+    fn a_game_recorded_before_the_check_skips_it() {
+        let mut steps = FakeSteps::new(vec![buffering()], true);
+        assert_eq!(run(&mut steps), Outcome::Skipped);
+        assert!(steps_only(&steps).is_empty(), "{:?}", steps.calls);
+    }
+
+    #[test]
+    fn a_game_started_while_asking_postpones_before_the_download() {
+        let mut steps = FakeSteps::new(vec![RecorderStatus::Idle, buffering()], true);
+        assert_eq!(run(&mut steps), Outcome::Postponed);
+        assert_eq!(steps_only(&steps), ["check", "ask 0.2.0"]);
+    }
+
+    #[test]
+    fn later_or_no_update_installs_nothing() {
+        let mut later = FakeSteps::new(vec![RecorderStatus::Idle], false);
+        assert_eq!(run(&mut later), Outcome::Declined);
+        assert_eq!(steps_only(&later), ["check", "ask 0.2.0"]);
+        let mut none = FakeSteps::new(vec![RecorderStatus::Idle], true);
+        none.version = None;
+        assert_eq!(run(&mut none), Outcome::NoUpdate);
+        assert_eq!(steps_only(&none), ["check"]);
     }
 
     #[test]
