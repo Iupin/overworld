@@ -204,6 +204,46 @@ describe("App", () => {
     });
   });
 
+  // vitest's mocks handle the promises they return themselves, so the unhandled-rejection
+  // part is proven by lib/listeners.test.ts; this checks the view keeps working.
+  it("keeps working when an event subscription fails, without an unhandled rejection", async () => {
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    try {
+      vi.mocked(onStatusChanged).mockRejectedValue(new Error("event bridge unavailable"));
+      vi.mocked(onThemeChanged).mockRejectedValue(new Error("event bridge unavailable"));
+      vi.mocked(getStatus).mockResolvedValue(buffering());
+      render(<App />);
+      expect(await screen.findByText("Buffering: Hades")).toBeInTheDocument();
+      // Node reports unhandled rejections a little after the microtask queue drains.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off("unhandledRejection", unhandled);
+    }
+  });
+
+  it("does not show a failed theme as a status error", async () => {
+    vi.mocked(getStatus).mockResolvedValue(buffering());
+    vi.mocked(getTheme).mockRejectedValue({ kind: "network", message: "artwork server down" });
+    render(<App />);
+    expect(await screen.findByText("Buffering: Hades")).toBeInTheDocument();
+    await vi.waitFor(() => expect(getTheme).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.queryByText(/artwork server down/)).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Buffering: Hades");
+  });
+
+  it("shows a status error when the status cannot be read, until a status arrives", async () => {
+    vi.mocked(getStatus).mockRejectedValue({ kind: "io", message: "the app is still starting" });
+    render(<App />);
+    expect(await screen.findByText("the app is still starting")).toBeInTheDocument();
+    await vi.waitFor(() => expect(onStatusChanged).toHaveBeenCalled());
+    act(() => statusHandler({ state: "idle" }));
+    expect(screen.getByText("Idle")).toBeInTheDocument();
+    expect(screen.queryByText("the app is still starting")).not.toBeInTheDocument();
+  });
+
   it("navigates between Library, Settings and About", async () => {
     const user = userEvent.setup();
     render(<App />);

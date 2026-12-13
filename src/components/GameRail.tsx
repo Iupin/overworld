@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listGames, onClipSaved, onLibraryChanged } from "../api";
+import { keepListening } from "../lib/listeners";
 import type { GameCount } from "../types";
 
 interface Props {
@@ -29,12 +30,10 @@ export default function GameRail({ selected, onSelect, reloadKey }: Props) {
   }, [reload, reloadKey]);
 
   useEffect(() => {
-    const subscriptions = [onClipSaved(reload), onLibraryChanged(reload)];
+    const stopListening = keepListening([onClipSaved(reload), onLibraryChanged(reload)]);
     return () => {
       loadSeq.current++;
-      for (const subscription of subscriptions) {
-        subscription.then((unlisten) => unlisten()).catch(() => {});
-      }
+      stopListening();
     };
   }, [reload]);
 

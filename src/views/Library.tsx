@@ -15,6 +15,7 @@ import Player from "../components/Player";
 import TagEditor from "../components/TagEditor";
 import { errorMessage } from "../lib/errors";
 import { applyQuery, type SortKey } from "../lib/filter";
+import { keepListening } from "../lib/listeners";
 import type { Clip } from "../types";
 
 interface Props {
@@ -85,7 +86,7 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
       .then((s) => !cancelled && setHotkey(s.hotkey))
       .catch(() => {});
 
-    const subscriptions = [
+    const stopListening = keepListening([
       onClipSaved((clip) => {
         savedDuringLoad.current.push({ seq: loadSeq.current, clip });
         setClips((cs) => upsert(cs ?? [], clip));
@@ -94,7 +95,7 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
         load(listClips);
         loadTags();
       }),
-    ];
+    ]);
     const onFocus = () => load(rescanLibrary, () => onMutatedRef.current?.());
     window.addEventListener("focus", onFocus);
 
@@ -102,9 +103,7 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
       cancelled = true;
       loadSeq.current++;
       window.removeEventListener("focus", onFocus);
-      for (const subscription of subscriptions) {
-        subscription.then((unlisten) => unlisten()).catch(() => {});
-      }
+      stopListening();
     };
   }, [load, loadTags]);
 

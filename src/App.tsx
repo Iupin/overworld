@@ -3,6 +3,7 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { getSettings, getStatus, getTheme, onStatusChanged, onThemeChanged } from "./api";
 import { errorMessage } from "./lib/errors";
+import { keepListening } from "./lib/listeners";
 import GameRail from "./components/GameRail";
 import { applyTheme } from "./theme";
 import type { RecorderStatus, Settings as AppSettings } from "./types";
@@ -59,7 +60,8 @@ export default function App() {
 
   useEffect(() => {
     let cancelled = false;
-    const subscriptions = [
+    // A failed subscription only means no live updates; the initial fetch still shows state.
+    const stopListening = keepListening([
       onStatusChanged((s) => {
         statusEventSeen.current = true;
         setStatus(s);
@@ -70,27 +72,29 @@ export default function App() {
         themeRequest.current++; // newer than any pending getTheme(null)
         applyTheme(t);
       }),
-    ];
+    ]);
 
-    getStatus()
-      .then((s) => {
+    getStatus().then(
+      (s) => {
         if (cancelled) return;
         if (!statusEventSeen.current) setStatus(s);
         const game = s.state === "buffering" || s.state === "paused" ? s.game.id : null;
-        return getTheme(game).then((t) => {
-          if (!cancelled && !themeEventSeen.current && railGameRef.current === null) applyTheme(t);
-        });
-      })
-      .catch((e) => {
-        // A theme that fails to load keeps the default colours; only a missing status is shown.
+        getTheme(game).then(
+          (t) => {
+            if (!cancelled && !themeEventSeen.current && railGameRef.current === null) applyTheme(t);
+          },
+          // A theme that fails to load keeps the current colours; it is not a status error.
+          () => {},
+        );
+      },
+      (e) => {
         if (!cancelled && !statusEventSeen.current) setStatusError(errorMessage(e));
-      });
+      },
+    );
 
     return () => {
       cancelled = true;
-      for (const subscription of subscriptions) {
-        subscription.then((unlisten) => unlisten()).catch(() => {});
-      }
+      stopListening();
     };
   }, []);
 

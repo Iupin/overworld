@@ -165,6 +165,31 @@ describe("Player", () => {
     expect(play).toHaveBeenCalled();
   });
 
+  it("loads the rewritten file under a new URL after every mix change", async () => {
+    // The asset protocol resolves the path and ignores the query, so `?v=` only defeats
+    // the WebView's cache of the old file.
+    vi.mocked(setClipMix)
+      .mockResolvedValueOnce({ ...clip, tracks: [clip.tracks[0], { ...clip.tracks[1], inMix: false }] })
+      .mockResolvedValueOnce(clip);
+    const user = userEvent.setup();
+    render(<Harness />);
+    const seen = [video().getAttribute("src")];
+
+    await user.click(screen.getByRole("checkbox", { name: "Microphone" }));
+    await vi.waitFor(() => expect(video().getAttribute("src")).toMatch(/\?v=1$/));
+    seen.push(video().getAttribute("src"));
+    await vi.waitFor(() => expect(screen.getByRole("checkbox", { name: "Microphone" })).toBeEnabled());
+
+    await user.click(screen.getByRole("checkbox", { name: "Microphone" }));
+    await vi.waitFor(() => expect(video().getAttribute("src")).toMatch(/\?v=2$/));
+    seen.push(video().getAttribute("src"));
+
+    expect(new Set(seen).size).toBe(3);
+    for (const src of seen) expect(src?.split("?")[0]).toBe(videoSrc);
+    expect(setClipMix).toHaveBeenNthCalledWith(1, 7, [1]);
+    expect(setClipMix).toHaveBeenNthCalledWith(2, 7, [1, 2]);
+  });
+
   it("restores the same source and position when the mix change fails", async () => {
     vi.mocked(setClipMix).mockRejectedValue({ kind: "ffmpeg", message: "remix failed" });
     const user = userEvent.setup();

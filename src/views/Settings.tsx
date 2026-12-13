@@ -36,6 +36,14 @@ interface Props {
 
 type ErrorChannel = "general" | "hotkey";
 
+/** Lists loaded when the view opens. Their errors stay until that list loads again. */
+type LoadSource = "mics" | "apps" | "about";
+const LOAD_ERROR_PREFIX: Record<LoadSource, string> = {
+  mics: "Microphones could not be listed",
+  apps: "Applications playing sound could not be listed",
+  about: "The Windows version could not be checked",
+};
+
 const clampSeconds = (n: number) =>
   Math.min(MAX_CLIP_SECONDS, Math.max(MIN_CLIP_SECONDS, Math.round(n)));
 
@@ -50,7 +58,18 @@ const onEnter = (action: () => void) => (e: KeyboardEvent<HTMLInputElement>) => 
 };
 
 export default function Settings({ settings, onChange }: Props) {
+  // Errors of changes (and of the folder and exe pickers); cleared by the next success.
   const [error, setError] = useState<string | null>(null);
+  // Errors of the lists loaded on open, kept apart so a successful change does not hide them.
+  const [loadErrors, setLoadErrors] = useState<Partial<Record<LoadSource, string>>>({});
+  const setLoadError = useCallback((source: LoadSource, e: unknown | null) => {
+    setLoadErrors((current) => {
+      const next = { ...current };
+      if (e === null) delete next[source];
+      else next[source] = errorMessage(e);
+      return next;
+    });
+  }, []);
   const [hotkeyError, setHotkeyError] = useState<string | null>(null);
   const [mics, setMics] = useState<AudioDevice[] | null>(null);
   const [audioApps, setAudioApps] = useState<AudioApp[]>([]);
@@ -77,9 +96,10 @@ export default function Settings({ settings, onChange }: Props) {
     (op: (current: AppSettings) => Promise<AppSettings> | null, channel: ErrorChannel = "general") => {
       const setChannelError = channel === "hotkey" ? setHotkeyError : setError;
       const next = queue.current.then(async () => {
-        const pending = op(confirmed.current);
-        if (!pending) return;
         try {
+          // Inside the try: an op that throws synchronously must not break the queue.
+          const pending = op(confirmed.current);
+          if (!pending) return;
           const result = await pending;
           confirmed.current = result;
           setChannelError(null);
@@ -112,9 +132,12 @@ export default function Settings({ settings, onChange }: Props) {
 
   const loadAudioApps = useCallback(() => {
     listAudioApps()
-      .then(setAudioApps)
-      .catch((e) => setError(errorMessage(e)));
-  }, []);
+      .then((apps) => {
+        setAudioApps(apps);
+        setLoadError("apps", null);
+      })
+      .catch((e) => setLoadError("apps", e));
+  }, [setLoadError]);
 
   useEffect(() => {
     let cancelled = false;
@@ -123,18 +146,18 @@ export default function Settings({ settings, onChange }: Props) {
       .catch((e) => {
         if (cancelled) return;
         setMics([]);
-        setError(errorMessage(e));
+        setLoadError("mics", e);
       });
     listAudioApps()
       .then((apps) => !cancelled && setAudioApps(apps))
-      .catch((e) => !cancelled && setError(errorMessage(e)));
+      .catch((e) => !cancelled && setLoadError("apps", e));
     getAbout()
       .then((a) => !cancelled && setLegacy(a.legacyCapture))
-      .catch((e) => !cancelled && setError(errorMessage(e)));
+      .catch((e) => !cancelled && setLoadError("about", e));
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [setLoadError]);
 
   // ---- Clips folder ----
 
@@ -230,6 +253,14 @@ export default function Settings({ settings, onChange }: Props) {
   return (
     <div className="ow-page">
       <h1 className="ow-view-title">Settings</h1>
+      {(Object.keys(LOAD_ERROR_PREFIX) as LoadSource[]).map(
+        (source) =>
+          loadErrors[source] && (
+            <p key={source} className="ow-error" role="alert">
+              {LOAD_ERROR_PREFIX[source]}: {loadErrors[source]}
+            </p>
+          ),
+      )}
       {error && (
         <p className="ow-error" role="alert">
           {error}
@@ -516,7 +547,7 @@ export default function Settings({ settings, onChange }: Props) {
         </fieldset>
 
         <p className="ow-note">
-          Changing the microphone or applications while a game is running restarts the recording buffer.
+          Adding or removing the microphone or applications while a game is running restarts the recording buffer.
         </p>
       </section>
 
