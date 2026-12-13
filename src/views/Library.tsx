@@ -48,6 +48,8 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [text, setText] = useState("");
   const [filterTags, setFilterTags] = useState<string[]>([]);
+  // Text typed in the tag filter, applied live before it becomes a tag.
+  const [tagText, setTagText] = useState("");
   const [sortIndex, setSortIndex] = useState(0);
   const [playingId, setPlayingId] = useState<number | null>(null);
 
@@ -112,8 +114,8 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
 
   const { sort, ascending } = SORTS[sortIndex];
   const shown = useMemo(
-    () => (clips ? applyQuery(clips, { gameId, tags: filterTags, text, sort, ascending }) : []),
-    [clips, gameId, filterTags, text, sort, ascending],
+    () => (clips ? applyQuery(clips, { gameId, tags: filterTags, tagText, text, sort, ascending }) : []),
+    [clips, gameId, filterTags, tagText, text, sort, ascending],
   );
   const playing = clips?.find((c) => c.id === playingId) ?? null;
 
@@ -170,6 +172,8 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
             }}
             label="Filter by tag"
             placeholder="Filter by tag"
+            mode="filter"
+            onDraftChange={setTagText}
           />
           <select
             className="ow-input ow-sort"

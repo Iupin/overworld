@@ -53,6 +53,12 @@ describe("applyQuery", () => {
     expect(ids(applyQuery(all, query({ tags: ["boss"] })))).toEqual([2, 1]);
   });
 
+  it("filters live by typed tag text: a tag containing it, case-insensitively", () => {
+    expect(ids(applyQuery(all, query({ tagText: "FUN" })))).toEqual([3, 1]);
+    expect(ids(applyQuery(all, query({ tagText: "  " })))).toEqual([2, 3, 1]);
+    expect(ids(applyQuery(all, query({ tags: ["boss"], tagText: "fun" })))).toEqual([1]);
+  });
+
   it("matches tags regardless of case", () => {
     expect(ids(applyQuery(all, query({ tags: ["Funny"] })))).toEqual([3, 1]);
   });

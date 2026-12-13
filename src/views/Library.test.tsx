@@ -8,6 +8,8 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 vi.mock("../api", () => ({
+  // Game artwork for the icons: none cached (the default theme).
+  getTheme: vi.fn(async () => ({ gameId: null, dominant: "#1b1d23", accent: "#7aa2f7", surface: "#111318", text: "#f2f2f2", heroPath: null, coverPath: null, logoPath: null })),
   listClips: vi.fn(),
   listTags: vi.fn(),
   getSettings: vi.fn(),
@@ -132,6 +134,51 @@ describe("Library", () => {
     const filters = screen.getByRole("search", { name: "Filters" });
     await user.click(within(filters).getByRole("button", { name: "Remove tag funny" }));
     expect(cardNames()).toHaveLength(3);
+  });
+
+  it("applies a tag picked from the suggestions at once", async () => {
+    await renderLibrary();
+    const input = screen.getByLabelText("Filter by tag");
+    await vi.waitFor(() => expect(document.querySelector("datalist option[value='funny']")).not.toBeNull());
+    // Picking a suggestion (click or keyboard) replaces the field's text in one step.
+    fireEvent.change(input, { target: { value: "funny" } });
+    expect(cardNames()).toEqual(["Boss run"]);
+    const filters = screen.getByRole("search", { name: "Filters" });
+    expect(within(filters).getByRole("button", { name: "Remove tag funny" })).toBeInTheDocument();
+    expect(input).toHaveValue("");
+  });
+
+  it("filters live as the user types, and clearing the field removes the filter", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    const input = screen.getByLabelText("Filter by tag");
+    await user.type(input, "fun");
+    expect(cardNames()).toEqual(["Boss run"]);
+    // Typing does not turn the text into a tag by itself.
+    const filters = screen.getByRole("search", { name: "Filters" });
+    expect(within(filters).queryByRole("button", { name: /^Remove tag/ })).toBeNull();
+    await user.type(input, "zz");
+    expect(screen.getByText("No clips match.")).toBeInTheDocument();
+    await user.clear(input);
+    expect(cardNames()).toHaveLength(3);
+  });
+
+  it("Enter completes typed text to the one matching tag and otherwise keeps the text", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    const input = screen.getByLabelText("Filter by tag");
+    await vi.waitFor(() => expect(document.querySelector("datalist option[value='funny']")).not.toBeNull());
+    await user.type(input, "FUN{Enter}");
+    const filters = screen.getByRole("search", { name: "Filters" });
+    expect(within(filters).getByRole("button", { name: "Remove tag funny" })).toBeInTheDocument();
+    expect(input).toHaveValue("");
+    expect(cardNames()).toEqual(["Boss run"]);
+
+    // Text that matches no tag stays as typed (still filtering live); nothing else happens.
+    await user.type(input, "nothing{Enter}");
+    expect(input).toHaveValue("nothing");
+    expect(within(filters).getAllByRole("button", { name: /^Remove tag/ })).toHaveLength(1);
+    expect(screen.getByText("No clips match.")).toBeInTheDocument();
   });
 
   it("commits a rename on Enter", async () => {

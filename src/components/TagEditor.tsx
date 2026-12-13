@@ -1,7 +1,12 @@
 // Editing a list of tags: Enter or comma adds (with autocomplete from known tags), × removes.
 // Used for a clip's tags and for the Library's tag filter.
+//
+// In "filter" mode (the Library's tag filter) the field acts at once: picking a suggestion
+// (click or keyboard) adds it straight away, the typed text is reported as it changes
+// (`onDraftChange`, a live filter), and Enter adds the known tag the text names (exactly, or
+// the only one containing it) and otherwise leaves the text as it is.
 
-import { useId, useState, type KeyboardEvent } from "react";
+import { useId, useState, type ChangeEvent, type KeyboardEvent } from "react";
 
 interface Props {
   tags: string[];
@@ -12,10 +17,30 @@ interface Props {
   /** Accessible name of the input. */
   label: string;
   placeholder?: string;
+  /** "filter": picks apply at once and the draft is reported live (see above). */
+  mode?: "edit" | "filter";
+  /** Filter mode: the text in the field, as it changes ("" when cleared or added). */
+  onDraftChange?: (draft: string) => void;
 }
 
-export default function TagEditor({ tags, suggestions, onChange, label, placeholder }: Props) {
-  const [draft, setDraft] = useState("");
+/** Input types of ordinary typing, pasting and undo; anything else that replaces the whole
+ *  value (a datalist pick is "insertReplacementText", or none) counts as a pick. */
+const TYPED = /^(insertText|insertCompositionText|insertFromPaste|insertFromDrop|insertLineBreak|delete|history)/;
+
+export default function TagEditor({
+  tags,
+  suggestions,
+  onChange,
+  label,
+  placeholder,
+  mode = "edit",
+  onDraftChange,
+}: Props) {
+  const [draft, setDraftState] = useState("");
+  const setDraft = (value: string) => {
+    setDraftState(value);
+    if (mode === "filter") onDraftChange?.(value);
+  };
   const [busy, setBusy] = useState(false);
   const listId = useId();
   const has = (tag: string) => tags.some((t) => t.toLocaleLowerCase() === tag.toLocaleLowerCase());
@@ -29,9 +54,15 @@ export default function TagEditor({ tags, suggestions, onChange, label, placehol
     }
   }
 
-  async function add() {
+  const offered = suggestions.filter((s) => !has(s));
+  const known = (text: string) => {
+    const lower = text.toLocaleLowerCase();
+    return suggestions.find((s) => s.toLocaleLowerCase() === lower);
+  };
+
+  async function add(text = draft) {
     if (busy) return;
-    const tag = draft.trim();
+    const tag = text.trim();
     if (!tag || has(tag)) {
       setDraft("");
       return;
@@ -39,11 +70,33 @@ export default function TagEditor({ tags, suggestions, onChange, label, placehol
     if (await commit([...tags, tag])) setDraft("");
   }
 
+  /** Filter mode's Enter: the known tag the text names, else nothing (the text stays). */
+  function addKnown() {
+    const text = draft.trim().toLocaleLowerCase();
+    if (!text) return;
+    const exact = known(text);
+    const containing = offered.filter((s) => s.toLocaleLowerCase().includes(text));
+    const tag = exact ?? (containing.length === 1 ? containing[0] : undefined);
+    if (tag) void add(tag);
+  }
+
   function onKeyDown(e: KeyboardEvent<HTMLInputElement>) {
-    if (e.key === "Enter" || e.key === ",") {
+    if (e.key === "Enter" || (e.key === "," && mode === "edit")) {
       e.preventDefault();
-      void add();
+      if (mode === "filter") addKnown();
+      else void add();
     }
+  }
+
+  function onInput(e: ChangeEvent<HTMLInputElement>) {
+    const value = e.target.value;
+    const inputType = (e.nativeEvent as InputEvent).inputType ?? "";
+    const picked = mode === "filter" && !TYPED.test(inputType) ? known(value) : undefined;
+    if (picked && !busy) {
+      void add(picked);
+      return;
+    }
+    setDraft(value);
   }
 
   return (
@@ -71,13 +124,11 @@ export default function TagEditor({ tags, suggestions, onChange, label, placehol
         // Read-only rather than disabled while saving, so focus stays for the next tag.
         readOnly={busy}
         aria-busy={busy}
-        onChange={(e) => setDraft(e.target.value)}
+        onChange={onInput}
         onKeyDown={onKeyDown}
       />
       <datalist id={listId}>
-        {suggestions
-          .filter((s) => !has(s))
-          .map((s) => (
+        {offered.map((s) => (
             <option key={s} value={s} />
           ))}
       </datalist>
