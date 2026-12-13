@@ -24,6 +24,8 @@ export default function Player({ clip, onClose, onChanged }: Props) {
   // The ticks being saved; null when the clip's own `inMix` values are shown.
   const [pending, setPending] = useState<number[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // The video failed to load (file gone, unreadable, or outside what the app may read).
+  const [unplayable, setUnplayable] = useState(false);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -43,6 +45,7 @@ export default function Player({ clip, onClose, onChanged }: Props) {
     try {
       const updated = await setClipMix(clip.id, next);
       onChanged(updated);
+      setUnplayable(false);
       setVersion((v) => v + 1);
     } catch (e) {
       setError(errorMessage(e));
@@ -88,13 +91,24 @@ export default function Player({ clip, onClose, onChanged }: Props) {
             Close
           </button>
         </div>
+        {unplayable && (
+          <p className="ow-error" role="alert">
+            This clip could not be played: <span className="ow-path">{clip.path}</span>
+          </p>
+        )}
         <video
           ref={videoRef}
           className="ow-player-video"
           src={released ? undefined : `${convertFileSrc(clip.path)}?v=${version}`}
           controls
           autoPlay
-          onLoadedMetadata={onLoadedMetadata}
+          hidden={unplayable}
+          onLoadedMetadata={() => {
+            setUnplayable(false);
+            onLoadedMetadata();
+          }}
+          // While the file is let go for a remix there is no source; that is not a failure.
+          onError={() => !released && setUnplayable(true)}
         />
         {clip.tracks.length > 0 && (
           <fieldset className="ow-tracks">

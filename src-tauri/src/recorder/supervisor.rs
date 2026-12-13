@@ -9,7 +9,7 @@
 //! (in a new folder). The thread never holds a lock while it waits on a process.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -34,6 +34,9 @@ use crate::types::{
 /// switch the session to Monitor capture.
 const EARLY_EXIT: Duration = Duration::from_secs(3);
 const EARLY_EXITS_FOR_FALLBACK: u32 = 2;
+/// A CPU-encoder video run that lasts this long after a hardware encoder kept failing proves
+/// the fallback: the recorder then uses the CPU encoder for the rest of the app run.
+const CPU_FALLBACK_PROVEN: Duration = Duration::from_secs(3);
 /// A process that ran this long has its restart backoff reset.
 const STABLE_RUN: Duration = Duration::from_secs(30);
 /// Segments kept beyond the clip length.
@@ -151,6 +154,10 @@ pub(crate) struct SessionConfig {
     pub settings: Settings,
     /// The session's folder; each epoch gets a folder inside it.
     pub dir: PathBuf,
+    /// Shared with the recorder: set once a session has fallen back to the CPU encoder and
+    /// that works, so later sessions of this app run start with it (see
+    /// [`Session::fall_back_to_cpu`]). Never written to the encoder cache.
+    pub cpu_fallback: Arc<AtomicBool>,
 }
 
 struct VideoRun {
@@ -192,6 +199,9 @@ pub(crate) struct Session {
     lists_size: u64,
     /// Slot labels of the audio segments in the current epoch (`None`: none recorded).
     epoch_audio_layout: Option<Vec<String>>,
+    /// The session switched to the CPU encoder after the hardware one kept failing, and the
+    /// CPU run has not yet lasted [`CPU_FALLBACK_PROVEN`].
+    cpu_trial: bool,
 }
 
 impl Session {
@@ -238,6 +248,7 @@ impl Session {
             last_housekeeping: Instant::now(),
             lists_size: 0,
             epoch_audio_layout: None,
+            cpu_trial: false,
         };
         // Audio first: its pipe must exist before its ffmpeg starts.
         if let Err(e) = session.start_audio() {
@@ -412,6 +423,19 @@ impl Session {
                 self.on_video_exit(age, &message);
             }
         }
+        if self.cpu_trial
+            && self
+                .video
+                .as_ref()
+                .is_some_and(|run| run.child.age() >= CPU_FALLBACK_PROVEN)
+        {
+            self.cpu_trial = false;
+            self.cfg.cpu_fallback.store(true, Ordering::SeqCst);
+            crate::applog::warn(
+                "the CPU encoder works where the hardware encoder failed: using the CPU \
+                 encoder for the rest of this run (the encoder choice on disk is unchanged)",
+            );
+        }
         if self.video.is_none() && self.video_restart_at.is_some_and(|at| now >= at) {
             self.video_restart_at = None;
             self.start_video_or_retry();
@@ -458,8 +482,34 @@ impl Session {
                 self.start_video_or_retry();
             }
             AfterExit::RetryIn(delay) => self.video_restart_at = Some(Instant::now() + delay),
+            AfterExit::GiveUp if self.cfg.encoder != VideoEncoder::Cpu => {
+                self.fall_back_to_cpu(message)
+            }
             AfterExit::GiveUp => self.fail(format!("video capture keeps failing ({message})")),
         }
+    }
+
+    /// The hardware encoder's retries are used up: tries this session once more with the
+    /// CPU encoder (the probe encodes CPU frames, while recording feeds GPU frames, which
+    /// can fail on some hybrid-GPU laptops). Capture starts over in the configured mode,
+    /// with fresh retries; if the CPU encoder also gives up, the session fails as before.
+    fn fall_back_to_cpu(&mut self, message: &str) {
+        crate::applog::warn(&format!(
+            "video with {} keeps failing ({}); retrying with the CPU encoder ({})",
+            crate::encoder::ffmpeg_name(self.cfg.encoder.clone()),
+            crate::applog::last_lines(message, 3),
+            crate::encoder::ffmpeg_name(VideoEncoder::Cpu)
+        ));
+        self.stop_video();
+        self.cfg.encoder = VideoEncoder::Cpu;
+        self.cpu_trial = true;
+        self.video_restarts = VideoRestarts::default();
+        self.video_restart_at = None;
+        self.mode = self.cfg.capture_mode.clone();
+        if self.mode != CaptureMode::Monitor {
+            self.paused = false;
+        }
+        self.start_video_or_retry();
     }
 
     fn start_video_or_retry(&mut self) {
@@ -557,7 +607,7 @@ impl Session {
         let mut args = video_args(&spec);
         set_segment_list(&mut args, &self.dir.join(video_list_name(start_number)));
         if self.cfg.source != RecordSource::Capture {
-            args = test_source_args(args, self.cfg.settings.fps);
+            args = test_source_args(args, self.cfg.settings.fps, &self.cfg.encoder);
         }
         let child = FfmpegChild::spawn(&self.cfg.ffmpeg, &args)?;
         lock(&self.view).video_pid = Some(child.id());
@@ -726,21 +776,28 @@ fn set_segment_list(args: &mut [String], list: &Path) {
 }
 
 /// Test source: the window or monitor input becomes a real-time `testsrc` and the encoder a
-/// software one, keeping the epoch, keyframe and segment arguments.
-fn test_source_args(args: Vec<String>, fps: u32) -> Vec<String> {
+/// software one, keeping the epoch, keyframe and segment arguments. With a hardware
+/// `encoder` the codec is one ffmpeg does not have, so the video process fails at once like
+/// a hardware encoder that cannot record (for the CPU-fallback test).
+fn test_source_args(args: Vec<String>, fps: u32, encoder: &VideoEncoder) -> Vec<String> {
+    let codec = if *encoder == VideoEncoder::Cpu {
+        "mpeg2video"
+    } else {
+        "overworld_unavailable_test_encoder"
+    };
     let input = args.iter().position(|a| a == "-i").map(|i| i + 1);
-    let encoder = args.iter().position(|a| a == "-vf");
+    let filters = args.iter().position(|a| a == "-vf");
     let keyframes = args.iter().position(|a| a == "-force_key_frames");
-    let (Some(input), Some(encoder), Some(keyframes)) = (input, encoder, keyframes) else {
+    let (Some(input), Some(filters), Some(keyframes)) = (input, filters, keyframes) else {
         return args;
     };
-    let mut out: Vec<String> = args[..encoder].to_vec();
+    let mut out: Vec<String> = args[..filters].to_vec();
     out[input] = format!("testsrc=size=320x240:rate={fps},realtime");
     for a in [
         "-vf",
         &format!("fps={fps}"),
         "-c:v",
-        "mpeg2video",
+        codec,
         "-g",
         &fps.to_string(),
         "-b:v",
@@ -864,7 +921,7 @@ mod tests {
             buffer_dir: PathBuf::from(r"C:\b"),
             start_number: 4,
         };
-        let args = test_source_args(video_args(&spec), 30);
+        let args = test_source_args(video_args(&spec), 30, &VideoEncoder::Cpu);
         let joined = args.join(" ");
         assert!(
             joined.contains(

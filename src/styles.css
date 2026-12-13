@@ -631,6 +631,14 @@ select {
   white-space: nowrap;
 }
 
+.ow-player-video[hidden] {
+  display: none;
+}
+
+.ow-path {
+  word-break: break-all;
+}
+
 .ow-player-video {
   width: 100%;
   max-height: 70vh;

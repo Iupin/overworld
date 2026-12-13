@@ -17,7 +17,7 @@ pub mod supervisor;
 mod tests;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
@@ -80,6 +80,9 @@ struct Inner {
     /// before `state`, never while waiting on a process, a thread or a save.
     notify: Mutex<()>,
     sessions: AtomicU64,
+    /// Set by a session whose hardware encoder failed and whose CPU fallback works: later
+    /// sessions of this app run start with the CPU encoder.
+    cpu_fallback: Arc<AtomicBool>,
     /// One-shot hook that holds the next save open after it selected its segments.
     #[cfg(test)]
     save_gate: Mutex<Option<(Arc<save::SaveGate>, u32)>>,
@@ -135,6 +138,7 @@ impl Recorder {
                 control: Mutex::new(()),
                 notify: Mutex::new(()),
                 sessions: AtomicU64::new(0),
+                cpu_fallback: Arc::new(AtomicBool::new(false)),
                 #[cfg(test)]
                 save_gate: Mutex::new(None),
             }),
@@ -158,9 +162,14 @@ impl Recorder {
             .buffer_root
             .join(format!("session-{}-{id}", std::process::id()));
         let (tx, rx) = std::sync::mpsc::channel();
+        let encoder = if inner.cpu_fallback.load(Ordering::SeqCst) {
+            VideoEncoder::Cpu
+        } else {
+            inner.deps.encoder.clone()
+        };
         let cfg = SessionConfig {
             ffmpeg: inner.deps.ffmpeg.clone(),
-            encoder: inner.deps.encoder.clone(),
+            encoder,
             capture_mode: inner.deps.modes.0.clone(),
             audio_mode: inner.deps.modes.1.clone(),
             source: inner.source.clone(),
@@ -169,6 +178,7 @@ impl Recorder {
             target,
             settings: settings.clone(),
             dir: dir.clone(),
+            cpu_fallback: inner.cpu_fallback.clone(),
         };
         let started = Session::start(cfg, tx.clone()).and_then(|(session, view)| {
             let status = session.status();

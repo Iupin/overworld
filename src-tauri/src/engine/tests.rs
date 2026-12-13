@@ -352,7 +352,12 @@ fn a_start_replacing_another_game_shows_the_default_theme_at_once() {
     assert_eq!(f.shell.themes(), [Some("steam:1".to_string()), None]);
     release.send(()).unwrap();
     eventually("second theme", || {
-        f.shell.themes() == [Some("steam:1".to_string()), None, Some("steam:2".to_string())]
+        f.shell.themes()
+            == [
+                Some("steam:1".to_string()),
+                None,
+                Some("steam:2".to_string()),
+            ]
     });
 }
 
@@ -363,11 +368,7 @@ fn a_second_start_of_the_same_game_keeps_its_theme() {
     eventually("theme", || f.shell.themes().len() == 1);
     f.engine.on_detect(started("steam:1", 8));
     settle();
-    assert!(
-        !f.shell.themes().contains(&None),
-        "{:?}",
-        f.shell.themes()
-    );
+    assert!(!f.shell.themes().contains(&None), "{:?}", f.shell.themes());
 }
 
 /// A re-probe that answers from a script (`true` = an encoder works), counting its calls,
@@ -492,7 +493,9 @@ fn a_re_probe_that_ends_after_shutdown_starts_nothing() {
     eventually("re-probe running", || probes.calls() == 1);
     f.engine.shutdown();
     release.send(()).unwrap();
-    eventually("re-probe finished", || !f.engine.probing.load(Ordering::SeqCst));
+    eventually("re-probe finished", || {
+        !f.engine.probing.load(Ordering::SeqCst)
+    });
     settle();
     assert!(f.calls().is_empty(), "{:?}", f.calls());
 }

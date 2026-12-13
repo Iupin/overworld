@@ -22,7 +22,9 @@ interface Props {
   /** The game selected in the rail; null = all clips. */
   gameId: string | null;
   /** Called when clips may have come or gone (a delete, or a rescan on window focus), so
-   *  the game rail can reload its counts. The backend emits no event for either. */
+   *  the game rail can reload its counts at once. (The backend also emits `library-changed`
+   *  for these, which this view and the rail both listen to; this keeps the rail in step
+   *  even if that event is missed.) */
   onLibraryMutated?: () => void;
 }
 

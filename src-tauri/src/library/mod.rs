@@ -5,3 +5,4 @@ pub mod names;
 pub mod rescan;
 
 pub use db::{normalize_tag, Library, NewClip};
+pub use rescan::FileProbe;

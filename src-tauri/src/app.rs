@@ -31,7 +31,9 @@ use crate::hotkey;
 use crate::library::names::remove_stale_recorder_temps;
 use crate::library::{Library, NewClip};
 use crate::platform;
-use crate::recorder::{self, command::probe_titles_args, Recorder, SavedClip};
+use crate::library::FileProbe;
+use crate::recorder::command::{clip_track_titles, probe_titles_args};
+use crate::recorder::{self, Recorder, SavedClip};
 use crate::settings;
 use crate::theme;
 use crate::types::{
@@ -138,6 +140,8 @@ pub struct AppState {
     /// What failed or crashed moves left to repair; repaired at startup and before every
     /// rescan and move.
     pending: PendingRepoints,
+    /// Folders added to the webview's asset scope for library clips (lowercased).
+    allowed_dirs: Mutex<std::collections::HashSet<String>>,
 }
 
 impl AppState {
@@ -161,6 +165,7 @@ impl AppState {
             moving: AtomicBool::new(false),
             scan_or_move: Mutex::new(()),
             journal: MoveJournal::default(),
+            allowed_dirs: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -270,7 +275,20 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
              folder and does not manage autostart"
         ));
     }
-    let settings = settings::load(&paths.settings_file);
+    let settings = match settings::try_load(&paths.settings_file) {
+        Ok(settings) => settings,
+        Err(e) => {
+            // Left untouched on disk: nothing is saved over it unless the user changes a
+            // setting in this run.
+            applog::error(&format!("settings not loaded; running with defaults: {e}"));
+            notify(
+                &handle,
+                "Overworld could not read its settings file (another program may be using \
+                 it). Close that program and restart Overworld.",
+            );
+            Settings::default()
+        }
+    };
     let library = match Library::open(&paths.db_file) {
         Ok(library) => {
             applog::info(&format!("library opened: {}", paths.db_file.display()));
@@ -352,6 +370,8 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
                     }
                 }
             }
+            // Clips left in an earlier clips folder stay playable.
+            allow_library_dirs(&handle, &state);
             let ffmpeg = ffmpeg_path();
             applog::info(&format!(
                 "bundled ffmpeg: {}{}",
@@ -391,6 +411,46 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
 pub fn allow_asset_dir(app: &AppHandle, dir: &Path) {
     if let Err(e) = app.asset_protocol_scope().allow_directory(dir, true) {
         applog::warn(&format!("cannot allow {} for the webview: {e}", dir.display()));
+    }
+}
+
+/// The folders that hold the library's clips, for the asset scope: the parent of each
+/// clip's game folder (`<clips folder>\<game>\<clip>.mp4` gives `<clips folder>`), once
+/// each (compared case-insensitively), in first-seen order, and only those that `exists`.
+/// Covers clips left in an earlier clips folder ("Don't move"). A clip with no game folder
+/// (directly in a drive root) adds nothing.
+pub fn clip_folder_parents(clips: &[Clip], exists: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for clip in clips {
+        let Some(parent) = clip.path.parent().and_then(Path::parent) else {
+            continue;
+        };
+        if parent.as_os_str().is_empty() {
+            continue;
+        }
+        let key = parent.to_string_lossy().to_lowercase();
+        if seen.insert(key) && exists(parent) {
+            out.push(parent.to_path_buf());
+        }
+    }
+    out
+}
+
+/// Allows the webview to play every clip in the library ([`clip_folder_parents`]), not only
+/// those in the current clips folder. Folders allowed before are not allowed again.
+fn allow_library_dirs(app: &AppHandle, state: &AppState) {
+    let clips = match state.library.list_clips() {
+        Ok(clips) => clips,
+        Err(e) => {
+            applog::warn(&format!("cannot list clips for the webview's scope: {e}"));
+            return;
+        }
+    };
+    for dir in clip_folder_parents(&clips, Path::is_dir) {
+        if lock(&state.allowed_dirs).insert(dir.to_string_lossy().to_lowercase()) {
+            allow_asset_dir(app, &dir);
+        }
     }
 }
 
@@ -668,12 +728,7 @@ fn save_failure_message(failure: &SaveFailure) -> String {
 /// Normalises allowed apps with [`settings::normalize_app`], dropping invalid entries and
 /// duplicates (first one wins). More than [`audio::MAX_APPS`] is `InvalidInput`.
 pub fn normalize_apps(apps: &[String]) -> Result<Vec<String>> {
-    let mut out: Vec<String> = Vec::new();
-    for app in apps.iter().filter_map(|a| settings::normalize_app(a)) {
-        if !out.contains(&app) {
-            out.push(app);
-        }
-    }
+    let out = normalize_exe_names(apps);
     if out.len() > audio::MAX_APPS {
         return Err(AppError::InvalidInput(format!(
             "at most {} applications can be recorded, got {}",
@@ -684,14 +739,28 @@ pub fn normalize_apps(apps: &[String]) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// The settings `update_settings` would store: `incoming` with allowed apps normalised,
-/// validated, and with the clips folder and setup state kept from `previous` (those change
-/// only through `move_clips_dir` and `complete_setup`).
+/// Executables in the stored form ([`settings::normalize_app`]: file name only, lowercase,
+/// `.exe`), so a pasted full path matches; invalid entries and duplicates are dropped
+/// (first one wins). Used for allowed apps and ignored executables.
+pub fn normalize_exe_names(exes: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for exe in exes.iter().filter_map(|e| settings::normalize_app(e)) {
+        if !out.contains(&exe) {
+            out.push(exe);
+        }
+    }
+    out
+}
+
+/// The settings `update_settings` would store: `incoming` with allowed apps and ignored
+/// executables normalised, validated, and with the clips folder and setup state kept from
+/// `previous` (those change only through `move_clips_dir` and `complete_setup`).
 pub fn merged_settings(previous: &Settings, incoming: Settings) -> Result<Settings> {
     let mut next = incoming;
     next.clips_dir = previous.clips_dir.clone();
     next.setup_complete = previous.setup_complete;
     next.audio.allowed_apps = normalize_apps(&next.audio.allowed_apps)?;
+    next.ignored_exes = normalize_exe_names(&next.ignored_exes);
     settings::validate(&next)?;
     Ok(next)
 }
@@ -853,7 +922,7 @@ pub fn move_clips_dir(app: &AppHandle, new_dir: PathBuf, move_files: bool) -> Re
     };
     let mut rescan = |dir: &Path| {
         clips_move::rescan_with_repairs(&state.library, &state.pending, &ops, dir, |p| {
-            probe_duration_ms(&ffmpeg, p)
+            probe_clip_file(&ffmpeg, p)
         })
     };
     let result = clips_move::switch_clips_dir(
@@ -868,6 +937,7 @@ pub fn move_clips_dir(app: &AppHandle, new_dir: PathBuf, move_files: bool) -> Re
         &new_dir,
         move_files,
     );
+    allow_library_dirs(app, &state);
     let _ = app.emit(events::LIBRARY_CHANGED, ());
     result
 }
@@ -889,19 +959,7 @@ pub fn change_library<T>(app: &AppHandle, f: impl FnOnce(&Library) -> Result<T>)
 /// busy rather than waiting for the copy.
 pub fn delete_clip(app: &AppHandle, id: i64) -> Result<()> {
     let state = state(app)?;
-    let _no_scans_or_moves = loop {
-        match state.scan_or_move.try_lock() {
-            Ok(guard) => break guard,
-            Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) if state.moving.load(Ordering::SeqCst) => {
-                return Err(move_busy());
-            }
-            // A rescan; they are short.
-            Err(std::sync::TryLockError::WouldBlock) => {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-        }
-    };
+    let _no_scans_or_moves = no_scans_or_moves(&state.scan_or_move, &state.moving)?;
     clips_move::delete_clip(&state.library, &state.pending, id, |path| {
         trash::delete(path).map_err(|e| AppError::Io(io::Error::other(e.to_string())))
     })?;
@@ -909,9 +967,42 @@ pub fn delete_clip(app: &AppHandle, id: i64) -> Result<()> {
     Ok(())
 }
 
+/// Takes `scan_or_move` for a change to a clip's file or row: waits for a rescan (they are
+/// short), but while a clips-folder move runs (`moving`) refuses with the move's busy error
+/// rather than waiting for the copy.
+fn no_scans_or_moves<'a>(
+    scan_or_move: &'a Mutex<()>,
+    moving: &AtomicBool,
+) -> Result<MutexGuard<'a, ()>> {
+    loop {
+        match scan_or_move.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(p)) => return Ok(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) if moving.load(Ordering::SeqCst) => {
+                return Err(move_busy());
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+/// Renames a clip (its library entry; the file keeps its name). Refused as busy during a
+/// clips-folder move, like [`delete_clip`].
+pub fn rename_clip(app: &AppHandle, id: i64, name: &str) -> Result<Clip> {
+    let state = state(app)?;
+    let _no_scans_or_moves = no_scans_or_moves(&state.scan_or_move, &state.moving)?;
+    change_library(app, |library| library.rename_clip(id, name))
+}
+
 /// Rebuilds the clip's mix track with the bundled ffmpeg, then records the new selection.
+/// Refused as busy during a clips-folder move, like [`delete_clip`] (the move would copy
+/// the file while it is rewritten).
 pub fn set_clip_mix(app: &AppHandle, id: i64, tracks: &[u32]) -> Result<Clip> {
     let ffmpeg = ffmpeg_path();
+    let state = state(app)?;
+    let _no_scans_or_moves = no_scans_or_moves(&state.scan_or_move, &state.moving)?;
     change_library(app, |library| {
         library.set_mix(id, tracks, |clip, labels, mix| {
             recorder::remix_clip(&ffmpeg, clip, labels, mix)
@@ -935,11 +1026,12 @@ pub fn rescan_library(app: &AppHandle) -> Result<Vec<Clip>> {
         let ffmpeg = ffmpeg_path();
         let ops = LibraryMoves(&state.library);
         if clips_move::rescan_with_repairs(&state.library, &state.pending, &ops, &dir, |p| {
-            probe_duration_ms(&ffmpeg, p)
+            probe_clip_file(&ffmpeg, p)
         })? {
             let _ = app.emit(events::LIBRARY_CHANGED, ());
         }
     }
+    allow_library_dirs(app, &state);
     state.library.list_clips()
 }
 
@@ -1077,10 +1169,29 @@ pub fn parse_ffmpeg_version(stdout: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// A clip's duration, read from `ffmpeg -i` (used when a rescan finds a new file).
-fn probe_duration_ms(ffmpeg: &Path, clip: &Path) -> Option<i64> {
-    let output = run_ffmpeg(ffmpeg, &probe_titles_args(clip))?;
-    parse_duration_ms(&String::from_utf8_lossy(&output.stderr))
+/// How long a rescan's `ffmpeg -i` of one file may take before it is killed and the file
+/// counts as unreadable (the rescan goes on with the next file).
+const RESCAN_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A clip's duration and, for an Overworld clip, its source track titles, from one
+/// `ffmpeg -i` (used when a rescan finds a new file). Unreadable, or not done within
+/// [`RESCAN_PROBE_TIMEOUT`]: no duration and no tracks.
+fn probe_clip_file(ffmpeg: &Path, clip: &Path) -> FileProbe {
+    match recorder::child::run(ffmpeg, &probe_titles_args(clip), None, RESCAN_PROBE_TIMEOUT) {
+        Ok(output) => probe_from_stderr(&output.stderr),
+        Err(e) => {
+            applog::warn(&format!("cannot read {}: {e}", clip.display()));
+            FileProbe::default()
+        }
+    }
+}
+
+/// [`FileProbe`] from `ffmpeg -i` stderr.
+fn probe_from_stderr(stderr: &str) -> FileProbe {
+    FileProbe {
+        duration_ms: parse_duration_ms(stderr),
+        track_titles: clip_track_titles(stderr),
+    }
 }
 
 /// Milliseconds from the `Duration: HH:MM:SS.cc` line of `ffmpeg -i` stderr.
@@ -1363,6 +1474,21 @@ mod tests {
     }
 
     #[test]
+    fn ignored_executables_are_stored_as_file_names() {
+        let incoming = Settings {
+            ignored_exes: [r"C:\Games\X\Launcher.EXE", "launcher.exe", " crash.exe ", "notes.txt"]
+                .map(String::from)
+                .to_vec(),
+            ..Settings::default()
+        };
+        let next = merged_settings(&Settings::default(), incoming).unwrap();
+        assert_eq!(
+            next.ignored_exes,
+            vec!["launcher.exe".to_string(), "crash.exe".to_string()]
+        );
+    }
+
+    #[test]
     fn update_rejects_invalid_values() {
         let previous = Settings::default();
         let bad_hotkey = Settings {
@@ -1412,6 +1538,40 @@ mod tests {
         assert!(not_added.contains(r"saved to E:\Clips\Hades\Hades 1.mp4"));
         assert!(not_added.contains("could not be added to the library"));
         assert!(not_added.contains("next rescan"));
+    }
+
+    fn clip_at(path: &str) -> Clip {
+        Clip {
+            id: 1,
+            path: PathBuf::from(path),
+            game_id: "steam:1".into(),
+            game_name: "Hades".into(),
+            name: "x".into(),
+            created_at: 0,
+            duration_ms: 0,
+            size_bytes: 0,
+            thumbnail_path: None,
+            tags: Vec::new(),
+            tracks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn playable_folders_are_the_existing_parents_of_the_clips_game_folders() {
+        let clips = [
+            clip_at(r"D:\Clips\Hades\a.mp4"),
+            clip_at(r"D:\Clips\Halo\b.mp4"),
+            clip_at(r"d:\clips\Hades\c.mp4"),
+            clip_at(r"E:\Old clips\Hades\d.mp4"),
+            clip_at(r"F:\Unplugged\Hades\e.mp4"),
+            clip_at(r"G:\loose.mp4"),
+        ];
+        let exists = |p: &Path| !p.starts_with(r"F:\");
+        assert_eq!(
+            clip_folder_parents(&clips, exists),
+            [PathBuf::from(r"D:\Clips"), PathBuf::from(r"E:\Old clips")]
+        );
+        assert!(clip_folder_parents(&[], exists).is_empty());
     }
 
     #[test]
@@ -1518,6 +1678,61 @@ mod tests {
         );
         assert_eq!(parse_ffmpeg_version("garbage"), None);
         assert_eq!(parse_ffmpeg_version(""), None);
+    }
+
+    #[test]
+    fn a_rescan_probe_reads_duration_and_overworld_tracks() {
+        let stderr = "  Duration: 00:00:30.00, start: 0.000000, bitrate: 20456 kb/s\r\n\
+                      \x20 Stream #0:1[0x2](und): Audio: aac (default)\r\n    Metadata:\r\n      handler_name    : Mix\r\n\
+                      \x20 Stream #0:2[0x3](und): Audio: aac\r\n    Metadata:\r\n      handler_name    : Game\r\n";
+        assert_eq!(
+            probe_from_stderr(stderr),
+            FileProbe {
+                duration_ms: Some(30_000),
+                track_titles: vec!["Game".into()],
+            }
+        );
+        assert_eq!(probe_from_stderr("garbage"), FileProbe::default());
+    }
+
+    #[test]
+    fn a_rescan_probe_of_a_missing_ffmpeg_or_file_reads_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            probe_clip_file(&dir.path().join("no-ffmpeg.exe"), &dir.path().join("a.mp4")),
+            FileProbe::default()
+        );
+        assert_eq!(
+            probe_clip_file(&ffmpeg_path(), &dir.path().join("missing.mp4")),
+            FileProbe::default()
+        );
+    }
+
+    #[test]
+    fn clip_edits_are_refused_during_a_move_and_wait_for_a_rescan() {
+        let gate = Mutex::new(());
+        let moving = AtomicBool::new(false);
+        assert!(no_scans_or_moves(&gate, &moving).is_ok());
+        // A move holds the gate and is marked as moving: refused at once.
+        let held = lock(&gate);
+        moving.store(true, Ordering::SeqCst);
+        match no_scans_or_moves(&gate, &moving) {
+            Err(AppError::InvalidInput(m)) => assert!(m.contains("being moved"), "{m}"),
+            other => panic!("edit allowed during a move: {:?}", other.map(|_| ())),
+        }
+        drop(held);
+        // A rescan holds the gate briefly: the edit waits for it.
+        moving.store(false, Ordering::SeqCst);
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _held = lock(&gate);
+                let _ = locked.send(());
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            });
+            is_locked.recv().unwrap();
+            assert!(no_scans_or_moves(&gate, &moving).is_ok());
+        });
     }
 
     #[test]

@@ -7,17 +7,47 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::db::{delete_unused_tags, insert_clip, path_text, Library, NewClip};
+use crate::types::ClipTrack;
 use super::names::{is_recorder_temp, sanitize_file_name};
 use crate::error::Result;
 
+/// What a rescan learns about a clip file it adds.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FileProbe {
+    /// `None` if it could not be read (the clip is added with 0).
+    pub duration_ms: Option<i64>,
+    /// Titles of the clip's source audio tracks (an Overworld clip re-found on disk), in
+    /// order; empty for none. Each becomes a track in the mix.
+    pub track_titles: Vec<String>,
+}
+
+impl From<Option<i64>> for FileProbe {
+    fn from(duration_ms: Option<i64>) -> Self {
+        FileProbe {
+            duration_ms,
+            track_titles: Vec::new(),
+        }
+    }
+}
+
 impl Library {
+    /// [`Library::rescan_probing`] with only durations (`probe`), adding no tracks.
+    pub fn rescan(&self, clips_dir: &Path, probe: impl Fn(&Path) -> Option<i64>) -> Result<bool> {
+        self.rescan_probing(clips_dir, |p| FileProbe::from(probe(p)))
+    }
+
     /// Reconciles the database with the clips folder: rows whose file is gone are
     /// removed, and `.mp4` files in a first-level subfolder of `clips_dir` that have no
-    /// row are added (`probe` supplies their duration). Returns whether anything changed.
+    /// row are added (`probe` supplies their duration and track titles). Returns whether
+    /// anything changed.
     ///
     /// Fails, changing nothing, if `clips_dir` cannot be read, so an unplugged drive does
     /// not empty the library.
-    pub fn rescan(&self, clips_dir: &Path, probe: impl Fn(&Path) -> Option<i64>) -> Result<bool> {
+    pub fn rescan_probing(
+        &self,
+        clips_dir: &Path,
+        probe: impl Fn(&Path) -> FileProbe,
+    ) -> Result<bool> {
         let on_disk = clip_files(clips_dir)?;
 
         let known: Vec<(i64, PathBuf)> = {
@@ -82,7 +112,7 @@ impl Library {
                     duration_ms: found.duration_ms,
                     size_bytes: found.size_bytes,
                     thumbnail_path: None,
-                    tracks: Vec::new(),
+                    tracks: found.tracks,
                 },
             )?;
             changed = true;
@@ -145,19 +175,32 @@ struct FoundClip {
     created_at: i64,
     duration_ms: i64,
     size_bytes: i64,
+    tracks: Vec<ClipTrack>,
 }
 
 impl ClipFile {
     /// `None` if the file vanished or cannot be read since it was listed.
-    fn describe(self, probe: &impl Fn(&Path) -> Option<i64>) -> Option<FoundClip> {
+    fn describe(self, probe: &impl Fn(&Path) -> FileProbe) -> Option<FoundClip> {
         let meta = fs::metadata(&self.path).ok()?;
         let stem = self.path.file_stem()?.to_string_lossy().into_owned();
         let created_at = meta
             .modified()
             .map(|t| chrono::DateTime::<chrono::Utc>::from(t).timestamp())
             .unwrap_or(0);
+        let probed = probe(&self.path);
+        let tracks = probed
+            .track_titles
+            .into_iter()
+            .zip(1u32..)
+            .map(|(label, index)| ClipTrack {
+                index,
+                label,
+                in_mix: true,
+            })
+            .collect();
         Some(FoundClip {
-            duration_ms: probe(&self.path).unwrap_or(0),
+            duration_ms: probed.duration_ms.unwrap_or(0),
+            tracks,
             size_bytes: i64::try_from(meta.len()).unwrap_or(i64::MAX),
             created_at,
             stem,
@@ -317,6 +360,36 @@ mod tests {
         assert!(lib.rescan(dir.path(), no_probe).unwrap());
         let names: Vec<String> = lib.list_clips().unwrap().into_iter().map(|c| c.name).collect();
         assert_eq!(names, ["real"]);
+    }
+
+    #[test]
+    fn rescan_gives_a_refound_overworld_clip_its_tracks() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let hades = dir.path().join("Hades");
+        fs::create_dir_all(&hades).unwrap();
+        fs::write(hades.join("ours.mp4"), b"x").unwrap();
+        fs::write(hades.join("other.mp4"), b"x").unwrap();
+        let probe = |p: &Path| FileProbe {
+            duration_ms: Some(30_000),
+            track_titles: if p.ends_with("ours.mp4") {
+                vec!["Game".into(), "Microphone".into()]
+            } else {
+                Vec::new()
+            },
+        };
+        assert!(lib.rescan_probing(dir.path(), probe).unwrap());
+        let clips = lib.list_clips().unwrap();
+        let ours = clips.iter().find(|c| c.name == "ours").unwrap();
+        let labels: Vec<(u32, &str, bool)> = ours
+            .tracks
+            .iter()
+            .map(|t| (t.index, t.label.as_str(), t.in_mix))
+            .collect();
+        assert_eq!(labels, [(1, "Game", true), (2, "Microphone", true)]);
+        assert_eq!(ours.duration_ms, 30_000);
+        let other = clips.iter().find(|c| c.name == "other").unwrap();
+        assert!(other.tracks.is_empty());
     }
 
     #[test]

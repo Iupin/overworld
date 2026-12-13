@@ -61,6 +61,22 @@ pub enum Outcome {
     Postponed,
     /// The installer was started (on Windows it closes the app).
     Installed,
+    /// Starting the installer failed (why). The engine may already have been shut down
+    /// for it, so recording is off until Overworld is restarted.
+    InstallFailed(String),
+}
+
+/// What to tell the user about an update run, if anything: a postponed update (the user
+/// chose Install, but a game is being recorded) and a failed install.
+pub fn outcome_notice(outcome: &Outcome) -> Option<String> {
+    match outcome {
+        Outcome::Postponed => Some("Update postponed until you finish playing".into()),
+        Outcome::InstallFailed(why) => Some(format!(
+            "The update could not be installed ({why}). Please restart Overworld: recording \
+             is off until you do."
+        )),
+        _ => None,
+    }
 }
 
 /// The steps of an update run: the plugin and the dialog in the app, fakes in tests.
@@ -111,7 +127,12 @@ async fn run_update(steps: &mut impl UpdateSteps, endpoint: &str) -> Result<Outc
         return Ok(Outcome::Postponed);
     }
     applog::info(&format!("installing update {version}"));
-    steps.install(bytes)?;
+    if let Err(e) = steps.install(bytes) {
+        applog::error(&format!(
+            "update {version} could not be installed: {e}; recording is off until Overworld restarts"
+        ));
+        return Ok(Outcome::InstallFailed(e.to_string()));
+    }
     Ok(Outcome::Installed)
 }
 
@@ -128,7 +149,11 @@ pub fn check_in_background(app: &AppHandle) {
         tokio::time::sleep(STARTUP_DELAY).await;
         match check_and_offer(&handle, &endpoint).await {
             Ok(Outcome::Installed) => handle.restart(),
-            Ok(_) => {}
+            Ok(outcome) => {
+                if let Some(notice) = outcome_notice(&outcome) {
+                    app::notify(&handle, &notice);
+                }
+            }
             Err(e) => applog::warn(&format!("update check failed: {e}")),
         }
     });
@@ -260,6 +285,7 @@ mod tests {
         statuses: Vec<RecorderStatus>,
         version: Option<String>,
         answer: bool,
+        install_fails: bool,
         calls: Vec<String>,
         status_reads: std::cell::Cell<usize>,
     }
@@ -270,6 +296,7 @@ mod tests {
                 statuses,
                 version: Some("0.2.0".into()),
                 answer,
+                install_fails: false,
                 calls: Vec::new(),
                 status_reads: std::cell::Cell::new(0),
             }
@@ -297,6 +324,9 @@ mod tests {
         }
         fn install(&mut self, bytes: Vec<u8>) -> Result<()> {
             self.calls.push(format!("install {} bytes", bytes.len()));
+            if self.install_fails {
+                return Err(AppError::Io(io::Error::other("update install: access denied")));
+            }
             Ok(())
         }
     }
@@ -317,6 +347,35 @@ mod tests {
             steps_only(&steps),
             ["check", "ask 0.2.0", "download", "install 3 bytes"]
         );
+    }
+
+    #[test]
+    fn a_failed_install_is_reported_as_its_own_outcome() {
+        let mut steps = FakeSteps::new(vec![RecorderStatus::Idle], true);
+        steps.install_fails = true;
+        match run(&mut steps) {
+            Outcome::InstallFailed(why) => assert!(why.contains("access denied"), "{why}"),
+            other => panic!("expected InstallFailed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn notices_for_a_postponed_update_and_a_failed_install() {
+        assert_eq!(
+            outcome_notice(&Outcome::Postponed).as_deref(),
+            Some("Update postponed until you finish playing")
+        );
+        let failed = outcome_notice(&Outcome::InstallFailed("access denied".into())).unwrap();
+        assert!(failed.contains("restart Overworld"), "{failed}");
+        assert!(failed.contains("access denied"), "{failed}");
+        for quiet in [
+            Outcome::Skipped,
+            Outcome::NoUpdate,
+            Outcome::Declined,
+            Outcome::Installed,
+        ] {
+            assert_eq!(outcome_notice(&quiet), None, "{quiet:?}");
+        }
     }
 
     #[test]

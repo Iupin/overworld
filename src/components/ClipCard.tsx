@@ -119,14 +119,14 @@ export default function ClipCard({ clip, allTags, onOpen, onChanged, onDeleted }
         <TagEditor tags={clip.tags} suggestions={allTags} onChange={commitTags} label="Add tag" placeholder="Add tag" />
         {confirmingDelete ? (
           <div className="ow-card-actions" role="group" aria-label="Confirm delete">
-            <span>Delete this clip?</span>
+            <span>Delete this clip? It goes to the Recycle Bin if the drive has one.</span>
             <button
               type="button"
               className="ow-button ow-button-primary"
               disabled={saving}
               onClick={() => void confirmDelete()}
             >
-              Move to Recycle Bin
+              Delete
             </button>
             <button type="button" className="ow-button" onClick={() => setConfirmingDelete(false)}>
               Cancel

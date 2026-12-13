@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::error::{AppError, Result};
 use crate::types::{AudioSettings, BitratePreset, Settings};
@@ -13,6 +13,10 @@ const CLIP_SECONDS: std::ops::RangeInclusive<u32> = 15..=300;
 const ALLOWED_FPS: [u32; 2] = [30, 60];
 const ALLOWED_MAX_HEIGHTS: [u32; 4] = [720, 1080, 1440, 2160];
 const MAX_MIC_VOLUME: u8 = 100;
+/// Reads of the settings file tried before a read error counts as lasting (another program,
+/// such as an antivirus scanner or a backup tool, may hold the file for a moment).
+const READ_ATTEMPTS: u32 = 5;
+const READ_PAUSE: Duration = Duration::from_millis(200);
 
 impl Default for Settings {
     fn default() -> Self {
@@ -45,24 +49,53 @@ impl Default for AudioSettings {
     }
 }
 
+/// [`try_load`], with the defaults if the file cannot be read.
+pub fn load(file: &Path) -> Settings {
+    try_load(file).unwrap_or_default()
+}
+
 /// Reads the settings file.
 ///
 /// - Missing file: the defaults.
 /// - Fields absent from the file (written by an older version) take their defaults.
-/// - A file that cannot be read or does not parse (bad JSON, not UTF-8, locked, access
-///   denied) is kept as `<name>.bad`, replacing an older one, and the defaults are
-///   returned. This way a later `save` can never destroy the user's only copy. If even
-///   that copy cannot be made, the defaults are still returned.
-pub fn load(file: &Path) -> Settings {
-    let parsed = match fs::read(file) {
-        Ok(bytes) => serde_json::from_slice(&bytes).ok(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Settings::default(),
-        Err(_) => None,
+/// - A read that fails (locked by another program, access denied) is tried again, up to
+///   [`READ_ATTEMPTS`] times with short pauses; if it keeps failing, that is an error and
+///   the file is left as it is.
+/// - A file that was read but does not parse (bad JSON, not UTF-8) is kept as
+///   `<name>.bad`, replacing an older one, and the defaults are returned. This way a later
+///   `save` can never destroy the user's only copy. If even that copy cannot be made, the
+///   defaults are still returned.
+pub fn try_load(file: &Path) -> Result<Settings> {
+    load_with(file, |f| fs::read(f), READ_PAUSE)
+}
+
+/// [`try_load`] with the file read by `read`, pausing `pause` between attempts.
+fn load_with(
+    file: &Path,
+    mut read: impl FnMut(&Path) -> io::Result<Vec<u8>>,
+    pause: Duration,
+) -> Result<Settings> {
+    let mut attempt = 1;
+    let bytes = loop {
+        match read(file) {
+            Ok(bytes) => break bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Settings::default()),
+            Err(e) if attempt >= READ_ATTEMPTS => {
+                return Err(AppError::Io(io::Error::new(
+                    e.kind(),
+                    format!("cannot read the settings file {}: {e}", file.display()),
+                )));
+            }
+            Err(_) => {
+                attempt += 1;
+                std::thread::sleep(pause);
+            }
+        }
     };
-    parsed.unwrap_or_else(|| {
+    Ok(serde_json::from_slice(&bytes).unwrap_or_else(|_| {
         keep_as_bad(file);
         Settings::default()
-    })
+    }))
 }
 
 /// Moves `file` to `<name>.bad`; if it cannot be moved (e.g. another program holds it
@@ -332,18 +365,58 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn unreadable_file_gives_default_without_panicking() {
+    fn a_file_that_stays_locked_is_an_error_and_is_left_alone() {
         let dir = tempfile::tempdir().unwrap();
         let file = settings_file(&dir);
         fs::write(&file, r#"{"setupComplete": true}"#).unwrap();
         // No sharing at all: reading, renaming and copying all fail.
         let held = hold_with_share_mode(&file, 0);
-        assert_eq!(load(&file), Settings::default());
+        assert!(matches!(try_load(&file), Err(AppError::Io(_))));
         drop(held);
         assert_eq!(
             fs::read_to_string(&file).unwrap(),
             r#"{"setupComplete": true}"#
         );
+        assert!(!dir.path().join("settings.json.bad").exists());
+    }
+
+    #[test]
+    fn a_read_that_fails_for_a_moment_is_retried_and_nothing_is_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = settings_file(&dir);
+        let mut failures = 2;
+        let read = |_: &Path| {
+            if failures > 0 {
+                failures -= 1;
+                // ERROR_SHARING_VIOLATION
+                return Err(io::Error::from_raw_os_error(32));
+            }
+            Ok(br#"{"setupComplete": true, "clipSeconds": 90}"#.to_vec())
+        };
+        let s = load_with(&file, read, Duration::ZERO).unwrap();
+        assert!(s.setup_complete);
+        assert_eq!(s.clip_seconds, 90);
+        assert!(!dir.path().join("settings.json.bad").exists());
+    }
+
+    #[test]
+    fn a_read_that_keeps_failing_is_reported_after_the_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = settings_file(&dir);
+        fs::write(&file, "{}").unwrap();
+        let mut reads = 0;
+        let result = load_with(
+            &file,
+            |_| {
+                reads += 1;
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            },
+            Duration::ZERO,
+        );
+        assert!(matches!(result, Err(AppError::Io(_))), "{result:?}");
+        assert_eq!(reads, READ_ATTEMPTS);
+        assert!(file.exists());
+        assert!(!dir.path().join("settings.json.bad").exists());
     }
 
     #[test]

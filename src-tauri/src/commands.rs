@@ -94,7 +94,7 @@ pub async fn list_tags(app: AppHandle) -> Result<Vec<String>> {
 
 #[tauri::command]
 pub async fn rename_clip(app: AppHandle, id: i64, name: String) -> Result<Clip> {
-    blocking(move || app::change_library(&app, |library| library.rename_clip(id, &name))).await
+    blocking(move || app::rename_clip(&app, id, &name)).await
 }
 
 #[tauri::command]

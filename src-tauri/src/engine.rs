@@ -268,7 +268,9 @@ impl<R: Recording> Engine<R> {
             )));
         }
         if let Some(message) = lock(&self.start_error).clone().filter(|_| game_current) {
-            return Err(AppError::RecordingOff(format!("Recording is off: {message}")));
+            return Err(AppError::RecordingOff(format!(
+                "Recording is off: {message}"
+            )));
         }
         if self.recorder().is_none() {
             return Err(AppError::NotRecording);
@@ -331,7 +333,9 @@ impl<R: Recording> Engine<R> {
         } else if self.no_encoder.load(Ordering::SeqCst) {
             self.reprobe_in_background();
         } else {
-            applog::info("not recording yet: the encoder is still being chosen; recording starts when it is");
+            applog::info(
+                "not recording yet: the encoder is still being chosen; recording starts when it is",
+            );
         }
         drop(lifecycle);
         self.request_theme(game);
@@ -346,7 +350,9 @@ impl<R: Recording> Engine<R> {
         // Read now, so frame rate, height and bitrate changes apply from this start.
         let settings = (self.settings)();
         if !settings.setup_complete {
-            applog::info("not recording: first-run setup is not complete; recording starts when it is");
+            applog::info(
+                "not recording: first-run setup is not complete; recording starts when it is",
+            );
             return;
         }
         let had_error = lock(&self.start_error).take().is_some();
@@ -400,7 +406,6 @@ impl<R: Recording> Engine<R> {
         applog::info("an encoder works now");
         self.install_recorder(recorder);
         self.publish(self.status());
-
     }
 
     fn game_stopped(&self) {

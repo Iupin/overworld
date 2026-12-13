@@ -404,6 +404,25 @@ pub fn probe_titles_args(clip: &Path) -> Vec<String> {
 /// The `handler_name` titles of the audio streams after the first (the mix), in order,
 /// from `ffmpeg -i` stderr (research section 6.6). A stream without a title gives `""`.
 pub fn parse_track_titles(ffmpeg_stderr: &str) -> Vec<String> {
+    audio_titles(ffmpeg_stderr).into_iter().skip(1).collect()
+}
+
+/// The source track titles of a clip Overworld wrote, for a clip re-found by a rescan:
+/// [`parse_track_titles`] when the first audio track is Overworld's mix (titled `Mix`, see
+/// `mix_codec_args`) and at least one source track has a title; otherwise none, so a file
+/// from elsewhere never gets mix choices (re-mixing it would rebuild its first track).
+pub fn clip_track_titles(ffmpeg_stderr: &str) -> Vec<String> {
+    let titles = audio_titles(ffmpeg_stderr);
+    match titles.split_first() {
+        Some((mix, sources)) if mix == "Mix" && sources.iter().any(|t| !t.is_empty()) => {
+            sources.to_vec()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The `handler_name` titles of all audio streams, in order (`""` for one without).
+fn audio_titles(ffmpeg_stderr: &str) -> Vec<String> {
     let mut titles: Vec<Option<String>> = Vec::new();
     // Whether the latest `Stream` line was an audio stream.
     let mut in_audio = false;
@@ -428,11 +447,7 @@ pub fn parse_track_titles(ffmpeg_stderr: &str) -> Vec<String> {
             }
         }
     }
-    titles
-        .into_iter()
-        .skip(1)
-        .map(Option::unwrap_or_default)
-        .collect()
+    titles.into_iter().map(Option::unwrap_or_default).collect()
 }
 
 /// Thumbnail: research Decisions (f); the frame at 1 s, or at 0 for clips under 1 s.
@@ -1029,6 +1044,20 @@ At least one output file must be specified\r
                     \x20 Stream #0:3[0x4](und): Audio: aac\n    Metadata:\n      handler_name    : 东方 Ünïcødé\n";
         assert_eq!(parse_track_titles(text), ["", "东方 Ünïcødé"]);
         assert!(parse_track_titles("No such file or directory").is_empty());
+    }
+
+    #[test]
+    fn clip_track_titles_only_come_from_an_overworld_clip() {
+        assert_eq!(clip_track_titles(SAMPLE), ["Game", "Microphone"]);
+        // A video-only clip, or a file from elsewhere (first audio track not the mix).
+        assert!(clip_track_titles("  Stream #0:0[0x1]: Video: h264\n").is_empty());
+        let foreign = SAMPLE.replace("handler_name    : Mix", "handler_name    : SoundHandler");
+        assert!(clip_track_titles(&foreign).is_empty());
+        // An Overworld mix whose source tracks carry no titles: none, as before.
+        let untitled = "  Stream #0:1[0x2](und): Audio: aac (default)\n    Metadata:\n      handler_name    : Mix\n\
+                        \x20 Stream #0:2[0x3](und): Audio: aac\n";
+        assert!(clip_track_titles(untitled).is_empty());
+        assert!(clip_track_titles("No such file or directory").is_empty());
     }
 
     // ---- thumbnail ----

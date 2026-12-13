@@ -339,7 +339,7 @@ describe("App", () => {
       vi.mocked(listGames).mockResolvedValue([{ gameId: hades.id, gameName: "Hades", clips: 1 }]);
       const card = screen.getByRole("article", { name: "Warthog" });
       await user.click(within(card).getByRole("button", { name: "Delete" }));
-      await user.click(within(card).getByRole("button", { name: "Move to Recycle Bin" }));
+      await user.click(within(card).getByRole("button", { name: "Delete" }));
 
       expect(deleteClip).toHaveBeenCalledWith(2);
       await vi.waitFor(() =>

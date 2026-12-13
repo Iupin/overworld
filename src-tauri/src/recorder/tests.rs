@@ -61,12 +61,23 @@ fn recorder_with_modes(
     audio: Arc<dyn AudioBackend>,
     modes: (CaptureMode, AudioMode),
 ) -> (Recorder, Statuses) {
+    recorder_with_encoder(root, audio, modes, VideoEncoder::Cpu)
+}
+
+/// With a hardware `encoder` the test source's video process fails at once (see
+/// `supervisor::test_source_args`).
+fn recorder_with_encoder(
+    root: &Path,
+    audio: Arc<dyn AudioBackend>,
+    modes: (CaptureMode, AudioMode),
+    encoder: VideoEncoder,
+) -> (Recorder, Statuses) {
     let statuses: Statuses = Arc::default();
     let sink = statuses.clone();
     let deps = RecorderDeps {
         ffmpeg: ffmpeg_exe(),
         buffer_root: root.to_path_buf(),
-        encoder: VideoEncoder::Cpu,
+        encoder,
         modes,
     };
     let recorder = Recorder::with_parts(deps, RecordSource::Lavfi, audio, move |s| {
@@ -1437,4 +1448,72 @@ fn terminate(pid: u32) {
         TerminateProcess(process, 1).expect("terminate ffmpeg");
         let _ = windows::Win32::Foundation::CloseHandle(process);
     }
+}
+
+fn encoder_of(status: &RecorderStatus) -> Option<VideoEncoder> {
+    match status {
+        RecorderStatus::Buffering { encoder, .. } => Some(encoder.clone()),
+        _ => None,
+    }
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg for about 20 s"]
+fn a_failing_hardware_encoder_falls_back_to_cpu_for_the_rest_of_the_run() {
+    let root = tempfile::tempdir().unwrap();
+    let (recorder, statuses) = recorder_with_encoder(
+        &root.path().join("buffer"),
+        Arc::new(ToneAudio),
+        (CaptureMode::Window, AudioMode::Process),
+        VideoEncoder::Nvenc,
+    );
+    let mut pids = Pids::default();
+    let s = settings(30, &root.path().join("clips"), false);
+    recorder.start(game("Hades"), target(), &s).unwrap();
+    assert_eq!(encoder_of(&recorder.status()), Some(VideoEncoder::Nvenc));
+    // Retries after 1, 2 and 4 s, then the CPU encoder.
+    assert!(
+        wait_for(&recorder, &mut pids, 15, |r| {
+            encoder_of(&r.status()) == Some(VideoEncoder::Cpu)
+                && r.buffer_dir()
+                    .is_some_and(|d| !super::folder::video_segments(&d).is_empty())
+        }),
+        "no CPU fallback: {:?}",
+        recorder.status()
+    );
+    // Proven after a few seconds of CPU recording.
+    record_for(&recorder, &mut pids, 4.0);
+    let saved = recorder.save_clip(&s, &root.path().join("thumbs")).unwrap();
+    assert!(saved.duration_ms >= 2000, "{} ms", saved.duration_ms);
+    assert!(
+        !lock(&statuses)
+            .iter()
+            .any(|st| matches!(st, RecorderStatus::Failed { .. })),
+        "{:?}",
+        lock(&statuses)
+    );
+    // The next session of this run starts with the CPU encoder at once.
+    recorder.start(game("Hades"), target(), &s).unwrap();
+    assert_eq!(encoder_of(&recorder.status()), Some(VideoEncoder::Cpu));
+    record_for(&recorder, &mut pids, 2.0);
+    assert!(is_buffering(&recorder.status()));
+    recorder.stop();
+    pids.assert_all_gone();
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg for about 4 s"]
+fn a_new_recorder_starts_with_its_own_encoder_again() {
+    // The fallback lives in the recorder (this app run), not on disk.
+    let root = tempfile::tempdir().unwrap();
+    let (recorder, _) = recorder_with_encoder(
+        &root.path().join("buffer"),
+        Arc::new(ToneAudio),
+        (CaptureMode::Window, AudioMode::Process),
+        VideoEncoder::Nvenc,
+    );
+    let s = settings(30, &root.path().join("clips"), false);
+    recorder.start(game("Hades"), target(), &s).unwrap();
+    assert_eq!(encoder_of(&recorder.status()), Some(VideoEncoder::Nvenc));
+    recorder.stop();
 }

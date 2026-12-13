@@ -205,11 +205,15 @@ describe("Library", () => {
     const card = screen.getByRole("article", { name: "Chase" });
     await user.click(within(card).getByRole("button", { name: "Delete" }));
     expect(deleteClip).not.toHaveBeenCalled();
+    const confirm = within(card).getByRole("group", { name: "Confirm delete" });
+    // Not every drive has a Recycle Bin (network shares, some removable drives).
+    expect(confirm).toHaveTextContent("Delete this clip? It goes to the Recycle Bin if the drive has one.");
+    expect(within(card).queryByText(/Move to Recycle Bin/)).not.toBeInTheDocument();
     await user.click(within(card).getByRole("button", { name: "Cancel" }));
     expect(deleteClip).not.toHaveBeenCalled();
 
     await user.click(within(card).getByRole("button", { name: "Delete" }));
-    await user.click(within(card).getByRole("button", { name: "Move to Recycle Bin" }));
+    await user.click(within(card).getByRole("button", { name: "Delete" }));
     expect(deleteClip).toHaveBeenCalledWith(2);
     await vi.waitFor(() => expect(cardNames()).toEqual(["Boss run", "Warthog"]));
   });
@@ -221,7 +225,7 @@ describe("Library", () => {
     await vi.waitFor(() => expect(listTags).toHaveBeenCalledTimes(1));
     const card = screen.getByRole("article", { name: "Boss run" });
     await user.click(within(card).getByRole("button", { name: "Delete" }));
-    await user.click(within(card).getByRole("button", { name: "Move to Recycle Bin" }));
+    await user.click(within(card).getByRole("button", { name: "Delete" }));
     await vi.waitFor(() => expect(onLibraryMutated).toHaveBeenCalled());
     expect(listTags).toHaveBeenCalledTimes(2);
   });
@@ -233,9 +237,9 @@ describe("Library", () => {
     await renderLibrary(null, onLibraryMutated);
     const card = screen.getByRole("article", { name: "Chase" });
     await user.click(within(card).getByRole("button", { name: "Delete" }));
-    await user.click(within(card).getByRole("button", { name: "Move to Recycle Bin" }));
+    await user.click(within(card).getByRole("button", { name: "Delete" }));
     expect(await within(card).findByRole("alert")).toHaveTextContent("file is in use");
-    expect(within(card).getByRole("button", { name: "Move to Recycle Bin" })).toBeEnabled();
+    expect(within(card).getByRole("button", { name: "Delete" })).toBeEnabled();
     expect(cardNames()).toEqual(["Boss run", "Chase", "Warthog"]);
     expect(onLibraryMutated).not.toHaveBeenCalled();
   });

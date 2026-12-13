@@ -50,12 +50,16 @@ fn is_inside(exe: &Path, install_dir: &Path) -> bool {
         && (exe == dir || exe.strip_prefix(&dir).is_some_and(|rest| rest.starts_with('\\')))
 }
 
+/// Built-in or user-ignored, by file name, case-insensitively. A user entry that is a full
+/// path (saved by an older version) counts by its file name.
 fn is_ignored(exe: &Path, ignored_exes: &[String]) -> bool {
     let Some(name) = exe.file_name().map(|n| n.to_string_lossy().to_lowercase()) else {
         return true;
     };
     BUILTIN_IGNORED_EXES.iter().any(|i| i.to_lowercase() == name)
-        || ignored_exes.iter().any(|i| i.to_lowercase() == name)
+        || ignored_exes
+            .iter()
+            .any(|i| crate::settings::normalize_app(i).is_some_and(|i| i == name))
 }
 
 /// The running game and the window to capture. Only processes with a visible, uncloaked
@@ -316,6 +320,16 @@ mod tests {
             proc(8, r"C:\Games\Hades\Hades.exe", Some((80, 800, 600))),
         ];
         let ignored = ["launcher.EXE".to_string()];
+        assert_eq!(find_game(&[hades()], &procs, &ignored, Some(7)).unwrap().1.pid, 8);
+    }
+
+    #[test]
+    fn user_ignored_exe_given_as_a_full_path_matches_by_file_name() {
+        let procs = [
+            proc(7, r"C:\Games\Hades\Launcher.exe", Some((70, 1920, 1080))),
+            proc(8, r"C:\Games\Hades\Hades.exe", Some((80, 800, 600))),
+        ];
+        let ignored = [r" D:\Elsewhere\LAUNCHER.exe ".to_string()];
         assert_eq!(find_game(&[hades()], &procs, &ignored, Some(7)).unwrap().1.pid, 8);
     }
 

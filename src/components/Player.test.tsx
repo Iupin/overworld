@@ -73,6 +73,16 @@ describe("Player", () => {
     vi.restoreAllMocks();
   });
 
+  it("says when the clip cannot be played, with its path, instead of a blank player", () => {
+    render(<Harness />);
+    expect(screen.queryByText(/could not be played/)).not.toBeInTheDocument();
+    fireEvent.error(video());
+    const message = screen.getByRole("alert");
+    expect(message).toHaveTextContent("This clip could not be played");
+    expect(message).toHaveTextContent(clip.path);
+    expect(video()).not.toBeVisible();
+  });
+
   it("plays the clip with controls and autoplay", () => {
     render(<Harness />);
     expect(video()).toHaveAttribute("controls");

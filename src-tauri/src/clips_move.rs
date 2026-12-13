@@ -449,12 +449,12 @@ fn record(pending: &PendingRepoints, entry: PendingRepoint, tally: &mut Leftover
 
 /// Repairs, then rescans `dir`. If anything is left to repair, the rescan is refused with
 /// an error, so it neither deletes a stuck row nor adds its file as a new clip.
-pub fn rescan_with_repairs(
+pub fn rescan_with_repairs<P: Into<crate::library::FileProbe>>(
     library: &Library,
     pending: &PendingRepoints,
     ops: &impl MoveOps,
     dir: &Path,
-    probe: impl Fn(&Path) -> Option<i64>,
+    probe: impl Fn(&Path) -> P,
 ) -> Result<bool> {
     pending.repair(ops, Some(dir)).map_err(|e| {
         AppError::Io(std::io::Error::other(format!(
@@ -462,7 +462,7 @@ pub fn rescan_with_repairs(
              rescan or start."
         )))
     })?;
-    library.rescan(dir, probe)
+    library.rescan_probing(dir, |p| probe(p).into())
 }
 
 /// Deletes a clip like [`Library::delete_clip`]. If the clip is waiting for a repair (its
