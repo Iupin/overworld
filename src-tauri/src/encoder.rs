@@ -77,31 +77,89 @@ pub fn probe_with_ffmpeg(ffmpeg: &Path, e: VideoEncoder) -> bool {
     succeeds_within(ffmpeg, &probe_args(e), PROBE_TIMEOUT)
 }
 
-/// Runs `program args` hidden, with no stdio; true only on exit code 0 before `timeout`.
-fn succeeds_within(program: &Path, args: &[String], timeout: Duration) -> bool {
-    let child = Command::new(program)
+/// [`probe_with_ffmpeg`] with the reason a probe failed: `Err` holds the exit code and the
+/// last lines ffmpeg wrote to stderr, a timeout, or why ffmpeg could not be started. For
+/// the log, so that a field report of an AMD or Intel machine can be diagnosed.
+pub fn probe_with_reason(ffmpeg: &Path, e: VideoEncoder) -> Result<(), String> {
+    run_probe(ffmpeg, &probe_args(e), PROBE_TIMEOUT)
+}
+
+/// How many trailing non-empty stderr lines a failure reason keeps.
+const REASON_LINES: usize = 6;
+
+/// `exit code <n>; <last stderr lines joined by " | ">` (`no exit code` when the process
+/// ended without one, `no output` when stderr was empty).
+pub fn failure_reason(code: Option<i32>, stderr: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let tail = lines[lines.len().saturating_sub(REASON_LINES)..].join(" | ");
+    let code = code.map_or_else(|| "no exit code".to_string(), |c| format!("exit code {c}"));
+    if tail.is_empty() {
+        format!("{code}; no output")
+    } else {
+        format!("{code}; {tail}")
+    }
+}
+
+/// The key the encoder cache is stored under: the GPU driver key plus the app version, so
+/// an update (which may bundle another ffmpeg) probes again. Empty when the driver is
+/// unknown, which makes [`cached_or_select`] skip the cache.
+pub fn cache_key(driver_version: &str, app_version: &str) -> String {
+    if driver_version.is_empty() {
+        return String::new();
+    }
+    format!("{driver_version}|app {app_version}")
+}
+
+/// Runs `program args` hidden, stderr kept; `Ok` only on exit code 0 before `timeout`.
+fn run_probe(program: &Path, args: &[String], timeout: Duration) -> Result<(), String> {
+    let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW.0)
-        .spawn();
-    let Ok(mut child) = child else {
-        return false;
-    };
+        .spawn()
+        .map_err(|e| format!("could not start ffmpeg: {e}"))?;
+    let reader = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut pipe, &mut bytes);
+            String::from_utf8_lossy(&bytes).into_owned()
+        })
+    });
     let deadline = Instant::now() + timeout;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
+            Ok(Some(status)) => break Some(status),
             Ok(None) if Instant::now() < deadline => thread::sleep(PROBE_POLL),
             // Timed out, or the status could not be read: stop our own child and fail.
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return false;
+                break None;
             }
         }
+    };
+    // The pipe closes once the child has exited, so this join does not hang.
+    let stderr = reader.and_then(|r| r.join().ok()).unwrap_or_default();
+    match status {
+        Some(status) if status.success() => Ok(()),
+        Some(status) => Err(failure_reason(status.code(), &stderr)),
+        None => Err(format!(
+            "no result within {} s; {}",
+            timeout.as_secs(),
+            failure_reason(None, &stderr)
+        )),
     }
+}
+
+/// Runs `program args` hidden; true only on exit code 0 before `timeout`.
+fn succeeds_within(program: &Path, args: &[String], timeout: Duration) -> bool {
+    run_probe(program, args, timeout).is_ok()
 }
 
 /// On-disk cache of the last selection.
@@ -114,12 +172,18 @@ struct EncoderCache {
 
 /// The cached encoder if `cache_file` holds one for `driver_version`; otherwise runs
 /// [`select`] and caches a found encoder. A corrupt or unreadable cache counts as absent.
-/// "No encoder works" is not cached, so it is probed again next time.
+/// "No encoder works" is not cached, so it is probed again next time. An empty
+/// `driver_version` (driver unknown) never uses or writes the cache: it would match every
+/// other machine state whose driver is also unknown. Pass [`cache_key`] as
+/// `driver_version` so an app update probes again.
 pub fn cached_or_select(
     cache_file: &Path,
     driver_version: &str,
     probe: impl Fn(VideoEncoder) -> bool,
 ) -> Option<VideoEncoder> {
+    if driver_version.is_empty() {
+        return select(probe);
+    }
     if let Some(cache) = read_cache(cache_file) {
         if cache.driver_version == driver_version {
             return Some(cache.encoder);
@@ -304,6 +368,76 @@ mod tests {
         let cache = dir.path().join("encoder.json");
         assert_eq!(cached_or_select(&cache, "1.0", |_| false), None);
         assert_eq!(cached_or_select(&cache, "1.0", |e| e == Cpu), Some(Cpu));
+    }
+
+    #[test]
+    fn empty_driver_key_always_probes_and_writes_no_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("encoder.json");
+        let calls = Cell::new(0);
+        let probe = |e: VideoEncoder| {
+            calls.set(calls.get() + 1);
+            e == Nvenc
+        };
+        assert_eq!(cached_or_select(&cache, "", probe), Some(Nvenc));
+        assert!(!cache.exists(), "no cache for an unknown driver");
+        assert_eq!(cached_or_select(&cache, "", probe), Some(Nvenc));
+        assert_eq!(calls.get(), 2, "probed both times");
+    }
+
+    #[test]
+    fn empty_driver_key_ignores_an_existing_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("encoder.json");
+        std::fs::write(&cache, br#"{"driverVersion":"","encoder":"amf"}"#).unwrap();
+        assert_eq!(cached_or_select(&cache, "", |e| e == Cpu), Some(Cpu));
+    }
+
+    #[test]
+    fn cache_key_includes_the_app_version() {
+        let a = cache_key("10de:2684=32.0.15.6094", "0.1.0");
+        let b = cache_key("10de:2684=32.0.15.6094", "0.2.0");
+        assert_ne!(a, b, "an update re-probes");
+        assert!(a.contains("10de:2684=32.0.15.6094") && a.contains("0.1.0"), "{a}");
+        assert_eq!(a, cache_key("10de:2684=32.0.15.6094", "0.1.0"));
+    }
+
+    #[test]
+    fn cache_key_is_empty_when_the_driver_is_unknown() {
+        assert_eq!(cache_key("", "0.1.0"), "");
+    }
+
+    #[test]
+    fn failure_reason_has_exit_code_and_last_stderr_lines() {
+        let stderr = "line 1\nline 2\n\nline 3\r\nline 4\nline 5\nline 6\nOpenEncodeSessionEx failed: unsupported device (2)\n";
+        let reason = failure_reason(Some(-22), stderr);
+        assert!(reason.starts_with("exit code -22"), "{reason}");
+        assert!(reason.contains("OpenEncodeSessionEx failed"), "{reason}");
+        assert!(!reason.contains("line 1"), "only the last lines: {reason}");
+        assert!(reason.contains("line 3"), "{reason}");
+        assert_eq!(failure_reason(None, ""), "no exit code; no output");
+        assert_eq!(failure_reason(Some(1), "  \n"), "exit code 1; no output");
+    }
+
+    #[test]
+    fn probe_reason_for_a_missing_ffmpeg_says_it_could_not_start() {
+        let result = probe_with_reason(Path::new(r"C:\does\not\exist\ffmpeg.exe"), Nvenc);
+        let reason = result.unwrap_err();
+        assert!(reason.contains("could not start ffmpeg"), "{reason}");
+    }
+
+    #[test]
+    #[ignore = "needs the bundled ffmpeg"]
+    fn probe_reason_for_a_missing_encoder_names_it() {
+        // An argument the bundled ffmpeg rejects stands in for an unusable encoder.
+        let args: Vec<String> = probe_args(Nvenc)
+            .into_iter()
+            .map(|a| if a == "h264_nvenc" { "no_such_encoder".into() } else { a })
+            .collect();
+        let reason = run_probe(&bundled_ffmpeg(), &args, PROBE_TIMEOUT).unwrap_err();
+        assert!(reason.contains("no_such_encoder"), "{reason}");
+        assert!(reason.starts_with("exit code"), "{reason}");
+        println!("{reason}");
     }
 
     #[test]

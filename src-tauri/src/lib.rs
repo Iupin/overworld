@@ -1,11 +1,13 @@
 //! Overworld: a Windows game clipping tool.
 
 pub mod app;
+pub mod applog;
 pub mod audio;
 pub mod clips_move;
 pub mod commands;
 pub mod detect;
 pub mod encoder;
+pub mod engine;
 pub mod error;
 pub mod hotkey;
 pub mod library;
@@ -66,7 +68,7 @@ pub fn run() {
     match built {
         Ok(app) => app.run(app::on_run_event),
         Err(e) => {
-            eprintln!("Overworld could not start: {e}");
+            crate::applog::error(&format!("Overworld could not start: {e}"));
             std::process::exit(1);
         }
     }

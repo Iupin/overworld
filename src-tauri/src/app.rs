@@ -6,13 +6,13 @@
 //! [`blocking`] or a thread of its own, never on the main thread. The main thread never
 //! waits for those threads, so their waits on it cannot deadlock.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -21,19 +21,20 @@ use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
 
+use crate::applog;
 use crate::audio;
 use crate::clips_move::{self, same_path, LibraryMoves, MoveJournal, PendingRepoints, SwitchDeps};
-use crate::encoder;
+use crate::detect::watcher;
+use crate::engine::{self, Engine, RecorderInit, Shell};
 use crate::error::{AppError, Result};
 use crate::hotkey;
 use crate::library::{Library, NewClip};
 use crate::platform;
-use crate::recorder::{self, command::probe_titles_args, Recorder, RecorderDeps, SavedClip};
+use crate::recorder::{self, command::probe_titles_args, Recorder, SavedClip};
 use crate::settings;
 use crate::theme;
 use crate::types::{
     events, About, CaptureMode, Clip, ClipSaveFailed, Game, RecorderStatus, Settings, Theme,
-    VideoEncoder,
 };
 
 /// Command-line argument the autostart entry passes: start in the tray.
@@ -54,6 +55,14 @@ pub const FFMPEG_LICENSE_PLACEHOLDER: &str = "FFmpeg is licensed under the GNU L
      Public License, version 3 (LGPL v3). Overworld runs an unmodified LGPL build of FFmpeg \
      as a separate program. The full licence text is installed with Overworld.";
 const NO_GAME_MESSAGE: &str = "No game is being recorded";
+/// Environment variable that moves the app's data folder (settings, library, caches, log
+/// and the recording buffer) elsewhere, for development and tests.
+pub const DATA_DIR_ENV: &str = "OVERWORLD_DATA_DIR";
+
+/// The folder named by [`DATA_DIR_ENV`], if set and not empty.
+pub fn data_dir_override(value: Option<OsString>) -> Option<PathBuf> {
+    value.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
 
 /// Where the app keeps its files.
 #[derive(Debug, Clone, PartialEq)]
@@ -84,16 +93,26 @@ impl AppPaths {
             move_marker: data_dir.join("move-in-progress.json"),
         }
     }
+
+    /// The paths for `data_dir`. With an overridden data folder the recording buffer goes
+    /// there too, so a development or test run shares nothing with the installed app.
+    pub fn for_data_dir(data_dir: &Path, overridden: bool) -> Self {
+        if overridden {
+            Self::under(data_dir, data_dir)
+        } else {
+            Self::under(data_dir, &std::env::temp_dir())
+        }
+    }
 }
 
 pub struct AppState {
     /// Read with [`AppState::settings`]. Written only by `commit_settings`, under
-    /// `settings_write`. Held only for quick reads and writes.
-    settings: Mutex<Settings>,
+    /// `settings_write`. Held only for quick reads and writes. Shared with the engine.
+    settings: Arc<Mutex<Settings>>,
     pub library: Library,
-    /// Set once the encoder is known (see [`init_recorder`]), which can take a while.
-    pub recorder: OnceLock<Recorder>,
-    pub current_game: Mutex<Option<Game>>,
+    /// Detection, recording and theming (see `engine.rs`). Its recorder is set once the
+    /// encoder is known, which can take a while.
+    pub engine: Arc<Engine<Recorder>>,
     pub paths: AppPaths,
     /// Serialises read-modify-write-save of the settings (`settings::save` uses a fixed
     /// temporary file name, and a hotkey change must not interleave with another).
@@ -113,12 +132,16 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(settings: Settings, library: Library, paths: AppPaths) -> Self {
+    pub fn new(
+        settings: Arc<Mutex<Settings>>,
+        library: Library,
+        engine: Arc<Engine<Recorder>>,
+        paths: AppPaths,
+    ) -> Self {
         AppState {
-            settings: Mutex::new(settings),
+            settings,
             library,
-            recorder: OnceLock::new(),
-            current_game: Mutex::new(None),
+            engine,
             pending: PendingRepoints::new(
                 paths.pending_repoints.clone(),
                 paths.move_marker.clone(),
@@ -138,7 +161,7 @@ impl AppState {
     }
 
     pub fn recorder(&self) -> Option<&Recorder> {
-        self.recorder.get()
+        self.engine.recorder()
     }
 }
 
@@ -178,24 +201,67 @@ pub fn ffmpeg_path() -> PathBuf {
 
 // ---- startup ----
 
-/// The Tauri `setup` hook: state, tray, window, hotkey, autostart, then the slow parts
-/// (encoder probe, library rescan) on a background thread so the window appears at once.
+/// The save hotkey to register when the app starts: only once setup is complete (setup
+/// registers it itself when it completes).
+pub fn startup_hotkey(settings: &Settings) -> Option<&str> {
+    settings.setup_complete.then_some(settings.hotkey.as_str())
+}
+
+/// The engine's link to the UI: events to the webview and the tray tooltip. Runs on the
+/// engine's status thread and the watcher and theme threads, never on the main thread.
+/// Setting the tooltip waits for the main thread, which never waits for those threads.
+struct TauriShell {
+    app: AppHandle,
+}
+
+impl Shell for TauriShell {
+    fn status_changed(&self, status: &RecorderStatus) {
+        let _ = self.app.emit(events::STATUS_CHANGED, status);
+        if let Some(tray) = self.app.tray_by_id(TRAY_ID) {
+            let _ = tray.set_tooltip(Some(tooltip_for(status)));
+        }
+    }
+
+    fn theme_changed(&self, theme: &Theme) {
+        let _ = self.app.emit(events::THEME_CHANGED, theme);
+    }
+}
+
+/// The Tauri `setup` hook. In order: data folder and log, settings, library, engine, tray
+/// and window (shown at once), hotkey and autostart (once setup is complete); then on a
+/// background thread: repairs left by an earlier move, encoder choice and recorder,
+/// library rescan, and the game watcher.
 pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle().clone();
-    let data_dir = handle.path().app_local_data_dir()?;
-    let paths = AppPaths::under(&data_dir, &std::env::temp_dir());
+    let overridden = data_dir_override(std::env::var_os(DATA_DIR_ENV));
+    let data_dir = match &overridden {
+        Some(dir) => dir.clone(),
+        None => handle.path().app_local_data_dir()?,
+    };
+    let paths = AppPaths::for_data_dir(&data_dir, overridden.is_some());
     for dir in [&data_dir, &paths.thumbs_dir, &paths.theme_cache_dir] {
         // Failures surface later where the folder is needed.
         let _ = fs::create_dir_all(dir);
     }
+    applog::init(&data_dir);
+    applog::info(&format!(
+        "Overworld {} starting (Windows build {}); data folder {}{}",
+        handle.package_info().version,
+        platform::windows_build(),
+        data_dir.display(),
+        if overridden.is_some() { format!(" (from {DATA_DIR_ENV})") } else { String::new() }
+    ));
     let settings = settings::load(&paths.settings_file);
     let library = match Library::open(&paths.db_file) {
-        Ok(library) => library,
+        Ok(library) => {
+            applog::info(&format!("library opened: {}", paths.db_file.display()));
+            library
+        }
         Err(e) => {
-            eprintln!(
+            applog::error(&format!(
                 "cannot open the clip library {}: {e}",
                 paths.db_file.display()
-            );
+            ));
             notify(
                 &handle,
                 "The clip library could not be opened; clips will not be remembered.",
@@ -210,78 +276,68 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
         allow_asset_dir(&handle, dir);
     }
     app.manage(hotkey::CurrentHotkey::default());
+    let hotkey_text = startup_hotkey(&settings).map(str::to_string);
     let setup_complete = settings.setup_complete;
-    let hotkey_text = settings.hotkey.clone();
     let autostart = settings.autostart;
-    app.manage(AppState::new(settings, library, paths));
+    let shared = Arc::new(Mutex::new(settings));
+    let source = shared.clone();
+    let engine = Engine::new(
+        Arc::new(TauriShell { app: handle.clone() }),
+        Arc::new(move || lock(&source).clone()),
+        engine::fetch_theme_blocking(paths.theme_cache_dir.clone()),
+    );
+    app.manage(AppState::new(shared, library, engine, paths));
 
     build_tray(&handle)?;
     if !std::env::args().any(|a| a == MINIMIZED_ARG) {
         show_main_window(&handle);
     }
-    if setup_complete {
+    if let Some(text) = hotkey_text {
         // On the main thread, registration runs directly.
-        if let Err(e) = hotkey::register(&handle, &hotkey_text) {
-            notify(&handle, &format!("The save hotkey is not active: {e}"));
+        match hotkey::register(&handle, &text) {
+            Ok(()) => applog::info(&format!("save hotkey registered: {text}")),
+            Err(e) => {
+                applog::warn(&format!("save hotkey {text} not registered: {e}"));
+                notify(&handle, &format!("The save hotkey is not active: {e}"));
+            }
         }
+    }
+    if setup_complete {
         apply_autostart(&handle, autostart);
     }
 
     std::thread::Builder::new()
         .name("overworld-startup".into())
         .spawn(move || {
-            // Repairs left by a move that failed or was cut off in an earlier run, before
-            // the first rescan.
-            if let Ok(state) = state(&handle) {
+            let Ok(state) = state(&handle) else { return };
+            {
+                // Repairs left by a move that failed or was cut off in an earlier run,
+                // before the first rescan.
                 let _no_moves = lock(&state.scan_or_move);
                 let clips_dir = state.settings().clips_dir;
                 if let Err(e) = state
                     .pending
                     .repair(&LibraryMoves(&state.library), clips_dir.as_deref())
                 {
-                    eprintln!("library repairs postponed: {e}");
+                    applog::warn(&format!("library repairs postponed: {e}"));
                 }
             }
-            init_recorder(&handle);
+            engine::init_recorder(
+                &state.engine,
+                RecorderInit {
+                    ffmpeg: ffmpeg_path(),
+                    buffer_root: state.paths.buffer_root.clone(),
+                    encoder_cache: state.paths.encoder_cache.clone(),
+                    app_version: handle.package_info().version.to_string(),
+                },
+            );
             if setup_complete {
                 rescan_in_background(&handle);
             }
+            state.engine.start_watcher(watcher::installed_games);
+            applog::info("game watcher started");
         })?;
     Ok(())
-}
-
-/// Chooses the encoder (a cached result, else probes that can take up to ~40 s) and
-/// creates the recorder. Call on a background thread, once; later calls do nothing.
-pub fn init_recorder(app: &AppHandle) {
-    let Ok(state) = state(app) else { return };
-    if state.recorder().is_some() {
-        return;
-    }
-    let ffmpeg = ffmpeg_path();
-    let encoder = encoder::cached_or_select(
-        &state.paths.encoder_cache,
-        &encoder::gpu_driver_version(),
-        |e| encoder::probe_with_ffmpeg(&ffmpeg, e),
-    )
-    // No probe worked (e.g. ffmpeg is missing): starting will fail and report why.
-    .unwrap_or(VideoEncoder::Cpu);
-    let modes = platform::modes_for_build(
-        platform::windows_build(),
-        state.settings().force_legacy_capture,
-    );
-    let deps = RecorderDeps {
-        ffmpeg,
-        buffer_root: state.paths.buffer_root.clone(),
-        encoder,
-        modes,
-    };
-    let tooltips = tooltip_sender(app);
-    let handle = app.clone();
-    let recorder = Recorder::new(deps, move |status| {
-        let _ = handle.emit(events::STATUS_CHANGED, &status);
-        let _ = tooltips.send(tooltip_for(&status));
-    });
-    let _ = state.recorder.set(recorder);
 }
 
 /// Allows the webview's asset protocol to read files under `dir` (clips, thumbnails,
@@ -295,7 +351,7 @@ pub fn init_recorder(app: &AppHandle) {
 ///   old folder stays readable by the webview until the app restarts.
 pub fn allow_asset_dir(app: &AppHandle, dir: &Path) {
     if let Err(e) = app.asset_protocol_scope().allow_directory(dir, true) {
-        eprintln!("cannot allow {} for the webview: {e}", dir.display());
+        applog::warn(&format!("cannot allow {} for the webview: {e}", dir.display()));
     }
 }
 
@@ -308,15 +364,16 @@ pub fn apply_autostart(app: &AppHandle, enabled: bool) {
         autolaunch.disable()
     };
     if let Err(e) = result {
-        eprintln!("cannot change autostart: {e}");
+        applog::warn(&format!("cannot change autostart: {e}"));
     }
 }
 
-/// The Tauri run-event hook: stops recording when the app exits.
+/// The Tauri run-event hook: stops the watcher and the recording when the app exits.
 pub fn on_run_event(app: &AppHandle, event: RunEvent) {
     if let RunEvent::Exit = event {
-        if let Some(recorder) = state(app).ok().as_ref().and_then(|s| s.recorder()) {
-            recorder.stop();
+        applog::info("exiting");
+        if let Ok(state) = state(app) {
+            state.engine.shutdown();
         }
     }
 }
@@ -382,24 +439,6 @@ pub fn tooltip_for(status: &RecorderStatus) -> String {
         RecorderStatus::Buffering { game, .. } => format!("{APP_NAME} — buffering {}", game.name),
         _ => APP_NAME.to_string(),
     }
-}
-
-/// A channel whose messages become the tray tooltip, applied in order by a thread of its
-/// own: setting a tooltip waits for the main thread, and the recorder may publish a status
-/// while the main thread waits for it (e.g. stopping at exit).
-fn tooltip_sender(app: &AppHandle) -> mpsc::Sender<String> {
-    let (tx, rx) = mpsc::channel::<String>();
-    let handle = app.clone();
-    let _ = std::thread::Builder::new()
-        .name("overworld-tray".into())
-        .spawn(move || {
-            for text in rx {
-                if let Some(tray) = handle.tray_by_id(TRAY_ID) {
-                    let _ = tray.set_tooltip(Some(text));
-                }
-            }
-        });
-    tx
 }
 
 fn notify(app: &AppHandle, body: &str) {
@@ -494,14 +533,9 @@ enum SaveFailure {
 /// So the row always ends up pointing at the file.
 fn save_and_add(state: &AppState) -> std::result::Result<Clip, SaveFailure> {
     let _tracking = state.journal.track_save();
-    let recorder = state
-        .recorder()
-        .ok_or(SaveFailure::NotSaved(AppError::NotRecording))?;
-    let game = recorded_game(&recorder.status())
-        .or_else(|| lock(&state.current_game).clone())
-        .ok_or(SaveFailure::NotSaved(AppError::NotRecording))?;
     let settings = state.settings();
-    let mut saved = recorder
+    let (game, mut saved) = state
+        .engine
         .save_clip(&settings, &state.paths.thumbs_dir)
         .map_err(SaveFailure::NotSaved)?;
     let written = saved.path.clone();
@@ -512,15 +546,6 @@ fn save_and_add(state: &AppState) -> std::result::Result<Clip, SaveFailure> {
             error,
         })
     })
-}
-
-fn recorded_game(status: &RecorderStatus) -> Option<Game> {
-    match status {
-        RecorderStatus::Buffering { game, .. } | RecorderStatus::Paused { game } => {
-            Some(game.clone())
-        }
-        _ => None,
-    }
 }
 
 /// Adds a saved clip to the library. If a rescan already added the same file, that row is
@@ -604,9 +629,9 @@ pub fn merged_settings(previous: &Settings, incoming: Settings) -> Result<Settin
 /// keeping the previous hotkey registered and the previous settings saved. Audio changes go
 /// to the recorder (which decides whether to restart); autostart follows the setting.
 ///
-/// Clip length: the recorder reads `clip_seconds` from the settings passed to each save,
-/// so a new length applies to the next save. Its buffer keeps the length it was started
-/// or last saved with, so a longer length only fills up once a save or a restart happens.
+/// Clip length applies at once: the next save uses it and the buffer keeps that much from
+/// now on (`Recorder::set_clip_seconds`). Frame rate, height and bitrate apply at the next
+/// game start (see [`Engine::settings_changed`]).
 pub fn update_settings(app: &AppHandle, incoming: Settings) -> Result<Settings> {
     let state = state(app)?;
     let _write = lock(&state.settings_write);
@@ -655,12 +680,7 @@ fn commit_settings(
         hotkey::register(app, text)
     })?;
     *lock(&state.settings) = next.clone();
-
-    if next.audio != previous.audio {
-        if let Some(recorder) = state.recorder() {
-            recorder.update_audio(next.audio.clone());
-        }
-    }
+    state.engine.settings_changed(previous, &next);
     if next.setup_complete && (!previous.setup_complete || next.autostart != previous.autostart) {
         apply_autostart(app, next.autostart);
     }
@@ -858,7 +878,7 @@ fn rescan_in_background(app: &AppHandle) {
         .name("overworld-rescan".into())
         .spawn(move || {
             if let Err(e) = rescan_library(&handle) {
-                eprintln!("library rescan failed: {e}");
+                applog::warn(&format!("library rescan failed: {e}"));
             }
         });
 }
@@ -886,9 +906,7 @@ pub fn reveal_clip(app: &AppHandle, id: i64) -> Result<()> {
 // ---- status, theme, devices, about ----
 
 pub fn status(app: &AppHandle) -> Result<RecorderStatus> {
-    Ok(state(app)?
-        .recorder()
-        .map_or(RecorderStatus::Idle, Recorder::status))
+    Ok(state(app)?.engine.status())
 }
 
 /// The current game's theme (fetching artwork if needed), a cached theme for another game,
@@ -899,9 +917,7 @@ pub async fn theme(app: &AppHandle, game_id: Option<String>) -> Result<Theme> {
     };
     let (current, cache_dir) = {
         let state = state(app)?;
-        let current = lock(&state.current_game)
-            .clone()
-            .filter(|g| g.id == game_id);
+        let current = state.engine.current_game().filter(|g| g.id == game_id);
         (current, state.paths.theme_cache_dir.clone())
     };
     Ok(match current {
@@ -1000,7 +1016,7 @@ pub fn parse_duration_ms(stderr: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{AudioSettings, ClipTrack, GameSource};
+    use crate::types::{AudioSettings, ClipTrack, GameSource, VideoEncoder};
 
     fn game() -> Game {
         Game {
@@ -1059,6 +1075,53 @@ mod tests {
             p.move_marker,
             PathBuf::from(r"C:\Data\move-in-progress.json")
         );
+    }
+
+    #[test]
+    fn data_dir_override_is_used_when_set_and_not_empty() {
+        assert_eq!(
+            data_dir_override(Some(r"C:\Temp\ow-smoke".into())),
+            Some(PathBuf::from(r"C:\Temp\ow-smoke"))
+        );
+        assert_eq!(data_dir_override(Some("".into())), None);
+        assert_eq!(data_dir_override(None), None);
+    }
+
+    #[test]
+    fn overridden_data_dir_also_holds_the_buffer() {
+        let p = AppPaths::for_data_dir(Path::new(r"C:\Temp\ow"), true);
+        assert_eq!(p.settings_file, PathBuf::from(r"C:\Temp\ow\settings.json"));
+        assert_eq!(p.buffer_root, PathBuf::from(r"C:\Temp\ow\overworld-buffer"));
+        let normal = AppPaths::for_data_dir(Path::new(r"C:\Data"), false);
+        assert_eq!(normal.buffer_root, std::env::temp_dir().join("overworld-buffer"));
+    }
+
+    #[test]
+    fn hotkey_is_registered_at_startup_only_after_setup() {
+        let mut s = Settings::default();
+        assert_eq!(startup_hotkey(&s), None);
+        s.setup_complete = true;
+        s.hotkey = "Ctrl+F9".into();
+        assert_eq!(startup_hotkey(&s), Some("Ctrl+F9"));
+    }
+
+    #[test]
+    fn completing_setup_registers_the_hotkey_even_if_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let previous = Settings::default();
+        let next = Settings {
+            setup_complete: true,
+            ..previous.clone()
+        };
+        let mut calls = Vec::new();
+        save_with_hotkey(&file, &previous, &next, &mut |h| {
+            calls.push(h.to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, vec!["Alt+F10".to_string()]);
+        assert!(settings::load(&file).setup_complete);
     }
 
     #[test]

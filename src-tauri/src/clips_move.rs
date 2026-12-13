@@ -262,7 +262,10 @@ impl PendingRepoints {
             remove_if_exists(&self.marker)
         });
         if let Err(e) = &removed {
-            eprintln!("cannot remove {} (tried twice): {e}", self.marker.display());
+            crate::applog::warn(&format!(
+                "cannot remove {} (tried twice): {e}",
+                self.marker.display()
+            ));
         }
         removed
     }
@@ -288,12 +291,12 @@ impl PendingRepoints {
             if current {
                 reconcile(ops, &marker.old_dir, &marker.new_dir)?;
             } else {
-                eprintln!(
+                crate::applog::warn(&format!(
                     "ignoring a stale move marker ({} -> {}): the clips folder is {}",
                     marker.old_dir.display(),
                     marker.new_dir.display(),
                     clips_dir.map_or("not set".into(), |d| d.display().to_string())
-                );
+                ));
             }
             remove_if_exists(&self.marker)?;
         }
@@ -434,11 +437,11 @@ fn record(pending: &PendingRepoints, entry: PendingRepoint, tally: &mut Leftover
         tally.unmatched += 1;
     }
     if let Err(e) = pending.add(entry.clone()) {
-        eprintln!(
+        crate::applog::error(&format!(
             "cannot record that {} belongs to the library entry for {}: {e}",
             entry.file.display(),
             entry.row.display()
-        );
+        ));
         tally.unrecorded.push(entry.file);
     }
 }
@@ -999,7 +1002,7 @@ fn switch<O: MoveOps>(
     let _ = pending.end_move();
     // The folder has switched either way; a failed rescan only delays the library.
     if let Err(e) = rescan(new_dir) {
-        eprintln!("rescan of {} failed: {e}", new_dir.display());
+        crate::applog::warn(&format!("rescan of {} failed: {e}", new_dir.display()));
     }
     Ok(saved)
 }

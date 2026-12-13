@@ -139,8 +139,7 @@ impl WatchState {
 
 /// Reports a watcher failure.
 fn log_error(message: &str) {
-    // TODO(task 16): route to app log
-    eprintln!("{message}");
+    crate::applog::error(message);
 }
 
 /// Whether the catalogue must be (re)built: never built, older than [`CATALOGUE_REFRESH`],
@@ -198,16 +197,25 @@ pub fn spawn(
     on_event: impl Fn(DetectEvent) + Send + 'static,
     on_foreground: impl Fn(bool) + Send + 'static,
 ) -> WatcherHandle {
+    spawn_with_catalogue(installed_games, get_settings, on_event, on_foreground)
+}
+
+/// The catalogue of installed games: Steam, Epic and the manual games.
+pub fn installed_games(manual: &[PathBuf]) -> Vec<Game> {
+    catalogue::build(steam::steam_root().as_deref(), epic_manifests_dir().as_deref(), manual)
+}
+
+/// [`spawn`] with the catalogue built by `build_catalogue` (given the manual games) instead
+/// of [`installed_games`]. Tests use it to watch only a program of their own.
+pub fn spawn_with_catalogue(
+    build_catalogue: impl Fn(&[PathBuf]) -> Vec<Game> + Send + 'static,
+    get_settings: impl Fn() -> Settings + Send + 'static,
+    on_event: impl Fn(DetectEvent) + Send + 'static,
+    on_foreground: impl Fn(bool) + Send + 'static,
+) -> WatcherHandle {
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
     let spawned = std::thread::Builder::new().name("game-watcher".into()).spawn(move || {
         let mut state = WatchState::default();
-        let build_catalogue = |manual: &[PathBuf]| {
-            catalogue::build(
-                steam::steam_root().as_deref(),
-                epic_manifests_dir().as_deref(),
-                manual,
-            )
-        };
         let sources = Sources {
             settings: &get_settings,
             build_catalogue: &build_catalogue,

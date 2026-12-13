@@ -1,0 +1,499 @@
+//! Engine wiring with a fake recorder, a fake shell and a scripted theme fetch.
+
+use std::sync::mpsc::{Receiver, SyncSender};
+use std::time::{Duration, Instant};
+
+use super::*;
+use crate::types::{BitratePreset, GameSource, VideoEncoder};
+
+fn game(id: &str) -> Game {
+    Game {
+        id: id.into(),
+        name: format!("Game {id}"),
+        install_dir: PathBuf::from(format!(r"C:\Games\{id}")),
+        source: GameSource::Steam,
+        steam_app_id: None,
+    }
+}
+
+fn target(pid: u32) -> CaptureTarget {
+    CaptureTarget {
+        pid,
+        hwnd: pid as isize * 10,
+        monitor_index: 0,
+        exe: PathBuf::from(r"C:\Games\x\x.exe"),
+        width: 1920,
+        height: 1080,
+    }
+}
+
+fn started(id: &str, pid: u32) -> DetectEvent {
+    DetectEvent::GameStarted {
+        game: game(id),
+        target: target(pid),
+    }
+}
+
+fn buffering(id: &str) -> RecorderStatus {
+    RecorderStatus::Buffering {
+        game: game(id),
+        encoder: VideoEncoder::Nvenc,
+        audio: true,
+        mic_live: false,
+        missing_audio: vec![],
+    }
+}
+
+/// A theme recognisable by its game id.
+fn theme_of(id: &str) -> Theme {
+    Theme {
+        game_id: Some(id.into()),
+        ..theme::default_theme()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Shown {
+    Status(RecorderStatus),
+    Theme(Option<String>),
+}
+
+#[derive(Default)]
+struct FakeShell {
+    shown: Mutex<Vec<Shown>>,
+    /// When set, `status_changed` waits for a message (a slow UI).
+    status_gate: Mutex<Option<Receiver<()>>>,
+}
+
+impl Shell for FakeShell {
+    fn status_changed(&self, status: &RecorderStatus) {
+        if let Some(gate) = lock(&self.status_gate).as_ref() {
+            let _ = gate.recv_timeout(Duration::from_secs(5));
+        }
+        lock(&self.shown).push(Shown::Status(status.clone()));
+    }
+    fn theme_changed(&self, theme: &Theme) {
+        lock(&self.shown).push(Shown::Theme(theme.game_id.clone()));
+    }
+}
+
+impl FakeShell {
+    fn shown(&self) -> Vec<Shown> {
+        lock(&self.shown).clone()
+    }
+    fn themes(&self) -> Vec<Option<String>> {
+        self.shown()
+            .into_iter()
+            .filter_map(|s| match s {
+                Shown::Theme(t) => Some(t),
+                Shown::Status(_) => None,
+            })
+            .collect()
+    }
+    fn statuses(&self) -> Vec<RecorderStatus> {
+        self.shown()
+            .into_iter()
+            .filter_map(|s| match s {
+                Shown::Status(s) => Some(s),
+                Shown::Theme(_) => None,
+            })
+            .collect()
+    }
+}
+
+#[derive(Default)]
+struct FakeRecorder {
+    calls: Mutex<Vec<String>>,
+    status: Mutex<Option<RecorderStatus>>,
+    fail_start: AtomicBool,
+}
+
+impl FakeRecorder {
+    fn note(&self, call: String) {
+        lock(&self.calls).push(call);
+    }
+}
+
+impl Recording for FakeRecorder {
+    fn start(&self, game: Game, target: CaptureTarget, settings: &Settings) -> Result<()> {
+        self.note(format!(
+            "start {} pid {} fps {}",
+            game.id, target.pid, settings.fps
+        ));
+        if self.fail_start.load(Ordering::SeqCst) {
+            return Err(AppError::Ffmpeg("ffmpeg.exe is missing".into()));
+        }
+        *lock(&self.status) = Some(buffering(&game.id));
+        Ok(())
+    }
+    fn retarget(&self, target: CaptureTarget) -> Result<()> {
+        self.note(format!(
+            "retarget pid {} {}x{}",
+            target.pid, target.width, target.height
+        ));
+        Ok(())
+    }
+    fn stop(&self) {
+        self.note("stop".into());
+        *lock(&self.status) = None;
+    }
+    fn set_foreground(&self, game_is_foreground: bool) {
+        self.note(format!("foreground {game_is_foreground}"));
+    }
+    fn set_clip_seconds(&self, seconds: u32) {
+        self.note(format!("clip seconds {seconds}"));
+    }
+    fn update_audio(&self, audio: AudioSettings) {
+        self.note(format!(
+            "audio {:?} {:?}",
+            audio.microphone, audio.allowed_apps
+        ));
+    }
+    fn status(&self) -> RecorderStatus {
+        lock(&self.status).clone().unwrap_or(RecorderStatus::Idle)
+    }
+}
+
+/// A theme fetch that blocks each call until the test releases it (when `gated`), and
+/// counts the calls running at once.
+#[derive(Default)]
+struct Fetches {
+    calls: Mutex<Vec<String>>,
+    running: Mutex<u32>,
+    max_running: Mutex<u32>,
+    gate: Mutex<Option<Receiver<()>>>,
+}
+
+struct Fixture {
+    engine: Arc<Engine<FakeRecorder>>,
+    shell: Arc<FakeShell>,
+    fetches: Arc<Fetches>,
+    settings: Arc<Mutex<Settings>>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self::build(None)
+    }
+
+    /// Theme fetches wait for a message on the returned sender before they finish.
+    fn gated() -> (Self, SyncSender<()>) {
+        let (tx, rx) = mpsc::sync_channel(0);
+        (Self::build(Some(rx)), tx)
+    }
+
+    fn build(gate: Option<Receiver<()>>) -> Self {
+        let shell = Arc::new(FakeShell::default());
+        let fetches = Arc::new(Fetches {
+            gate: Mutex::new(gate),
+            ..Fetches::default()
+        });
+        let settings = Arc::new(Mutex::new(Settings::default()));
+        let source = settings.clone();
+        let counter = fetches.clone();
+        let fetch: ThemeFetch = Arc::new(move |g: &Game| {
+            lock(&counter.calls).push(g.id.clone());
+            {
+                let mut running = lock(&counter.running);
+                *running += 1;
+                let mut max = lock(&counter.max_running);
+                *max = (*max).max(*running);
+            }
+            if let Some(gate) = lock(&counter.gate).as_ref() {
+                let _ = gate.recv_timeout(Duration::from_secs(5));
+            }
+            *lock(&counter.running) -= 1;
+            theme_of(&g.id)
+        });
+        let engine = Engine::new(
+            shell.clone(),
+            Arc::new(move || lock(&source).clone()),
+            fetch,
+        );
+        Fixture {
+            engine,
+            shell,
+            fetches,
+            settings,
+        }
+    }
+
+    fn with_recorder(self) -> Self {
+        self.engine.set_recorder(FakeRecorder::default());
+        self
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.engine
+            .recorder()
+            .map(|r| lock(&r.calls).clone())
+            .unwrap_or_default()
+    }
+}
+
+/// Waits up to 3 s for `cond`.
+fn eventually(what: &str, cond: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !cond() {
+        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Gives background threads a moment, for asserting that something did not happen.
+fn settle() {
+    std::thread::sleep(Duration::from_millis(100));
+}
+
+#[test]
+fn game_start_starts_the_recorder_with_the_target_and_shows_the_game_theme() {
+    let f = Fixture::new().with_recorder();
+    lock(&f.settings).fps = 30;
+    f.engine.on_detect(started("steam:1", 7));
+    assert_eq!(f.calls(), ["start steam:1 pid 7 fps 30"]);
+    assert_eq!(
+        f.engine.current_game().map(|g| g.id),
+        Some("steam:1".into())
+    );
+    eventually("theme", || {
+        f.shell.themes() == [Some("steam:1".to_string())]
+    });
+    assert_eq!(f.engine.status(), buffering("steam:1"));
+}
+
+#[test]
+fn target_change_retargets_the_recorder() {
+    let f = Fixture::new().with_recorder();
+    f.engine.on_detect(started("steam:1", 7));
+    let mut bigger = target(8);
+    bigger.width = 2560;
+    bigger.height = 1440;
+    f.engine
+        .on_detect(DetectEvent::TargetChanged { target: bigger });
+    assert_eq!(f.calls()[1], "retarget pid 8 2560x1440");
+}
+
+#[test]
+fn game_stop_stops_the_recorder_clears_the_game_and_shows_the_default_theme() {
+    let f = Fixture::new().with_recorder();
+    f.engine.on_detect(started("steam:1", 7));
+    eventually("game theme", || !f.shell.themes().is_empty());
+    f.engine.on_detect(DetectEvent::GameStopped);
+    assert_eq!(f.calls(), ["start steam:1 pid 7 fps 60", "stop"]);
+    assert_eq!(f.engine.current_game(), None);
+    assert_eq!(f.shell.themes(), [Some("steam:1".to_string()), None]);
+    assert_eq!(f.engine.status(), RecorderStatus::Idle);
+}
+
+#[test]
+fn stop_or_target_change_without_a_current_game_does_nothing() {
+    let f = Fixture::new().with_recorder();
+    f.engine
+        .on_detect(DetectEvent::TargetChanged { target: target(7) });
+    f.engine.on_detect(DetectEvent::GameStopped);
+    settle();
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+    assert!(f.shell.shown().is_empty(), "{:?}", f.shell.shown());
+}
+
+#[test]
+fn a_start_while_another_game_is_current_replaces_it() {
+    let f = Fixture::new().with_recorder();
+    f.engine.on_detect(started("steam:1", 7));
+    eventually("first theme", || f.shell.themes().len() == 1);
+    // The stop between the two was lost.
+    f.engine.on_detect(started("steam:2", 9));
+    assert_eq!(
+        f.calls(),
+        ["start steam:1 pid 7 fps 60", "start steam:2 pid 9 fps 60"]
+    );
+    assert_eq!(
+        f.engine.current_game().map(|g| g.id),
+        Some("steam:2".into())
+    );
+    eventually("second theme", || {
+        f.shell.themes().last() == Some(&Some("steam:2".into()))
+    });
+}
+
+#[test]
+fn foreground_reports_go_to_the_recorder() {
+    let f = Fixture::new().with_recorder();
+    f.engine.on_detect(started("steam:1", 7));
+    f.engine.on_foreground(false);
+    f.engine.on_foreground(true);
+    assert_eq!(&f.calls()[1..], ["foreground false", "foreground true"]);
+}
+
+#[test]
+fn two_sightings_of_a_game_never_fetch_its_theme_twice_at_once() {
+    let (f, release) = Fixture::gated();
+    let f = f.with_recorder();
+    f.engine.on_detect(started("steam:1", 7));
+    eventually("fetch running", || lock(&f.fetches.calls).len() == 1);
+    f.engine.on_detect(DetectEvent::GameStopped);
+    f.engine.on_detect(started("steam:1", 8));
+    settle();
+    assert_eq!(
+        lock(&f.fetches.calls).len(),
+        1,
+        "second fetch must wait or be skipped"
+    );
+    release.send(()).unwrap();
+    eventually("theme", || {
+        f.shell.themes().last() == Some(&Some("steam:1".into()))
+    });
+    assert_eq!(*lock(&f.fetches.max_running), 1);
+}
+
+#[test]
+fn a_slow_theme_for_a_stopped_game_does_not_replace_the_default() {
+    let (f, release) = Fixture::gated();
+    let f = f.with_recorder();
+    f.engine.on_detect(started("steam:1", 7));
+    eventually("fetch running", || lock(&f.fetches.calls).len() == 1);
+    f.engine.on_detect(DetectEvent::GameStopped);
+    release.send(()).unwrap();
+    eventually("fetch done", || *lock(&f.fetches.running) == 0);
+    settle();
+    assert_eq!(f.shell.themes(), [None]);
+}
+
+#[test]
+fn a_slow_theme_for_a_replaced_game_is_dropped() {
+    let (f, release) = Fixture::gated();
+    let f = f.with_recorder();
+    f.engine.on_detect(started("steam:1", 7));
+    eventually("fetch running", || lock(&f.fetches.calls).len() == 1);
+    f.engine.on_detect(DetectEvent::GameStopped);
+    f.engine.on_detect(started("steam:2", 9));
+    eventually("second fetch running", || lock(&f.fetches.calls).len() == 2);
+    release.send(()).unwrap(); // whichever fetch takes it
+    release.send(()).unwrap();
+    eventually("fetches done", || *lock(&f.fetches.running) == 0);
+    settle();
+    assert_eq!(f.shell.themes(), [None, Some("steam:2".to_string())]);
+}
+
+#[test]
+fn without_a_working_encoder_the_status_is_failed_and_events_are_harmless() {
+    let f = Fixture::new();
+    f.engine.set_no_encoder();
+    let failed = RecorderStatus::Failed {
+        message: "No working video encoder".into(),
+    };
+    assert_eq!(f.engine.status(), failed);
+    eventually("status shown", || f.shell.statuses() == [failed.clone()]);
+    f.engine.on_detect(started("steam:1", 7));
+    f.engine.on_foreground(true);
+    f.engine.on_detect(DetectEvent::GameStopped);
+    assert_eq!(f.engine.status(), failed);
+}
+
+#[test]
+fn a_failed_start_shows_why_until_the_game_stops() {
+    let f = Fixture::new().with_recorder();
+    if let Some(r) = f.engine.recorder() {
+        r.fail_start.store(true, Ordering::SeqCst);
+    }
+    f.engine.on_detect(started("steam:1", 7));
+    let status = f.engine.status();
+    assert!(
+        matches!(&status, RecorderStatus::Failed { message } if message.contains("ffmpeg.exe is missing")),
+        "{status:?}"
+    );
+    eventually("failure shown", || f.shell.statuses() == [status.clone()]);
+    f.engine.on_detect(DetectEvent::GameStopped);
+    assert_eq!(f.engine.status(), RecorderStatus::Idle);
+    eventually("idle shown", || {
+        f.shell.statuses().last() == Some(&RecorderStatus::Idle)
+    });
+}
+
+#[test]
+fn recorder_statuses_reach_the_shell_in_order_without_blocking_the_recorder() {
+    let f = Fixture::new();
+    let (open, gate) = mpsc::channel();
+    *lock(&f.shell.status_gate) = Some(gate);
+    let sink = f.engine.status_sink();
+    let begun = Instant::now();
+    sink(buffering("steam:1"));
+    sink(RecorderStatus::Paused {
+        game: game("steam:1"),
+    });
+    sink(RecorderStatus::Idle);
+    assert!(
+        begun.elapsed() < Duration::from_millis(500),
+        "the sink must not wait for the UI"
+    );
+    for _ in 0..3 {
+        open.send(()).unwrap();
+    }
+    eventually("all shown", || f.shell.statuses().len() == 3);
+    assert_eq!(
+        f.shell.statuses(),
+        [
+            buffering("steam:1"),
+            RecorderStatus::Paused {
+                game: game("steam:1")
+            },
+            RecorderStatus::Idle
+        ]
+    );
+}
+
+#[test]
+fn clip_length_applies_at_once_and_audio_goes_to_the_recorder() {
+    let f = Fixture::new().with_recorder();
+    let previous = Settings::default();
+    let mut next = previous.clone();
+    next.clip_seconds = 90;
+    next.fps = 30;
+    next.max_height = 720;
+    next.bitrate = BitratePreset::High;
+    f.engine.settings_changed(&previous, &next);
+    assert_eq!(
+        f.calls(),
+        ["clip seconds 90"],
+        "quality waits for the next start"
+    );
+
+    let mut with_mic = next.clone();
+    with_mic.audio.microphone = Some("{mic}".into());
+    f.engine.settings_changed(&next, &with_mic);
+    assert_eq!(f.calls()[1], "audio Some(\"{mic}\") []");
+    f.engine.settings_changed(&with_mic, &with_mic);
+    assert_eq!(f.calls().len(), 2, "no change, no call");
+}
+
+#[test]
+fn quality_settings_apply_at_the_next_game_start() {
+    let f = Fixture::new().with_recorder();
+    f.engine.on_detect(started("steam:1", 7));
+    lock(&f.settings).fps = 30;
+    f.engine.on_detect(DetectEvent::GameStopped);
+    f.engine.on_detect(started("steam:1", 8));
+    assert_eq!(f.calls()[2], "start steam:1 pid 8 fps 30");
+}
+
+#[test]
+fn settings_changes_before_the_recorder_exists_are_harmless() {
+    let f = Fixture::new();
+    let next = Settings {
+        clip_seconds: 60,
+        ..Settings::default()
+    };
+    f.engine.settings_changed(&Settings::default(), &next);
+    f.engine.on_detect(started("steam:1", 7));
+    eventually("theme still shown", || {
+        f.shell.themes() == [Some("steam:1".to_string())]
+    });
+}
+
+#[test]
+fn shutdown_stops_the_recording() {
+    let f = Fixture::new().with_recorder();
+    f.engine.on_detect(started("steam:1", 7));
+    f.engine.shutdown();
+    assert_eq!(f.calls().last().map(String::as_str), Some("stop"));
+}

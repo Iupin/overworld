@@ -7,7 +7,7 @@
 
 mod audio_source;
 pub mod buffer;
-mod child;
+pub(crate) mod child;
 pub mod command;
 mod folder;
 pub mod save;

@@ -240,7 +240,9 @@ impl Session {
             epoch_audio_layout: None,
         };
         // Audio first: its pipe must exist before its ffmpeg starts.
-        let _ = session.start_audio();
+        if let Err(e) = session.start_audio() {
+            crate::applog::warn(&format!("audio could not start; recording video only: {e}"));
+        }
         session.start_video()?;
         Ok((session, view))
     }
@@ -385,7 +387,8 @@ impl Session {
             .is_some_and(|layout| *layout != wanted)
         {
             self.restart_all(Duration::ZERO);
-        } else if self.start_audio().is_err() {
+        } else if let Err(e) = self.start_audio() {
+            crate::applog::warn(&format!("audio could not start: {e}"));
             self.schedule_audio_retry();
         }
     }
@@ -398,6 +401,12 @@ impl Session {
             if let Some(exit) = run.child.exited() {
                 let message = format!("{exit}: {}", run.child.stderr_tail());
                 let age = run.child.age();
+                crate::applog::warn(&format!(
+                    "video ffmpeg exited after {:.1} s ({:?} capture): {exit}: {}",
+                    age.as_secs_f64(),
+                    self.mode,
+                    crate::applog::last_lines(&run.child.stderr_tail(), 6)
+                ));
                 self.video = None;
                 lock(&self.view).video_pid = None;
                 self.on_video_exit(age, &message);
@@ -411,8 +420,13 @@ impl Session {
             .audio
             .as_mut()
             .and_then(|run| run.child.exited().or_else(|| run.capture.failure()));
-        if audio_failure.is_some() {
-            self.on_audio_failure();
+        if let Some(why) = audio_failure {
+            let tail = self
+                .audio
+                .as_ref()
+                .map(|run| crate::applog::last_lines(&run.child.stderr_tail(), 6))
+                .unwrap_or_default();
+            self.on_audio_failure(&format!("{why}; {tail}"));
         }
         if self.audio.is_none() && self.audio_start_at.is_some_and(|at| now >= at) {
             self.audio_start_at = None;
@@ -439,6 +453,7 @@ impl Session {
         match next {
             AfterExit::FallBackToMonitor => {
                 // Window capture does not work for this window: use its monitor instead.
+                crate::applog::warn("window capture keeps failing: falling back to monitor capture");
                 self.mode = CaptureMode::Monitor;
                 self.start_video_or_retry();
             }
@@ -463,7 +478,8 @@ impl Session {
         self.failed = Some(message);
     }
 
-    fn on_audio_failure(&mut self) {
+    fn on_audio_failure(&mut self, why: &str) {
+        crate::applog::warn(&format!("audio recording failed: {why}"));
         if self.audio_started.elapsed() >= STABLE_RUN {
             self.audio_attempts = 0;
         }
@@ -509,7 +525,8 @@ impl Session {
         lock(&self.view).buffer = dir;
         self.report = SourceReport::default();
         if audio_delay.is_zero() {
-            if self.start_audio().is_err() {
+            if let Err(e) = self.start_audio() {
+                crate::applog::warn(&format!("audio could not start: {e}"));
                 self.schedule_audio_retry();
             }
         } else {
