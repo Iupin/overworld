@@ -10,7 +10,7 @@ were taken on an NVIDIA RTX 3080 system on Windows 11.
 
 Work began on 2026-12-12. The design is in `docs/superpowers/specs/2026-12-12-overworld-clipper-design.md`
 and the task plan in `docs/superpowers/plans/2026-12-12-overworld-clipper.md`. Where this file and
-those documents disagree, see "Open questions" at the end.
+those documents disagree, see "Points settled after review of the sources" at the end.
 
 Some decisions below describe code that is not written yet (mainly the recorder supervisor and
 the app shell). Those entries say so. For what is built and what is not, see `docs/work-log.md`.
