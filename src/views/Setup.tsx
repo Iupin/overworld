@@ -3,6 +3,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { completeSetup, listMicrophones, pickFolder } from "../api";
 import { HotkeyInput } from "../components/HotkeyInput";
+import { AppMark } from "../components/Icons";
 import { errorMessage } from "../lib/errors";
 import type { AudioDevice, Settings } from "../types";
 
@@ -77,11 +78,14 @@ export default function Setup({ onComplete }: Props) {
   return (
     <main className="ow-setup">
       <form className="ow-setup-card" onSubmit={finish}>
-        <h1 className="ow-setup-title">Welcome to Overworld</h1>
-        <p className="ow-muted">
-          Overworld keeps the last moments of your game ready to save with one key. You can
-          change all of this later in Settings.
-        </p>
+        <div className="ow-setup-head">
+          <AppMark size={44} />
+          <h1 className="ow-setup-title">Welcome to Overworld</h1>
+          <p>
+            Overworld keeps the last moments of your game ready to save with one key. You can
+            change all of this later in Settings.
+          </p>
+        </div>
 
         <div className="ow-field">
           <span className="ow-label" id="setup-folder-label">

@@ -1,8 +1,18 @@
-// Settings view. Every change goes to updateSettings (or moveClipsDir) and the value the
+// Settings view, in sections (Recording, Audio, Games, Hotkey, Storage, About) chosen in a
+// side navigation. Every change goes to updateSettings (or moveClipsDir) and the value the
 // backend returns is what is shown, and handed to App through onChange.
 
 import { open } from "@tauri-apps/plugin-dialog";
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 import {
   getAbout,
   listAudioApps,
@@ -12,8 +22,19 @@ import {
   updateSettings,
 } from "../api";
 import { HotkeyInput } from "../components/HotkeyInput";
+import {
+  DriveIcon,
+  FolderIcon,
+  GamepadIcon,
+  InfoIcon,
+  KeyboardIcon,
+  RecordIcon,
+  SpeakerIcon,
+} from "../components/Icons";
 import { errorMessage } from "../lib/errors";
+import { isDocumentHidden, onVisibilityChange } from "../lib/visibility";
 import type { AudioApp, AudioDevice, AudioSettings, BitratePreset, Settings as AppSettings } from "../types";
+import About from "./About";
 
 const MIN_CLIP_SECONDS = 15;
 const MAX_CLIP_SECONDS = 300;
@@ -25,15 +46,27 @@ const BITRATES: { value: BitratePreset; label: string }[] = [
   { value: "high", label: "High" },
 ];
 const MAX_ALLOWED_APPS = 6;
-/** How often the list of applications with sound is refreshed while Settings is open. */
+/** How often the list of applications with sound is refreshed while Settings is open and visible. */
 export const AUDIO_APPS_REFRESH_MS = 3000;
 /** Select value for "No microphone" (device ids are never empty). */
 const NO_MIC = "";
+
+export type SectionId = "recording" | "audio" | "games" | "hotkey" | "storage" | "about";
+const SECTIONS: { id: SectionId; label: string; icon: ReactNode }[] = [
+  { id: "recording", label: "Recording", icon: <RecordIcon size={18} /> },
+  { id: "audio", label: "Audio", icon: <SpeakerIcon size={18} /> },
+  { id: "games", label: "Games", icon: <GamepadIcon size={18} /> },
+  { id: "hotkey", label: "Hotkey", icon: <KeyboardIcon size={18} /> },
+  { id: "storage", label: "Storage", icon: <DriveIcon size={18} /> },
+  { id: "about", label: "About", icon: <InfoIcon size={18} /> },
+];
 
 interface Props {
   settings: AppSettings;
   /** Called with the settings the backend returned after every successful change. */
   onChange: (settings: AppSettings) => void;
+  /** The section shown first. */
+  initialSection?: SectionId;
 }
 
 /** Where a failed change is shown: the top of the view, or inline next to its field. */
@@ -53,6 +86,8 @@ const clampSeconds = (n: number) =>
 const includesName = (list: string[], name: string) =>
   list.some((item) => item.toLowerCase() === name.toLowerCase());
 
+const appKey = (exe: string) => exe.toLowerCase();
+
 const onEnter = (action: () => void) => (e: KeyboardEvent<HTMLInputElement>) => {
   if (e.key === "Enter") {
     e.preventDefault();
@@ -60,7 +95,27 @@ const onEnter = (action: () => void) => (e: KeyboardEvent<HTMLInputElement>) => 
   }
 };
 
-export default function Settings({ settings, onChange }: Props) {
+/**
+ * The application rows as shown, given the rows before and the rows now. With `sort` the
+ * new rows are taken as they come (playing first). Otherwise rows keep their places: new
+ * ones go to the end, and gone ones leave — unless `frozen` (the pointer is over the list or
+ * a row has focus), when they stay, shown as silent, so no row moves under the cursor.
+ */
+export function mergeAppRows(before: AudioApp[], now: AudioApp[], frozen: boolean, sort: boolean): AudioApp[] {
+  if (sort) return now;
+  const byKey = new Map(now.map((a) => [appKey(a.exe), a]));
+  const kept: AudioApp[] = [];
+  for (const row of before) {
+    const fresh = byKey.get(appKey(row.exe));
+    if (fresh) kept.push(fresh);
+    else if (frozen) kept.push({ ...row, playing: false });
+  }
+  const seen = new Set(kept.map((a) => appKey(a.exe)));
+  return [...kept, ...now.filter((a) => !seen.has(appKey(a.exe)))];
+}
+
+export default function Settings({ settings, onChange, initialSection = "recording" }: Props) {
+  const [section, setSection] = useState<SectionId>(initialSection);
   // Errors of changes (and of the folder and exe pickers); cleared by the next success.
   const [error, setError] = useState<string | null>(null);
   // Errors of the lists loaded on open, kept apart so a successful change does not hide them.
@@ -77,7 +132,7 @@ export default function Settings({ settings, onChange }: Props) {
   const [appsError, setAppsError] = useState<string | null>(null);
   const [ignoredError, setIgnoredError] = useState<string | null>(null);
   const [mics, setMics] = useState<AudioDevice[] | null>(null);
-  const [audioApps, setAudioApps] = useState<AudioApp[]>([]);
+  const [audioApps, setAudioApps] = useState<AudioApp[] | null>(null);
   const [legacy, setLegacy] = useState(false);
   const [lengthDraft, setLengthDraft] = useState(String(settings.clipSeconds));
   const [volumeDraft, setVolumeDraft] = useState(settings.audio.micVolume);
@@ -96,6 +151,7 @@ export default function Settings({ settings, onChange }: Props) {
   useEffect(() => setLengthDraft(String(settings.clipSeconds)), [settings.clipSeconds]);
   useEffect(() => setVolumeDraft(settings.audio.micVolume), [settings.audio.micVolume]);
 
+  /** Queues a change; resolves true when it was saved (or there was nothing to save). */
   const run = useCallback(
     (op: (current: AppSettings) => Promise<AppSettings> | null, channel: ErrorChannel = "general") => {
       const setChannelError = { general: setError, hotkey: setHotkeyError, apps: setAppsError, ignored: setIgnoredError }[
@@ -105,13 +161,15 @@ export default function Settings({ settings, onChange }: Props) {
         try {
           // Inside the try: an op that throws synchronously must not break the queue.
           const pending = op(confirmed.current);
-          if (!pending) return;
+          if (!pending) return true;
           const result = await pending;
           confirmed.current = result;
           setChannelError(null);
           onChange(result);
+          return true;
         } catch (e) {
           setChannelError(errorMessage(e));
+          return false;
         }
       });
       queue.current = next;
@@ -136,13 +194,24 @@ export default function Settings({ settings, onChange }: Props) {
   const setAudio = <K extends keyof AudioSettings>(key: K, value: AudioSettings[K]) =>
     update((s) => (s.audio[key] === value ? s : { ...s, audio: { ...s.audio, [key]: value } }));
 
+  // ---- Applications with sound ----
+  // One refresh at a time; a response only applies if no newer refresh started meanwhile.
+  const appsInFlight = useRef(false);
+  const appsSeq = useRef(0);
   const loadAudioApps = useCallback(() => {
+    if (appsInFlight.current) return;
+    appsInFlight.current = true;
+    const seq = ++appsSeq.current;
     listAudioApps()
       .then((apps) => {
+        if (seq !== appsSeq.current) return;
         setAudioApps(apps);
         setLoadError("apps", null);
       })
-      .catch((e) => setLoadError("apps", e));
+      .catch((e) => seq === appsSeq.current && setLoadError("apps", e))
+      .finally(() => {
+        if (seq === appsSeq.current) appsInFlight.current = false;
+      });
   }, [setLoadError]);
 
   useEffect(() => {
@@ -162,15 +231,30 @@ export default function Settings({ settings, onChange }: Props) {
     };
   }, [setLoadError]);
 
-  // The applications with sound: now, every few seconds while this view is open, and
-  // whenever the window gains focus.
+  // The applications with sound: now, every few seconds while this view is open and the
+  // window can be seen, and whenever the window gains focus or comes back into view.
   useEffect(() => {
+    let timer = 0;
+    const start = () => {
+      window.clearInterval(timer);
+      timer = window.setInterval(loadAudioApps, AUDIO_APPS_REFRESH_MS);
+    };
     loadAudioApps();
-    const timer = window.setInterval(loadAudioApps, AUDIO_APPS_REFRESH_MS);
+    if (!isDocumentHidden()) start();
+    const stopWatching = onVisibilityChange((visible) => {
+      window.clearInterval(timer);
+      if (visible) {
+        loadAudioApps();
+        start();
+      }
+    });
     window.addEventListener("focus", loadAudioApps);
     return () => {
       window.clearInterval(timer);
+      stopWatching();
       window.removeEventListener("focus", loadAudioApps);
+      appsSeq.current++; // a response still on its way is dropped
+      appsInFlight.current = false;
     };
   }, [loadAudioApps]);
 
@@ -213,19 +297,11 @@ export default function Settings({ settings, onChange }: Props) {
 
   const allowed = settings.audio.allowedApps;
   const appsFull = allowed.length >= MAX_ALLOWED_APPS;
-  // Every application with sound (playing ones first, as listed), then allowed ones that
-  // have none right now, so they can still be unticked.
-  const appRows: (AudioApp & { allowed: boolean })[] = [
-    ...audioApps.map((a) => ({ ...a, allowed: includesName(allowed, a.exe) })),
-    ...allowed
-      .filter((exe) => !audioApps.some((a) => a.exe.toLowerCase() === exe.toLowerCase()))
-      .map((exe) => ({ exe, name: exe, playing: false, allowed: true })),
-  ];
 
   function addAllowed(exe: string) {
     const name = exe.trim();
-    if (!name) return;
-    void update(
+    if (!name) return Promise.resolve(true);
+    return update(
       (s) =>
         includesName(s.audio.allowedApps, name) || s.audio.allowedApps.length >= MAX_ALLOWED_APPS
           ? s
@@ -234,11 +310,11 @@ export default function Settings({ settings, onChange }: Props) {
     );
   }
 
+  // The typed text stays in the field when the backend rejects it, so it can be corrected.
   function addTypedApp() {
     const name = exeDraft.trim();
     if (!name || includesName(allowed, name)) return;
-    addAllowed(name);
-    setExeDraft("");
+    void addAllowed(name).then((saved) => saved && setExeDraft((d) => (d.trim() === name ? "" : d)));
   }
 
   function removeAllowed(exe: string) {
@@ -275,263 +351,623 @@ export default function Settings({ settings, onChange }: Props) {
     void update(
       (s) => (includesName(s.ignoredExes, name) ? s : { ...s, ignoredExes: [...s.ignoredExes, name] }),
       "ignored",
-    );
-    setIgnoreDraft("");
+    ).then((saved) => saved && setIgnoreDraft((d) => (d.trim() === name ? "" : d)));
   }
 
   const mic = settings.audio.microphone;
   const micMissing = mic !== null && mics !== null && !mics.some((d) => d.id === mic);
   const lengthValue = Number(lengthDraft);
+  const sliderLength = Number.isFinite(lengthValue) ? clampSeconds(lengthValue) : settings.clipSeconds;
+
+  const tabIds = useId();
+  const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  function onTabKey(e: KeyboardEvent<HTMLDivElement>) {
+    const at = SECTIONS.findIndex((s) => s.id === section);
+    let next = -1;
+    if (e.key === "ArrowDown" || e.key === "ArrowRight") next = (at + 1) % SECTIONS.length;
+    else if (e.key === "ArrowUp" || e.key === "ArrowLeft") next = (at - 1 + SECTIONS.length) % SECTIONS.length;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = SECTIONS.length - 1;
+    if (next < 0) return;
+    e.preventDefault();
+    setSection(SECTIONS[next].id);
+    tabRefs.current[SECTIONS[next].id]?.focus();
+  }
+
+  const current = SECTIONS.find((s) => s.id === section) ?? SECTIONS[0];
 
   return (
-    <div className="ow-page">
-      <h1 className="ow-view-title">Settings</h1>
-      {(Object.keys(LOAD_ERROR_PREFIX) as LoadSource[]).map(
-        (source) =>
-          loadErrors[source] && (
-            <p key={source} className="ow-error" role="alert">
-              {LOAD_ERROR_PREFIX[source]}: {loadErrors[source]}
-            </p>
-          ),
-      )}
-      {error && (
-        <p className="ow-error" role="alert">
-          {error}
-        </p>
-      )}
-
-      <section className="ow-section" aria-labelledby="settings-recording">
-        <h2 className="ow-section-title" id="settings-recording">
-          Clips
-        </h2>
-
-        <div className="ow-field">
-          <span className="ow-label" id="settings-folder-label">
-            Clips folder
-          </span>
-          <div className="ow-folder">
-            <span className={settings.clipsDir ? "ow-folder-path" : "ow-folder-path ow-muted"}>
-              {settings.clipsDir ?? "No folder chosen"}
-            </span>
+    <div className="ow-settings">
+      <div className="ow-settings-aside">
+        <h1 className="ow-view-title">Settings</h1>
+        <div
+          className="ow-section-nav"
+          role="tablist"
+          aria-label="Settings sections"
+          aria-orientation="vertical"
+          onKeyDown={onTabKey}
+        >
+          {SECTIONS.map((s) => (
             <button
+              key={s.id}
+              ref={(el) => {
+                tabRefs.current[s.id] = el;
+              }}
               type="button"
-              className="ow-button"
-              onClick={browse}
-              disabled={pendingDir !== null}
-              aria-describedby="settings-folder-label"
+              role="tab"
+              id={`${tabIds}-tab-${s.id}`}
+              aria-selected={section === s.id}
+              aria-controls={`${tabIds}-panel`}
+              tabIndex={section === s.id ? 0 : -1}
+              className="ow-section-tab"
+              onClick={() => setSection(s.id)}
             >
-              Browse
+              {s.icon}
+              {s.label}
             </button>
-          </div>
-          {pendingDir !== null && (
-            <div className="ow-confirm" role="group" aria-label="Move existing clips to the new folder?">
-              <span>Move existing clips to the new folder?</span>
-              <span className="ow-folder-path">{pendingDir}</span>
-              <div className="ow-row">
-                <button
-                  type="button"
-                  className="ow-button ow-button-primary"
-                  disabled={moving}
-                  onClick={() => void changeFolder(true)}
-                >
-                  Move clips
-                </button>
-                <button type="button" className="ow-button" disabled={moving} onClick={() => void changeFolder(false)}>
-                  Don't move
-                </button>
-                <button type="button" className="ow-button" disabled={moving} onClick={() => setPendingDir(null)}>
-                  Cancel
-                </button>
+          ))}
+        </div>
+      </div>
+
+      <div
+        className="ow-settings-panel"
+        role="tabpanel"
+        id={`${tabIds}-panel`}
+        aria-labelledby={`${tabIds}-tab-${section}`}
+        key={section}
+      >
+        <h2>{current.label}</h2>
+        <div className="ow-settings-alerts">
+          {(Object.keys(LOAD_ERROR_PREFIX) as LoadSource[]).map(
+            (source) =>
+              loadErrors[source] && (
+                <p key={source} className="ow-error" role="alert">
+                  {LOAD_ERROR_PREFIX[source]}: {loadErrors[source]}
+                </p>
+              ),
+          )}
+          {error && (
+            <p className="ow-error" role="alert">
+              {error}
+            </p>
+          )}
+        </div>
+
+        {section === "recording" && (
+          <>
+            <div className="ow-card-group">
+              <Setting
+                label={
+                  <>
+                    Clip length<span className="ow-sr-only"> (seconds)</span>
+                  </>
+                }
+                htmlFor="settings-length"
+                description={`How much of the game is kept ready to save, ${MIN_CLIP_SECONDS} to ${MAX_CLIP_SECONDS} seconds.`}
+                wide
+              >
+                <input
+                  className="ow-range"
+                  type="range"
+                  aria-label="Clip length"
+                  min={MIN_CLIP_SECONDS}
+                  max={MAX_CLIP_SECONDS}
+                  step={1}
+                  value={sliderLength}
+                  style={{ "--fill": `${((sliderLength - MIN_CLIP_SECONDS) / (MAX_CLIP_SECONDS - MIN_CLIP_SECONDS)) * 100}%` } as CSSProperties}
+                  onChange={(e) => setLengthDraft(e.target.value)}
+                  onPointerUp={commitLength}
+                  onKeyUp={commitLength}
+                  onBlur={commitLength}
+                />
+                <input
+                  id="settings-length"
+                  className="ow-input ow-number"
+                  type="number"
+                  min={MIN_CLIP_SECONDS}
+                  max={MAX_CLIP_SECONDS}
+                  step={1}
+                  value={lengthDraft}
+                  onChange={(e) => setLengthDraft(e.target.value)}
+                  onBlur={commitLength}
+                  onKeyDown={onEnter(commitLength)}
+                />
+              </Setting>
+            </div>
+
+            <div className="ow-card-group">
+              <h3 className="ow-card-group-title">Quality</h3>
+              <Setting label="Maximum height" description="Larger games are scaled down to this height.">
+                <Segmented
+                  label="Maximum height"
+                  name="settings-height"
+                  value={String(settings.maxHeight)}
+                  options={MAX_HEIGHTS.map((h) => ({ value: String(h), label: `${h}p` }))}
+                  onChange={(v) => void setField("maxHeight", Number(v))}
+                />
+              </Setting>
+              <Setting label="Frame rate">
+                <Segmented
+                  label="Frame rate"
+                  name="settings-fps"
+                  value={String(settings.fps)}
+                  options={FRAME_RATES.map((f) => ({ value: String(f), label: `${f} fps` }))}
+                  onChange={(v) => void setField("fps", Number(v))}
+                />
+              </Setting>
+              <Setting label="Bitrate" description="Higher keeps more detail and makes larger files.">
+                <Segmented
+                  label="Bitrate"
+                  name="settings-bitrate"
+                  value={settings.bitrate}
+                  options={BITRATES}
+                  onChange={(v) => void setField("bitrate", v as BitratePreset)}
+                />
+              </Setting>
+            </div>
+
+            <div className="ow-card-group">
+              <h3 className="ow-card-group-title">General</h3>
+              <SwitchSetting
+                id="settings-autostart"
+                label="Start with Windows"
+                description="Overworld starts in the tray when you sign in."
+                checked={settings.autostart}
+                onChange={(on) => void setField("autostart", on)}
+              />
+              <SwitchSetting
+                id="settings-sound"
+                label="Play a sound when a clip is saved (or a save fails)"
+                checked={settings.saveSound ?? true}
+                onChange={(on) => void setField("saveSound", on)}
+              />
+            </div>
+          </>
+        )}
+
+        {section === "audio" && (
+          <AudioSection
+            settings={settings}
+            mics={mics}
+            micMissing={micMissing}
+            audioApps={audioApps}
+            legacy={legacy}
+            appsFull={appsFull}
+            appsError={appsError}
+            exeDraft={exeDraft}
+            setExeDraft={setExeDraft}
+            volumeDraft={volumeDraft}
+            setVolumeDraft={setVolumeDraft}
+            onMicrophone={(id) => void setAudio("microphone", id)}
+            onCommitVolume={commitVolume}
+            onAllow={(exe) => void addAllowed(exe)}
+            onDisallow={removeAllowed}
+            onAddTyped={addTypedApp}
+          />
+        )}
+
+        {section === "games" && (
+          <>
+            <div className="ow-card-group">
+              <div className="ow-setting-block ow-field">
+                <div className="ow-setting-text">
+                  <span className="ow-setting-label">Manually added games</span>
+                  <p className="ow-setting-desc">Programs that are always treated as games, even if no store lists them.</p>
+                </div>
+                {settings.manualGames.length > 0 && (
+                  <ul className="ow-list">
+                    {settings.manualGames.map((path) => (
+                      <li key={path} className="ow-list-item">
+                        <span className="ow-list-text ow-selectable">{path}</span>
+                        <button
+                          type="button"
+                          className="ow-button ow-button-small"
+                          aria-label={`Remove ${path}`}
+                          onClick={() =>
+                            void update((s) => ({ ...s, manualGames: s.manualGames.filter((g) => g !== path) }))
+                          }
+                        >
+                          Remove
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                <div className="ow-row">
+                  <button type="button" className="ow-button" onClick={() => void addManualGame()}>
+                    Add game
+                  </button>
+                </div>
               </div>
             </div>
-          )}
-        </div>
 
-        <div className="ow-field">
-          <label className="ow-label" htmlFor="settings-hotkey">
-            Save hotkey
-          </label>
-          <HotkeyInput
-            id="settings-hotkey"
-            value={settings.hotkey}
-            onChange={(hotkey) => void setField("hotkey", hotkey, "hotkey")}
-          />
-          {hotkeyError && (
-            <p className="ow-error" role="alert">
-              {hotkeyError}
-            </p>
-          )}
-        </div>
+            <div className="ow-card-group">
+              <div className="ow-setting-block ow-field">
+                <div className="ow-setting-text">
+                  <span className="ow-setting-label">Ignored executables</span>
+                  <p className="ow-note">Programs listed here are never treated as games.</p>
+                </div>
+                {settings.ignoredExes.length > 0 && (
+                  <ul className="ow-list">
+                    {settings.ignoredExes.map((exe) => (
+                      <li key={exe} className="ow-list-item">
+                        <span className="ow-list-text">{exe}</span>
+                        <button
+                          type="button"
+                          className="ow-button ow-button-small"
+                          aria-label={`Stop ignoring ${exe}`}
+                          onClick={() =>
+                            void update((s) => ({ ...s, ignoredExes: s.ignoredExes.filter((x) => x !== exe) }), "ignored")
+                          }
+                        >
+                          Remove
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                <div className="ow-row">
+                  <input
+                    className="ow-input"
+                    aria-label="Executable to ignore"
+                    placeholder="e.g. launcher.exe or launcher"
+                    spellCheck={false}
+                    value={ignoreDraft}
+                    onChange={(e) => setIgnoreDraft(e.target.value)}
+                    onKeyDown={onEnter(addIgnored)}
+                  />
+                  <button type="button" className="ow-button" disabled={ignoreDraft.trim() === ""} onClick={addIgnored}>
+                    Ignore
+                  </button>
+                </div>
+                {ignoredError && (
+                  <p className="ow-error" role="alert">
+                    {ignoredError}
+                  </p>
+                )}
+              </div>
+            </div>
+          </>
+        )}
 
-        <div className="ow-field">
-          <label className="ow-label" htmlFor="settings-length">
-            Clip length (seconds)
-          </label>
-          <div className="ow-row">
-            <input
-              className="ow-range"
-              type="range"
-              aria-label="Clip length"
-              min={MIN_CLIP_SECONDS}
-              max={MAX_CLIP_SECONDS}
-              step={1}
-              value={Number.isFinite(lengthValue) ? clampSeconds(lengthValue) : settings.clipSeconds}
-              onChange={(e) => setLengthDraft(e.target.value)}
-              onPointerUp={commitLength}
-              onKeyUp={commitLength}
-              onBlur={commitLength}
-            />
-            <input
-              id="settings-length"
-              className="ow-input ow-number"
-              type="number"
-              min={MIN_CLIP_SECONDS}
-              max={MAX_CLIP_SECONDS}
-              step={1}
-              value={lengthDraft}
-              onChange={(e) => setLengthDraft(e.target.value)}
-              onBlur={commitLength}
-              onKeyDown={onEnter(commitLength)}
-            />
+        {section === "hotkey" && (
+          <div className="ow-card-group">
+            <div className="ow-setting">
+              <div className="ow-setting-text">
+                <label className="ow-setting-label" htmlFor="settings-hotkey">
+                  Save hotkey
+                </label>
+                <p className="ow-setting-desc">Click the field, then press the combination. Works while a game has focus.</p>
+              </div>
+              <div className="ow-setting-control is-wide">
+                <HotkeyInput
+                  id="settings-hotkey"
+                  value={settings.hotkey}
+                  onChange={(hotkey) => void setField("hotkey", hotkey, "hotkey")}
+                />
+              </div>
+            </div>
+            {hotkeyError && (
+              <p className="ow-error" role="alert" style={{ marginBottom: 16 }}>
+                {hotkeyError}
+              </p>
+            )}
           </div>
-        </div>
-      </section>
+        )}
 
-      <section className="ow-section" aria-labelledby="settings-quality">
-        <h2 className="ow-section-title" id="settings-quality">
-          Quality
-        </h2>
-        <div className="ow-field">
-          <label className="ow-label" htmlFor="settings-height">
-            Maximum height
-          </label>
-          <select
-            id="settings-height"
-            className="ow-input"
-            value={String(settings.maxHeight)}
-            onChange={(e) => void setField("maxHeight", Number(e.target.value))}
-          >
-            {MAX_HEIGHTS.map((h) => (
-              <option key={h} value={String(h)}>
-                {h}p
-              </option>
-            ))}
-          </select>
-        </div>
-        <div className="ow-field">
-          <label className="ow-label" htmlFor="settings-fps">
-            Frame rate
-          </label>
-          <select
-            id="settings-fps"
-            className="ow-input"
-            value={String(settings.fps)}
-            onChange={(e) => void setField("fps", Number(e.target.value))}
-          >
-            {FRAME_RATES.map((f) => (
-              <option key={f} value={String(f)}>
-                {f} fps
-              </option>
-            ))}
-          </select>
-        </div>
-        <div className="ow-field">
-          <label className="ow-label" htmlFor="settings-bitrate">
-            Bitrate
-          </label>
-          <select
-            id="settings-bitrate"
-            className="ow-input"
-            value={settings.bitrate}
-            onChange={(e) => void setField("bitrate", e.target.value as BitratePreset)}
-          >
-            {BITRATES.map((b) => (
-              <option key={b.value} value={b.value}>
-                {b.label}
-              </option>
-            ))}
-          </select>
-        </div>
-      </section>
+        {section === "storage" && (
+          <div className="ow-card-group">
+            <div className="ow-setting-block ow-field">
+              <div className="ow-setting-text">
+                <span className="ow-setting-label" id="settings-folder-label">
+                  Clips folder
+                </span>
+                <p className="ow-setting-desc">Where saved clips go, one folder per game.</p>
+              </div>
+              <div className="ow-folder">
+                <span className={settings.clipsDir ? "ow-folder-path" : "ow-folder-path ow-muted"}>
+                  <FolderIcon size={16} />
+                  {settings.clipsDir ?? "No folder chosen"}
+                </span>
+                <button
+                  type="button"
+                  className="ow-button"
+                  onClick={browse}
+                  disabled={pendingDir !== null}
+                  aria-describedby="settings-folder-label"
+                >
+                  Browse
+                </button>
+              </div>
+              {pendingDir !== null && (
+                <div className="ow-confirm" role="group" aria-label="Move existing clips to the new folder?">
+                  <span>Move existing clips to the new folder?</span>
+                  <span className="ow-folder-path">{pendingDir}</span>
+                  <div className="ow-row">
+                    <button
+                      type="button"
+                      className="ow-button ow-button-primary"
+                      disabled={moving}
+                      onClick={() => void changeFolder(true)}
+                    >
+                      Move clips
+                    </button>
+                    <button type="button" className="ow-button" disabled={moving} onClick={() => void changeFolder(false)}>
+                      Don't move
+                    </button>
+                    <button type="button" className="ow-button" disabled={moving} onClick={() => setPendingDir(null)}>
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
 
-      <section className="ow-section" aria-labelledby="settings-audio">
-        <h2 className="ow-section-title" id="settings-audio">
-          Audio
-        </h2>
-        <ul className="ow-list">
-          <li className="ow-list-item">Game audio — always included</li>
+        {section === "about" && <About embedded />}
+      </div>
+    </div>
+  );
+}
+
+// ---- Rows ----
+
+function Setting({
+  label,
+  htmlFor,
+  description,
+  wide = false,
+  children,
+}: {
+  label: ReactNode;
+  htmlFor?: string;
+  description?: string;
+  wide?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <div className="ow-setting">
+      <div className="ow-setting-text">
+        {htmlFor ? (
+          <label className="ow-setting-label" htmlFor={htmlFor}>
+            {label}
+          </label>
+        ) : (
+          <span className="ow-setting-label">{label}</span>
+        )}
+        {description && <p className="ow-setting-desc">{description}</p>}
+      </div>
+      <div className={wide ? "ow-setting-control is-wide" : "ow-setting-control"}>{children}</div>
+    </div>
+  );
+}
+
+function SwitchSetting({
+  id,
+  label,
+  description,
+  checked,
+  disabled = false,
+  onChange,
+}: {
+  id: string;
+  label: string;
+  description?: string;
+  checked: boolean;
+  disabled?: boolean;
+  onChange: (on: boolean) => void;
+}) {
+  return (
+    <div className="ow-setting">
+      <div className="ow-setting-text">
+        <label className="ow-setting-label" htmlFor={id}>
+          {label}
+        </label>
+        {description && (
+          <p className="ow-setting-desc" id={`${id}-desc`}>
+            {description}
+          </p>
+        )}
+      </div>
+      <div className="ow-setting-control">
+        <input
+          id={id}
+          type="checkbox"
+          className="ow-switch"
+          checked={checked}
+          disabled={disabled}
+          aria-describedby={description ? `${id}-desc` : undefined}
+          onChange={(e) => onChange(e.target.checked)}
+        />
+      </div>
+    </div>
+  );
+}
+
+function Segmented({
+  label,
+  name,
+  value,
+  options,
+  onChange,
+}: {
+  label: string;
+  name: string;
+  value: string;
+  options: { value: string; label: string }[];
+  onChange: (value: string) => void;
+}) {
+  return (
+    <div className="ow-segmented" role="radiogroup" aria-label={label}>
+      {options.map((o) => (
+        <label key={o.value} className="ow-segment">
+          <input
+            type="radio"
+            name={name}
+            value={o.value}
+            checked={value === o.value}
+            onChange={() => onChange(o.value)}
+          />
+          <span>{o.label}</span>
+        </label>
+      ))}
+    </div>
+  );
+}
+
+// ---- Audio ----
+
+function AudioSection({
+  settings,
+  mics,
+  micMissing,
+  audioApps,
+  legacy,
+  appsFull,
+  appsError,
+  exeDraft,
+  setExeDraft,
+  volumeDraft,
+  setVolumeDraft,
+  onMicrophone,
+  onCommitVolume,
+  onAllow,
+  onDisallow,
+  onAddTyped,
+}: {
+  settings: AppSettings;
+  mics: AudioDevice[] | null;
+  micMissing: boolean;
+  audioApps: AudioApp[] | null;
+  legacy: boolean;
+  appsFull: boolean;
+  appsError: string | null;
+  exeDraft: string;
+  setExeDraft: (s: string) => void;
+  volumeDraft: number;
+  setVolumeDraft: (n: number) => void;
+  onMicrophone: (id: string | null) => void;
+  onCommitVolume: () => void;
+  onAllow: (exe: string) => void;
+  onDisallow: (exe: string) => void;
+  onAddTyped: () => void;
+}) {
+  const mic = settings.audio.microphone;
+  const allowed = settings.audio.allowedApps;
+
+  // Every application with sound (playing ones first, as listed), then allowed ones that
+  // have none right now, so they can still be unticked.
+  const fresh: AudioApp[] | null = audioApps && [
+    ...audioApps,
+    ...allowed
+      .filter((exe) => !audioApps.some((a) => appKey(a.exe) === appKey(exe)))
+      .map((exe) => ({ exe, name: exe, playing: false })),
+  ];
+
+  // The rows on screen. They are sorted when this section opens (the first list after it);
+  // later lists keep every row in place (see mergeAppRows).
+  const [rows, setRows] = useState<AudioApp[]>([]);
+  const sorted = useRef(false);
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const frozen = hovered || focused;
+  const freshKey = JSON.stringify(fresh);
+  useEffect(() => {
+    if (!fresh) return;
+    const sortNow = !sorted.current;
+    sorted.current = true;
+    setRows((before) => mergeAppRows(before, fresh, frozen, sortNow));
+    // `fresh` is rebuilt every render; its serialised form says when it really changed.
+  }, [freshKey, frozen]);
+
+  return (
+    <>
+      <div className="ow-card-group">
+        <ul className="ow-list" style={{ margin: "16px 0 4px" }}>
+          <li className="ow-list-item ow-list-fixed">
+            <GamepadIcon size={18} />
+            Game audio — always included
+          </li>
         </ul>
-
-        <div className="ow-field">
-          <label className="ow-label" htmlFor="settings-mic">
-            Microphone
-          </label>
+        <Setting label="Microphone" htmlFor="settings-mic">
           <select
             id="settings-mic"
             className="ow-input"
+            style={{ width: 260 }}
             value={mic ?? NO_MIC}
             disabled={mics === null}
-            onChange={(e) => void setAudio("microphone", e.target.value === NO_MIC ? null : e.target.value)}
+            onChange={(e) => onMicrophone(e.target.value === NO_MIC ? null : e.target.value)}
           >
             {mics?.map((d) => (
               <option key={d.id} value={d.id}>
                 {d.name}
               </option>
             ))}
-            {micMissing && <option value={mic}>Saved microphone (not connected)</option>}
+            {micMissing && mic !== null && <option value={mic}>Saved microphone (not connected)</option>}
             <option value={NO_MIC}>No microphone</option>
           </select>
-        </div>
+        </Setting>
+        <Setting label="Microphone volume" htmlFor="settings-volume" wide>
+          <input
+            id="settings-volume"
+            className="ow-range"
+            type="range"
+            min={0}
+            max={100}
+            step={1}
+            value={volumeDraft}
+            style={{ "--fill": `${volumeDraft}%` } as CSSProperties}
+            disabled={mic === null}
+            onChange={(e) => setVolumeDraft(Number(e.target.value))}
+            onPointerUp={onCommitVolume}
+            onKeyUp={onCommitVolume}
+            onBlur={onCommitVolume}
+          />
+          <span className="ow-range-value">{volumeDraft}</span>
+        </Setting>
+      </div>
 
-        <div className="ow-field">
-          <label className="ow-label" htmlFor="settings-volume">
-            Microphone volume
-          </label>
-          <div className="ow-row">
-            <input
-              id="settings-volume"
-              className="ow-range"
-              type="range"
-              min={0}
-              max={100}
-              step={1}
-              value={volumeDraft}
-              disabled={mic === null}
-              onChange={(e) => setVolumeDraft(Number(e.target.value))}
-              onPointerUp={commitVolume}
-              onKeyUp={commitVolume}
-              onBlur={commitVolume}
-            />
-            <span className="ow-range-value">{volumeDraft}</span>
-          </div>
-        </div>
-
-        <fieldset className="ow-fieldset" disabled={legacy}>
-          <legend className="ow-label">Other applications</legend>
+      <fieldset className="ow-card-group" disabled={legacy}>
+        <legend className="ow-card-group-title">Other applications</legend>
+        <div className="ow-setting-block">
           <p className="ow-note">
             Game audio and the selected microphone are always recorded. Other applications are recorded only
             when ticked.
           </p>
           {legacy && <p className="ow-note">On this version of Windows, clips include all system sound.</p>}
-          {appRows.length > 0 ? (
-            <ul className="ow-list ow-app-list" aria-label="Applications">
-              {appRows.map((app) => (
-                <li key={app.exe.toLowerCase()} className="ow-list-item">
-                  <label className="ow-check ow-app">
-                    <input
-                      type="checkbox"
-                      checked={app.allowed}
-                      disabled={!app.allowed && appsFull}
-                      onChange={(e) => (e.target.checked ? addAllowed(app.exe) : removeAllowed(app.exe))}
-                    />
-                    <span className="ow-list-text">{app.name}</span>
-                    {app.name.toLowerCase() !== app.exe.toLowerCase() && (
-                      <span className="ow-muted ow-app-exe">{app.exe}</span>
-                    )}
-                    {app.playing && <span className="ow-chip ow-chip-playing">playing</span>}
-                  </label>
-                </li>
-              ))}
+          {rows.length > 0 ? (
+            <ul
+              className="ow-list ow-app-list"
+              aria-label="Applications"
+              onPointerEnter={() => setHovered(true)}
+              onPointerLeave={() => setHovered(false)}
+              onFocus={() => setFocused(true)}
+              onBlur={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setFocused(false);
+              }}
+            >
+              {rows.map((app) => {
+                const isAllowed = allowed.some((a) => appKey(a) === appKey(app.exe));
+                return (
+                  <li key={appKey(app.exe)} className="ow-list-item">
+                    <label className="ow-check ow-app">
+                      <input
+                        type="checkbox"
+                        className="ow-switch"
+                        checked={isAllowed}
+                        disabled={!isAllowed && appsFull}
+                        onChange={(e) => (e.target.checked ? onAllow(app.exe) : onDisallow(app.exe))}
+                      />
+                      <span className="ow-list-text">{app.name}</span>
+                      {app.name.toLowerCase() !== app.exe.toLowerCase() && (
+                        <span className="ow-muted ow-app-exe">{app.exe}</span>
+                      )}
+                      {app.playing && <span className="ow-chip-playing">playing</span>}
+                    </label>
+                  </li>
+                );
+              })}
             </ul>
           ) : (
             <p className="ow-note">No application is using sound right now.</p>
@@ -545,13 +981,13 @@ export default function Settings({ settings, onChange }: Props) {
               value={exeDraft}
               disabled={appsFull}
               onChange={(e) => setExeDraft(e.target.value)}
-              onKeyDown={onEnter(addTypedApp)}
+              onKeyDown={onEnter(onAddTyped)}
             />
             <button
               type="button"
               className="ow-button"
               disabled={appsFull || exeDraft.trim() === ""}
-              onClick={addTypedApp}
+              onClick={onAddTyped}
             >
               Add executable
             </button>
@@ -562,105 +998,12 @@ export default function Settings({ settings, onChange }: Props) {
               {appsError}
             </p>
           )}
-        </fieldset>
-
-        <p className="ow-note">
-          Adding or removing the microphone or applications while a game is running restarts the recording buffer.
-        </p>
-      </section>
-
-      <section className="ow-section" aria-labelledby="settings-system">
-        <h2 className="ow-section-title" id="settings-system">
-          Games and startup
-        </h2>
-        <label className="ow-check">
-          <input
-            type="checkbox"
-            checked={settings.autostart}
-            onChange={(e) => void setField("autostart", e.target.checked)}
-          />
-          Start with Windows
-        </label>
-        <label className="ow-check">
-          <input
-            type="checkbox"
-            checked={settings.saveSound ?? true}
-            onChange={(e) => void setField("saveSound", e.target.checked)}
-          />
-          Play a sound when a clip is saved (or a save fails)
-        </label>
-
-        <div className="ow-field">
-          <span className="ow-label">Manually added games</span>
-          {settings.manualGames.length > 0 && (
-            <ul className="ow-list">
-              {settings.manualGames.map((path) => (
-                <li key={path} className="ow-list-item">
-                  <span className="ow-list-text">{path}</span>
-                  <button
-                    type="button"
-                    className="ow-button ow-button-small"
-                    aria-label={`Remove ${path}`}
-                    onClick={() =>
-                      void update((s) => ({ ...s, manualGames: s.manualGames.filter((g) => g !== path) }))
-                    }
-                  >
-                    Remove
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-          <div className="ow-row">
-            <button type="button" className="ow-button" onClick={() => void addManualGame()}>
-              Add game
-            </button>
-          </div>
         </div>
+      </fieldset>
 
-        <div className="ow-field">
-          <span className="ow-label">Ignored executables</span>
-          <p className="ow-note">Programs listed here are never treated as games.</p>
-          {settings.ignoredExes.length > 0 && (
-            <ul className="ow-list">
-              {settings.ignoredExes.map((exe) => (
-                <li key={exe} className="ow-list-item">
-                  <span className="ow-list-text">{exe}</span>
-                  <button
-                    type="button"
-                    className="ow-button ow-button-small"
-                    aria-label={`Stop ignoring ${exe}`}
-                    onClick={() =>
-                      void update((s) => ({ ...s, ignoredExes: s.ignoredExes.filter((x) => x !== exe) }), "ignored")
-                    }
-                  >
-                    Remove
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-          <div className="ow-row">
-            <input
-              className="ow-input"
-              aria-label="Executable to ignore"
-              placeholder="e.g. launcher.exe or launcher"
-              spellCheck={false}
-              value={ignoreDraft}
-              onChange={(e) => setIgnoreDraft(e.target.value)}
-              onKeyDown={onEnter(addIgnored)}
-            />
-            <button type="button" className="ow-button" disabled={ignoreDraft.trim() === ""} onClick={addIgnored}>
-              Ignore
-            </button>
-          </div>
-          {ignoredError && (
-            <p className="ow-error" role="alert">
-              {ignoredError}
-            </p>
-          )}
-        </div>
-      </section>
-    </div>
+      <p className="ow-note">
+        Adding or removing the microphone or applications while a game is running restarts the recording buffer.
+      </p>
+    </>
   );
 }

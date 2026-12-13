@@ -1,12 +1,14 @@
-// About view: app and ffmpeg versions, ffmpeg licence and source, privacy note.
+// About view: app and ffmpeg versions, ffmpeg licence and source, privacy note. Also shown
+// as the last section of Settings (`embedded`: no page title of its own).
 
 import { useEffect, useState } from "react";
 import { open as openExternal } from "@tauri-apps/plugin-shell";
 import { getAbout } from "../api";
+import { AppMark } from "../components/Icons";
 import { errorMessage } from "../lib/errors";
 import type { About as AboutInfo } from "../types";
 
-export default function About() {
+export default function About({ embedded = false }: { embedded?: boolean }) {
   const [info, setInfo] = useState<AboutInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -22,7 +24,7 @@ export default function About() {
 
   return (
     <div className="ow-page">
-      <h1 className="ow-view-title">About</h1>
+      {!embedded && <h1 className="ow-view-title">About</h1>}
       {error && (
         <p className="ow-error" role="alert">
           {error}
@@ -30,6 +32,16 @@ export default function About() {
       )}
       {info && (
         <>
+          <div className="ow-about-hero">
+            <AppMark size={48} />
+            <div>
+              <p className="ow-about-name">Overworld</p>
+              <p className="ow-muted" style={{ margin: 0 }}>
+                Game clips, saved with one key.
+              </p>
+            </div>
+          </div>
+          <section className="ow-section" aria-label="Versions">
           <dl className="ow-facts">
             <dt>Overworld</dt>
             <dd>{info.appVersion}</dd>
@@ -51,6 +63,7 @@ export default function About() {
               </a>
             </dd>
           </dl>
+          </section>
           <section className="ow-section" aria-labelledby="about-license">
             <h2 className="ow-section-title" id="about-license">
               ffmpeg licence
