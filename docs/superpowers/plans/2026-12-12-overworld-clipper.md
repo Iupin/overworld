@@ -280,7 +280,7 @@ impl Recorder {
   pub fn new(deps: RecorderDeps, on_status: impl Fn(RecorderStatus) + Send + Sync + 'static) -> Self;
   pub fn start(&self, game: Game, target: CaptureTarget, settings: &Settings) -> Result<()>;   // audio sources from settings.audio
   pub fn update_audio(&self, audio: AudioSettings);                 // AudioCapture::update; if it returns false, restart ffmpeg + audio with the new slots and clear the buffer
-  pub fn retarget(&self, target: CaptureTarget) -> Result<()>;      // restart ffmpeg; buffer cleared
+  pub fn retarget(&self, target: CaptureTarget) -> Result<()>;      // restart the video ffmpeg only; buffer kept
   pub fn set_foreground(&self, game_is_foreground: bool);           // Monitor mode only: stop/resume ffmpeg, numbering continues
   pub fn stop(&self);                                               // kill ffmpeg, stop audio, delete buffer dir
   pub fn save_clip(&self, settings: &Settings, thumbs_dir: &Path) -> Result<SavedClip>;
