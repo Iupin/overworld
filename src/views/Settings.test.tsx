@@ -1,0 +1,384 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { useState } from "react";
+import type { About, Settings as AppSettings } from "../types";
+
+vi.mock("../api", () => ({
+  updateSettings: vi.fn(),
+  moveClipsDir: vi.fn(),
+  pickFolder: vi.fn(),
+  listMicrophones: vi.fn(),
+  listAudioApps: vi.fn(),
+  getAbout: vi.fn(),
+}));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
+
+import { open } from "@tauri-apps/plugin-dialog";
+import {
+  getAbout,
+  listAudioApps,
+  listMicrophones,
+  moveClipsDir,
+  pickFolder,
+  updateSettings,
+} from "../api";
+import Settings from "./Settings";
+
+const base: AppSettings = {
+  setupComplete: true,
+  clipsDir: "D:\\Clips",
+  hotkey: "Alt+F10",
+  clipSeconds: 30,
+  maxHeight: 1440,
+  fps: 60,
+  bitrate: "medium",
+  autostart: true,
+  manualGames: [],
+  ignoredExes: [],
+  forceLegacyCapture: false,
+  audio: { microphone: null, micVolume: 100, allowedApps: [] },
+};
+
+const about = (legacyCapture: boolean): About => ({
+  appVersion: "0.1.0",
+  ffmpegVersion: "9.0.1",
+  ffmpegLicense: "LGPL v2.1",
+  ffmpegSourceUrl: "https://ffmpeg.org/releases/ffmpeg-9.0.1.tar.xz",
+  legacyCapture,
+});
+
+/** Holds the settings like App does, so returned values are shown. */
+function Harness({ initial, onChange }: { initial: AppSettings; onChange?: (s: AppSettings) => void }) {
+  const [settings, setSettings] = useState(initial);
+  return (
+    <Settings
+      settings={settings}
+      onChange={(s) => {
+        setSettings(s);
+        onChange?.(s);
+      }}
+    />
+  );
+}
+
+function renderSettings(initial: AppSettings = base, onChange?: (s: AppSettings) => void) {
+  return render(<Harness initial={initial} onChange={onChange} />);
+}
+
+/** The last settings object passed to updateSettings. */
+const lastUpdate = () => vi.mocked(updateSettings).mock.calls.at(-1)?.[0] as AppSettings;
+
+describe("Settings", () => {
+  beforeEach(() => {
+    // The backend echoes what it is given (lower-casing exe names like the real one).
+    vi.mocked(updateSettings)
+      .mockReset()
+      .mockImplementation(async (s) => ({
+        ...s,
+        audio: { ...s.audio, allowedApps: s.audio.allowedApps.map((a) => a.toLowerCase()) },
+      }));
+    vi.mocked(moveClipsDir)
+      .mockReset()
+      .mockImplementation(async (dir) => ({ ...base, clipsDir: dir }));
+    vi.mocked(pickFolder).mockReset().mockResolvedValue("E:\\NewClips");
+    vi.mocked(listMicrophones).mockReset().mockResolvedValue([
+      { id: "{mic-usb}", name: "USB Headset", isDefault: false },
+      { id: "{mic-array}", name: "Microphone Array", isDefault: true },
+    ]);
+    vi.mocked(listAudioApps).mockReset().mockResolvedValue([
+      { exe: "Discord.exe", name: "Discord" },
+      { exe: "Spotify.exe", name: "Spotify" },
+    ]);
+    vi.mocked(getAbout).mockReset().mockResolvedValue(about(false));
+    vi.mocked(open).mockReset();
+  });
+
+  it("changing the clip length to 60 calls updateSettings with clipSeconds 60", async () => {
+    const onChange = vi.fn();
+    const user = userEvent.setup();
+    renderSettings(base, onChange);
+    const length = screen.getByLabelText("Clip length (seconds)");
+    await user.clear(length);
+    await user.type(length, "60{Enter}");
+
+    await vi.waitFor(() => expect(updateSettings).toHaveBeenCalledTimes(1));
+    expect(lastUpdate()).toEqual({ ...base, clipSeconds: 60 });
+    await vi.waitFor(() => expect(onChange).toHaveBeenCalledWith({ ...base, clipSeconds: 60 }));
+    expect(screen.getByLabelText("Clip length")).toHaveValue("60");
+  });
+
+  it("clamps clip lengths outside 15 to 300 seconds", async () => {
+    const user = userEvent.setup();
+    renderSettings();
+    const length = screen.getByLabelText("Clip length (seconds)");
+
+    await user.clear(length);
+    await user.type(length, "500");
+    await user.tab();
+    await vi.waitFor(() => expect(lastUpdate()?.clipSeconds).toBe(300));
+    expect(length).toHaveValue(300);
+
+    await user.clear(length);
+    await user.type(length, "5{Enter}");
+    await vi.waitFor(() => expect(lastUpdate().clipSeconds).toBe(15));
+    expect(length).toHaveValue(15);
+  });
+
+  it("saves the clip length slider when released", async () => {
+    renderSettings();
+    const slider = screen.getByLabelText("Clip length");
+    fireEvent.change(slider, { target: { value: "120" } });
+    expect(updateSettings).not.toHaveBeenCalled();
+    fireEvent.pointerUp(slider);
+    await vi.waitFor(() => expect(lastUpdate()?.clipSeconds).toBe(120));
+  });
+
+  it("saves quality and start with Windows", async () => {
+    const user = userEvent.setup();
+    renderSettings();
+    await user.selectOptions(screen.getByLabelText("Maximum height"), "1080p");
+    await vi.waitFor(() => expect(lastUpdate()?.maxHeight).toBe(1080));
+    await user.selectOptions(screen.getByLabelText("Frame rate"), "30 fps");
+    await vi.waitFor(() => expect(lastUpdate().fps).toBe(30));
+    await user.selectOptions(screen.getByLabelText("Bitrate"), "High");
+    await vi.waitFor(() => expect(lastUpdate().bitrate).toBe("high"));
+    await user.click(screen.getByLabelText("Start with Windows"));
+    await vi.waitFor(() => expect(lastUpdate().autostart).toBe(false));
+    expect(lastUpdate()).toMatchObject({ maxHeight: 1080, fps: 30, bitrate: "high" });
+  });
+
+  it("shows the value updateSettings returns", async () => {
+    vi.mocked(updateSettings).mockImplementation(async (s) => ({ ...s, maxHeight: 720 }));
+    const user = userEvent.setup();
+    renderSettings();
+    await user.selectOptions(screen.getByLabelText("Maximum height"), "2160p");
+    await vi.waitFor(() => expect(screen.getByLabelText("Maximum height")).toHaveValue("720"));
+  });
+
+  it("keeps the old hotkey and shows the message when the hotkey is taken", async () => {
+    vi.mocked(updateSettings).mockRejectedValue({
+      kind: "hotkeyTaken",
+      message: "Ctrl+Shift+S is already used by another program",
+    });
+    const onChange = vi.fn();
+    renderSettings(base, onChange);
+    const hotkey = screen.getByLabelText("Save hotkey");
+    fireEvent.keyDown(hotkey, { key: "s", code: "KeyS", ctrlKey: true, shiftKey: true });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Ctrl+Shift+S is already used by another program",
+    );
+    expect(lastUpdate().hotkey).toBe("Ctrl+Shift+S");
+    expect(hotkey).toHaveValue("Alt+F10");
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("saves a new hotkey", async () => {
+    renderSettings();
+    const hotkey = screen.getByLabelText("Save hotkey");
+    fireEvent.keyDown(hotkey, { key: "F9" });
+    await vi.waitFor(() => expect(hotkey).toHaveValue("F9"));
+    expect(lastUpdate().hotkey).toBe("F9");
+  });
+
+  it("moves the clips folder with the dialog answer", async () => {
+    const onChange = vi.fn();
+    const user = userEvent.setup();
+    renderSettings(base, onChange);
+    await user.click(screen.getByRole("button", { name: "Browse" }));
+    const dialog = await screen.findByRole("group", { name: "Move existing clips to the new folder?" });
+    await user.click(within(dialog).getByRole("button", { name: "Move clips" }));
+
+    expect(moveClipsDir).toHaveBeenCalledWith("E:\\NewClips", true);
+    await vi.waitFor(() =>
+      expect(onChange).toHaveBeenCalledWith({ ...base, clipsDir: "E:\\NewClips" }),
+    );
+    expect(screen.getByText("E:\\NewClips")).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Move existing clips to the new folder?" })).toBeNull();
+  });
+
+  it("changes the clips folder without moving files when the answer is no", async () => {
+    const user = userEvent.setup();
+    renderSettings();
+    await user.click(screen.getByRole("button", { name: "Browse" }));
+    await user.click(await screen.findByRole("button", { name: "Don't move" }));
+    expect(moveClipsDir).toHaveBeenCalledWith("E:\\NewClips", false);
+  });
+
+  it("does nothing when the folder change is cancelled", async () => {
+    const user = userEvent.setup();
+    renderSettings();
+    await user.click(screen.getByRole("button", { name: "Browse" }));
+    await user.click(await screen.findByRole("button", { name: "Cancel" }));
+    expect(moveClipsDir).not.toHaveBeenCalled();
+    expect(screen.getByText("D:\\Clips")).toBeInTheDocument();
+  });
+
+  it("shows an error when moving the folder fails", async () => {
+    vi.mocked(moveClipsDir).mockRejectedValue({ kind: "io", message: "E: is full" });
+    const user = userEvent.setup();
+    renderSettings();
+    await user.click(screen.getByRole("button", { name: "Browse" }));
+    await user.click(await screen.findByRole("button", { name: "Move clips" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("E: is full");
+    expect(screen.getByText("D:\\Clips")).toBeInTheDocument();
+  });
+
+  it("shows game audio as always included, with no remove button", async () => {
+    renderSettings();
+    const row = screen.getByText("Game audio — always included").closest("li") as HTMLElement;
+    expect(row).not.toBeNull();
+    expect(within(row).queryByRole("button")).toBeNull();
+  });
+
+  it("picking a microphone calls updateSettings with its id", async () => {
+    const user = userEvent.setup();
+    renderSettings();
+    await screen.findByRole("option", { name: "USB Headset" });
+    await user.selectOptions(screen.getByLabelText("Microphone"), "USB Headset");
+    await vi.waitFor(() => expect(lastUpdate()?.audio.microphone).toBe("{mic-usb}"));
+    expect(screen.getByLabelText("Microphone")).toHaveValue("{mic-usb}");
+
+    await user.selectOptions(screen.getByLabelText("Microphone"), "No microphone");
+    await vi.waitFor(() => expect(lastUpdate().audio.microphone).toBeNull());
+  });
+
+  it("saves the microphone volume when the slider is released", async () => {
+    renderSettings({ ...base, audio: { ...base.audio, microphone: "{mic-usb}" } });
+    const volume = screen.getByLabelText("Microphone volume");
+    fireEvent.change(volume, { target: { value: "40" } });
+    fireEvent.keyUp(volume, { key: "ArrowLeft" });
+    await vi.waitFor(() => expect(lastUpdate()?.audio.micVolume).toBe(40));
+  });
+
+  it("adds Discord.exe from the app list and removes it again", async () => {
+    const user = userEvent.setup();
+    renderSettings();
+    await screen.findByRole("option", { name: "Discord" });
+    await user.selectOptions(screen.getByLabelText("Playing sound now"), "Discord");
+    await user.click(screen.getByRole("button", { name: "Add application" }));
+
+    await vi.waitFor(() => expect(lastUpdate()?.audio.allowedApps).toContain("Discord.exe"));
+    // The normalised name the backend returns is what is shown.
+    const remove = await screen.findByRole("button", { name: "Remove discord.exe" });
+    expect(screen.queryByRole("option", { name: "Discord" })).toBeNull();
+
+    await user.click(remove);
+    await vi.waitFor(() => expect(lastUpdate().audio.allowedApps).toEqual([]));
+    expect(screen.queryByRole("button", { name: "Remove discord.exe" })).toBeNull();
+  });
+
+  it("adds a typed exe name and ignores duplicates whatever their case", async () => {
+    const user = userEvent.setup();
+    renderSettings({ ...base, audio: { ...base.audio, allowedApps: ["discord.exe"] } });
+    const name = screen.getByLabelText("Executable name");
+
+    await user.type(name, "DISCORD.EXE");
+    await user.click(screen.getByRole("button", { name: "Add executable" }));
+    expect(updateSettings).not.toHaveBeenCalled();
+
+    await user.clear(name);
+    await user.type(name, "TeamSpeak.exe{Enter}");
+    await vi.waitFor(() =>
+      expect(lastUpdate()?.audio.allowedApps).toEqual(["discord.exe", "TeamSpeak.exe"]),
+    );
+    expect(name).toHaveValue("");
+  });
+
+  it("allows at most 6 applications", async () => {
+    const six = ["a.exe", "b.exe", "c.exe", "d.exe", "e.exe", "f.exe"];
+    renderSettings({ ...base, audio: { ...base.audio, allowedApps: six } });
+    await screen.findByRole("option", { name: "Discord" });
+    expect(screen.getByText("Up to 6 applications")).toBeInTheDocument();
+    expect(screen.getByLabelText("Playing sound now")).toBeDisabled();
+    expect(screen.getByLabelText("Executable name")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Add application" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Add executable" })).toBeDisabled();
+  });
+
+  it("shows that changing audio sources restarts the buffer", () => {
+    renderSettings();
+    expect(
+      screen.getByText(
+        "Changing the microphone or applications while a game is running restarts the recording buffer.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("disables the allowed applications and shows the legacy note when legacyCapture", async () => {
+    vi.mocked(getAbout).mockResolvedValue(about(true));
+    renderSettings({ ...base, audio: { ...base.audio, allowedApps: ["discord.exe"] } });
+    expect(
+      await screen.findByText("On this version of Windows, clips include all system sound."),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("Playing sound now")).toBeDisabled();
+    expect(screen.getByLabelText("Executable name")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Add application" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Add executable" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Remove discord.exe" })).toBeDisabled();
+  });
+
+  it("shows no legacy note and enables the applications otherwise", async () => {
+    renderSettings();
+    await screen.findByRole("option", { name: "Discord" });
+    await vi.waitFor(() => expect(getAbout).toHaveBeenCalled());
+    expect(screen.queryByText("On this version of Windows, clips include all system sound.")).toBeNull();
+    expect(screen.getByLabelText("Executable name")).toBeEnabled();
+  });
+
+  it("adds a manually added game from the exe picker and removes it", async () => {
+    vi.mocked(open).mockResolvedValue("C:\\Games\\Celeste\\Celeste.exe");
+    const user = userEvent.setup();
+    renderSettings();
+    await user.click(screen.getByRole("button", { name: "Add game" }));
+
+    expect(open).toHaveBeenCalledWith({
+      filters: [{ name: "Programs", extensions: ["exe"] }],
+      multiple: false,
+    });
+    await vi.waitFor(() =>
+      expect(lastUpdate()?.manualGames).toEqual(["C:\\Games\\Celeste\\Celeste.exe"]),
+    );
+    await user.click(await screen.findByRole("button", { name: "Remove C:\\Games\\Celeste\\Celeste.exe" }));
+    await vi.waitFor(() => expect(lastUpdate().manualGames).toEqual([]));
+  });
+
+  it("adds nothing when the exe picker is cancelled", async () => {
+    vi.mocked(open).mockResolvedValue(null);
+    const user = userEvent.setup();
+    renderSettings();
+    await user.click(screen.getByRole("button", { name: "Add game" }));
+    await vi.waitFor(() => expect(open).toHaveBeenCalled());
+    expect(updateSettings).not.toHaveBeenCalled();
+  });
+
+  it("adds and removes ignored executables", async () => {
+    const user = userEvent.setup();
+    renderSettings();
+    await user.type(screen.getByLabelText("Executable to ignore"), "launcher.exe");
+    await user.click(screen.getByRole("button", { name: "Ignore" }));
+    await vi.waitFor(() => expect(lastUpdate()?.ignoredExes).toEqual(["launcher.exe"]));
+
+    await user.click(await screen.findByRole("button", { name: "Stop ignoring launcher.exe" }));
+    await vi.waitFor(() => expect(lastUpdate().ignoredExes).toEqual([]));
+  });
+
+  it("applies quick successive changes on top of each other", async () => {
+    const user = userEvent.setup();
+    renderSettings();
+    await user.selectOptions(screen.getByLabelText("Frame rate"), "30 fps");
+    await user.selectOptions(screen.getByLabelText("Bitrate"), "Low");
+    await vi.waitFor(() => expect(updateSettings).toHaveBeenCalledTimes(2));
+    expect(lastUpdate()).toMatchObject({ fps: 30, bitrate: "low" });
+  });
+
+  it("shows an error from updateSettings", async () => {
+    vi.mocked(updateSettings).mockRejectedValue({ kind: "io", message: "settings.json is locked" });
+    const user = userEvent.setup();
+    renderSettings();
+    await user.selectOptions(screen.getByLabelText("Frame rate"), "30 fps");
+    expect(await screen.findByRole("alert")).toHaveTextContent("settings.json is locked");
+    expect(screen.getByLabelText("Frame rate")).toHaveValue("60");
+  });
+});
