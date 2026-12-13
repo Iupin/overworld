@@ -475,3 +475,31 @@ no warnings; `npm test` 150 passed; `npm run build` succeeded; the end-to-end te
 animated test window passed 3 runs out of 3 (clips of 9–10 s at 60 fps, idle 1.1–1.3 s after the
 window closed); the 30 ignored recorder tests (live ffmpeg) all passed, including the two new CPU-fallback tests. Details are in the fix report
 (`.superpowers/sdd/2026-12-12-overworld-clipper/final-fix-report.md` in the main checkout).
+
+## 2026-12-13 — Owner's first real-game test
+
+The owner recorded a real game with the installed build. No yellow capture border was seen. Three
+defects were found from the saved clips, the log and the settings file:
+
+- **Allowed-app tracks recorded everything except the app.** An allowed app was captured with
+  process loopback `include_tree = false`, which is Windows' exclude mode (all system audio except
+  that process tree), not "this process without its children" (no such mode exists). A voice-chat
+  track carried an unallowed music player's sound, two app tracks shared content, and the mix
+  doubled sounds. Fix: the exclude mode is gone; each allowed app is captured in include mode on
+  its root processes only, never inside or above the game's tree, never twice (pure
+  `app_roots` with unit tests, and a live two-tone isolation test that fails with the old mode).
+- **Ignored executables did nothing.** Entries not ending in `.exe` were dropped silently, so the
+  owner's entry for a crosshair overlay utility (detected as a game, window capture of its small
+  windows failing) was never stored. Fix: names get `.exe`, paths are shortened, invalid entries
+  are rejected with an inline error; a **Don't record this** header action ignores the current
+  program; a current game whose target becomes ignored is no longer kept alive by a windowless
+  helper, so the stop comes at the next poll.
+- **A playing music player was not offered.** The application list showed only sessions in the
+  Active state and loaded once when Settings opened. Fix: Active and Inactive sessions on every
+  output, windowless children shown as their app, Windows components and Overworld left out, tick
+  boxes with a "playing" mark, refreshed every 3 s and on focus.
+
+Checked and left unchanged: the game capture already used the include mode; System mode is
+unchanged; a retarget resets the video restart counters, so window-capture failures on a tiny
+window do not reach the CPU-encoder fallback once the target moves to a normal window.
+

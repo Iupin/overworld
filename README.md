@@ -122,8 +122,11 @@ For games from other launchers (GOG, the Xbox app, and so on) or games without a
 open **Settings**, go to **Games and startup**, click **Add game** and choose the game's
 `.exe` file.
 
-If Overworld treats a helper program as the game (a launcher, for example), add its exe name
-under **Ignored executables** in the same section.
+If Overworld treats a program as a game that is not one (a launcher or an overlay tool, for
+example), click **Don't record this** next to the status in the header while it is detected,
+and confirm: recording stops within a few seconds and that program is never treated as a game
+again. You can also type its name under **Ignored executables** in the same section, with or
+without `.exe` (a full path is shortened to the file name). Remove it there to undo.
 
 ### Saving a clip
 
@@ -201,11 +204,14 @@ New clips mix every source.
   of the game's own processes only.
 - **Microphone:** the one you selected, with its own volume (0 to 100). Volume changes apply
   at once.
-- **Allowed applications** (Windows 11 only): up to 6 programs whose sound is also recorded,
-  for example a voice-chat app. Add them in Settings, Audio, from the list of programs
-  playing sound now, or by typing the exe name (for example `discord.exe`). An allowed
-  application that starts or quits during a game is picked up or dropped within a few
-  seconds.
+- **Other applications** (Windows 11 only): up to 6 programs whose sound is also recorded,
+  for example a voice-chat app. Settings, Audio lists every program that has sound on any
+  output device, programs playing right now first (marked "playing"); the list refreshes by
+  itself while Settings is open. Tick a program to record it; untick it to stop. A program
+  that is not listed can be added by typing its exe name (for example `discord.exe`). Nothing
+  but the game and the microphone is recorded unless you tick it. A ticked application that
+  starts or quits during a game is picked up or dropped within a few seconds. A ticked
+  application is recorded with all the processes it starts, whatever their names.
 
 A saved clip contains:
 
@@ -241,11 +247,11 @@ name in that file.
 | Bitrate (`bitrate`) | Medium | Low, Medium, High | 12, 20 or 35 Mbit/s at 1080p and 60 fps, scaled by picture size, 0.6 times at 30 fps, never above 60 Mbit/s. Applies at the next game start. |
 | Microphone (`audio.microphone`) | the Windows default, chosen at setup | a microphone, or none | |
 | Microphone volume (`audio.micVolume`) | 100 | 0–100 | Applies at once. |
-| Allowed applications (`audio.allowedApps`) | none | up to 6 exe names | Windows 11 only. |
+| Other applications (`audio.allowedApps`) | none | up to 6 exe names | Windows 11 only. The ticked applications; typed names get `.exe` added if missing. |
 | Start with Windows (`autostart`) | on | on, off | Starts minimised to the tray. |
 | Save sound (`saveSound`) | on | true, false | A short sound when a clip is saved, a different one when a save fails. Settings, Games and startup. |
 | Manually added games (`manualGames`) | none | exe paths | |
-| Ignored executables (`ignoredExes`) | none | exe names | Stored as the file name only, in lower case; a full path you paste is shortened to its file name. |
+| Ignored executables (`ignoredExes`) | none | exe names | Never treated as games. Stored as the file name only, in lower case, with `.exe` added if missing; a full path you paste is shortened to its file name. |
 | Legacy capture (`forceLegacyCapture`) | off | true, false | Only in the settings file, for testing. Forces the Windows 10 path (monitor capture, all system sound). Needs an app restart. |
 
 If the settings file is busy (another program, such as a virus scanner or a backup tool, holds
@@ -315,8 +321,8 @@ file at the path shown still exists and that its drive is connected.
 **No audio, or a "Missing: Microphone" chip.** Check that the microphone is plugged in and
 selected in Settings, Audio. If it was unplugged, plug it back in; it is retried every few
 seconds. If the saved microphone is not connected, Settings shows "Saved microphone (not
-connected)". If an allowed application's sound is missing, see "Known limitations": sound
-played by a differently named child process is not captured. On Windows 10, clips contain
+connected)". If a ticked application's sound is missing, see "Known limitations". On
+Windows 10, clips contain
 all system sound and individual applications cannot be chosen.
 
 **A game is not detected.** Overworld detects Steam and Epic games, and games you add by
@@ -339,8 +345,12 @@ to.
   only after the recording has stopped because of an error.)
 - **The save sound depends on your Windows sound scheme.** If the scheme has no sound for
   "Notification" or "Critical Stop", or system sounds are muted, the save is silent.
-- **Some application sound is not captured.** If an allowed application plays its sound
-  from a child process with a different exe name, that sound is not recorded.
+- **Some application sound is not captured.** A ticked application is recorded together with
+  every process it started, whatever their names. Sound played by a program it did not start
+  (for example a separate background service) is not recorded. A ticked launcher that started
+  the game is not recorded through the process that started the game, since that would
+  record the game twice; the game's sound is in the Game track. A ticked program started by
+  another ticked program is recorded in the track of the one that started it.
 - **Monitor capture** (Windows 10, or the fallback when window capture fails for a game)
   records the whole monitor at its native size, with no height cap. It pauses while the
   game is not the window in front, so other windows are not recorded. Its audio is all
@@ -350,8 +360,8 @@ to.
   hotkey.
 - **HDR games** are recorded as 8-bit standard dynamic range. How they look has not been
   checked; colours may look washed out.
-- **The yellow capture border.** Whether Windows draws a yellow border around the game
-  window while it is recorded has not been checked.
+- **The yellow capture border.** No yellow border was seen around the game window in the
+  first real-game test on Windows 11; other Windows versions have not been checked.
 - **Legacy capture** (`forceLegacyCapture`) takes effect only after the app restarts.
 - Multiple monitors and display scaling have not been tested.
 

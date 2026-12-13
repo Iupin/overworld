@@ -415,22 +415,53 @@ wake. The margin covers the part-tick not yet due (up to 1 tick) and a packet ar
 against real process-loopback packet sizes with a real game, voice-chat app and Bluetooth
 microphone.
 
-### Allowed apps are captured per process, without their child processes
+### Allowed apps are captured by their root processes, with their trees
 
 **Decision.** The game is captured with Windows process loopback including its whole process
-tree. Each running process of an allowed app is captured on its own, without its children.
-Processes inside the game's tree are not captured again as allowed apps. Allowed apps are matched
-by exe file name, ignoring case; duplicate spellings share one slot. The app list is rescanned
-every 2 s, so an allowed app that starts or quits mid-game is attached or detached. The list of
-"apps playing sound" in Settings leaves out Overworld's own process tree.
+tree. An allowed app is captured the same way, in include mode, on each of its *root* processes:
+among the running processes whose exe file name matches the app (ignoring case), a root is one
+with no ancestor (followed through processes of any name, guarding against reused parent ids
+by creation time, and against cycles) that is itself a capturable process of the same app. A
+multi-process app is one capture; two separately started instances are two captures mixed into
+the app's one slot; children of a root are captured whatever their exe name. No sound is
+captured twice: a process inside the game's tree is never an app root; an ancestor of the game
+(a launcher that started it) is never an app root; a root of one allowed app inside the tree of
+another allowed app's root is dropped, so its sound lands in the outer app's slot only. The
+choice is a pure function (`sources::app_roots`) over a Toolhelp process list, re-run every 2 s,
+so roots that appear are attached and children of an existing root need nothing. The exclude
+mode of process loopback is never used.
 
-**Why.** Capturing an allowed app with its tree captured multi-process apps twice. Worse, an
-allowed launcher that is the game's parent would have pulled the game's audio into the launcher's
-slot. Overworld's own WebView2 processes play clip audio in the library player and must not be
-offered.
+**Why.** Windows process loopback has exactly two modes: a process with its whole tree, or all
+system audio *except* that tree. There is no "this process without its children". The previous
+decision ("each process of an allowed app on its own, without its children") was implemented
+with `include_tree = false`, which selects the exclude mode: each allowed-app track recorded
+every other program on the machine instead of the app. The owner's first real-game test found
+it: the voice-chat track carried an unallowed music player's sound, two app tracks shared
+content, and the mix doubled sounds. The aim of the earlier decision (never record a sound
+twice, never pull the game into a launcher's track) is kept by the root rule. A live test
+(`audio::isolation_tests`, ignored) plays two tones from two helper processes and checks that
+capturing one hears its tone and not the other, through the app path and the game path; with
+the exclude mode it fails.
 
-**Cost.** An allowed app whose sound comes from a child process with a different exe name is not
-captured. See "Known limitations".
+**Cost.** Sound an allowed app plays through a process it did not start (for example a separate
+service) is not captured. Sound played by an allowed launcher's own process that started the game
+is not captured. A ticked app started by another ticked app is recorded in the other app's
+track. The list of apps in Settings leaves out Overworld's own process tree, the current game and
+programs in the Windows folder (the shell's tree holds nearly every program).
+
+### The application list shows every app with an audio session
+
+**Decision.** Settings lists the apps behind audio sessions in the Active or Inactive state (not
+Expired) on every active render endpoint, de-duplicated by exe, playing apps (peak meter above
+zero, or Active where no meter can be read) first. A session of a windowless child process is
+shown as its nearest windowed ancestor outside the Windows folder (ticking that app captures the
+child through its root's tree). The list refreshes every 3 s while Settings is open and when the
+window gains focus. Allowed apps without a session stay listed and ticked. Typing a name remains.
+
+**Why.** The first list showed only sessions in the Active state and was loaded once when Settings
+opened, so a paused player, or one started after Settings opened, was missing and had to be typed.
+
+**Cost.** One session enumeration and one process list every 3 s while Settings is open.
 
 ### The audio pipe is restricted to the current user
 
@@ -537,7 +568,9 @@ and DPI scaling are untested.
 alive, with or without a window. If none of its processes has a window, the previous target is kept
 and no event is sent. A cloaked window (hidden by the desktop window manager) may keep a game
 going but cannot start one. Ignored helper processes, such as crash handlers, do not keep a game
-alive.
+alive. When the current target's exe becomes ignored, the game stays current only if another
+non-ignored process of it has a window; a windowless helper does not keep it, so ignoring the
+program takes effect at the next poll.
 
 **Why.** The design says recording stays with a game until it exits. Earlier code ended the game
 on any poll where its window was missing, which would end recording during loading screens or
@@ -549,6 +582,21 @@ detection events must also tolerate a stop or target change without a prior star
 callback that panics is caught and the watcher carries on. When a game window closes, the video
 ffmpeg exits by itself about 0.8 s before the next poll reports the stop, which logs one harmless
 warning per game exit.
+
+### Ignored executables accept names, and the current program can be ignored in one click
+
+**Decision.** Ignored executables and allowed apps are stored as lowercase file names: a full path is
+reduced to its file name, `.exe` is appended when missing, duplicates are removed and blank entries
+skipped. An entry that cannot be a file name is rejected with an error the Settings view shows next
+to the field. The header offers **Don't record this** (with a confirmation) while a game is
+detected; it calls `ignore_current_game`, which adds the current capture target's exe file name.
+
+**Why.** Entries not ending in `.exe` were silently dropped, so typing a program's name did nothing.
+In the owner's first real-game test a crosshair overlay utility installed through Steam was detected
+as a game and could not be ignored.
+
+**Cost.** A name with another extension gets `.exe` appended too (`notes.txt` becomes
+`notes.txt.exe`, which matches nothing).
 
 ### Detection events and monitor index
 
@@ -1095,8 +1143,9 @@ These are stated plainly so that users and contributors are not surprised.
 - **A static or minimised game window stops the video.** Window capture delivers no frames while the
   window content is static or the window is minimised. A clip saved during such a stall ends where
   the picture stopped. When frames resume, the gap is filled with the last frame held.
-- **Some allowed apps are not captured.** An allowed app whose sound comes from a child process with
-  a different exe name is not captured.
+- **Some allowed-app sound is not captured.** Sound an allowed app plays through a process it did
+  not start is not captured, nor sound played by an allowed launcher's own process that started
+  the game. A ticked app started by another ticked app lands in the other app's track.
 - **Monitor capture records at native size and pauses in the background.** There is no height cap
   in monitor mode (Windows 10, or the window-capture fallback), so a 4K monitor records at 4K. It
   pauses while the game is not in front, and its audio is whole-system.
