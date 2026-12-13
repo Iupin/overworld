@@ -17,16 +17,51 @@
         "width": 1200,
         "height": 760,
         "minWidth": 900,
-        "minHeight": 600
+        "minHeight": 600,
+        "visible": false
       }
     ],
     "security": {
-      "csp": null
+      "csp": {
+        "default-src": "'self'",
+        "connect-src": "'self' ipc: http://ipc.localhost",
+        "img-src": "'self' asset: http://asset.localhost data:",
+        "media-src": "'self' asset: http://asset.localhost",
+        "style-src": "'self' 'unsafe-inline'"
+      },
+      "dangerousDisableAssetCspModification": ["style-src"],
+      "assetProtocol": {
+        "enable": true,
+        "scope": {
+          "allow": ["$APPLOCALDATA/thumbs/**", "$APPLOCALDATA/theme-cache/**"]
+        }
+      }
+    }
+  },
+  "plugins": {
+    "shell": {
+      "open": "https://.+"
+    },
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDNGOUY4RjAzM0RFQ0Y2QTcKUldTbjl1dzlBNCtmUDVoSG84cHIxdGRobjJGZVA2V0VIMjZkbGhwRTJsd0J1NzdNK0JpdTZQYWsK",
+      "endpoints": [],
+      "requireSignedVersion": true,
+      "windows": {
+        "installMode": "passive"
+      }
     }
   },
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "createUpdaterArtifacts": true,
+    "externalBin": ["binaries/ffmpeg"],
+    "resources": ["resources/FFMPEG-LICENSE.txt"],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

@@ -1,0 +1,111 @@
+# Manual checklist
+
+Run before a release on a real Windows machine with a real game installed. Each line says
+what to do and what must happen. The **Result** column records the last run: who, when, and
+how it was checked.
+
+Last run: 2026-12-13, by the Task 16 implementer (an automated agent that may not launch,
+attach to or interact with any game, and cannot see or click the screen). Every line that
+needs a real game, a microphone, a second monitor, Windows 10 or AMD/Intel hardware is
+marked **NOT RUN — for the owner**. Lines marked as verified say exactly how.
+
+Development runs can use a throwaway profile: set `OVERWORLD_DATA_DIR` to an empty folder
+before starting the app (settings, library, caches, log, recording buffer and the WebView2
+profile then live there, and autostart is left alone). The log is
+`<data folder>\overworld.log` (`%LOCALAPPDATA%\app.overworld.clipper\overworld.log` normally).
+
+## Start-up and setup
+
+| # | Step | Expected | Result |
+|---|------|----------|--------|
+| 1 | First launch on a fresh profile | The setup screen appears (clips folder, hotkey, clip length, microphone); no errors in the log | PARTLY VERIFIED — see "Smoke runs" below: the webview's page text was read over the DevTools protocol and showed the setup screen; the log showed no errors. Clicking through setup was NOT RUN — for the owner (needs the folder picker) |
+| 2 | Finish setup, quit, launch again | Setup is not shown again; the library is; the hotkey is registered (log: `save hotkey registered`) or a clear "already in use" message | PARTLY VERIFIED — smoke runs 2/2b started with a pre-written settings file marking setup complete: page text showed the Library; with `Alt+F10` the log said it is already in use by another program on this machine; with `Ctrl+Alt+Shift+F11` it said `save hotkey registered`. Completing setup through the UI: NOT RUN — for the owner |
+| 3 | Launch a second instance while the first runs | The first window comes to the front; no second tray icon | NOT RUN — for the owner (needs to see the screen) |
+| 4 | Tray icon: left click, Open, Save clip (idle), Quit | Window shows; Save clip while idle shows "No game is being recorded"; Quit exits and leaves no `ffmpeg.exe` | NOT RUN — for the owner (needs clicks). Exit stopping the recording is covered by the engine's `shutdown_stops_the_recording` unit test |
+
+## Recording a game
+
+| # | Step | Expected | Result |
+|---|------|----------|--------|
+| 5 | Start a Steam game | Within ~5 s the header shows `Buffering: <game>` and the colours change to the game's theme | NOT RUN — for the owner. The same path was run end to end with a test window of our own instead of a game (see "End-to-end test"): buffering ~2 s after the window appeared, first 1-s segment ~2.5 s |
+| 6 | Press the hotkey in game | A notification with a sound; the clip appears in the library and plays with sound | NOT RUN — for the owner. Saving through the same engine call the hotkey uses was run in the end-to-end test (clip written, added to the library) |
+| 7 | Change the clip length (e.g. 30 → 60 s) while a game runs, wait 60 s, save | The clip is ~60 s long | NOT RUN — for the owner. The wiring (`Recorder::set_clip_seconds` on change) is covered by the unit test `clip_length_applies_at_once_and_audio_goes_to_the_recorder` |
+| 8 | Change frame rate / maximum height / bitrate while a game runs | Takes effect at the next game start, not mid-game | NOT RUN — for the owner. Covered by unit test `quality_settings_apply_at_the_next_game_start` |
+| 9 | Alt-tab to other windows during recording, then save | Other windows never appear in the clip (window capture) | NOT RUN — for the owner |
+| 10 | Resize the game window (or change its resolution) mid-recording, then save across the change (Review Focus 3) | Recording continues; the clip plays across the change | NOT RUN — for the owner |
+| 11 | Quit the game | Header returns to `Idle`, the default theme returns, no `ffmpeg.exe` is left | NOT RUN — for the owner with a game. With the test window: idle 1.2–1.4 s after the window closed, default theme emitted, both ffmpeg processes gone (end-to-end test) |
+| 12 | A game window that stays static (paused menu) for a while, then save | Known limit: window capture delivers no frames while the picture does not change; the clip ends where the picture stopped | NOT RUN — for the owner (the test window animates continuously by design) |
+| 13 | Exclusive-fullscreen game | Recording works; the hotkey still saves (some games swallow hotkeys) | NOT RUN — for the owner |
+| 14 | Watch for a yellow capture border around the game window, or a capture permission prompt | No prompt. Border: unknown (ffmpeg's `display_border` is off by default; whether Windows honours that for an unpackaged app is unverified) | NOT RUN — for the owner. The end-to-end test recorded without any prompt blocking it (segments arrived ~0.4 s after start); whether a border was drawn could not be seen |
+
+## Audio
+
+| # | Step | Expected | Result |
+|---|------|----------|--------|
+| 15 | With a microphone selected, talk during a game, save | Speech is audible in the clip; the header shows the microphone indicator | NOT RUN — for the owner (needs a microphone) |
+| 16 | Allow a voice-chat or music app; have a browser play a video (not allowed) | The allowed app's sound is in the clip; the browser's is not | NOT RUN — for the owner |
+| 17 | Allow a new app mid-game | The buffer restarts once; the next clip includes the app | NOT RUN — for the owner |
+| 18 | Open a saved clip in VLC (or another player) | Track 1 is the mix (default), then one labelled track per source (`Game`, `Microphone`, app names) | PARTLY VERIFIED — in the end-to-end test the clip's streams were read with the bundled ffmpeg: video h264, audio 0 `Mix` (default), audio 1 `Game`. Checking in VLC: NOT RUN — for the owner |
+| 19 | In the app's player untick `Microphone`, then tick it again | Voice gone, then back; position and pause state kept | NOT RUN — for the owner (needs a clip with a microphone and the screen). The reload with a cache-busting URL is covered by the UI test `loads the rewritten file under a new URL after every mix change` |
+| 20 | Unplug the microphone mid-game | `Missing: Microphone` chip; clips still save | NOT RUN — for the owner |
+| 21 | A game with no sound for part of the clip | The clip keeps audio and video in sync | PARTLY VERIFIED — the end-to-end test window plays no sound: the `Game` track was recorded as silence for the whole clip, duration matching the video. With a real game: NOT RUN — for the owner |
+
+## Library
+
+| # | Step | Expected | Result |
+|---|------|----------|--------|
+| 22 | Rename a clip, tag it, filter by the tag, sort by each key | All work; the file is renamed on disk | NOT RUN — for the owner (needs clicks; covered by UI and library unit tests) |
+| 23 | Delete a clip | It goes to the Recycle Bin | NOT RUN — for the owner |
+| 24 | Clips folder on a drive that is unplugged or full at save time (Review Focus 2) | Failure notification; recording continues; the next save works once fixed | NOT RUN — for the owner |
+| 25 | Move the clips folder (with and without moving files) | Clips follow; the library points at the new files | NOT RUN — for the owner |
+
+## Platform and hardware
+
+| # | Step | Expected | Result |
+|---|------|----------|--------|
+| 26 | `forceLegacyCapture` on (settings file) | Monitor capture; video pauses while the game is not in front; audio is system-wide | NOT RUN — for the owner |
+| 27 | Windows 10 machine | Monitor capture and system sound; Settings shows the legacy note | NOT RUN — for the owner (no Windows 10 machine) |
+| 28 | AMD or Intel GPU | The log shows `encoder chosen: h264_amf` / `h264_qsv`, or each rejected encoder with its exit code and ffmpeg's last lines, then a working fallback | NOT RUN — for the owner (development machine is NVIDIA only). On this machine the log showed `encoder chosen: h264_nvenc` |
+| 29 | Second monitor: game on the second monitor | Recording follows the game's window | NOT RUN — for the owner |
+| 30 | No working encoder (e.g. ffmpeg missing) | Header shows `No working video encoder`; the probes run again in the background when the next game starts (and at the next app start); if an encoder then works, that game is recorded | VERIFIED in release smoke run 3 (no ffmpeg beside the exe): page text showed the message, the log showed each encoder rejected with its reason; nothing is cached for a failure (unit test `none_result_is_not_cached`) |
+
+## Installer and updates
+
+| # | Step | Expected | Result |
+|---|------|----------|--------|
+| 31 | Run `Overworld_<version>_x64-setup.exe` (from `npm run tauri build` or a release) | SmartScreen warns "unknown publisher" (the installer is unsigned by decision); after "Run anyway" it installs without an administrator prompt into `%LOCALAPPDATA%\Overworld` with a Start-menu entry | PARTLY VERIFIED (Task 17, 2026-12-13): silent install (`/S`) for the current user put `overworld.exe`, `ffmpeg.exe` (pinned hash) and `resources\FFMPEG-LICENSE.txt` in `%LOCALAPPDATA%\Overworld`, a Start-menu and a desktop shortcut, and an uninstall entry. The SmartScreen prompt (interactive, downloaded file only): NOT RUN — for the owner |
+| 32 | Start the installed app | Log: `bundled ffmpeg: <install folder>\ffmpeg.exe`, then `encoder chosen` | VERIFIED (Task 17, with `OVERWORLD_DATA_DIR` set): `bundled ffmpeg: C:\Users\…\AppData\Local\Overworld\ffmpeg.exe`, `encoder chosen: h264_nvenc` 0.7 s after start, `update checks off: no update endpoint is configured` |
+| 33 | About | ffmpeg version `n9.1-7-gb19b76de55-20261130`, the LGPL v3 text, the source link | PARTLY VERIFIED: the installed licence file and the installed ffmpeg's `-version` were checked, and the reading code is unit-tested against the same relative path. Looking at the About page: NOT RUN — for the owner |
+| 34 | Updates (once the endpoint is set and a newer release is published) | A prompt "Install / Later" ~15 s after start, never while a game is recorded; Install updates and restarts | NOT RUN — no repository yet |
+
+## End-to-end test (no game)
+
+`cargo test --lib e2e -- --ignored --nocapture` (after `cargo build --example e2e_window`, or
+a full `cargo test`, which builds it). It starts `examples/e2e_window.rs`, a small window of
+its own with a moving bar repainted ~60 times a second, registers that exe as the only
+manual game in a temporary profile, and runs the real watcher → engine → recorder (Windows
+Graphics Capture of the window through the bundled ffmpeg, WASAPI process loopback), records
+~10 s, saves into a temporary clips folder, adds the clip to a library, then kills the
+window and checks the recorder returns to Idle with no ffmpeg left.
+
+
+Last results (2026-12-13, NVIDIA RTX, Windows build 26300): 7 runs, all passed. Window start
+→ `Buffering` 2.11 s; → first 1-s video segment 2.42–2.51 s; clip 9.00–10.00 s, 540–600
+decoded frames (60 fps, no dropped frames with the animated window); streams: H.264 video,
+audio 0 `Mix` (default), audio 1 `Game`; window closed → `Idle` 1.2–1.4 s; both ffmpeg
+processes gone; no consent prompt. A yellow capture border could not be observed.
+
+## Smoke runs (2026-12-13, all with `OVERWORLD_DATA_DIR` set to a temporary folder)
+
+The app was started by process id and stopped by process id. Nobody looked at or clicked
+the window: the page was read over WebView2's DevTools protocol
+(`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=…`, page reloaded with
+logging on), plus the log file and the process output.
+
+| Run | Build | Profile | Observed |
+|-----|-------|---------|----------|
+| 1 | debug + Vite dev server | empty | Setup screen rendered (microphones listed); log: library opened, `encoder chosen: h264_nvenc`, watcher started; no panics, no capability or CSP errors; only console error: `favicon.ico` 404 from the dev server (harmless). WebView2 profile created inside the temporary folder |
+| 2 | debug + Vite | setup complete, hotkey `Alt+F10` | Library rendered, status `Idle`; log: `save hotkey Alt+F10 not registered: hotkey Alt+F10 is already in use` (another program on this machine holds Alt+F10, the default at the time; NVIDIA's overlay holds it on most NVIDIA systems, so the default is now `Ctrl+Shift+F8`) and a notification was requested; autostart left unchanged |
+| 2b | debug + Vite | same, hotkey `Ctrl+Alt+Shift+F11` | log: `save hotkey registered: Ctrl+Alt+Shift+F11`; encoder taken from the cache |
+| 3 | release (`tauri build --no-bundle`), Vite stopped, no ffmpeg beside the exe | setup complete | Page served from `http://tauri.localhost/` with the configured CSP header; zero console errors; header shows `No working video encoder`; log lists each rejected encoder with its reason, then the error |
+| 3b/3c | release | same | An image in the thumbnails folder loads through `http://asset.localhost/…` under the CSP, also with a `?v=` query (the player's cache-busting form) |

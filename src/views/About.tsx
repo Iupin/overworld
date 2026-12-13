@@ -1,6 +1,7 @@
 // About view: app and ffmpeg versions, ffmpeg licence and source, privacy note.
 
 import { useEffect, useState } from "react";
+import { open as openExternal } from "@tauri-apps/plugin-shell";
 import { getAbout } from "../api";
 import { errorMessage } from "../lib/errors";
 import type { About as AboutInfo } from "../types";
@@ -36,7 +37,16 @@ export default function About() {
             <dd>{info.ffmpegVersion}</dd>
             <dt>ffmpeg source</dt>
             <dd>
-              <a href={info.ffmpegSourceUrl} target="_blank" rel="noreferrer">
+              <a
+                href={info.ffmpegSourceUrl}
+                target="_blank"
+                rel="noreferrer"
+                onClick={(e) => {
+                  // The webview does not open new windows; hand the link to the browser.
+                  e.preventDefault();
+                  void openExternal(info.ffmpegSourceUrl);
+                }}
+              >
                 {info.ffmpegSourceUrl}
               </a>
             </dd>

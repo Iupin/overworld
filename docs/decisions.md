@@ -12,8 +12,8 @@ Work began on 2026-12-12. The design is in `docs/superpowers/specs/2026-12-12-ov
 and the task plan in `docs/superpowers/plans/2026-12-12-overworld-clipper.md`. Where this file and
 those documents disagree, see "Points settled after review of the sources" at the end.
 
-Some decisions below describe code that is not written yet (mainly the recorder supervisor and
-the app shell). Those entries say so. For what is built and what is not, see `docs/work-log.md`.
+All modules described here are built. No decision has yet been checked with a real game; for
+what was verified and how, see `docs/work-log.md`.
 
 ---
 
@@ -22,7 +22,9 @@ the app shell). Those entries say so. For what is built and what is not, see `do
 ### ffmpeg is the recording engine, bundled as a sidecar
 
 **Decision.** Overworld records with ffmpeg. It ships its own `ffmpeg.exe` as a Tauri sidecar
-binary and only ever runs that copy, never one found on PATH.
+binary and only ever runs that copy, never one found on PATH. In an installed build that is
+`ffmpeg.exe` beside `overworld.exe`; in a development build it is
+`src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe`. The path is logged at start-up.
 
 **Why.** One code path covers NVIDIA, AMD and Intel; the vendor difference is one encoder name and
 its options. The vendor-specific code is ffmpeg's, which is widely used. That gives the most
@@ -31,51 +33,54 @@ Windows Media Foundation directly (fewer quality controls, and the rolling buffe
 would have to be hand-built), and the NVIDIA and AMD SDKs directly (two engines, one untestable
 here). Running only our own copy means behaviour does not depend on whatever ffmpeg the user has.
 
-**Cost.** The installer grows. The pinned `ffmpeg.exe` is 138,398,208 bytes. ffmpeg runs as
-separate processes that the app must supervise.
+**Cost.** The installer grows: the pinned `ffmpeg.exe` is 138,398,208 bytes, and the installer is
+about 48 MiB. ffmpeg runs as separate processes that the app must supervise.
 
-### The pinned ffmpeg build is an LGPL build from BtbN/FFmpeg-Builds
+### The pinned ffmpeg build is an LGPL build from FFmpeg-Builds
 
-**Decision.** The bundled binary is BtbN/FFmpeg-Builds `n9.1-7-gb19b76de55-20261130`,
-win64-lgpl-9.1 (LGPL v3). `scripts/fetch-ffmpeg.ps1` downloads it, checks the SHA-256 of both the
-zip and the extracted `ffmpeg.exe`, and installs it as
-`src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe` (git-ignored). The URL, version and both
-hashes live in that script. The matching FFmpeg source is commit
+**Decision.** The bundled binary is the FFmpeg-Builds (formerly BtbN/FFmpeg-Builds) build
+`n9.1-7-gb19b76de55-20261130`, win64-lgpl-9.1 (LGPL v3). `scripts/fetch-ffmpeg.ps1` downloads
+it, checks the SHA-256 of the zip, and extracts two files, each checked against its own SHA-256:
+`ffmpeg.exe` to `src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe` (git-ignored) and the
+build's `LICENSE.txt` to `src-tauri/resources/FFMPEG-LICENSE.txt` (committed). The URL, version
+and hashes live in that script. The matching FFmpeg source is commit
 `b19b76de5528db185d0887a931957afbb16d3194`.
 
 **Why.** The app is for public release, so an LGPL build is preferred if it has everything needed.
 This one has `h264_nvenc`, `h264_amf`, `h264_qsv`, `gfxcapture`, `ddagrab`, `aac`, the segment
 muxer, the concat protocol and every filter the recorder uses (ffmpeg research 9.2). So no GPL
-build is needed. The month-end build was chosen because BtbN deletes daily builds after about two
-weeks but keeps month-end builds (ffmpeg research 9.1). Every key command was re-run with this
+build is needed. The month-end build was chosen because daily builds are deleted after about two
+weeks but month-end builds are kept (ffmpeg research 9.1). Every key command was re-run with this
 build and behaved the same as the system build used for the experiments (ffmpeg research 9.3).
 
-**Cost / revisit.** The archive is hosted by a third party; it should be mirrored somewhere the
-project controls before release. The fetch script installs only `ffmpeg.exe`; the build's
-`LICENSE.txt` still has to be shipped with the installer and shown on the About screen (planned for
-the bundling task). Updating ffmpeg means changing the URL and both hashes in the script and
-re-running the checks in ffmpeg research 9.3.
+**Cost / revisit.** The archive is hosted by a third party. The script has an empty `$MirrorUrl`
+for a copy the project controls, tried with the same hash check when the primary URL fails; the
+mirror itself does not exist yet. Updating ffmpeg means changing the URL and hashes in the script
+and re-running the checks in ffmpeg research 9.3.
 
 ### Encoder is chosen by a working probe: NVIDIA, then AMD, then Intel, then CPU
 
-**Decision.** At startup the app runs a short test encode with each candidate in a fixed order:
-`h264_nvenc`, `h264_amf`, `h264_qsv`, then the CPU encoder. It uses the first that exits with
-code 0. The probe encodes 30 frames of a black 1280x720 test pattern to a null output, with a 10 s
-timeout. The result is cached, keyed by the graphics drivers present (one `vendor:device=version`
-entry per hardware adapter). It is probed again when that key changes. If nothing works, nothing
-is cached, so the next start probes again.
+**Decision.** The app runs a short test encode with each candidate in a fixed order: `h264_nvenc`,
+`h264_amf`, `h264_qsv`, then the CPU encoder. It uses the first that exits with code 0. The probe
+encodes 30 frames of a black 1280x720 test pattern to a null output, with a 10 s timeout. The
+result is cached in `encoder.json`, keyed by the graphics drivers present (one
+`vendor:device=version` entry per hardware adapter) plus the app version. It is probed again when
+that key changes. If the driver key cannot be read, the cache is neither read nor written. Each
+rejected encoder is logged with its reason: the exit code and the last 6 lines of ffmpeg's error
+output, or "could not start ffmpeg", or a timeout. If nothing works, nothing is cached, the status
+becomes "No working video encoder", and the probe runs again when the next game starts and at the
+next app start.
 
 **Why.** Choosing by what works, rather than by the card's name, copes with machines that have
 several GPUs, old drivers, or a card whose encoder is disabled. On the development machine the
-probe took 412 ms for NVENC; AMF and QSV failed in 75 ms and 194 ms (no such hardware)
-(ffmpeg research 2). Caching avoids up to four probes on every start.
+probe took 412 ms for NVENC; AMF and QSV failed in 75 ms and 194 ms (no such hardware) (ffmpeg
+research 2). Caching avoids up to four probes on every start. The app version is in the key
+because an update can ship a new ffmpeg. The logged reasons are what will make AMD and Intel
+field reports diagnosable, since those paths could not be tested here.
 
 **Cost / revisit.** The probe uses a CPU-side test pattern. It proves the encoder exists, not that
 the full window-capture chain works with it; for AMF and QSV that chain is unverified. In the worst
-case probing blocks for about 40 s (four timeouts), so it must run off the UI thread. The probe's
-error output is not yet logged, which will make AMD or Intel field reports harder to diagnose. The
-cache key does not include the app or ffmpeg version, so an update that ships a new ffmpeg does not
-re-probe; this should be added before auto-update ships.
+case probing takes about 40 s (four timeouts); it runs on a background thread at start-up.
 
 ### The CPU encoder is Windows' `h264_mf` in software mode
 
@@ -93,7 +98,7 @@ code.
 **Cost.** `h264_mf` produces Constrained Baseline H.264, which is less efficient than High
 profile. CPU encoding at 1440p and above was not measured and is expected to be heavy. The
 bundled binary still contains `libopenh264` and an AAC encoder whether or not they are used; see
-"Known limitations".
+"Owed before public release".
 
 ### A recording is two ffmpeg processes sharing one epoch
 
@@ -111,13 +116,15 @@ continuous through an 8 s minimise (ffmpeg research 4.2). The shared epoch puts 
 processes, and from restarts, on one timeline. Measured audio-minus-video offset was typically
 +30 to +50 ms, within normal lip-sync tolerance (ffmpeg research 4.4).
 
-**Rules that follow (to be implemented in the recorder supervisor, not built yet).** Only the
-video process is restarted for a window size change, a change of target window, a foreground
-pause in monitor mode, or a video crash. It keeps `E` and continues segment numbering. The audio
-process is never restarted because of video. If the audio process exits, or the audio slot layout
-changes, both processes stop, the buffer is cleared, and a new epoch starts. This is because an
-MP4 audio track cannot hold a gap: when audio was restarted in a test, audio after the restart
-came out about 3.3 s early (ffmpeg research 6.4).
+**Rules that follow (built in the recorder).** Only the video process is restarted for a window
+size change, a change of target window, a foreground pause in monitor mode, or a video crash. It
+keeps `E` and continues segment numbering. The audio process is never restarted because of video.
+If the audio process exits, or the audio slot layout changes, both processes stop, the buffer is
+cleared, and a new epoch starts. This is because an MP4 audio track cannot hold a gap: when audio
+was restarted in a test, audio after the restart came out about 3.3 s early (ffmpeg research 6.4).
+One more case clears the buffer: in per-process audio mode, a change of the game's process id,
+because audio capture follows that process's tree. In whole-system audio mode a new game process
+keeps audio and the buffer.
 
 **Cost.** More process management in the supervisor. Audio lands about 40 ms late; a fixed
 compensation was not tested. MPEG-TS timestamps wrap after about 26.5 hours, so a session must pick
@@ -125,11 +132,13 @@ a new epoch before about 24 hours; this was not tested.
 
 ### 1-second MPEG-TS segments, joined with the concat protocol
 
-**Decision.** Both processes write 1-second MPEG-TS segments (`v_%06d.ts`, `a_%06d.ts`) and a live
-CSV segment list (`video.csv`, `audio.csv`) into a buffer folder. Video has one keyframe at the
-start of each segment. A save joins the chosen segments with the concat **protocol**
-(`-i "concat:a.ts|b.ts|..."`), not the concat demuxer, with the buffer folder as the working
-directory and bare file names. Video and source audio tracks are stream-copied.
+**Decision.** Both processes write 1-second MPEG-TS segments (`v_%06d.ts`, `a_%06d.ts`) and live
+CSV segment lists into a buffer folder. Each video run writes its own list (`video-<first
+number>.csv`), because ffmpeg rewrites its list from scratch on every run; saves read all run lists
+in order as one list. Video has one keyframe at the start of each segment. A save joins the chosen
+segments with the concat **protocol** (`-i "concat:a.ts|b.ts|..."`), not the concat demuxer, with
+the buffer folder as the working directory and bare file names. Video and source audio tracks are
+stream-copied.
 
 **Why.** 1-second segments with one keyframe each let a save cut on any second and wait at most
 about a second for the current segment to close. The CSV list updates once per second while
@@ -144,17 +153,17 @@ needed for that case (ffmpeg research 6.3).
 976 packets were kept). Mixed-resolution joins were checked only in Chromium/Edge, not in other
 players. 300-segment clips were not tested.
 
-### Segment list start repair: end minus 1 s, clamped
+### Segment list start repair: end minus 1 s, clamped both ways
 
 **Decision.** When parsing a segment list, a line whose start is `0` and is not after the
 previous line's end minus 2 s (or is the first line in the file) is treated as the first segment
 of a new ffmpeg run. Its start is set to `end - 1.0`, but never earlier than the previous line's
-end (or 0). The planned supervisor work adds a second clamp so the repaired start is never later
-than the segment's own end (for a clock that steps back).
+end (or 0), and never later than the segment's own end (for a clock that steps back).
 
 **Why.** ffmpeg always writes the first entry of each run with start `0.000000`, whatever the real
-timestamp (ffmpeg research 5). Segments are 1 s long, so `end - 1` is the best estimate. The clamp
-stops a repaired segment from overlapping the one before it.
+timestamp (ffmpeg research 5). Segments are 1 s long, so `end - 1` is the best estimate. The lower
+clamp stops a repaired segment from overlapping the one before it; the upper clamp stops a
+negative duration.
 
 **Cost.** The repaired start is an estimate. The research suggested using the previous line's end
 instead; the end-minus-1 rule was chosen and implemented.
@@ -163,13 +172,14 @@ instead; the end-minus-1 rule was chosen and implemented.
 
 **Decision.** In window mode the capture is scaled on the GPU by `gfxcapture` itself when the
 window is taller than the height cap (default 1440). In monitor mode (`ddagrab`) the monitor's
-native size is recorded with no cap.
+native size is recorded with no cap; the recorder asks DXGI for that size, because detection
+reports the window's size. Bitrate is capped at 60,000 kbit/s in every mode.
 
 **Why.** No GPU scaler works for `ddagrab` output in this build (`scale_d3d11` fails). Scaling on
-the CPU at 3440x1440 ran at 0.94x, which is not real time (ffmpeg research 3).
+the CPU at 3440x1440 ran at 0.94x, which is not real time (ffmpeg research 3). The bitrate formula
+scales with pixels and would give about 80 Mbit/s at 4K Medium; the cap keeps files reasonable.
 
-**Cost.** Monitor capture on a 4K screen records at 4K. The bitrate formula scales with pixels,
-which gives about 80 Mbit/s at 4K Medium; the supervisor task is to clamp bitrate at 60,000 kbps.
+**Cost.** Monitor capture on a 4K screen records at 4K, at no more than 60 Mbit/s.
 
 ### Recorded format: SDR, H.264, 60 fps, about 20 Mbit/s at 1080p60
 
@@ -186,6 +196,104 @@ are too slow at 1440p60 (ffmpeg research 7).
 
 ---
 
+## The recorder
+
+### One session thread owns the processes; public calls only send it commands
+
+**Decision.** Each recording has one session thread that owns the video ffmpeg, the audio ffmpeg
+and the audio capture. The recorder's public methods send it commands or read a snapshot. Locks
+are held only for quick reads and writes, never while waiting on a process, the pipe, a thread
+or a callback. Calls that arrive in an odd order are harmless: retarget, foreground changes,
+audio changes and stop with no session do nothing; a second start replaces the session; a
+retarget to the same target does nothing.
+
+**Why.** Detection events can arrive in any order (a callback that panics is caught and the
+watcher carries on), and the app must never hang on a stuck child process.
+
+**Cost.** The supervisor is the largest file in the recorder (about 730 lines without tests).
+
+### Saves survive a stop; the last save deletes the buffer
+
+**Decision.** A save copies what it needs from a small shared view and registers itself. When a
+session ends (stop, or a replacing start) while saves are running, the buffer folder is handed to
+the last running save, which deletes it when it finishes, on a short-lived background thread.
+Once a session has ended, no new save can begin; it gets "not recording". With no save running,
+stop deletes the folder itself.
+
+**Why.** Review found that quitting right after pressing the hotkey deleted the buffer under the
+running save, so the clip was lost. Stop still returns promptly (0.96 s measured with a save
+running).
+
+**Cost.** A stopped session's buffer stays on disk until its last save ends (at most the save's
+2.5 s wait plus the join). Stale `session-*` folders from a crash are removed when the recorder is
+next created.
+
+### Housekeeping is capped and never deletes during a save
+
+**Decision.** Housekeeping keeps the last clip length plus 5 seconds of both lists. It chooses what
+to delete without the lock, then deletes current-epoch segments under the lock, after checking
+again that no save is running and the clip length has not changed, at most 16 files per round.
+Old epoch folders and finished run lists are deleted on a background thread.
+
+**Why.** Deleting a large backlog in one go under the lock would block saves and stop. A save
+must never find its segments gone.
+
+**Cost.** A large backlog takes several one-second rounds to clear (100 files: 7 rounds).
+
+### Status changes are delivered in order
+
+**Decision.** Recorder status changes carry the session id, so a stale session cannot overwrite a
+newer status. Deciding a change and calling the listener happen under one lock, so changes reach
+the listener in the order they were decided. The listener must return quickly and must not call
+back into the recorder. In the app, the listener only sends on a channel; a dedicated status thread
+passes changes to the window and the tray in order.
+
+**Why.** Review found that an older "starting" status could overwrite a newer one.
+
+**Cost.** The ordering is argued in a comment; there is no deterministic interleaving test.
+
+### Children are started suspended and put in a kill-on-close job
+
+**Decision.** Every ffmpeg child is created with no console window and suspended, assigned to one
+process-wide Windows job object that kills its processes when the app's handle closes, and only
+then resumed. A child is stopped by writing `q`, killed after 2 s, and always reaped; dropping its
+handle stops it, which also covers panics. Short runs (join, re-mix, thumbnail, probe) are killed
+after 120 s.
+
+**Why.** If the app crashes or is killed, no ffmpeg must be left running. Starting suspended means a
+child cannot run any code before it is in the job.
+
+**Cost.** If the app crashed between creating a child and assigning it, a suspended ffmpeg could
+remain, but it would never run. Closing that gap fully needs a hand-written process launch, judged
+too fragile.
+
+### Clip length applies at once; quality applies at the next game start
+
+**Decision.** A clip-length change in Settings is passed to the running recorder at once, which
+changes what housekeeping keeps. Frame rate, maximum height and bitrate are read when a game's
+recording starts, so they apply from the next game start. Adding or removing a source type
+restarts the recording; changing the microphone device or its volume does not.
+
+**Why.** Without the immediate update, raising the clip length mid-game meant the next save could
+only hold what the old length had kept.
+
+**Cost.** Quality changes mid-game are not visible until the game restarts.
+
+### Video crashes back off, then fall back
+
+**Decision.** Video crashes are restarted after 1 s, 2 s and 4 s, then the status becomes
+Failed; the backoff resets after 30 s of stable running. Two window-capture runs in a row that
+each exit within 3 s switch the session to monitor capture. A retarget gives window capture
+another chance. If audio cannot start, or its restarts run out, recording continues video-only.
+
+**Why.** The design asks for a bounded number of restarts and a monitor fallback when window
+capture fails for a game.
+
+**Cost.** The window-to-monitor fallback is tested only as a pure decision, not with real capture,
+because running it for real would record the real desktop.
+
+---
+
 ## Audio
 
 ### Each audio source is its own track; the clip carries a rebuildable mix
@@ -194,7 +302,8 @@ are too slow at 1440p60 (ffmpeg research 7).
 then one track per source in slot order (Game, Microphone, then each allowed application). New
 clips mix every source. In the library the user can tick which sources are in the mix; that
 rebuilds only the mix track. Video and source tracks are copied unchanged, so the choice can always
-be changed back.
+be changed back. Mix entries outside the clip's source tracks are ignored, so a re-mix can never
+touch the mix track itself.
 
 **Why.** The owner asked for separate tracks with a selectable mix. Browsers and most players play
 only the first enabled audio track, so the mix must be track 0. Re-mixing a 10 s clip took
@@ -236,33 +345,34 @@ microphone if one is selected, then each allowed application in settings order (
 so at most 8 slots). The pipe carries one 48,000 Hz f32 stream with 2 channels per slot. ffmpeg
 splits it into one stereo AAC track per slot. A writer thread wakes about every 10 ms and writes
 exactly the number of frames due by a monotonic clock. Where a source has nothing (silent, not
-running, failed), its slot gets zeros.
+running, failed), its slot gets zeros. The pipe is created before the audio ffmpeg starts.
 
 **Why.** Sending all slots in one stream keeps them sample-aligned; the split was verified for 1,
 3 and 8 slots, each slot landing on the right track (ffmpeg research 4.1). ffmpeg blocks at start
 until the first bytes arrive, and exits at once if the pipe does not exist (ffmpeg research 4.3).
-So the pipe is created before ffmpeg starts, and the writer starts writing as soon as ffmpeg
-connects and never stops. Writing silence where a source is quiet is what keeps audio and video in
-sync through silence. Measured with the bundled ffmpeg, 3 s of wall-clock capture gave 2.987 to
-3.009 s of audio across runs.
+So the pipe is created first, and the writer starts writing as soon as ffmpeg connects and never
+stops. Writing silence where a source is quiet is what keeps audio and video in sync through
+silence. Measured with the bundled ffmpeg, 3 s of wall-clock capture gave 2.987 to 3.009 s of
+audio across runs.
 
 **Cost.** The slot layout is fixed for the life of a capture. Adding or removing a source type
 (choosing a microphone where there was none, or changing the allowed apps) restarts the recording
-and clears the buffer.
+and clears the buffer. A different microphone in the same slot is swapped in place within about
+2 s, without a restart.
 
-### Drift trim on each source's buffer
+### Drift trim on each source's buffer, with a 3-tick margin
 
 **Decision.** Each source writes into its own small buffer. A buffer gives nothing until it holds
 30 ms, then keeps about 30 ms of latency. Once per writer wake, before taking frames, the buffer is
-trimmed back if it holds more than 30 ms plus a 30 ms margin plus what the writer owes for this
-wake.
+trimmed back if it holds more than 30 ms plus a 30 ms margin (3 ticks of 10 ms) plus what the
+writer owes for this wake.
 
 **Why.** Without a trim, a source whose clock runs slightly fast drifted up to the 200 ms cap and
 never recovered. The first trim fired on audio the writer owed after waking late, which dropped
 samples. Counting owed audio fixed that. The writer actually wakes about every 15.6 ms (measured:
 mean 15.60 ms, p99 16.24 ms), the default Windows timer, so it writes one or two 10 ms ticks per
-wake. The 30 ms margin covers the part-tick not yet due and a packet arriving early, with 20 ms to
-spare.
+wake. The margin covers the part-tick not yet due (up to 1 tick) and a packet arriving early
+(about 1 tick); 2 ticks would leave 10 ms of headroom, 3 ticks leave 20 ms.
 
 **Cost.** One slot can lead the others by at most about 60 ms. The margin has not yet been checked
 against real process-loopback packet sizes with a real game, voice-chat app and Bluetooth
@@ -274,11 +384,13 @@ microphone.
 tree. Each running process of an allowed app is captured on its own, without its children.
 Processes inside the game's tree are not captured again as allowed apps. Allowed apps are matched
 by exe file name, ignoring case; duplicate spellings share one slot. The app list is rescanned
-every 2 s, so an allowed app that starts or quits mid-game is attached or detached.
+every 2 s, so an allowed app that starts or quits mid-game is attached or detached. The list of
+"apps playing sound" in Settings leaves out Overworld's own process tree.
 
 **Why.** Capturing an allowed app with its tree captured multi-process apps twice. Worse, an
 allowed launcher that is the game's parent would have pulled the game's audio into the launcher's
-slot.
+slot. Overworld's own WebView2 processes play clip audio in the library player and must not be
+offered.
 
 **Cost.** An allowed app whose sound comes from a child process with a different exe name is not
 captured. See "Known limitations".
@@ -293,16 +405,18 @@ contains the microphone.
 
 **Cost.** None found.
 
-### One source failing does not stop the others
+### One source failing does not stop the others; stopping is bounded
 
 **Decision.** If a source fails to start or dies (microphone unplugged, capture refused), it is
 dropped and named in a "missing" list, and retried on the next 2 s scan. The others continue. An
-allowed app that is simply not running counts as absent, not missing. Stopping a capture waits at
-most a shared 500 ms budget for source threads; a thread stuck in Windows audio activation is
-left to finish on its own.
+allowed app that is simply not running counts as absent, not missing. Stopping a capture asks every
+source to stop, then waits at most a shared 500 ms budget for all of them; a thread stuck in
+Windows audio activation is detached and finishes on its own without streaming. A capture stop
+that arrives while sources are being removed ends that wait at once.
 
 **Why.** A clip should still save when one source goes away. The stop budget exists because the
-audio library's activation call has no timeout.
+audio library's activation call has no timeout. Measured: stop with every source stuck for 3 s
+returned in under 1 s.
 
 **Cost.** A stuck activation leaves a thread running briefly after stop (it does not stream).
 
@@ -316,18 +430,20 @@ audio library's activation call has no timeout.
 capture (`gfxcapture`) and per-process audio. Earlier builds (Windows 10, version 2004 or later)
 get monitor capture (`ddagrab`) and whole-system loopback audio plus the microphone. On those
 machines the allowed-apps setting is disabled and Settings says clips include all system sound. A
-debug setting forces the Windows 10 path. If the build cannot be read, the Windows 10 path is used.
+settings-file field (`forceLegacyCapture`) forces the Windows 10 path; it takes effect at the next
+app start, because the capture mode is fixed when the recorder is created. If the build cannot be
+read, the Windows 10 path is used.
 
 **Why.** Hiding the yellow capture border and per-process audio loopback both need build 20348
 (Microsoft documentation, ffmpeg research 8). Build 20348 is Windows Server 2022; the first
 consumer release at or above it is Windows 11 (build 22000). In monitor mode, recording pauses
-while the game is not the foreground window, so other windows on that monitor are never recorded
-(supervisor work, not built yet).
+while the game is not the foreground window, so other windows on that monitor are never recorded.
 
 **Cost.** Windows 10 behaviour is untested. Windows Server 2022 (build 20348) gets the Windows 10
 path even though it supports the features. Whether the yellow border actually disappears for an
-unpackaged app like this one is unverified; Microsoft documents a consent step that needs a
-packaged-app capability.
+unpackaged app like this one is unverified; ffmpeg's `display_border` option is off by default and
+the app does not set it, but Microsoft documents a consent step that needs a packaged-app
+capability. No consent prompt blocked capture in the end-to-end test.
 
 ---
 
@@ -393,7 +509,9 @@ the cloak check they were listed as candidate windows.
 
 **Cost.** The recorder must cope with a target whose window is temporarily gone. Consumers of
 detection events must also tolerate a stop or target change without a prior start, because a
-callback that panics is caught and the watcher carries on.
+callback that panics is caught and the watcher carries on. When a game window closes, the video
+ffmpeg exits by itself about 0.8 s before the next poll reports the stop, which logs one harmless
+warning per game exit.
 
 ### Detection events and monitor index
 
@@ -428,9 +546,9 @@ for colour.
 code means unreadable text cannot come from any artwork. Only the game's name or store id is sent;
 no account or key is needed.
 
-**Cost.** The exe file name of a manually added game is sent to Steam's store search; the privacy
-note must say so. Steam's older image paths may return 404 for newer games that use hashed asset
-paths; this needs checking on a few recent games.
+**Cost.** The exe file name of a manually added game is sent to Steam's store search; the README's
+privacy section says so. Steam's older image paths may return 404 for newer games that use hashed
+asset paths; this needs checking on a few recent games.
 
 ### Store search accepts only an exact name match
 
@@ -451,7 +569,7 @@ HTTP 404 or 410, and a well-formed search reply with no match, are definitive. N
 timeouts, other HTTP errors, a downloaded file that is not a valid image, and a search reply that
 does not parse (such as a captive-portal page) are transient. On a transient failure the theme is
 still shown with whatever downloaded, but it is not cached, so the next sighting of the game tries
-again.
+again. A cached theme is used before going to the network.
 
 **Why.** Caching a degraded theme after a brief network problem would make it permanent. Files are
 checked by content, not extension, because a captive portal can return HTML with a `.jpg` name.
@@ -469,10 +587,11 @@ On load, a missing file gives defaults silently. Any other read error, and any f
 parse (including invalid UTF-8), is moved to `settings.json.bad` (or copied there if it cannot be
 moved) before defaults are used. Every settings structure has a container-level serde default, so
 a file missing fields (for example one written by an older version) loads with those fields at
-their defaults.
+their defaults. Every read-modify-write of the settings is serialised in the app shell.
 
 **Why.** An auto-updating public app must not reset users' settings when a field is added. Keeping
-the bad file means a later save cannot destroy the user's only copy.
+the bad file means a later save cannot destroy the user's only copy. The temporary file has a fixed
+name, so two saves at once could collide; serialising them prevents that.
 
 **Cost.** A file that is briefly locked by another program at startup is treated as unreadable,
 moved to `.bad`, and the user sees defaults for that run. Retrying before giving up is worth
@@ -484,13 +603,15 @@ considering. Values in a file that parses are not range-checked on load.
 replaced with spaces, whitespace collapsed, leading and trailing spaces and dots removed, a `_`
 added after reserved device names (`CON`, `NUL.txt` becomes `NUL_.txt`), and are cut to 120
 characters. Non-ASCII letters and symbols such as `™` are kept. A name clash appends " (2)",
-" (3)" and so on. The clip path is `<clips folder>\<Game>\<Game> YYYY-MM-DD HH-mm-ss.mp4`.
+" (3)" and so on. The clip path is `<clips folder>\<Game>\<Game> YYYY-MM-DD HH-mm-ss.mp4`. A save
+writes to a uniquely named temporary file in the game folder, then picks the final name under a
+process-wide lock and renames.
 
 **Why.** Game names often contain `:` or `™`, and saving must never fail on a name. Unicode output
-paths were verified with the bundled ffmpeg.
+paths were verified with the bundled ffmpeg. Two overlapping saves must not land on the same name.
 
-**Cost.** Very long game names with a deep clips folder may exceed 260 characters in total; this is
-to be checked with the ffmpeg sidecar.
+**Cost.** None found. Paths over 260 characters work: a 411-character clip path saved, played and
+probed correctly with the bundled ffmpeg.
 
 ### Library rescan matching rules
 
@@ -501,10 +622,12 @@ error counts as present. Deletes are conditional on the row's path not having ch
 rescan began. New `.mp4` files directly inside a first-level game folder are added without tags. A
 folder is matched to a known game when the folder name equals the game's name, or equals the
 sanitised game name, ignoring case; an exact match wins. Otherwise the game id is
-`folder:<lowercased name>`.
+`folder:<lowercased name>`. If a rescan adds a just-saved clip before the save flow does, the save
+flow fills in that row's game, tracks, duration and thumbnail instead of failing.
 
 **Why.** An unplugged drive must not empty the library. Game folders are created from sanitised
-names, so a folder named `Game Subtitle` must match the game `Game: Subtitle`.
+names, so a folder named `Game Subtitle` must match the game `Game: Subtitle`. A row added by a
+rescan has no track list, which the per-clip mix needs.
 
 **Cost.** Thumbnails of rows removed by a rescan are left behind. Paths are stored as text, so a
 path with unpaired UTF-16 surrogates (very rare) would be stored lossily.
@@ -521,34 +644,228 @@ a clip.
 
 **Cost.** None found.
 
+### Moving the clips folder: file by file, with repair records
+
+**Decision.** When the user changes the clips folder and chooses to move the clips, the move works
+like this:
+
+1. **Checks first.** Only first-level folders that contain an `.mp4` are moved; other folders are
+   left alone. Nothing moves if any destination file already exists, or if one folder is inside
+   the other. The recorder's temporary files are not moved.
+2. **A marker.** Before the first file moves, a small "move in progress" file
+   (`move-in-progress.json`, naming the old and new folders) is written to the app data folder.
+3. **One file at a time.** Each file is renamed (or copied then deleted, across drives), and its
+   library row is pointed at the new path straight away. A failed repoint is retried 3 times,
+   100 ms apart.
+4. **Rollback.** If anything fails, the files already moved are moved back, newest first, and
+   their rows are pointed back. If everything goes back, nothing has changed. If some file cannot
+   go back, it stays where it is with its row pointing at it, the clips folder becomes the new
+   folder, and the message says that some clips are in each folder.
+5. **Repair records.** If a row cannot be pointed at its file even after retries (the database
+   and the file system failed together), or a copied file cannot be removed from either place,
+   that file is written to `pending-repoints.json` in the app data folder. These records are
+   applied at start-up and before every rescan and every folder change. While any record is still
+   outstanding, rescans and folder changes are refused with a message that names up to five of the
+   files and says what is wrong with each. That way a rescan can never delete the row (losing its
+   name and tags) or add the file again as a new clip.
+6. **Crash repair.** If the app stops mid-move, the marker is still there at the next start. The
+   repair then points each row whose file is missing at the same relative path in the other
+   folder, if a file is there and no other row holds it, and removes the marker. A marker that
+   names neither the current folder nor the folder being moved is ignored and removed.
+7. **Emptied folders** are removed only if they are empty, so a clip saved into the old folder
+   during the move survives.
+8. **Saves during a move.** A journal records where each moved file went. A save that finishes
+   during a move looks up where its file is now and adds its row there, under the same lock the
+   move uses for each repoint. Rescans do not run during a move.
+9. **Deleting a stuck clip** sends the file named in its repair record to the Recycle Bin, never
+   a file that another row holds.
+10. **Read-only files.** Deleting the source after a cross-drive copy clears the read-only
+    attribute if that is what blocks it (a fallback for file systems where Rust's delete does not
+    ignore it; on NTFS it already does).
+
+A move is refused while another is running, and the settings lock is held only for the final
+settings change, so a hotkey save or a settings change is never blocked by a long copy.
+
+**Why.** The first version moved whole folders and repointed the library afterwards; review found
+that a failure part-way could leave files moved but rows pointing at the old folder, and the next
+rescan would delete those rows, losing names and tags. Each fix round closed one hole and review
+found the next: a row stuck on the wrong path, a second move while a repair was outstanding, an
+unreadable repair file treated as empty, a crash mid-move, a file left in both places, and a
+read-only file left behind. It took four fix rounds.
+
+**Cost / accepted risks.**
+- One stuck record that keeps failing postpones every rescan until it succeeds or its file
+  disappears. The message names the files, and the user can delete a stray copy by hand.
+- Crash repair matches by relative path only. After a crash, a file with the same relative path
+  in the other folder could be taken for the missing clip.
+- A crash after a copy finished but before the source was deleted leaves an untracked copy in the
+  new folder; the next move then reports that a file already exists.
+- A crash after the repoints but before the settings change leaves the setting on the old folder;
+  nothing is lost.
+- A damaged marker file is set aside and treated as absent, so crash repair is lost in that case.
+  Writes are atomic, so this should be rare.
+- The old clips folder stays readable by the app's webview until restart (see "Capabilities and
+  asset scope").
+
+---
+
+## The engine: detection, theming and recording together
+
+### Event ordering rules
+
+**Decision.** The engine joins detection, theming and the recorder, and has no Tauri dependency
+(the window and tray are behind a small interface, so the wiring is unit-tested with fakes).
+
+- `GameStarted` sets the current game, reads the settings now, starts the recorder, then asks for
+  the theme. A start while another game is current replaces it, with a warning in the log.
+- `TargetChanged` retargets the recorder; without a current game it does nothing.
+- `GameStopped` stops the recorder, clears the game and shows the default theme; without a current
+  game it does nothing.
+- A failed start shows as `Failed { "Recording could not start: …" }` until the next start or
+  stop.
+- Start and stop decisions are serialised by one lock, so a stop that races the end of a
+  background encoder re-probe cannot leave a recording running with no game.
+- A game that is already running (or starts) before the recorder is ready is remembered, and is
+  recorded as soon as the recorder becomes ready, without the game having to restart. On a first
+  launch the encoder has to be chosen first, which can take up to about 40 s; later launches use
+  the cached choice.
+- After the engine has shut down, no late recording start can happen.
+
+**Why.** Detection events can come in any order, and a status must never claim a recording that
+is not happening. A user who starts the app while a game is already running expects that game to
+be recorded.
+
+**Cost.** None found.
+
+### Themes are serialised per game and never overwrite a newer one
+
+**Decision.** Each theme fetch runs on its own thread, under one lock per game, and a second
+sighting of the same game does not queue another fetch. A result is shown only if its game is
+still current; the check and the emit happen under the same lock that `GameStopped` uses to show
+the default theme. When a new game replaces a different current game, the default theme is shown at
+once, before the new game's theme arrives. The library's request for the current game's theme goes
+through the same per-game lock.
+
+**Why.** A slow fetch for a game that has already exited must not repaint the window with that
+game's colours. Two fetches of the same game at once would share temporary file names.
+
+**Cost.** The per-game locks are never pruned (a few bytes per game seen).
+
+### No encoder: a re-probe at the next game start
+
+**Decision.** If no encoder works at start-up, the status is "No working video encoder" (there is
+no silent CPU fallback). Each later game start then runs at most one new probe, on its own thread.
+If it finds an encoder, the recorder is created and the game that is current at that moment is
+recorded, at its latest target.
+
+**Why.** A driver update or a fixed install should not need an app restart, and the watcher thread
+must not wait up to 40 s for a probe.
+
+**Cost.** None found. (A game seen while the first probe at start-up is still running is covered
+by the "already running" rule above.)
+
+### The log file
+
+**Decision.** The app writes `overworld.log` in its data folder
+(`%LOCALAPPDATA%\app.overworld.clipper` normally). At 1 MiB it is renamed to `overworld.log.1`
+(replacing an older one), so it never takes much more than 2 MiB. Each line has a time and a level.
+It records start-up (version, Windows build, data folder), the bundled ffmpeg path, the encoder
+chosen and each rejected encoder with its reason, game starts, stops and target changes, recorder
+status changes and failures, ffmpeg exits with their last 6 error lines, audio failures, the
+window-to-monitor fallback, hotkey registration, and library and folder-move problems. It never
+records file contents; the only paths are app-owned or user-chosen ones. A failed write never
+breaks the app, and logging resumes when the file can be opened again.
+
+**Why.** No game was available during development, and AMD and Intel paths are untested. The log
+is how field reports will be diagnosed.
+
+**Cost.** The log contains folder paths (which may include the Windows user name) and game names.
+The README asks users to look through it before sharing.
+
 ---
 
 ## UI and app shell
 
-### Hotkey must include a modifier unless it is F1–F24
+### Commands never run on the main thread
+
+**Decision.** All Tauri commands are `async`. Anything that can block (file work, ffmpeg, the
+folder picker) runs on a blocking worker thread. The folder picker uses the dialog plugin's
+callback form, parented to the main window. The encoder probe and the first library rescan run on
+a start-up thread, so the window appears at once.
+
+**Why.** A synchronous command that opened a dialog could deadlock the main thread, and the probe
+can take up to about 40 s.
+
+**Cost.** None found.
+
+### Hotkey rule, numpad names and the "already in use" guarantee
 
 **Decision.** A save hotkey must include Ctrl, Alt, Shift or the Windows key, unless the key is a
-function key F1–F24. The default is Alt+F10. The UI's hotkey field already ignores a bare letter,
-digit or Space. The backend hotkey parser (not built yet) must apply the same rule and accept what
-the UI produces: the `Super+` prefix for the Windows key, browser key names such as `ArrowUp` and
-`PageDown`, and letters and digits by physical key.
+function key F1–F24. The backend parser accepts exactly what the UI's hotkey field produces: the
+`Super+` prefix for the Windows key, browser key names such as `ArrowUp` and `PageDown`, letters
+and digits by physical key, US punctuation, and numpad keys by their own names (`Numpad0`–`Numpad9`,
+`NumpadAdd`, `NumpadSubtract`, `NumpadMultiply`, `NumpadDivide`, `NumpadDecimal`), so
+Ctrl+Numpad1 is not Ctrl+1. When the hotkey changes, the new one is registered first and the old
+one released only after that. If the new one is taken, nothing is saved and the old one stays
+registered and stays in the settings file. If saving fails after registering, the old one is
+registered again. A hotkey or tray press while a save is running is ignored.
 
 **Why.** A bare letter or Space registered as a global hotkey would hijack typing in every
-application.
+application. The user must never end up with no working hotkey, or with a file that names a
+hotkey that is not registered.
 
-**Cost.** Until the backend parser exists, settings validation only checks that the hotkey is
-well formed, not that it has a modifier.
+**Cost.** `NumpadEnter` and `NumpadEqual` fall back to the main Enter and = keys.
+
+### Default hotkey: Ctrl+Shift+F8
+
+**Decision.** The default save hotkey is Ctrl+Shift+F8. It was Alt+F10.
+
+**Why.** In a smoke run on the development machine, Alt+F10 failed to register because it was
+already in use. Alt+F10 is the save key of NVIDIA's overlay (instant replay), and Alt+F9 its record
+key; AMD's software uses Ctrl+Shift+S and Ctrl+Shift+E. A default that fails on most NVIDIA systems
+would be a bad first run.
+
+**Cost.** Any default can clash with some other program. If it does, the user sees an "already in
+use" message in setup or Settings and chooses another.
 
 ### `library-changed` event contract
 
-**Decision.** The backend will emit `library-changed` after every library change: rename, tags,
+**Decision.** The backend emits `library-changed` after every library change: rename, tags,
 delete, mix change, a rescan that changed something, and a clips-folder move. The UI also refreshes
 itself after its own successful changes and does not depend solely on the event.
 
 **Why.** Review found the UI relying on events the plan had not promised. Making the backend
 contract explicit, and the UI self-sufficient, avoids stale views either way.
 
-**Cost.** Some changes cause two reloads. The backend side is not built yet (app shell task).
+**Cost.** Some changes cause two reloads.
+
+### Capabilities and asset scope
+
+**Decision.** The webview gets only three permissions: `core:default`, `dialog:allow-open` (the
+"Add game" exe picker) and `shell:allow-open` (the ffmpeg source link on the About page). Shell
+open is limited to `https://` links. Notifications, the global shortcut, autostart, the folder
+picker and the updater are used from Rust only. The asset protocol (how the webview reads
+thumbnails, artwork and clips) allows the app's `thumbs` and `theme-cache` folders statically, and
+the clips folder at run time, at start-up and whenever it changes. The content security policy
+allows scripts and styles from the app only (inline styles allowed), images and media from the app
+and the asset protocol, and connections only to the app's own IPC.
+
+**Why.** Least privilege: the webview cannot reach the network or files outside these folders.
+
+**Cost.** Tauri's scope has no "un-allow", so after a clips-folder move the old folder stays
+readable by the webview until the app restarts. A file the user picks in the exe dialog is also
+added to the scope by the dialog plugin; that only happens through an explicit choice.
+
+### `OVERWORLD_DATA_DIR` is a developer switch
+
+**Decision.** If the environment variable `OVERWORLD_DATA_DIR` is set, the app keeps its settings,
+library, caches, log, recording buffer and WebView2 profile in that folder, and does not change the
+autostart entry. Start-up logs that it is set.
+
+**Why.** Development and test runs, including runs of the installed build, must not touch the
+installed app's profile or its autostart entry.
+
+**Cost.** None for users; it is not a setting and is documented as developer-only.
 
 ### Other UI decisions
 
@@ -561,9 +878,12 @@ contract explicit, and the UI self-sufficient, avoids stale views either way.
   dialog, to avoid depending on native dialog behaviour in the webview.
 - **Re-mixing in the player.** Before calling the mix change, the player pauses, saves the position
   and releases the video file, then reloads it with a cache-busting query and restores the
-  position and paused state.
+  position and paused state. Tauri's asset handler ignores the query when finding the file, so it
+  only defeats WebView2's cache.
 - **Errors.** Commands can reject with a structured `AppError` or a plain string; the UI normalises
-  both into one message.
+  both into one message. Event subscriptions that fail are handled at once. A failed theme fetch
+  never appears as a recording error. Settings keeps load errors for microphones, applications and
+  About separate from update errors.
 
 ---
 
@@ -571,26 +891,97 @@ contract explicit, and the UI self-sufficient, avoids stale views either way.
 
 ### Release shape
 
-**Decision (planned, not built).** An NSIS installer built by Tauri, installed per user without
-administrator rights. Auto-update through Tauri's updater with files hosted as GitHub Releases;
-the app asks before installing and never updates while recording. The build signs the installer
-when a code-signing certificate is provided and builds unsigned otherwise. The only network
-traffic is artwork lookups and update checks; no accounts, no telemetry.
+**Decision.** An NSIS installer built by Tauri (`bundle.targets: ["nsis"]`, no MSI), installed per
+user without administrator rights (`installMode: currentUser`, into `%LOCALAPPDATA%\Overworld`,
+with a Start-menu and a desktop shortcut). The only network traffic is artwork lookups and update
+checks; no accounts, no telemetry.
 
-**Why.** No administrator rights keeps installation simple. Not updating mid-recording avoids
-losing a buffer.
+**Why.** No administrator rights keeps installation simple.
 
-**Cost.** Until a certificate is obtained, Windows SmartScreen will warn on install.
+**Cost.** The installer is about 48 MiB, mostly ffmpeg.
+
+### Unsigned release
+
+**Decision.** The installer is not code-signed. The owner decided not to buy a code-signing
+certificate, so the build and the release workflow have no certificate steps or secrets.
+
+**Why.** Owner's decision. A certificate is not needed for the app or for auto-update to work;
+update files are verified with the project's own updater key (below).
+
+**Cost.** Windows SmartScreen shows an "unknown publisher" warning on install. Users have to choose
+"More info", then "Run anyway". The README explains this. The design's original plan to read a
+certificate from the environment when present was dropped.
+
+### Auto-update with the project's own updater key
+
+**Decision.** Auto-update uses Tauri's updater plugin with files hosted as GitHub Releases.
+
+- **Signing key.** Update files are verified with a minisign key pair made with
+  `tauri signer generate` (no password). This is separate from code signing. The public key is
+  `plugins.updater.pubkey` in `src-tauri/tauri.conf.json`. The private key is kept by the
+  maintainer outside the repository, in the user profile's `.tauri` folder as
+  `overworld-updater.key`, and is never committed. For releases it goes into the repository
+  secret `TAURI_SIGNING_PRIVATE_KEY`. `requireSignedVersion` is on, so a replayed manifest cannot
+  pair a new version number with an older signed installer.
+- **When.** One check, 15 s after start-up, in the background. It is skipped while a game is being
+  recorded (`Buffering` or `Paused`; the gate is `updater::should_check_updates`). A failed recorder
+  does not block it, since an update may be the fix. It asks "Install / Later" before installing,
+  checks the recording state again after the answer, downloads the update, and checks once more
+  right before installing, because a download can take a while and the installer closes the app.
+  If a game is being recorded at either later check, the update is postponed (logged as
+  `update postponed: a game is being recorded`), the download is dropped, and the update is
+  offered again at the next app start. Otherwise the watcher and recorder are stopped, the
+  installer runs in passive mode, and the app restarts.
+- **Release workflow.** `.github/workflows/release.yml`, on a `v*` tag, has two jobs.
+  - `build` (Windows, read-only repository token): checks the tag matches the version in
+    `tauri.conf.json`, fetches the pinned ffmpeg, runs `cargo test` and `npm test`, runs
+    `tauri build` with the `TAURI_SIGNING_PRIVATE_KEY` secret (which signs the update file),
+    writes `latest.json`, and uploads the installer, its `.sig` and `latest.json` as a workflow
+    artifact.
+  - `release` (write token): runs no project code. It only downloads that artifact and creates
+    a draft release with the three files, to be published by hand.
+
+  Actions are pinned by commit.
+
+**Why.** Not updating mid-recording avoids losing a buffer. A draft release gives the maintainer a
+last look before users get it. Splitting the jobs keeps the write token away from the job that
+runs the project's code and its tests, and keeps the signing secret away from the job that holds
+the write token.
+
+**Cost / revisit.** Losing the private key means installed copies can no longer be updated, so it
+must be backed up. The workflow has not been run on GitHub. `tauri build` fails without the key,
+because updater artifacts are switched on; local builds without the key use `--no-bundle`. The
+`latest.json` download URL works only once the draft is published.
+
+### The update endpoint is an empty list until the repository exists
+
+**Decision.** `plugins.updater.endpoints` in `src-tauri/tauri.conf.json` is `[]`. An empty list
+means "no update source": no check runs and nothing is reported as an error (one informational log
+line, `update checks off: no update endpoint is configured`). To turn updates on, put
+`https://github.com/<OWNER>/<REPO>/releases/latest/download/latest.json` in that list. That is the
+only place to change.
+
+**Why.** The release repository does not exist yet. A literal placeholder string would not work:
+the updater plugin parses endpoints as URLs when it reads its configuration, so a non-URL value
+would stop the app from starting.
+
+**Cost.** Until the endpoint is set, installed copies never learn about new versions.
 
 ### ffmpeg stays a separate executable with its licence shipped
 
-**Decision.** ffmpeg is never linked into the app; it runs as a separate process. The installer and
-About screen will carry the ffmpeg licence text, exact version and a link to the matching source.
+**Decision.** ffmpeg is never linked into the app; it runs as a separate process. The LGPL v3
+licence text from the pinned archive is committed as `src-tauri/resources/FFMPEG-LICENSE.txt` (kept
+byte-for-byte by `.gitattributes`, since its SHA-256 is pinned), installed as `<install
+folder>\resources\FFMPEG-LICENSE.txt`, and shown on the About page with the version reported by the
+bundled ffmpeg and a link to the matching source. If the file cannot be read, About still names the
+licence and the source. `build.rs` stops the build with a pointer to the fetch script when the
+sidecar or the licence file is missing.
 
 **Why.** This keeps the LGPL obligations simple and separate from the app's own licence, which is
 not chosen yet.
 
-**Cost.** The licence file must be added to the bundle (planned for the bundling task).
+**Open point.** The LGPL v3 text incorporates the GPL v3 by reference, and the archive ships only
+the LGPL text; whether to also ship the GPL v3 text is for the legal check below.
 
 ---
 
@@ -598,55 +989,70 @@ not chosen yet.
 
 These are stated plainly so that users and contributors are not surprised.
 
+- **Nothing has been tested with a real game.** All testing so far is automated: unit tests, live
+  tests against the bundled ffmpeg, and an end-to-end test with real window and audio capture of a
+  test window. The manual checklist with a real game is still to be run.
 - **AMD (AMF) and Intel (QSV) encoding is untested on hardware.** Their ffmpeg arguments are built
   from documentation. The option names parse in the bundled ffmpeg, but encoding could not be tried
-  because the development machine has only an NVIDIA card. The QSV filter chain was never run.
+  because the development machine has only an NVIDIA card. The QSV filter chain was never run. An
+  AMD test by a volunteer is planned after release; the log records the reasons for any rejection.
 - **Windows 10 behaviour is untested.** The Windows 10 path (monitor capture, whole-system audio)
-  has no test on a real Windows 10 machine. It can be forced on with a debug setting.
+  has no test on a real Windows 10 machine. It can be forced on with `forceLegacyCapture`.
 - **HDR games' appearance is untested.** Capture is 8-bit SDR. No HDR display was available.
 - **A static or minimised game window stops the video.** Window capture delivers no frames while the
   window content is static or the window is minimised. A clip saved during such a stall ends where
   the picture stopped. When frames resume, the gap is filled with the last frame held.
 - **Some allowed apps are not captured.** An allowed app whose sound comes from a child process with
   a different exe name is not captured.
-- **Monitor capture records at native size.** There is no height cap in monitor mode (Windows 10,
-  or the window-capture fallback), so a 4K monitor records at 4K.
-- **Not checked yet:** whether the yellow capture border disappears for this unpackaged app;
-  playback inside the app's own WebView2 control (headless Edge 159 was tested, same runtime
-  version); multi-monitor and DPI-scaled displays; real allowed apps through process loopback;
-  re-encoding audio if the audio process ever restarts mid-clip.
-- **Some games swallow global hotkeys.** A few games in exclusive fullscreen or with aggressive
-  anti-cheat may block the save hotkey.
+- **Monitor capture records at native size and pauses in the background.** There is no height cap
+  in monitor mode (Windows 10, or the window-capture fallback), so a 4K monitor records at 4K. It
+  pauses while the game is not in front, and its audio is whole-system.
+- **Exclusive fullscreen and anti-cheat.** Some games in exclusive fullscreen or with aggressive
+  anti-cheat may not be detectable or capturable, or may swallow the save hotkey.
+- **Legacy capture needs a restart.** `forceLegacyCapture` takes effect at the next app start.
+- **Not checked yet:** whether Windows draws its yellow capture border for this unpackaged app;
+  multi-monitor and DPI-scaled displays; real allowed apps through process loopback; whether
+  capture of an exited process errors or goes silent; Steam artwork for recent games with hashed
+  asset paths.
 
 ### Owed before public release
 
-- A code-signing certificate.
-- A repository for releases (and the updater's signing key pair, kept out of the repository).
+- A run of `docs/manual-checklist.md` with a real game.
 - A choice of licence for the app itself.
+- A repository for releases; then the updater endpoint in `tauri.conf.json` and the
+  `TAURI_SIGNING_PRIVATE_KEY` secret (the key pair exists).
 - A legal check on the H.264 and AAC encoders contained in the bundled ffmpeg binary. The binary
   contains `libopenh264` and an AAC encoder whether or not the app uses them.
-- A mirror of the pinned ffmpeg archive in a location the project controls.
-- A test run on an AMD card, and on Windows 10.
+- A mirror of the pinned ffmpeg archive in a location the project controls (optional but
+  advised).
+- Test reports from an AMD card, an Intel GPU and Windows 10.
+
+The step-by-step list is `docs/release-checklist.md`.
 
 ---
 
 ## Points settled after review of the sources
 
 These were places where the design, the plan and the code disagreed. The project lead settled them
-as follows; the design and plan text were corrected to match.
+as follows; the design and plan text were corrected to match where noted.
 
 - **Buffer on a change of target window.** The buffer is kept whenever only the video process
   restarts: a size change, a move to another window of the same game, a pause and resume in monitor
   mode, or a video crash. Clips that span such a restart play correctly, so there is no reason to
-  throw the buffer away. The buffer is cleared only when the audio process restarts or the game exits.
+  throw the buffer away. The buffer is cleared only when the audio process restarts, when the game's
+  process changes in per-process audio mode, or when the game exits.
 - **Changing the microphone device mid-game.** The new device is swapped into the existing
   Microphone slot within two seconds, with no restart and no loss of buffer. Only a change to the
   slot layout (adding or removing the microphone, or changing the list of applications) restarts
-  the buffer. The Settings hint text is to be corrected during integration.
+  the buffer. The Settings hint text says so.
 - **Windows 10 threshold.** Builds below 22000 take the Windows 10 path. Windows Server 2022
   (build 20348) therefore also takes that path; servers are not a target.
 - **Height cap.** The 1440-line cap applies to window capture only. Monitor capture records at the
   monitor's native size.
 - **Store search fallback.** There is no "first result" fallback; only an exact name match is used.
-- **Hotkey rule in the backend.** The modifier rule is enforced in the UI today; the backend parser
-  that enforces the same rule is part of the app-shell work that is not yet built.
+- **Default hotkey.** Ctrl+Shift+F8, not the plan's Alt+F10 (see "Default hotkey").
+- **No encoder.** The status is "No working video encoder"; there is no silent CPU fallback when
+  every probe failed.
+- **Code signing.** None. The design's "read a certificate when present" was dropped by the owner's
+  decision to ship unsigned.
+- **Update endpoint placeholder.** An empty `endpoints` list, not a placeholder string.

@@ -297,13 +297,60 @@ describe("Settings", () => {
     expect(screen.getByRole("button", { name: "Add executable" })).toBeDisabled();
   });
 
-  it("shows that changing audio sources restarts the buffer", () => {
+  it("shows that adding or removing audio sources restarts the buffer", () => {
     renderSettings();
     expect(
       screen.getByText(
-        "Changing the microphone or applications while a game is running restarts the recording buffer.",
+        "Adding or removing the microphone or applications while a game is running restarts the recording buffer.",
       ),
     ).toBeInTheDocument();
+  });
+
+  it("keeps applying changes after one that throws synchronously", async () => {
+    vi.mocked(updateSettings).mockImplementationOnce(() => {
+      throw new Error("invoke is not available");
+    });
+    const user = userEvent.setup();
+    renderSettings();
+    await user.selectOptions(screen.getByLabelText("Frame rate"), "30 fps");
+    expect(await screen.findByRole("alert")).toHaveTextContent("invoke is not available");
+
+    await user.selectOptions(screen.getByLabelText("Bitrate"), "Low");
+    await vi.waitFor(() => expect(updateSettings).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(screen.getByLabelText("Bitrate")).toHaveValue("low"));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("keeps a failed microphone list on screen after an unrelated change succeeds", async () => {
+    vi.mocked(listMicrophones).mockRejectedValue({ kind: "audio", message: "audio service stopped" });
+    const user = userEvent.setup();
+    renderSettings();
+    expect(await screen.findByRole("alert")).toHaveTextContent("audio service stopped");
+
+    await user.selectOptions(screen.getByLabelText("Frame rate"), "30 fps");
+    await vi.waitFor(() => expect(screen.getByLabelText("Frame rate")).toHaveValue("30"));
+    expect(screen.getByRole("alert")).toHaveTextContent("audio service stopped");
+  });
+
+  it("shows a failed update and a failed list separately", async () => {
+    vi.mocked(listAudioApps).mockRejectedValue({ kind: "audio", message: "cannot list applications" });
+    vi.mocked(updateSettings).mockRejectedValue({ kind: "io", message: "settings.json is locked" });
+    const user = userEvent.setup();
+    renderSettings();
+    await screen.findByText(/cannot list applications/);
+    await user.selectOptions(screen.getByLabelText("Frame rate"), "30 fps");
+    await screen.findByText(/settings.json is locked/);
+    expect(screen.getAllByRole("alert")).toHaveLength(2);
+  });
+
+  it("clears the application list error once the list loads", async () => {
+    vi.mocked(listAudioApps).mockRejectedValueOnce({ kind: "audio", message: "cannot list applications" });
+    const user = userEvent.setup();
+    renderSettings();
+    await screen.findByText(/cannot list applications/);
+    await user.click(screen.getByRole("button", { name: "Refresh list" }));
+    await vi.waitFor(() => expect(screen.queryByText(/cannot list applications/)).toBeNull());
+    expect(await screen.findByRole("option", { name: "Discord" })).toBeInTheDocument();
   });
 
   it("disables the allowed applications and shows the legacy note when legacyCapture", async () => {

@@ -288,6 +288,85 @@ impl Library {
         }
         Ok(())
     }
+
+    /// Points the clip stored at `from` (compared case-insensitively) at `to`, after its
+    /// file has moved there. No clip at `from` is not an error.
+    pub fn repoint_file(&self, from: &Path, to: &Path) -> Result<()> {
+        let conn = self.conn();
+        if let Some(id) = clip_id_at(&conn, from)? {
+            conn.execute(
+                "UPDATE clips SET path = ?1 WHERE id = ?2",
+                params![path_text(to), id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// For the save flow, when a rescan added the saved file before the save could: if the
+    /// clip at `c.path` has no tracks, it gets `c`'s game, tracks and duration, and `c`'s
+    /// thumbnail if it has none. Its name, tags and file are kept. Returns the clip, or
+    /// `None` if no clip has that path.
+    pub fn complete_saved_clip(&self, c: &NewClip) -> Result<Option<Clip>> {
+        let mut conn = self.conn();
+        let Some(id) = clip_id_at(&conn, &c.path)? else {
+            return Ok(None);
+        };
+        let has_tracks: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM clip_tracks WHERE clip_id = ?1)",
+            [id],
+            |r| r.get(0),
+        )?;
+        if !has_tracks {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT INTO games (id, name) VALUES (?1, ?2) \
+                 ON CONFLICT(id) DO UPDATE SET name = excluded.name",
+                params![c.game_id, c.game_name],
+            )?;
+            tx.execute(
+                "UPDATE clips SET game_id = ?1, duration_ms = ?2, \
+                 thumbnail_path = COALESCE(thumbnail_path, ?3) WHERE id = ?4",
+                params![
+                    c.game_id,
+                    c.duration_ms,
+                    c.thumbnail_path.as_deref().map(path_text),
+                    id
+                ],
+            )?;
+            for track in &c.tracks {
+                tx.execute(
+                    "INSERT INTO clip_tracks (clip_id, idx, label, in_mix) VALUES (?1, ?2, ?3, ?4)",
+                    params![id, track.index, track.label, track.in_mix],
+                )?;
+            }
+            tx.commit()?;
+        }
+        get_clip(&conn, id).map(Some)
+    }
+}
+
+/// The id of the clip stored at `path`: an exact match, else a case-insensitive one (Windows
+/// paths ignore case).
+fn clip_id_at(conn: &Connection, path: &Path) -> Result<Option<i64>> {
+    let text = path_text(path);
+    let exact = conn
+        .query_row("SELECT id FROM clips WHERE path = ?1", [&text], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if exact.is_some() {
+        return Ok(exact);
+    }
+    let wanted = text.to_lowercase();
+    let mut stmt = conn.prepare("SELECT id, path FROM clips")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (id, stored) = row?;
+        if stored.to_lowercase() == wanted {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
 }
 
 /// Trims, strips leading `#`, collapses inner whitespace, lowercases and cuts to 32 chars.
@@ -456,6 +535,58 @@ pub(super) mod tests {
     fn remove_test_file(path: &Path) -> Result<()> {
         fs::remove_file(path)?;
         Ok(())
+    }
+
+    #[test]
+    fn repoint_file_moves_one_row_ignoring_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let a = lib.add_clip(new_clip(dir.path(), "a", 100)).unwrap();
+        let b = lib.add_clip(new_clip(dir.path(), "b", 200)).unwrap();
+        let upper = PathBuf::from(a.path.to_string_lossy().to_uppercase());
+        let to = dir.path().join("Elsewhere").join("a.mp4");
+        lib.repoint_file(&upper, &to).unwrap();
+        assert_eq!(lib.get(a.id).unwrap().path, to);
+        assert_eq!(lib.get(b.id).unwrap().path, b.path);
+        // No clip at the path: nothing changes, no error.
+        lib.repoint_file(&dir.path().join("none.mp4"), &to).unwrap();
+        assert_eq!(lib.list_clips().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn complete_saved_clip_fills_a_rescanned_row_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        // What a rescan inserts: folder-derived game, no tracks, no duration.
+        let mut scanned = new_clip(dir.path(), "a", 100);
+        scanned.game_id = "folder:hades".into();
+        scanned.duration_ms = 0;
+        let row = lib.add_clip(scanned.clone()).unwrap();
+        lib.set_tags(row.id, &tags(&["boss"])).unwrap();
+
+        let mut saved = new_clip(dir.path(), "a", 100);
+        saved.thumbnail_path = Some(dir.path().join("a.jpg"));
+        saved.tracks = vec![track(1, "Game"), track(2, "Microphone")];
+        let filled = lib.complete_saved_clip(&saved).unwrap().unwrap();
+        assert_eq!(filled.id, row.id);
+        assert_eq!(filled.game_id, "steam:1145360");
+        assert_eq!(filled.game_name, "Hades");
+        assert_eq!(filled.duration_ms, 30_000);
+        assert_eq!(filled.thumbnail_path, saved.thumbnail_path);
+        assert_eq!(filled.tracks, saved.tracks);
+        assert_eq!(filled.tags, tags(&["boss"]));
+
+        // A row that already has tracks is returned unchanged.
+        let mut other = saved.clone();
+        other.tracks = vec![track(1, "System sound")];
+        let again = lib.complete_saved_clip(&other).unwrap().unwrap();
+        assert_eq!(again, filled);
+
+        assert_eq!(
+            lib.complete_saved_clip(&new_clip(dir.path(), "missing", 1))
+                .unwrap(),
+            None
+        );
     }
 
     #[test]

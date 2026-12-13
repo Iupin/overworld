@@ -1,10 +1,13 @@
 //! Overworld: a Windows game clipping tool.
 
 pub mod app;
+pub mod applog;
 pub mod audio;
+pub mod clips_move;
 pub mod commands;
 pub mod detect;
 pub mod encoder;
+pub mod engine;
 pub mod error;
 pub mod hotkey;
 pub mod library;
@@ -13,17 +16,41 @@ pub mod recorder;
 pub mod settings;
 pub mod theme;
 pub mod types;
+pub mod updater;
+
+use tauri_plugin_global_shortcut::ShortcutState;
 
 /// Builds and runs the Tauri application.
-///
-/// Plugins that need no configuration are registered here; autostart, single-instance
-/// and updater are wired in `app.rs` by later tasks.
 pub fn run() {
-    tauri::Builder::default()
+    if let Some(dir) = app::data_dir_override(std::env::var_os(app::DATA_DIR_ENV)) {
+        // The WebView2 profile follows the overridden data folder too. Set before any
+        // thread or webview exists.
+        if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
+            std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", dir.join("EBWebView"));
+        }
+    }
+    let built = tauri::Builder::default()
+        // First, so a second launch hands over to the running instance before anything else.
+        .plugin(tauri_plugin_single_instance::init(app::on_second_instance))
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec![app::MINIMIZED_ARG]),
+        ))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_shell::init())
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state == ShortcutState::Pressed {
+                        app::trigger_save(app);
+                    }
+                })
+                .build(),
+        )
+        .on_window_event(app::on_window_event)
+        .setup(app::setup)
         .invoke_handler(tauri::generate_handler![
             commands::get_settings,
             commands::complete_setup,
@@ -46,6 +73,12 @@ pub fn run() {
             commands::rescan_library,
             commands::get_about,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running the Overworld application");
+        .build(tauri::generate_context!());
+    match built {
+        Ok(app) => app.run(app::on_run_event),
+        Err(e) => {
+            crate::applog::error(&format!("Overworld could not start: {e}"));
+            std::process::exit(1);
+        }
+    }
 }

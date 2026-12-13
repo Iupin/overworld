@@ -1,0 +1,136 @@
+# Builds the Windows installer for a version tag and attaches it, its updater signature and
+# the updater manifest (latest.json) to a DRAFT GitHub Release, to be checked and published
+# by hand.
+#
+# Unsigned build: there is no code-signing certificate, so Windows SmartScreen shows an
+# "unknown publisher" warning on install. The updater artifacts are signed with the
+# project's updater key (a minisign key, not a certificate) from the
+# TAURI_SIGNING_PRIVATE_KEY secret; its public key is in src-tauri/tauri.conf.json.
+#
+# Two jobs: `build` (read-only token, runs the tests and the build, holds the signing
+# secret) and `release` (write token, runs no project code: it only downloads the build's
+# files and creates the draft release).
+#
+# Untested on GitHub (written before the repository existed).
+
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    env:
+      RUST_TOOLCHAIN: "1.99"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - name: Set up Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
+          rustup default $env:RUST_TOOLCHAIN
+          rustc --version
+
+      - name: Check the tag matches the app version
+        shell: pwsh
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if ("v$version" -ne $env:GITHUB_REF_NAME) {
+            throw "Tag $env:GITHUB_REF_NAME does not match the version $version in src-tauri/tauri.conf.json."
+          }
+
+      - name: Fetch the pinned ffmpeg
+        shell: pwsh
+        run: ./scripts/fetch-ffmpeg.ps1
+
+      - name: Install npm packages
+        run: npm ci
+
+      - name: Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+
+      - name: UI tests
+        run: npm test
+
+      - name: Build the installer
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: npm run tauri build
+
+      - name: Write latest.json and collect the release files
+        shell: pwsh
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $dir = 'src-tauri/target/release/bundle/nsis'
+          $installer = Get-ChildItem $dir -Filter "*_${version}_x64-setup.exe" | Select-Object -First 1
+          if ($null -eq $installer) { throw "No installer for version $version in $dir." }
+          $sig = "$($installer.FullName).sig"
+          if (-not (Test-Path $sig)) { throw "No updater signature $sig." }
+          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:GITHUB_REF_NAME/$($installer.Name)"
+          $manifest = [ordered]@{
+            version   = $version
+            notes     = "Overworld $version"
+            pub_date  = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            platforms = [ordered]@{
+              'windows-x86_64' = [ordered]@{
+                signature = (Get-Content $sig -Raw).Trim()
+                url       = $url
+              }
+            }
+          }
+          $out = 'release-files'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item $installer.FullName, $sig -Destination $out
+          $manifest | ConvertTo-Json -Depth 5 | Set-Content -Path "$out/latest.json" -Encoding utf8NoBOM
+
+      - name: Upload the release files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: release-files/
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download the release files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: release-files
+
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --title "Overworld $GITHUB_REF_NAME" \
+            --notes "Unsigned Windows build: SmartScreen warns about an unknown publisher on install." \
+            release-files/*

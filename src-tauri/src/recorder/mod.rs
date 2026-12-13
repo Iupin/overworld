@@ -1,6 +1,481 @@
-//! Rolling recording through the ffmpeg sidecar.
+//! Rolling recording through the bundled ffmpeg, and saving the last N seconds as a clip.
+//!
+//! [`Recorder`] is the public API. A recording session runs on its own thread (see
+//! `supervisor.rs`); the public methods only send it commands or read a snapshot, so none
+//! of them waits on a process while holding the recorder's lock, and a save runs on the
+//! caller's thread without pausing the recording.
 
+mod audio_source;
 pub mod buffer;
+pub(crate) mod child;
 pub mod command;
+mod folder;
 pub mod save;
 pub mod supervisor;
+
+#[cfg(test)]
+mod tests;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, Weak};
+use std::thread::JoinHandle;
+
+pub use save::{next_backoff, remix_clip};
+
+use crate::error::{AppError, Result};
+use crate::types::{
+    AudioMode, AudioSettings, CaptureMode, CaptureTarget, ClipTrack, Game, RecorderStatus,
+    Settings, VideoEncoder,
+};
+use audio_source::{AudioBackend, WasapiAudio};
+use folder::{delete_in_background, remove_dir_patiently};
+use supervisor::{lock, Command, Session, SessionConfig, View};
+
+pub struct RecorderDeps {
+    pub ffmpeg: PathBuf,
+    pub buffer_root: PathBuf,
+    pub encoder: VideoEncoder,
+    pub modes: (CaptureMode, AudioMode),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SavedClip {
+    pub path: PathBuf,
+    pub thumbnail: Option<PathBuf>,
+    pub duration_ms: i64,
+    pub size_bytes: i64,
+    /// Unix seconds.
+    pub created_at: i64,
+    /// One per audio source in slot order, all in the mix; empty for a video-only clip.
+    pub tracks: Vec<ClipTrack>,
+}
+
+/// What the video process records.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecordSource {
+    /// The game's window, or its monitor (per the capture mode).
+    Capture,
+    /// A real-time `testsrc` pattern (tests only).
+    #[cfg(test)]
+    Lavfi,
+}
+
+pub struct Recorder {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    deps: RecorderDeps,
+    source: RecordSource,
+    audio: Arc<dyn AudioBackend>,
+    on_status: Box<dyn Fn(RecorderStatus) + Send + Sync>,
+    /// Held only for quick reads and writes, never while waiting.
+    state: Mutex<State>,
+    /// Serialises `start` and `stop`, which wait for a session to end.
+    control: Mutex<()>,
+    /// Held across "decide the status change + call `on_status`" so the listener sees
+    /// changes in the order they were decided and never ends on a stale status. Taken
+    /// before `state`, never while waiting on a process, a thread or a save.
+    notify: Mutex<()>,
+    sessions: AtomicU64,
+    /// One-shot hook that holds the next save open after it selected its segments.
+    #[cfg(test)]
+    save_gate: Mutex<Option<(Arc<save::SaveGate>, u32)>>,
+}
+
+struct State {
+    status: RecorderStatus,
+    session: Option<SessionHandle>,
+}
+
+struct SessionHandle {
+    id: u64,
+    commands: Sender<Command>,
+    view: Arc<Mutex<View>>,
+    dir: PathBuf,
+    thread: JoinHandle<()>,
+}
+
+impl Recorder {
+    /// `on_status` is called with every status change. It runs on the session thread (and
+    /// on the caller's thread for `start`/`stop`), so it must return quickly, must not block,
+    /// and must not call back into this `Recorder` (that would deadlock): hand the status
+    /// to another thread or an event loop instead.
+    pub fn new(
+        deps: RecorderDeps,
+        on_status: impl Fn(RecorderStatus) + Send + Sync + 'static,
+    ) -> Self {
+        Self::with_parts(
+            deps,
+            RecordSource::Capture,
+            Arc::new(WasapiAudio),
+            on_status,
+        )
+    }
+
+    pub(crate) fn with_parts(
+        deps: RecorderDeps,
+        source: RecordSource,
+        audio: Arc<dyn AudioBackend>,
+        on_status: impl Fn(RecorderStatus) + Send + Sync + 'static,
+    ) -> Self {
+        remove_stale_sessions(&deps.buffer_root);
+        Recorder {
+            inner: Arc::new(Inner {
+                deps,
+                source,
+                audio,
+                on_status: Box::new(on_status),
+                state: Mutex::new(State {
+                    status: RecorderStatus::Idle,
+                    session: None,
+                }),
+                control: Mutex::new(()),
+                notify: Mutex::new(()),
+                sessions: AtomicU64::new(0),
+                #[cfg(test)]
+                save_gate: Mutex::new(None),
+            }),
+        }
+    }
+
+    /// Starts recording `game` (replacing a running session). Audio sources come from
+    /// `settings.audio`; if audio cannot start, video is recorded alone. Errors if the
+    /// buffer folder cannot be created or the video ffmpeg cannot be started.
+    pub fn start(&self, game: Game, target: CaptureTarget, settings: &Settings) -> Result<()> {
+        let inner = &self.inner;
+        let _control = lock(&inner.control);
+        // Its own statement: the state lock must not be held while the old session ends.
+        let old = lock(&inner.state).session.take();
+        if let Some(old) = old {
+            end_session(old);
+        }
+        let id = inner.sessions.fetch_add(1, Ordering::SeqCst) + 1;
+        let dir = inner
+            .deps
+            .buffer_root
+            .join(format!("session-{}-{id}", std::process::id()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cfg = SessionConfig {
+            ffmpeg: inner.deps.ffmpeg.clone(),
+            encoder: inner.deps.encoder.clone(),
+            capture_mode: inner.deps.modes.0.clone(),
+            audio_mode: inner.deps.modes.1.clone(),
+            source: inner.source.clone(),
+            audio: inner.audio.clone(),
+            game,
+            target,
+            settings: settings.clone(),
+            dir: dir.clone(),
+        };
+        let started = Session::start(cfg, tx.clone()).and_then(|(session, view)| {
+            let status = session.status();
+            let sink = StatusSink {
+                inner: Arc::downgrade(inner),
+                id,
+            };
+            let thread = std::thread::Builder::new()
+                .name("overworld-recorder".into())
+                .spawn(move || run_session(session, rx, &sink))?;
+            Ok((
+                SessionHandle {
+                    id,
+                    commands: tx,
+                    view,
+                    dir: dir.clone(),
+                    thread,
+                },
+                status,
+            ))
+        });
+        let (handle, status) = match started {
+            Ok(started) => started,
+            Err(err) => {
+                remove_dir_patiently(&dir);
+                self.set_status(RecorderStatus::Idle);
+                return Err(err);
+            }
+        };
+        // Installed together with its starting status, under one lock: the session thread
+        // can only publish once its id is current, so a newer status is never overwritten.
+        let _notify = lock(&inner.notify);
+        let changed = {
+            let mut state = lock(&inner.state);
+            state.session = Some(handle);
+            let changed = state.status != status;
+            state.status = status.clone();
+            changed
+        };
+        if changed {
+            (inner.on_status)(status);
+        }
+        Ok(())
+    }
+
+    /// Applies new audio settings; a change of sources restarts recording with a cleared
+    /// buffer. No-op when not recording.
+    pub fn update_audio(&self, audio: AudioSettings) {
+        self.send(Command::UpdateAudio(audio));
+    }
+
+    /// Records another window (or the same window at a new size), keeping the buffer.
+    /// No-op when not recording.
+    pub fn retarget(&self, target: CaptureTarget) -> Result<()> {
+        self.send(Command::Retarget(target));
+        Ok(())
+    }
+
+    /// Monitor mode only: pauses video while the game is in the background.
+    pub fn set_foreground(&self, game_is_foreground: bool) {
+        self.send(Command::Foreground(game_is_foreground));
+    }
+
+    /// Stops both ffmpeg processes and the audio capture at once and deletes the buffer;
+    /// if a save is still reading the buffer, the last such save deletes it when it ends.
+    pub fn stop(&self) {
+        let _control = lock(&self.inner.control);
+        let session = lock(&self.inner.state).session.take();
+        if let Some(session) = session {
+            end_session(session);
+        }
+        self.set_status(RecorderStatus::Idle);
+    }
+
+    /// Saves the last `settings.clip_seconds` to
+    /// `<clips_dir>\<game>\<game> YYYY-MM-DD HH-mm-ss.mp4` with a thumbnail in `thumbs_dir`.
+    /// `NotRecording` when idle; `ClipsDirUnavailable` when the folder cannot be created or
+    /// written (recording continues either way). A save that has begun completes even if
+    /// the recording is stopped or replaced meanwhile. What housekeeping keeps is set by
+    /// `start` and [`Recorder::set_clip_seconds`], not by this call.
+    pub fn save_clip(&self, settings: &Settings, thumbs_dir: &Path) -> Result<SavedClip> {
+        let view = {
+            let state = lock(&self.inner.state);
+            state
+                .session
+                .as_ref()
+                .map(|s| s.view.clone())
+                .ok_or(AppError::NotRecording)?
+        };
+        let (buffer, labels, game_name) = register_save(&view)?;
+        let _guard = SaveGuard(&view);
+        #[cfg(test)]
+        let gate = self.take_save_gate();
+        save::save(&save::SaveRequest {
+            ffmpeg: &self.inner.deps.ffmpeg,
+            buffer: &buffer,
+            labels: &labels,
+            game_name: &game_name,
+            clips_dir: settings.clips_dir.as_deref(),
+            clip_seconds: settings.clip_seconds,
+            thumbs_dir,
+            #[cfg(test)]
+            gate,
+        })
+    }
+
+    /// The test gate for this save, if armed (its own statement: the slot's lock must not
+    /// live on through the save).
+    #[cfg(test)]
+    fn take_save_gate(&self) -> Option<Arc<save::SaveGate>> {
+        let mut slot = lock(&self.inner.save_gate);
+        let (gate, uses) = slot.as_mut()?;
+        let gate = gate.clone();
+        *uses -= 1;
+        if *uses == 0 {
+            *slot = None;
+        }
+        Some(gate)
+    }
+
+    /// Passes the next `saves` saves through `gate` once each has chosen its segments.
+    #[cfg(test)]
+    pub(crate) fn gate_next_saves(&self, gate: Arc<save::SaveGate>, saves: u32) {
+        *lock(&self.inner.save_gate) = (saves > 0).then_some((gate, saves));
+    }
+
+    /// Removes an armed test gate that no save took.
+    #[cfg(test)]
+    pub(crate) fn disarm_save_gate(&self) {
+        *lock(&self.inner.save_gate) = None;
+    }
+
+    /// Sets the clip length the rolling buffer keeps (it keeps `seconds + 5`), from now on:
+    /// lowering it lets the next housekeeping trim, raising it keeps more from now on.
+    /// No-op when not recording; `start` takes it from its settings.
+    pub fn set_clip_seconds(&self, seconds: u32) {
+        let view = lock(&self.inner.state)
+            .session
+            .as_ref()
+            .map(|s| s.view.clone());
+        if let Some(view) = view {
+            lock(&view).keep_seconds = seconds;
+        }
+    }
+
+    /// Makes the session behave as if window capture had failed twice (tests only).
+    #[cfg(test)]
+    pub(crate) fn force_monitor_fallback(&self) {
+        self.send(Command::FallBackToMonitor);
+    }
+
+    pub fn status(&self) -> RecorderStatus {
+        lock(&self.inner.state).status.clone()
+    }
+
+    fn send(&self, command: Command) {
+        if let Some(session) = &lock(&self.inner.state).session {
+            let _ = session.commands.send(command);
+        }
+    }
+
+    fn set_status(&self, status: RecorderStatus) {
+        let _notify = lock(&self.inner.notify);
+        let changed = {
+            let mut state = lock(&self.inner.state);
+            let changed = state.status != status;
+            state.status = status.clone();
+            changed
+        };
+        if changed {
+            (self.inner.on_status)(status);
+        }
+    }
+
+    /// `(video, audio)` ffmpeg process ids of the running session.
+    #[cfg(test)]
+    pub(crate) fn pids(&self) -> (Option<u32>, Option<u32>) {
+        let Some(view) = lock(&self.inner.state)
+            .session
+            .as_ref()
+            .map(|s| s.view.clone())
+        else {
+            return (None, None);
+        };
+        let view = lock(&view);
+        (view.video_pid, view.audio_pid)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffer_dir(&self) -> Option<PathBuf> {
+        let view = lock(&self.inner.state)
+            .session
+            .as_ref()
+            .map(|s| s.view.clone())?;
+        let dir = lock(&view).buffer.clone();
+        Some(dir)
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Publishes a session's status unless that session has since been replaced or stopped.
+struct StatusSink {
+    inner: Weak<Inner>,
+    id: u64,
+}
+
+impl StatusSink {
+    fn publish(&self, status: RecorderStatus) {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let _notify = lock(&inner.notify);
+        let changed = {
+            let mut state = lock(&inner.state);
+            let current = state.session.as_ref().is_some_and(|s| s.id == self.id);
+            let changed = current && state.status != status;
+            if changed {
+                state.status = status.clone();
+            }
+            changed
+        };
+        if changed {
+            (inner.on_status)(status);
+        }
+    }
+}
+
+fn run_session(session: Session, commands: std::sync::mpsc::Receiver<Command>, sink: &StatusSink) {
+    let publish = |status| sink.publish(status);
+    // A panic drops the session while unwinding, which stops its processes.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        session.run(commands, &publish)
+    }));
+    if outcome.is_err() {
+        sink.publish(RecorderStatus::Failed {
+            message: "the recorder stopped unexpectedly".into(),
+        });
+    }
+}
+
+/// Stops a session's thread (which stops its processes) and deletes its buffer, or hands
+/// the deletion to the last save still reading it.
+fn end_session(session: SessionHandle) {
+    let _ = session.commands.send(Command::Stop);
+    let _ = session.thread.join();
+    release_buffer(&session.view, session.dir);
+}
+
+/// Claims the buffer for a save: `(buffer, labels, game name)`, or `NotRecording` once the
+/// session has ended (its buffer may already be gone or promised to another save).
+fn register_save(view: &Mutex<View>) -> Result<(PathBuf, Vec<String>, String)> {
+    let mut v = lock(view);
+    if v.ended {
+        return Err(AppError::NotRecording);
+    }
+    v.saves += 1;
+    Ok((v.buffer.clone(), v.labels.clone(), v.game.name.clone()))
+}
+
+/// Marks the session ended (no new save can begin) and deletes `dir` now if no save is
+/// running; otherwise the last [`SaveGuard`] deletes it.
+fn release_buffer(view: &Mutex<View>, dir: PathBuf) {
+    {
+        let mut view = lock(view);
+        view.ended = true;
+        if view.saves > 0 {
+            view.delete_when_saved = Some(dir);
+            return;
+        }
+    }
+    remove_dir_patiently(&dir);
+}
+
+/// Deletes session folders left behind by an earlier run of the app (e.g. after a crash).
+fn remove_stale_sessions(buffer_root: &Path) {
+    for entry in std::fs::read_dir(buffer_root)
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if entry.file_name().to_string_lossy().starts_with("session-") {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Ends a save's claim on the buffer; the last save of an ended session deletes it.
+struct SaveGuard<'a>(&'a Mutex<View>);
+
+impl Drop for SaveGuard<'_> {
+    fn drop(&mut self) {
+        let orphaned = {
+            let mut view = lock(self.0);
+            view.saves = view.saves.saturating_sub(1);
+            if view.saves == 0 {
+                view.delete_when_saved.take()
+            } else {
+                None
+            }
+        };
+        // On a short-lived thread, so the save returns as soon as its clip is written
+        // (startup cleanup of stale session folders is the backstop).
+        delete_in_background(orphaned.into_iter().collect());
+    }
+}

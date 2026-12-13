@@ -1,125 +1,129 @@
 //! Tauri commands: the frozen UI contract. `#[tauri::command]` functions only; no logic.
-//! Each command delegates to its module once implemented. Argument names are part of the
-//! contract (the UI sends them camelCase, see `src/api.ts`).
+//! Each command delegates to `app` or a module. Argument names are part of the contract
+//! (the UI sends them camelCase, see `src/api.ts`); the `AppHandle` argument is supplied by
+//! Tauri and invisible to the UI.
+//!
+//! Every command is `async`, so none runs on the main thread; anything that can block runs
+//! on a blocking thread through [`app::blocking`].
 
 use std::path::PathBuf;
 
-use crate::error::{AppError, Result};
+use tauri::AppHandle;
+
+use crate::app::{self, blocking};
+use crate::audio;
+use crate::error::Result;
 use crate::types::{
     About, AudioApp, AudioDevice, Clip, GameCount, RecorderStatus, Settings, Theme,
 };
 
 #[tauri::command]
-pub fn get_settings() -> Result<Settings> {
-    Err(AppError::NotImplemented)
+pub async fn get_settings(app: AppHandle) -> Result<Settings> {
+    Ok(app::state(&app)?.settings())
 }
 
 #[tauri::command]
-pub fn complete_setup(
+pub async fn complete_setup(
+    app: AppHandle,
     clips_dir: PathBuf,
     hotkey: String,
     clip_seconds: u32,
     microphone: Option<String>,
 ) -> Result<Settings> {
-    let _ = (clips_dir, hotkey, clip_seconds, microphone);
-    Err(AppError::NotImplemented)
+    blocking(move || app::complete_setup(&app, clips_dir, hotkey, clip_seconds, microphone)).await
 }
 
 #[tauri::command]
-pub fn list_microphones() -> Result<Vec<AudioDevice>> {
-    Err(AppError::NotImplemented)
+pub async fn list_microphones() -> Result<Vec<AudioDevice>> {
+    blocking(audio::list_microphones).await
 }
 
 #[tauri::command]
-pub fn list_audio_apps() -> Result<Vec<AudioApp>> {
-    Err(AppError::NotImplemented)
+pub async fn list_audio_apps() -> Result<Vec<AudioApp>> {
+    blocking(|| Ok(audio::list_audio_apps())).await
 }
 
 #[tauri::command]
-pub fn update_settings(settings: Settings) -> Result<Settings> {
-    let _ = settings;
-    Err(AppError::NotImplemented)
+pub async fn update_settings(app: AppHandle, settings: Settings) -> Result<Settings> {
+    blocking(move || app::update_settings(&app, settings)).await
 }
 
 #[tauri::command]
-pub fn move_clips_dir(new_dir: PathBuf, move_files: bool) -> Result<Settings> {
-    let _ = (new_dir, move_files);
-    Err(AppError::NotImplemented)
+pub async fn move_clips_dir(
+    app: AppHandle,
+    new_dir: PathBuf,
+    move_files: bool,
+) -> Result<Settings> {
+    blocking(move || app::move_clips_dir(&app, new_dir, move_files)).await
 }
 
 #[tauri::command]
-pub fn pick_folder() -> Result<Option<PathBuf>> {
-    Err(AppError::NotImplemented)
+pub async fn pick_folder(app: AppHandle) -> Result<Option<PathBuf>> {
+    app::pick_folder(&app).await
 }
 
 #[tauri::command]
-pub fn get_status() -> Result<RecorderStatus> {
-    Err(AppError::NotImplemented)
+pub async fn get_status(app: AppHandle) -> Result<RecorderStatus> {
+    app::status(&app)
 }
 
 #[tauri::command]
-pub fn get_theme(game_id: Option<String>) -> Result<Theme> {
-    let _ = game_id;
-    Err(AppError::NotImplemented)
+pub async fn get_theme(app: AppHandle, game_id: Option<String>) -> Result<Theme> {
+    app::theme(&app, game_id).await
 }
 
 #[tauri::command]
-pub fn save_clip_now() -> Result<Clip> {
-    Err(AppError::NotImplemented)
+pub async fn save_clip_now(app: AppHandle) -> Result<Clip> {
+    blocking(move || app::save_clip_flow(&app)).await
 }
 
 #[tauri::command]
-pub fn list_clips() -> Result<Vec<Clip>> {
-    Err(AppError::NotImplemented)
+pub async fn list_clips(app: AppHandle) -> Result<Vec<Clip>> {
+    blocking(move || app::state(&app)?.library.list_clips()).await
 }
 
 #[tauri::command]
-pub fn list_games() -> Result<Vec<GameCount>> {
-    Err(AppError::NotImplemented)
+pub async fn list_games(app: AppHandle) -> Result<Vec<GameCount>> {
+    blocking(move || app::state(&app)?.library.list_games()).await
 }
 
 #[tauri::command]
-pub fn list_tags() -> Result<Vec<String>> {
-    Err(AppError::NotImplemented)
+pub async fn list_tags(app: AppHandle) -> Result<Vec<String>> {
+    blocking(move || app::state(&app)?.library.list_tags()).await
 }
 
 #[tauri::command]
-pub fn rename_clip(id: i64, name: String) -> Result<Clip> {
-    let _ = (id, name);
-    Err(AppError::NotImplemented)
+pub async fn rename_clip(app: AppHandle, id: i64, name: String) -> Result<Clip> {
+    blocking(move || app::change_library(&app, |library| library.rename_clip(id, &name))).await
 }
 
 #[tauri::command]
-pub fn set_clip_tags(id: i64, tags: Vec<String>) -> Result<Clip> {
-    let _ = (id, tags);
-    Err(AppError::NotImplemented)
+pub async fn set_clip_tags(app: AppHandle, id: i64, tags: Vec<String>) -> Result<Clip> {
+    blocking(move || app::change_library(&app, |library| library.set_tags(id, &tags))).await
 }
 
 /// `tracks`: the 1-based indices of the clip's source tracks to include in the mix.
 #[tauri::command]
-pub fn set_clip_mix(id: i64, tracks: Vec<u32>) -> Result<Clip> {
-    let _ = (id, tracks);
-    Err(AppError::NotImplemented)
+pub async fn set_clip_mix(app: AppHandle, id: i64, tracks: Vec<u32>) -> Result<Clip> {
+    blocking(move || app::set_clip_mix(&app, id, &tracks)).await
 }
 
 #[tauri::command]
-pub fn delete_clip(id: i64) -> Result<()> {
-    let _ = id;
-    Err(AppError::NotImplemented)
+pub async fn delete_clip(app: AppHandle, id: i64) -> Result<()> {
+    blocking(move || app::delete_clip(&app, id)).await
 }
 
 #[tauri::command]
-pub fn reveal_clip(id: i64) -> Result<()> {
-    let _ = id;
-    Err(AppError::NotImplemented)
+pub async fn reveal_clip(app: AppHandle, id: i64) -> Result<()> {
+    blocking(move || app::reveal_clip(&app, id)).await
 }
 
 #[tauri::command]
-pub fn rescan_library() -> Result<Vec<Clip>> {
-    Err(AppError::NotImplemented)
+pub async fn rescan_library(app: AppHandle) -> Result<Vec<Clip>> {
+    blocking(move || app::rescan_library(&app)).await
 }
 
 #[tauri::command]
-pub fn get_about() -> Result<About> {
-    Err(AppError::NotImplemented)
+pub async fn get_about(app: AppHandle) -> Result<About> {
+    blocking(move || app::about(&app)).await
 }

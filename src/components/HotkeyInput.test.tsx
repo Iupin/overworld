@@ -26,6 +26,15 @@ describe("formatHotkey", () => {
     );
   });
 
+  it("names numpad keys by their physical key, not the top-row digit", () => {
+    expect(formatHotkey(key({ ctrlKey: true, key: "1", code: "Numpad1" }))).toBe("Ctrl+Numpad1");
+    expect(formatHotkey(key({ altKey: true, key: "+", code: "NumpadAdd" }))).toBe("Alt+NumpadAdd");
+    expect(formatHotkey(key({ ctrlKey: true, key: ".", code: "NumpadDecimal" }))).toBe(
+      "Ctrl+NumpadDecimal",
+    );
+    expect(formatHotkey(key({ key: "5", code: "Numpad5" }))).toBeNull();
+  });
+
   it("names the space bar", () => {
     expect(formatHotkey(key({ altKey: true, key: " ", code: "Space" }))).toBe("Alt+Space");
   });

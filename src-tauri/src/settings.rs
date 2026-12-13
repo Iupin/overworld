@@ -13,14 +13,14 @@ const CLIP_SECONDS: std::ops::RangeInclusive<u32> = 15..=300;
 const ALLOWED_FPS: [u32; 2] = [30, 60];
 const ALLOWED_MAX_HEIGHTS: [u32; 4] = [720, 1080, 1440, 2160];
 const MAX_MIC_VOLUME: u8 = 100;
-const HOTKEY_MODIFIERS: [&str; 5] = ["ctrl", "alt", "shift", "super", "win"];
 
 impl Default for Settings {
     fn default() -> Self {
         Settings {
             setup_complete: false,
             clips_dir: None,
-            hotkey: "Alt+F10".to_string(),
+            // Not Alt+F10: NVIDIA's overlay holds it on most NVIDIA systems.
+            hotkey: "Ctrl+Shift+F8".to_string(),
             clip_seconds: 30,
             max_height: 1440,
             fps: 60,
@@ -117,12 +117,7 @@ pub fn validate(s: &Settings) -> Result<()> {
             s.max_height
         )));
     }
-    if !hotkey_is_well_formed(&s.hotkey) {
-        return Err(invalid(format!(
-            "hotkey {:?} is not a valid shortcut",
-            s.hotkey
-        )));
-    }
+    crate::hotkey::validate(&s.hotkey)?;
     if s.audio.mic_volume > MAX_MIC_VOLUME {
         return Err(invalid(format!(
             "microphone volume must be 0-{MAX_MIC_VOLUME}, got {}",
@@ -176,17 +171,6 @@ fn with_suffix(file: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Stand-in for `hotkey::parse` until that lands: one or more `+`-separated non-empty
-/// parts, the last of which is a key rather than a modifier.
-fn hotkey_is_well_formed(hotkey: &str) -> bool {
-    let parts: Vec<&str> = hotkey.split('+').map(str::trim).collect();
-    let all_present = parts.iter().all(|p| !p.is_empty());
-    let ends_in_key = parts
-        .last()
-        .is_some_and(|key| !HOTKEY_MODIFIERS.iter().any(|m| m.eq_ignore_ascii_case(key)));
-    all_present && ends_in_key
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,7 +185,8 @@ mod tests {
         let s = Settings::default();
         assert!(!s.setup_complete);
         assert_eq!(s.clips_dir, None);
-        assert_eq!(s.hotkey, "Alt+F10");
+        assert_eq!(s.hotkey, "Ctrl+Shift+F8");
+        assert!(crate::hotkey::validate(&s.hotkey).is_ok());
         assert_eq!(s.clip_seconds, 30);
         assert_eq!(s.fps, 60);
         assert_eq!(s.max_height, 1440);
@@ -403,6 +388,12 @@ mod tests {
         assert!(validate(&key("")).is_err());
         assert!(validate(&key("Alt+")).is_err());
         assert!(validate(&key("+F10")).is_err());
+        assert!(validate(&key("Super+F9")).is_ok());
+        assert!(validate(&key("F10")).is_ok());
+        assert!(matches!(validate(&key("S")), Err(AppError::InvalidInput(_))));
+        assert!(matches!(validate(&key("Space")), Err(AppError::InvalidInput(_))));
+        assert!(validate(&key("Ctrl+ArrowUp")).is_ok());
+        assert!(matches!(validate(&key("Ctrl+Alt")), Err(AppError::InvalidInput(_))));
     }
 
     #[test]

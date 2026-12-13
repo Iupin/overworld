@@ -343,3 +343,169 @@ mod detect_enumeration_tests {
 }
 
 // ---- end window and process enumeration (detect) ----
+
+// ---- capability (audio): Windows build -> capture and audio modes ----
+
+use crate::types::{AudioMode, CaptureMode};
+
+/// First build with window capture without a border and per-process audio loopback on a
+/// client edition (Windows 11; research section 8 and Decisions (i)).
+pub const PROCESS_AUDIO_MIN_BUILD: u32 = 22_000;
+
+/// This machine's Windows build number (e.g. 22631), read with `RtlGetVersion`, which is
+/// not subject to manifest-based version lies. 0 if it cannot be read (legacy modes).
+pub fn windows_build() -> u32 {
+    use windows::Wdk::System::SystemServices::RtlGetVersion;
+    use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+
+    let mut info = OSVERSIONINFOW {
+        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` is a properly sized OSVERSIONINFOW that outlives the call.
+    let status = unsafe { RtlGetVersion(&mut info) };
+    if status.is_ok() {
+        info.dwBuildNumber
+    } else {
+        0
+    }
+}
+
+/// `(Window, Process)` from build 22000 on; `(Monitor, System)` below it or when
+/// `force_legacy` is set.
+pub fn modes_for_build(build: u32, force_legacy: bool) -> (CaptureMode, AudioMode) {
+    if build >= PROCESS_AUDIO_MIN_BUILD && !force_legacy {
+        (CaptureMode::Window, AudioMode::Process)
+    } else {
+        (CaptureMode::Monitor, AudioMode::System)
+    }
+}
+
+/// `root` and every process descended from it, from one Toolhelp snapshot of
+/// `(pid, parent pid)` pairs (no process is opened). Just `[root]` if the snapshot fails.
+pub fn process_tree(root: u32) -> Vec<u32> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let mut links: Vec<(u32, u32)> = Vec::new();
+    // SAFETY: the snapshot handle is closed before returning; `entry` is properly sized.
+    unsafe {
+        if let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
+            while more {
+                links.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                more = Process32NextW(snapshot, &mut entry).is_ok();
+            }
+            let _ = windows::Win32::Foundation::CloseHandle(snapshot);
+        }
+    }
+    descendants(root, &links)
+}
+
+/// `root` followed by every pid whose parent chain in `links` (`(pid, parent)`) reaches
+/// `root`, in breadth-first order. A pid is listed once even if `links` has a cycle.
+fn descendants(root: u32, links: &[(u32, u32)]) -> Vec<u32> {
+    let mut tree = vec![root];
+    let mut next = 0;
+    while let Some(&parent) = tree.get(next) {
+        for &(pid, _) in links.iter().filter(|(pid, ppid)| *ppid == parent && *pid != parent) {
+            if !tree.contains(&pid) {
+                tree.push(pid);
+            }
+        }
+        next += 1;
+    }
+    tree
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+
+    #[test]
+    fn windows_11_gets_window_capture_and_process_audio() {
+        assert_eq!(modes_for_build(22631, false), (CaptureMode::Window, AudioMode::Process));
+        assert_eq!(modes_for_build(22000, false), (CaptureMode::Window, AudioMode::Process));
+    }
+
+    #[test]
+    fn windows_10_gets_monitor_capture_and_system_audio() {
+        assert_eq!(modes_for_build(19045, false), (CaptureMode::Monitor, AudioMode::System));
+        assert_eq!(modes_for_build(21999, false), (CaptureMode::Monitor, AudioMode::System));
+    }
+
+    #[test]
+    fn force_legacy_gives_monitor_and_system() {
+        assert_eq!(modes_for_build(22631, true), (CaptureMode::Monitor, AudioMode::System));
+    }
+
+    #[test]
+    fn windows_build_reads_a_real_build_number() {
+        assert!(windows_build() >= 10_240, "got {}", windows_build());
+    }
+
+    #[test]
+    fn descendants_follow_parent_links() {
+        let links = [(10, 1), (11, 10), (12, 11), (20, 1), (13, 10)];
+        assert_eq!(descendants(10, &links), vec![10, 11, 13, 12]);
+        assert_eq!(descendants(99, &links), vec![99]);
+        // A cycle does not loop forever.
+        assert_eq!(descendants(5, &[(6, 5), (5, 6)]), vec![5, 6]);
+    }
+
+    #[test]
+    fn process_tree_contains_the_root() {
+        let me = std::process::id();
+        assert_eq!(process_tree(me).first(), Some(&me));
+    }
+}
+
+// ---- end capability (audio) ----
+
+// ---- monitor size (recorder) ----
+
+/// Native size in pixels of DXGI output `output_index` (the index `ddagrab` takes as
+/// `output_idx`, on the first adapter that has such an output), rotation applied. `None`
+/// if there is no such output.
+pub fn monitor_size(output_index: u32) -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+
+    // SAFETY: DXGI enumeration; each failure ends that level of the loop.
+    unsafe {
+        let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
+        let mut adapter_index = 0;
+        while let Ok(adapter) = factory.EnumAdapters1(adapter_index) {
+            if let Ok(desc) = adapter.EnumOutputs(output_index).and_then(|o| o.GetDesc()) {
+                let r = desc.DesktopCoordinates;
+                let (w, h) = (r.right - r.left, r.bottom - r.top);
+                if let (Ok(w), Ok(h)) = (u32::try_from(w), u32::try_from(h)) {
+                    if w > 0 && h > 0 {
+                        return Some((w, h));
+                    }
+                }
+            }
+            adapter_index += 1;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod monitor_size_tests {
+    #[test]
+    #[ignore = "reads this machine's displays; run with --ignored --nocapture"]
+    fn first_monitor_has_a_size() {
+        let size = super::monitor_size(0);
+        println!("output 0: {size:?}");
+        assert!(size.is_some_and(|(w, h)| w >= 640 && h >= 480));
+        assert_eq!(super::monitor_size(99), None);
+    }
+}
+
+// ---- end monitor size (recorder) ----

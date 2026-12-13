@@ -5,11 +5,17 @@ import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 const MODIFIER_KEYS = new Set(["Alt", "AltGraph", "Control", "Shift", "Meta", "OS", "Super", "Hyper"]);
 const IGNORED_KEYS = new Set(["Dead", "Unidentified", "Process"]);
 
-/** The physical key for letters and digits (unaffected by Shift or layout), else the key name. */
+const NUMPAD_CODE = /^Numpad([0-9]|Add|Subtract|Multiply|Divide|Decimal)$/;
+
+/**
+ * The physical key for letters, digits and numpad keys (unaffected by Shift, NumLock or
+ * layout), else the key name.
+ */
 function keyName(e: KeyboardEvent): string {
   const code = e.code ?? "";
   if (/^Key[A-Z]$/.test(code)) return code.slice(3);
   if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+  if (NUMPAD_CODE.test(code)) return code;
   if (e.key === " ") return "Space";
   return e.key.length === 1 ? e.key.toUpperCase() : e.key;
 }
