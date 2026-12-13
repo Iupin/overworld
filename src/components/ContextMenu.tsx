@@ -1,13 +1,16 @@
 // A small context menu of our own: opened at a point, kept inside the window, keyboard
 // accessible (arrow keys, Home/End, Enter, Escape) and closed by a click outside it.
+// Rendered into <body> so no transformed ancestor (a lifted card) can move or clip it.
 
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 
 export interface MenuItem {
   label: string;
   onSelect: () => void;
   /** Shown in the danger colour (Delete). */
   danger?: boolean;
+  icon?: ReactNode;
 }
 
 interface Props {
@@ -88,7 +91,7 @@ export default function ContextMenu({ label, items, x, y, onClose }: Props) {
     e.stopPropagation();
   }
 
-  return (
+  return createPortal(
     <div
       ref={menu}
       className="ow-menu"
@@ -96,7 +99,12 @@ export default function ContextMenu({ label, items, x, y, onClose }: Props) {
       aria-label={label}
       style={{ left: position.left, top: position.top }}
       onKeyDown={onKeyDown}
-      onContextMenu={(e) => e.preventDefault()}
+      // A right-click inside the open menu neither shows the system menu nor reaches the
+      // card's handler (React events cross the portal), which would move the menu.
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      }}
     >
       {items.map((item) => (
         <button
@@ -110,9 +118,11 @@ export default function ContextMenu({ label, items, x, y, onClose }: Props) {
             item.onSelect();
           }}
         >
+          {item.icon}
           {item.label}
         </button>
       ))}
-    </div>
+    </div>,
+    document.body,
   );
 }

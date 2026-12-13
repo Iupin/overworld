@@ -343,6 +343,24 @@ describe("Library", () => {
     expect(screen.getByRole("menu", { name: "Actions for Chase" })).toBeInTheDocument();
   });
 
+  it("keeps the clip menu where it is on a right-click inside it", async () => {
+    await renderLibrary();
+    const card = screen.getByRole("article", { name: "Chase" });
+    act(() => {
+      card.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 40, clientY: 50 }));
+    });
+    const menu = screen.getByRole("menu", { name: "Actions for Chase" });
+    expect(menu.style.left).toBe("40px");
+    const inside = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 300, clientY: 400 });
+    act(() => {
+      screen.getByRole("menuitem", { name: "Rename" }).dispatchEvent(inside);
+    });
+    expect(inside.defaultPrevented).toBe(true);
+    expect(screen.getByRole("menu", { name: "Actions for Chase" })).toBe(menu);
+    expect(menu.style.left).toBe("40px");
+    expect(menu.style.top).toBe("50px");
+  });
+
   it("closes the clip menu on a click outside it", async () => {
     const user = userEvent.setup();
     await renderLibrary();
