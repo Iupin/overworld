@@ -605,5 +605,24 @@ microphone test".
 - `THIRD-PARTY-NOTICES.txt` (nnnoiseless and its dependencies) bundled beside the ffmpeg licence.
 
 Not heard and not run in the app: the real microphone and output were opened once by an ignored
-test playing silence. The owner's checks are M1–M9 in the manual checklist.
+test playing silence. The owner's checks are M1–M10 in the manual checklist.
+
+### Microphone work: fix round 1 (review findings)
+
+- Playback cushion for the microphone test (`audio/playout.rs`): silence primes the output at the
+  start and after an underrun, at most 25 ms sits in the device, clock drift is absorbed by
+  repeating or dropping whole 10 ms blocks with 2 ms splices; simulated with +-0.5 % drift and
+  late wake-ups. The test thread runs under MMCSS "Pro Audio" with no per-packet allocation; a
+  failed output is reopened once a second at most.
+- Muting by guard (`audio/monitor_mute.rs`): a loopback that could record Overworld (System mode,
+  or a process tree containing Overworld) mutes the test and empties its output before it opens.
+  Replaces the 250 ms status poll and its leak window.
+- Click-free suppression switch (aligned cross-fades, 10 ms splices); NaN and infinity treated as
+  silence; no subnormal slow-down on digital silence (measured).
+- Session: page load stops a test, settings changed while starting apply, stop race closed under
+  one lock, live threshold preview while dragging (`preview_mic_threshold`).
+- `num-complex` added to the notices; the guard test checks every added crate.
+- Debug app run (temporary data folder, detection off, playback forced silent): 25 levels a second
+  in the real page; stops on section change, reload, minimise and close to tray; inline error for
+  a microphone that is not connected.
 

@@ -256,9 +256,11 @@ New clips mix every source.
   suppression and gate applied, so you hear what will be recorded, and shows its level in dB
   with a marker at the gate threshold and whether the gate is open. Use headphones. The test
   stops when you press the button again, leave the section or Settings, hide or minimise the
-  window, after two minutes, or if a device fails. It does not disturb a recording. While a game
-  is recorded with all system sound (Windows 10), the playback is muted so that it does not end
-  up in the clip; the meter still works.
+  window, after two minutes, or if a device fails. It does not disturb a recording. Whenever a
+  recording could capture the playback (a game recorded with all system sound on Windows 10, or
+  a recorded application that started Overworld, such as the launcher you opened it from), the
+  playback is muted before that capture starts, so your voice does not end up in the clip
+  twice; the meter still works.
 - **Other applications** (Windows 11 only): up to 6 programs whose sound is also recorded,
   for example a voice-chat app. Settings, Audio lists every program that has sound on any
   output device, programs playing right now first (marked "playing"). The list refreshes by
