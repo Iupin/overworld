@@ -346,6 +346,29 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "measures this machine's 10 ms wait granularity; run with --ignored --nocapture"]
+    fn print_writer_wake_jitter() {
+        let event = Event::new().unwrap();
+        let mut intervals: Vec<f64> = Vec::new();
+        let mut last = std::time::Instant::now();
+        for _ in 0..500 {
+            event.wait(10);
+            let now = std::time::Instant::now();
+            intervals.push((now - last).as_secs_f64() * 1000.0);
+            last = now;
+        }
+        intervals.sort_by(f64::total_cmp);
+        let mean = intervals.iter().sum::<f64>() / intervals.len() as f64;
+        let pct = |p: f64| intervals[((intervals.len() - 1) as f64 * p) as usize];
+        println!(
+            "10 ms wait: mean {mean:.2} ms, p50 {:.2}, p99 {:.2}, max {:.2}",
+            pct(0.5),
+            pct(0.99),
+            pct(1.0)
+        );
+    }
+
+    #[test]
     fn pipe_sddl_is_protected_and_names_system_and_the_user() {
         assert_eq!(
             pipe_sddl("S-1-5-21-1-2-3-1001"),

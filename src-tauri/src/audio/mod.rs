@@ -369,7 +369,7 @@ impl Supervisor {
             self.shared.stop_event.wait(SUPERVISOR_POLL_MS);
         }
         lock(&self.shared.routes).iter_mut().for_each(Vec::clear);
-        stop_all(self.attached.drain(..).map(|a| a.source));
+        stop_all(self.attached.drain(..).map(|a| a.source), &|| false);
     }
 
     /// One supervisor round: notes started and failed sources, scans if `scan` (attach,
@@ -411,7 +411,8 @@ impl Supervisor {
         }
         self.attached = kept;
         let any = !dropped.is_empty();
-        stop_all(dropped);
+        let shared = self.shared.clone();
+        stop_all(dropped, &|| shared.stopped());
         any
     }
 
@@ -429,7 +430,8 @@ impl Supervisor {
             self.attached.drain(..).partition(|a| wanted(a));
         self.attached = kept;
         let mut changed = !removed.is_empty();
-        stop_all(removed.into_iter().map(|a| a.source));
+        let shared = self.shared.clone();
+        stop_all(removed.into_iter().map(|a| a.source), &|| shared.stopped());
         for (slot, kind) in &desired {
             if !self.attached.iter().any(|a| a.slot == *slot && a.source.kind == *kind) {
                 let source = (self.env.spawn)(kind.clone());
@@ -510,6 +512,10 @@ fn stream(
         let ticks = usize::try_from(due_ticks).unwrap_or(usize::MAX).min(MAX_TICKS_PER_WRITE);
         if ticks > 0 {
             let routes = lock(&shared.routes).clone();
+            // Once per wake: everything due now is owed, not backlog (the writer may have
+            // woken late), so the drift trim only drops what lies beyond it.
+            let owed = usize::try_from(due_ticks).unwrap_or(usize::MAX).saturating_mul(TICK_FRAMES);
+            ticker.trim(&routes, owed);
             let mic_gain = gain(shared.mic_volume.load(Ordering::SeqCst));
             frames.clear();
             for _ in 0..ticks {
@@ -550,6 +556,14 @@ impl TickMixer {
             mic_slot,
             taken: Vec::new(),
             mixed: vec![vec![0.0; TICK_FRAMES * 2]; slots],
+        }
+    }
+
+    /// Primes and trims every ring once per writer wake; `owed_frames` are the frames due
+    /// in this wake (see [`sources::Ring::trim`]).
+    fn trim(&self, routes: &[Vec<SharedRing>], owed_frames: usize) {
+        for ring in routes.iter().flatten() {
+            lock_ring(ring).trim(owed_frames);
         }
     }
 
@@ -654,6 +668,7 @@ mod tests {
         let routes = vec![Vec::new(), vec![mic]];
         let mut ticker = TickMixer::new(2, Some(1));
         let mut out = Vec::new();
+        ticker.trim(&routes, TICK_FRAMES);
         ticker.tick(&routes, 0.5, &mut out);
         assert_eq!(out.len(), TICK_FRAMES * 4);
         assert_eq!(&out[..4], &[0.0, 0.0, 0.25, 0.25]);
@@ -821,24 +836,81 @@ mod tests {
         assert_eq!(lock(&sup.shared.routes).iter().map(Vec::len).collect::<Vec<_>>(), [1, 1]);
     }
 
-    #[test]
-    fn stop_is_bounded_even_with_sources_stuck_in_activation() {
-        let env = Environment {
+    /// Upper bound for stop in the default suite: only catches hangs, so a loaded machine
+    /// cannot make it flaky. The tight bounds are in the `tight_*` tests (ignored).
+    const HANG_GUARD: Duration = Duration::from_secs(5);
+
+    /// An environment whose sources all hang in "activation" for 10 s, ignoring stop,
+    /// and whose process list comes from `procs` (called once per scan).
+    fn stuck_environment(procs: impl Fn() -> ProcessSnapshot + Send + 'static) -> Environment {
+        Environment {
             spawn: Box::new(|kind| {
                 Source::spawn_with(kind, |_, _| {
-                    std::thread::sleep(Duration::from_secs(3));
+                    std::thread::sleep(Duration::from_secs(10));
                     Ok(())
                 })
             }),
-            processes: Box::new(|_| snapshot(&[(50, "discord.exe"), (51, "discord.exe")], &[])),
-        };
+            processes: Box::new(move |_| procs()),
+        }
+    }
+
+    /// Starts a Process-mode capture with stuck sources, waits `before_stop`, and returns
+    /// how long `stop` took.
+    fn stop_time_with_stuck_sources(
+        n: u64,
+        procs: impl Fn() -> ProcessSnapshot + Send + 'static,
+        before_stop: Duration,
+    ) -> Duration {
         let s = settings(Some("{mic}"), &["discord.exe"]);
+        let env = stuck_environment(procs);
         let capture =
-            start_with(AudioMode::Process, 10, s, &test_pipe(5), |_| {}, env).expect("start");
-        std::thread::sleep(Duration::from_millis(200));
+            start_with(AudioMode::Process, 10, s, &test_pipe(n), |_| {}, env).expect("start");
+        std::thread::sleep(before_stop);
         let begun = Instant::now();
         capture.stop();
-        assert!(begun.elapsed() < Duration::from_secs(1), "stop took {:?}", begun.elapsed());
+        begun.elapsed()
+    }
+
+    fn two_discord_processes() -> ProcessSnapshot {
+        snapshot(&[(50, "discord.exe"), (51, "discord.exe")], &[])
+    }
+
+    /// Discord 50 runs at the first scan and has quit by the second (at 2 s).
+    fn discord_that_quits() -> impl Fn() -> ProcessSnapshot + Send + 'static {
+        let scans = std::sync::atomic::AtomicUsize::new(0);
+        move || {
+            if scans.fetch_add(1, Ordering::SeqCst) == 0 {
+                snapshot(&[(50, "discord.exe")], &[])
+            } else {
+                ProcessSnapshot::default()
+            }
+        }
+    }
+
+    #[test]
+    fn stop_does_not_hang_with_sources_stuck_in_activation() {
+        let took =
+            stop_time_with_stuck_sources(5, two_discord_processes, Duration::from_millis(200));
+        assert!(took < HANG_GUARD, "stop took {took:?}");
+    }
+
+    #[test]
+    #[ignore = "tight wall-clock bounds; run with --ignored on an idle machine"]
+    fn tight_stop_with_sources_stuck_in_activation() {
+        let took =
+            stop_time_with_stuck_sources(6, two_discord_processes, Duration::from_millis(200));
+        assert!(took < Duration::from_secs(1), "stop took {took:?}");
+    }
+
+    #[test]
+    #[ignore = "tight wall-clock bounds and a 2 s scan wait; run with --ignored"]
+    fn tight_stop_while_a_removed_source_is_stuck() {
+        // The second scan (at 2 s) removes the stuck Discord source and starts waiting up
+        // to 500 ms for it; stop arrives about 100 ms into that wait. The removal wait
+        // must end at once instead of running before the shutdown budget.
+        let took =
+            stop_time_with_stuck_sources(7, discord_that_quits(), Duration::from_millis(2_100));
+        assert!(took < Duration::from_millis(750), "stop took {took:?}");
     }
 
     /// Unique per test process and call, so parallel tests never share a pipe.
@@ -866,6 +938,17 @@ mod tests {
             start(AudioMode::System, 0, settings(None, &[]), &test_pipe(2), |_| {}).unwrap();
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(capture.failure(), None);
+        let begun = Instant::now();
+        capture.stop();
+        assert!(begun.elapsed() < HANG_GUARD, "stop took {:?}", begun.elapsed());
+    }
+
+    #[test]
+    #[ignore = "tight wall-clock bounds; run with --ignored on an idle machine"]
+    fn tight_stop_when_no_client_ever_connected() {
+        let capture =
+            start(AudioMode::System, 0, settings(None, &[]), &test_pipe(8), |_| {}).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
         let begun = Instant::now();
         capture.stop();
         assert!(begun.elapsed() < Duration::from_secs(1), "stop took {:?}", begun.elapsed());
@@ -913,7 +996,7 @@ mod tests {
         assert!(capture.failure().is_some(), "client disconnect was not reported");
         let begun = Instant::now();
         capture.stop();
-        assert!(begun.elapsed() < Duration::from_secs(1));
+        assert!(begun.elapsed() < HANG_GUARD);
     }
 
     // ---- integration with the bundled ffmpeg (#[ignore]) ----

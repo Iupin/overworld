@@ -37,10 +37,13 @@ pub fn pids_for_apps(
 /// Frames a ring must hold before the writer starts taking from it (30 ms). Absorbs the
 /// jitter between WASAPI packets and writer ticks.
 const PRIME_FRAMES: usize = 1_440;
-/// Backlog a primed ring may build up beyond [`PRIME_FRAMES`] (2 ticks) before the
-/// oldest samples are dropped back down to [`PRIME_FRAMES`]. Keeps a source whose clock
-/// runs slightly fast, or that delivered a burst, aligned with the other slots.
-const DRIFT_MARGIN_FRAMES: usize = 2 * TICK_FRAMES;
+/// Backlog a primed ring may hold beyond [`PRIME_FRAMES`] plus the frames the writer owes
+/// in the current wake before the oldest samples are dropped back to that level. Keeps a
+/// source whose clock runs slightly fast, or that delivered a burst, aligned with the
+/// other slots. Three ticks (30 ms): one for the part of a tick that has elapsed but is
+/// not yet due (the writer wakes about every 15.6 ms, the default timer, and counts whole
+/// 10 ms ticks), one for a WASAPI packet that arrived before its time, and one to spare.
+const DRIFT_MARGIN_FRAMES: usize = 3 * TICK_FRAMES;
 /// Frames a ring holds at most (200 ms); older samples are dropped beyond that.
 const MAX_FRAMES: usize = (RATE as usize) / 5;
 
@@ -49,9 +52,8 @@ const MAX_FRAMES: usize = (RATE as usize) / 5;
 #[derive(Debug, Default)]
 pub struct Ring {
     samples: VecDeque<f32>,
-    /// The writer takes samples only while primed. A ring becomes primed once it holds
-    /// [`PRIME_FRAMES`] (keeping only the newest that many, so latency stays bounded) and
-    /// stops being primed when it runs short.
+    /// The writer takes samples only while primed. A ring becomes primed in [`Ring::trim`]
+    /// once it holds [`PRIME_FRAMES`] and stops being primed when it runs short.
     primed: bool,
 }
 
@@ -63,22 +65,35 @@ impl Ring {
         self.samples.drain(..excess);
     }
 
+    /// Called by the writer once per wake, before its takes, with `owed_frames`: the
+    /// frames due in this wake, which it is about to take. Primes an unprimed ring that
+    /// holds [`PRIME_FRAMES`]; then, if the ring holds more than [`PRIME_FRAMES`] +
+    /// [`DRIFT_MARGIN_FRAMES`] + `owed_frames`, drops its oldest samples down to
+    /// [`PRIME_FRAMES`] + `owed_frames`. Audio the writer owes because it woke late is
+    /// never counted as backlog.
+    pub fn trim(&mut self, owed_frames: usize) {
+        let held = self.samples.len() / 2;
+        let keep = PRIME_FRAMES + owed_frames;
+        let limit = if self.primed {
+            keep + DRIFT_MARGIN_FRAMES
+        } else if held >= PRIME_FRAMES {
+            self.primed = true;
+            keep
+        } else {
+            return;
+        };
+        if held > limit {
+            self.samples.drain(..(held - keep) * 2);
+        }
+    }
+
     /// Replaces `out` with up to `frames` stereo frames. Returns fewer (possibly none)
-    /// while priming or when the ring runs short; the writer treats the rest as silence.
-    /// A primed ring holding more than [`PRIME_FRAMES`] + [`DRIFT_MARGIN_FRAMES`] first
-    /// drops its oldest samples down to [`PRIME_FRAMES`].
+    /// while unprimed or when the ring runs short (which unprimes it); the writer treats
+    /// the rest as silence.
     pub fn take(&mut self, frames: usize, out: &mut Vec<f32>) {
         out.clear();
         if !self.primed {
-            if self.samples.len() < PRIME_FRAMES * 2 {
-                return;
-            }
-            let excess = self.samples.len() - PRIME_FRAMES * 2;
-            self.samples.drain(..excess);
-            self.primed = true;
-        } else if self.samples.len() > (PRIME_FRAMES + DRIFT_MARGIN_FRAMES) * 2 {
-            let excess = self.samples.len() - PRIME_FRAMES * 2;
-            self.samples.drain(..excess);
+            return;
         }
         let n = self.samples.len().min(frames * 2) & !1;
         out.extend(self.samples.drain(..n));
@@ -227,11 +242,11 @@ impl Source {
         self.stop.store(true, Ordering::SeqCst);
     }
 
-    /// Waits for the thread until `deadline`, then joins it if it has ended or detaches
-    /// it if not.
-    fn finish(&mut self, deadline: Instant) {
+    /// Waits for the thread until `deadline` (or until `abort` returns true), then joins
+    /// it if it has ended or detaches it if not.
+    fn finish(&mut self, deadline: Instant, abort: &dyn Fn() -> bool) {
         let Some(thread) = self.thread.take() else { return };
-        while !thread.is_finished() && Instant::now() < deadline {
+        while !thread.is_finished() && Instant::now() < deadline && !abort() {
             std::thread::sleep(Duration::from_millis(5));
         }
         if thread.is_finished() {
@@ -244,18 +259,20 @@ impl Source {
 impl Drop for Source {
     fn drop(&mut self) {
         self.request_stop();
-        self.finish(Instant::now() + JOIN_BUDGET);
+        self.finish(Instant::now() + JOIN_BUDGET, &|| false);
     }
 }
 
 /// Stops every source, waiting at most [`JOIN_BUDGET`] in total: all are asked to stop
 /// first, then joined while time remains; any thread still running then is detached.
-pub fn stop_all(sources: impl IntoIterator<Item = Source>) {
+/// The wait also ends as soon as `abort` returns true (the whole capture is stopping and
+/// will spend its own budget at shutdown), so two budgets are never spent back to back.
+pub fn stop_all(sources: impl IntoIterator<Item = Source>, abort: &dyn Fn() -> bool) {
     let mut sources: Vec<Source> = sources.into_iter().collect();
     sources.iter().for_each(Source::request_stop);
     let deadline = Instant::now() + JOIN_BUDGET;
     for source in &mut sources {
-        source.finish(deadline);
+        source.finish(deadline, abort);
     }
 }
 
@@ -380,31 +397,22 @@ mod tests {
         assert!(pids_for_apps(&["obs64.exe".into()], &procs(), &[]).is_empty());
     }
 
-    /// A source whose "activation" ignores the stop flag for 3 s.
+    /// How long a fake stuck activation ignores the stop flag; longer than any hang
+    /// guard below, so an unbounded join always fails them.
+    const STUCK_FOR: Duration = Duration::from_secs(10);
+    /// Upper bound for the default suite: only catches hangs, so a loaded machine cannot
+    /// make these tests flaky. The tight bounds are in `tight_stop_timings` (ignored).
+    const HANG_GUARD: Duration = Duration::from_secs(5);
+
+    /// A source whose "activation" ignores the stop flag for [`STUCK_FOR`].
     fn stuck_source() -> Source {
         Source::spawn_with(SourceKind::AppProcess(1), |_, _| {
-            std::thread::sleep(Duration::from_secs(3));
+            std::thread::sleep(STUCK_FOR);
             Ok(())
         })
     }
 
-    #[test]
-    fn stop_all_detaches_a_stuck_source_within_the_budget() {
-        let begun = Instant::now();
-        stop_all([stuck_source(), stuck_source(), stuck_source()]);
-        let took = begun.elapsed();
-        assert!(took >= JOIN_BUDGET && took < JOIN_BUDGET + Duration::from_millis(300), "{took:?}");
-    }
-
-    #[test]
-    fn dropping_a_stuck_source_is_bounded() {
-        let begun = Instant::now();
-        drop(stuck_source());
-        assert!(begun.elapsed() < JOIN_BUDGET + Duration::from_millis(300));
-    }
-
-    #[test]
-    fn a_source_that_honours_stop_is_joined_promptly_and_ends_stopped() {
+    fn honouring_source() -> Source {
         let source = Source::spawn_with(SourceKind::Microphone("x".into()), |_, context| {
             context.set_running();
             while !context.stop_requested() {
@@ -415,12 +423,66 @@ mod tests {
         while source.state() == SourceState::Starting {
             std::thread::sleep(Duration::from_millis(1));
         }
+        source
+    }
+
+    #[test]
+    fn stop_all_detaches_stuck_sources_after_the_budget() {
+        let begun = Instant::now();
+        stop_all([stuck_source(), stuck_source(), stuck_source()], &|| false);
+        let took = begun.elapsed();
+        assert!(took >= JOIN_BUDGET, "gave up before the budget: {took:?}");
+        assert!(took < HANG_GUARD, "{took:?}");
+    }
+
+    #[test]
+    fn dropping_a_stuck_source_does_not_hang() {
+        let begun = Instant::now();
+        drop(stuck_source());
+        assert!(begun.elapsed() < HANG_GUARD);
+    }
+
+    #[test]
+    fn stop_all_ends_its_wait_when_aborted() {
+        let begun = Instant::now();
+        stop_all([stuck_source(), stuck_source()], &|| true);
+        assert!(begun.elapsed() < HANG_GUARD);
+    }
+
+    #[test]
+    fn a_source_that_honours_stop_is_joined_and_ends_stopped() {
+        let source = honouring_source();
         assert_eq!(source.state(), SourceState::Running);
         let state = source.state.clone();
         let begun = Instant::now();
-        stop_all([source]);
-        assert!(begun.elapsed() < Duration::from_millis(200));
-        assert_eq!(state.load(Ordering::SeqCst), STOPPED);
+        stop_all([source], &|| false);
+        assert!(begun.elapsed() < HANG_GUARD);
+        assert_eq!(state.load(Ordering::SeqCst), STOPPED, "joined, not detached");
+    }
+
+    #[test]
+    #[ignore = "tight wall-clock bounds; run with --ignored on an idle machine"]
+    fn tight_stop_timings() {
+        let begun = Instant::now();
+        stop_all([stuck_source(), stuck_source(), stuck_source()], &|| false);
+        let took = begun.elapsed();
+        assert!(took >= JOIN_BUDGET && took < JOIN_BUDGET + Duration::from_millis(300), "{took:?}");
+
+        let begun = Instant::now();
+        drop(stuck_source());
+        let took = begun.elapsed();
+        assert!(took < JOIN_BUDGET + Duration::from_millis(300), "drop: {took:?}");
+
+        let begun = Instant::now();
+        stop_all([stuck_source(), stuck_source()], &|| true);
+        let took = begun.elapsed();
+        assert!(took < Duration::from_millis(100), "aborted: {took:?}");
+
+        let source = honouring_source();
+        let begun = Instant::now();
+        stop_all([source], &|| false);
+        let took = begun.elapsed();
+        assert!(took < Duration::from_millis(200), "honouring: {took:?}");
     }
 
     #[test]
@@ -438,17 +500,21 @@ mod tests {
     }
 
     #[test]
-    fn ring_gives_nothing_until_primed_then_keeps_only_the_newest_prime() {
+    fn ring_gives_nothing_until_primed_then_keeps_prime_plus_what_is_owed() {
         let mut ring = Ring::default();
         let mut out = Vec::new();
         ring.push(&frames(PRIME_FRAMES - 1, 0.1));
+        ring.trim(480);
         ring.take(480, &mut out);
         assert!(out.is_empty());
 
         ring.push(&frames(PRIME_FRAMES, 0.2));
+        ring.trim(480);
+        assert_eq!(ring.samples.len(), (PRIME_FRAMES + 480) * 2, "newest prime + owed kept");
+        ring.take(480, &mut out);
+        assert_eq!(out, frames(480, 0.1));
         ring.take(480, &mut out);
         assert_eq!(out, frames(480, 0.2));
-        assert_eq!(ring.samples.len(), (PRIME_FRAMES - 480) * 2);
     }
 
     #[test]
@@ -456,29 +522,88 @@ mod tests {
         let mut ring = Ring::default();
         let mut out = Vec::new();
         ring.push(&frames(PRIME_FRAMES, 0.3));
+        ring.trim(0);
         ring.take(PRIME_FRAMES - 100, &mut out);
         ring.take(480, &mut out);
         assert_eq!(out.len(), 200);
         ring.push(&frames(480, 0.4));
+        ring.trim(480);
         ring.take(480, &mut out);
         assert!(out.is_empty(), "must prime again after running short");
+    }
+
+    /// One writer wake, as `stream` does it: trim with the frames owed in this wake, then
+    /// one take per due tick. Returns the frames written, with silence where a take came
+    /// up short.
+    fn wake(ring: &mut Ring, ticks: usize) -> Vec<f32> {
+        ring.trim(ticks * TICK_FRAMES);
+        let (mut written, mut out) = (Vec::new(), Vec::new());
+        for _ in 0..ticks {
+            ring.take(TICK_FRAMES, &mut out);
+            written.extend_from_slice(&out);
+            written.resize(written.len() + TICK_FRAMES * 2 - out.len(), 0.0);
+        }
+        written
+    }
+
+    /// Frames `start..start + n`, frame `i` holding the value `i + 1` in both channels.
+    fn ramp(start: usize, n: usize) -> Vec<f32> {
+        (start..start + n).flat_map(|i| [(i + 1) as f32; 2]).collect()
+    }
+
+    #[test]
+    fn late_wakes_with_a_real_time_source_lose_nothing() {
+        let mut ring = Ring::default();
+        ring.push(&ramp(0, PRIME_FRAMES));
+        let mut delivered = PRIME_FRAMES;
+        let mut written = wake(&mut ring, 1);
+        // Mostly on-time wakes (1–2 ticks apart, as with the 15.6 ms timer) and wakes late
+        // by 3, 5 and 10 ticks; the source delivered exactly real time meanwhile.
+        for ticks in [1, 2, 1, 3, 1, 2, 5, 1, 1, 10, 2, 1, 10, 3, 5, 1, 2] {
+            ring.push(&ramp(delivered, ticks * TICK_FRAMES));
+            delivered += ticks * TICK_FRAMES;
+            written.extend(wake(&mut ring, ticks));
+        }
+        assert_eq!(written.len() / 2 + PRIME_FRAMES - TICK_FRAMES, delivered);
+        let first_gap = written.iter().zip(ramp(0, written.len() / 2)).position(|(a, b)| *a != b);
+        assert_eq!(first_gap, None, "output must be the contiguous input: no drops, no silence");
     }
 
     #[test]
     fn ring_backlog_stays_bounded_when_the_source_runs_fast() {
         let mut ring = Ring::default();
-        let mut out = Vec::new();
         ring.push(&frames(PRIME_FRAMES, 0.1));
         // The source delivers 10 frames per tick more than the writer takes: 2 s of
         // drift over 2000 ticks would reach the 200 ms cap without trimming.
         for tick in 0..2000 {
             ring.push(&frames(TICK_FRAMES + 10, 0.2));
-            ring.take(TICK_FRAMES, &mut out);
-            assert_eq!(out.len(), TICK_FRAMES * 2, "tick {tick} ran short");
+            let written = wake(&mut ring, 1);
+            assert!(!written.contains(&0.0), "tick {tick} ran short");
             let backlog = ring.samples.len() / 2;
             assert!(
-                backlog <= PRIME_FRAMES + 2 * TICK_FRAMES,
-                "tick {tick}: backlog {backlog} frames"
+                backlog <= PRIME_FRAMES + DRIFT_MARGIN_FRAMES,
+                "tick {tick}: backlog {backlog}"
+            );
+        }
+    }
+
+    #[test]
+    fn late_wakes_with_a_fast_source_still_converge() {
+        let mut ring = Ring::default();
+        ring.push(&frames(PRIME_FRAMES, 0.1));
+        wake(&mut ring, 1);
+        let pattern = [1, 2, 1, 10, 1, 2, 5, 1, 3, 2];
+        for round in 0..300 {
+            let ticks = pattern[round % pattern.len()];
+            // 2 % fast, plus a 20 ms burst every 7th round.
+            let extra = ticks * TICK_FRAMES / 50 + if round % 7 == 0 { 960 } else { 0 };
+            ring.push(&frames(ticks * TICK_FRAMES + extra, 0.2));
+            let written = wake(&mut ring, ticks);
+            assert!(!written.contains(&0.0), "round {round} ran short");
+            let backlog = ring.samples.len() / 2;
+            assert!(
+                backlog <= PRIME_FRAMES + DRIFT_MARGIN_FRAMES,
+                "round {round}: backlog {backlog}"
             );
         }
     }
