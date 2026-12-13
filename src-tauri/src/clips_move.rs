@@ -8,13 +8,22 @@
 //! - **Rollback.** Any failure undoes the whole move, newest file first. A file that cannot
 //!   be moved back stays where it is, with its row pointing at it. The result is then
 //!   [`MoveError::Split`].
-//! - **Stuck files.** If both the repoint and the move back keep failing, the file is
-//!   "stuck": it sits at one path while its row names another. Every such pair goes into
-//!   [`PendingRepoints`], a small file in the app data folder.
-//!   - [`rescan_with_repairs`] applies the pending repoints before any rescan, and the app
-//!     also applies them at startup.
-//!   - While any repair still fails, the rescan is skipped. So it neither deletes the
-//!     stuck row nor inserts the stuck file as a fresh row.
+//! - **Stuck files and stray copies.** Some failures leave a file whose row does not point
+//!   at it yet:
+//!   - "stuck": both the repoint and the move back kept failing, so the file sits at one
+//!     path while its row names another;
+//!   - "stray copy": a copied file whose source and copy could both not be deleted.
+//!
+//!   Each such pair goes into [`PendingRepoints`], a small file in the app data folder.
+//! - **Crashes.** A "move in progress" marker (old and new folder) is written before the
+//!   first file moves and removed when the switch ends. If the app dies in between, the
+//!   next repair reconciles: a row whose file is missing is pointed at the same relative
+//!   path in the other folder, if a file is there.
+//! - **Repairs.** [`PendingRepoints::repair`] reconciles a left-over marker, then applies
+//!   the pending entries. It runs at startup, before every rescan
+//!   ([`rescan_with_repairs`]) and before every switch of the clips folder. While anything
+//!   is left to repair, rescans and switches are refused. So a rescan neither deletes a
+//!   stuck row nor inserts a stuck file or stray copy as a fresh row.
 //! - **Source folders.** They are removed only once empty, bottom-up with `remove_dir`. A
 //!   clip saved into a source folder during the move is never deleted.
 //! - **Saves during a move.** [`MoveJournal`] records where moved files went. The save flow
@@ -25,13 +34,14 @@
 //!     along.
 //!   - Repoint first: the save finds the journal entry and adds the row at the new path.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, Result};
@@ -53,12 +63,14 @@ pub enum MoveFileError {
     Duplicated(AppError),
 }
 
-/// The two effects of moving one clip, so tests can make either fail.
+/// The effects of moving clips, so tests can make them fail.
 pub trait MoveOps {
     /// Moves one file. Never overwrites. On error, see [`MoveFileError`] for where the file is.
     fn move_file(&self, from: &Path, to: &Path) -> std::result::Result<(), MoveFileError>;
     /// Points the library row of the file at `from` (if any) at `to`.
     fn repoint(&self, from: &Path, to: &Path) -> Result<()>;
+    /// The paths of all library rows.
+    fn rows(&self) -> Result<Vec<PathBuf>>;
 }
 
 /// The real [`MoveOps`]: the file system and the library.
@@ -71,6 +83,10 @@ impl MoveOps for LibraryMoves<'_> {
 
     fn repoint(&self, from: &Path, to: &Path) -> Result<()> {
         self.0.repoint_file(from, to)
+    }
+
+    fn rows(&self) -> Result<Vec<PathBuf>> {
+        Ok(self.0.list_clips()?.into_iter().map(|c| c.path).collect())
     }
 }
 
@@ -150,7 +166,7 @@ impl MoveJournal {
     }
 }
 
-// ---- pending repoints ----
+// ---- repairs ----
 
 /// A file whose library row does not point at it yet.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -166,17 +182,33 @@ pub struct PendingRepoint {
     pub stray_copy: bool,
 }
 
-/// The stuck files of failed moves, kept in a file so they are repaired even after a
-/// restart.
+/// The "move in progress" marker.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MoveMarker {
+    old_dir: PathBuf,
+    new_dir: PathBuf,
+}
+
+/// What failed moves left to repair, kept in files in the app data folder so the repairs
+/// survive a restart or a crash:
+/// - the pending entries (stuck files and stray copies);
+/// - the "move in progress" marker.
+///
+/// Both files are written atomically. A missing file means nothing to repair. A file that
+/// cannot be parsed is renamed aside (`<name>.bad-<unix seconds>`) and counts as empty. A
+/// file that cannot be read is an error, so the repair is postponed.
 pub struct PendingRepoints {
     file: PathBuf,
+    marker: PathBuf,
     lock: Mutex<()>,
 }
 
 impl PendingRepoints {
-    pub fn new(file: PathBuf) -> Self {
+    pub fn new(file: PathBuf, marker: PathBuf) -> Self {
         PendingRepoints {
             file,
+            marker,
             lock: Mutex::new(()),
         }
     }
@@ -184,131 +216,177 @@ impl PendingRepoints {
     /// Adds an entry.
     pub fn add(&self, entry: PendingRepoint) -> Result<()> {
         let _guard = self.guard();
-        let mut entries = self.load();
+        let mut entries = self.load()?;
         entries.push(entry);
         self.store(&entries)
     }
 
-    /// The entries. A missing file means none. A file that cannot be read or parsed is
-    /// renamed aside (`<name>.bad-<unix seconds>`) and counts as none.
-    pub fn entries(&self) -> Vec<PendingRepoint> {
+    /// The entries.
+    pub fn entries(&self) -> Result<Vec<PendingRepoint>> {
         let _guard = self.guard();
         self.load()
     }
 
-    /// Tries every repair:
-    /// - a stray copy whose original still exists is deleted;
-    /// - otherwise, if the file exists, its row is repointed at it;
-    /// - entries whose file no longer exists are dropped.
-    ///
-    /// Returns how many entries still fail. Those stay in the file.
-    pub fn apply(&self, ops: &impl MoveOps) -> usize {
+    /// Drops the entries whose row is `row`.
+    pub fn remove_for_row(&self, row: &Path) -> Result<()> {
         let _guard = self.guard();
-        let entries = self.load();
-        if entries.is_empty() {
-            return 0;
-        }
-        let keep: Vec<PendingRepoint> = entries
+        let entries = self.load()?;
+        let keep: Vec<_> = entries
             .iter()
-            .filter(|e| !repair(ops, e))
+            .filter(|e| !same_path(&e.row, row))
             .cloned()
             .collect();
         if keep != entries {
-            if let Err(e) = self.store(&keep) {
-                eprintln!("cannot update {}: {e}", self.file.display());
-            }
+            self.store(&keep)?;
         }
-        keep.len()
+        Ok(())
+    }
+
+    /// Writes the marker; call before the first file of a move moves.
+    pub fn begin_move(&self, old_dir: &Path, new_dir: &Path) -> Result<()> {
+        let _guard = self.guard();
+        let marker = MoveMarker {
+            old_dir: old_dir.to_path_buf(),
+            new_dir: new_dir.to_path_buf(),
+        };
+        write_atomic(&self.marker, &to_json(&marker)?)
+    }
+
+    /// Removes the marker; call when the switch has ended.
+    pub fn end_move(&self) {
+        let _guard = self.guard();
+        if let Err(e) = remove_if_exists(&self.marker) {
+            // Harmless: the next repair reconciles (nothing to do) and removes it.
+            eprintln!("cannot remove {}: {e}", self.marker.display());
+        }
+    }
+
+    /// Whether a move is marked as in progress.
+    pub fn move_marked(&self) -> bool {
+        self.marker.exists()
+    }
+
+    /// Reconciles after a crashed move (if the marker is there), then applies the pending
+    /// entries. An error means something is left to repair (or a file could not be read).
+    pub fn repair(&self, ops: &impl MoveOps) -> Result<()> {
+        let _guard = self.guard();
+        if let Some(marker) = read_json::<MoveMarker>(&self.marker)? {
+            reconcile(ops, &marker.old_dir, &marker.new_dir)?;
+            remove_if_exists(&self.marker)?;
+        }
+        let outstanding = self.apply_locked(ops)?;
+        if outstanding > 0 {
+            return Err(AppError::Io(std::io::Error::other(format!(
+                "{outstanding} clips are still waiting to be matched to their library entries"
+            ))));
+        }
+        Ok(())
+    }
+
+    /// Tries every pending entry; returns how many still fail. Those stay in the file.
+    /// - A stray copy whose original still exists is deleted.
+    /// - Otherwise, if the file exists, its row is repointed at it. If another row already
+    ///   holds the file's path, that row wins and the entry is dropped, provided the stale
+    ///   row's file is missing.
+    /// - Entries whose file no longer exists are dropped.
+    pub fn apply(&self, ops: &impl MoveOps) -> Result<usize> {
+        let _guard = self.guard();
+        self.apply_locked(ops)
+    }
+
+    fn apply_locked(&self, ops: &impl MoveOps) -> Result<usize> {
+        let entries = self.load()?;
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let keep: Vec<PendingRepoint> = entries
+            .iter()
+            .filter(|e| !matches!(repair_entry(ops, e), Ok(true)))
+            .cloned()
+            .collect();
+        if keep != entries {
+            self.store(&keep)?;
+        }
+        Ok(keep.len())
     }
 
     fn guard(&self) -> MutexGuard<'_, ()> {
         self.lock.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn load(&self) -> Vec<PendingRepoint> {
-        let bytes = match fs::read(&self.file) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
-            Err(_) => {
-                self.set_aside();
-                return Vec::new();
-            }
-        };
-        serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-            self.set_aside();
-            Vec::new()
-        })
+    fn load(&self) -> Result<Vec<PendingRepoint>> {
+        Ok(read_json(&self.file)?.unwrap_or_default())
     }
 
-    fn set_aside(&self) {
-        let seconds = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let mut name = self.file.as_os_str().to_os_string();
-        name.push(format!(".bad-{seconds}"));
-        let aside = PathBuf::from(name);
-        if fs::rename(&self.file, &aside).is_err() {
-            let _ = fs::copy(&self.file, &aside);
-        }
-    }
-
-    /// Writes atomically: a temporary file next to it, flushed, then renamed over it. No
-    /// entries left: the file is removed.
+    /// No entries left: the file is removed.
     fn store(&self, entries: &[PendingRepoint]) -> Result<()> {
         if entries.is_empty() {
-            return match fs::remove_file(&self.file) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-                _ => Ok(()),
-            };
+            return remove_if_exists(&self.file);
         }
-        let json = serde_json::to_vec_pretty(entries)
-            .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
-        if let Some(parent) = self.file.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut tmp = self.file.as_os_str().to_os_string();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        let written = (|| -> std::io::Result<()> {
-            let mut f = fs::File::create(&tmp)?;
-            f.write_all(&json)?;
-            f.sync_all()?;
-            drop(f);
-            fs::rename(&tmp, &self.file)
-        })();
-        if written.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        written.map_err(AppError::from)
+        write_atomic(&self.file, &to_json(&entries)?)
     }
 }
 
 /// Whether the entry is resolved (repaired, or nothing left to repair).
-fn repair(ops: &impl MoveOps, entry: &PendingRepoint) -> bool {
-    if entry.stray_copy && entry.row.is_file() {
-        return !entry.file.exists() || fs::remove_file(&entry.file).is_ok();
+fn repair_entry(ops: &impl MoveOps, entry: &PendingRepoint) -> Result<bool> {
+    if entry.stray_copy && entry.row.try_exists()? {
+        return Ok(!entry.file.try_exists()? || fs::remove_file(&entry.file).is_ok());
     }
-    if !entry.file.is_file() {
-        return true;
+    if !entry.file.try_exists()? {
+        return Ok(true);
     }
-    ops.repoint(&entry.row, &entry.file).is_ok()
+    if ops.repoint(&entry.row, &entry.file).is_ok() {
+        return Ok(true);
+    }
+    // Typically a row already at the file's path (the path is unique).
+    let taken = ops.rows()?.iter().any(|r| same_path(r, &entry.file));
+    Ok(taken && !entry.row.try_exists()?)
 }
 
-/// Records a pending repair; if even that fails, says so on stderr (the caller's error
-/// message already reports the unmatched clip).
-fn record(pending: &PendingRepoints, entry: PendingRepoint) {
+/// After a crashed move: points each row whose file is missing at the same relative path
+/// in the other folder, if a file is there and no row holds that path yet.
+fn reconcile(ops: &impl MoveOps, old_dir: &Path, new_dir: &Path) -> Result<()> {
+    let rows = ops.rows()?;
+    let taken: HashSet<String> = rows.iter().map(|r| key(r)).collect();
+    for row in &rows {
+        if row.try_exists()? {
+            continue;
+        }
+        for (from, to) in [(old_dir, new_dir), (new_dir, old_dir)] {
+            if !is_within(row, from) {
+                continue;
+            }
+            let relative: PathBuf = row.components().skip(from.components().count()).collect();
+            let target = to.join(relative);
+            if target.is_file() && !taken.contains(&key(&target)) {
+                ops.repoint(row, &target)?;
+            }
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Records a repair in `tally`; if the pending file cannot be written, lists the file
+/// under `tally.unrecorded`.
+fn record(pending: &PendingRepoints, entry: PendingRepoint, tally: &mut Leftovers) {
+    if entry.stray_copy {
+        tally.duplicated += 1;
+    } else {
+        tally.unmatched += 1;
+    }
     if let Err(e) = pending.add(entry.clone()) {
         eprintln!(
             "cannot record that {} belongs to the library entry for {}: {e}",
             entry.file.display(),
             entry.row.display()
         );
+        tally.unrecorded.push(entry.file);
     }
 }
 
-/// Applies pending repairs, then rescans `dir`. While a repair still fails, the rescan is
-/// skipped (returns `Ok(false)`), so it neither deletes a stuck row nor adds its file as a
-/// new clip.
+/// Repairs, then rescans `dir`. If anything is left to repair, the rescan is refused with
+/// an error, so it neither deletes a stuck row nor adds its file as a new clip.
 pub fn rescan_with_repairs(
     library: &Library,
     pending: &PendingRepoints,
@@ -316,15 +394,104 @@ pub fn rescan_with_repairs(
     dir: &Path,
     probe: impl Fn(&Path) -> Option<i64>,
 ) -> Result<bool> {
-    let outstanding = pending.apply(ops);
-    if outstanding > 0 {
-        eprintln!(
-            "rescan of {} postponed: {outstanding} clips still wait to be matched to their library entries",
-            dir.display()
-        );
-        return Ok(false);
-    }
+    pending.repair(ops).map_err(|e| {
+        AppError::Io(std::io::Error::other(format!(
+            "The library cannot be rescanned yet: {e}. Overworld will try again at the next \
+             rescan or start."
+        )))
+    })?;
     library.rescan(dir, probe)
+}
+
+/// Deletes a clip like [`Library::delete_clip`]. If the clip is waiting for a repair (its
+/// row names a path where the file is not), the real file at the pending entry's path is
+/// sent through `recycle` too and the entry is dropped, so the file does not come back as a
+/// new clip.
+pub fn delete_clip(
+    library: &Library,
+    pending: &PendingRepoints,
+    id: i64,
+    recycle: impl Fn(&Path) -> Result<()>,
+) -> Result<()> {
+    let clip = library.get(id)?;
+    let waiting: Vec<PendingRepoint> = pending
+        .entries()?
+        .into_iter()
+        .filter(|e| same_path(&e.row, &clip.path))
+        .collect();
+    for entry in &waiting {
+        if entry.file.try_exists()? {
+            recycle(&entry.file)?;
+        }
+    }
+    library.delete_clip(id)?;
+    if !waiting.is_empty() {
+        pending.remove_for_row(&clip.path)?;
+    }
+    Ok(())
+}
+
+// ---- small file helpers ----
+
+fn to_json(value: &impl Serialize) -> Result<Vec<u8>> {
+    serde_json::to_vec_pretty(value).map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))
+}
+
+/// `None` if the file does not exist; a file that cannot be parsed is set aside and also
+/// gives `None`; a file that cannot be read is an error.
+fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => Ok(Some(value)),
+        Err(_) => {
+            set_aside(path);
+            Ok(None)
+        }
+    }
+}
+
+fn set_aside(path: &Path) {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".bad-{seconds}"));
+    let aside = PathBuf::from(name);
+    if fs::rename(path, &aside).is_err() {
+        let _ = fs::copy(path, &aside);
+    }
+}
+
+/// A temporary file next to it, flushed, then renamed over it.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let written = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written.map_err(AppError::from)
+}
+
+fn remove_if_exists(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 
 // ---- moving ----
@@ -340,18 +507,78 @@ pub struct Moved {
     created: Vec<PathBuf>,
 }
 
-/// What [`Moved::undo`] could not put back.
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
-pub struct UndoReport {
-    /// Files left in the new folder (their rows point at them).
+/// What a failed move or undo left behind.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Leftovers {
+    /// Files left in the folder they were moved to, with their rows pointing at them.
     pub left: usize,
-    /// Stuck files, recorded in [`PendingRepoints`].
+    /// Stuck files: at one path, their row names another.
     pub unmatched: usize,
+    /// Files in both places (the row is on the original; the other is a stray copy).
+    pub duplicated: usize,
+    /// Those of the stuck files and stray copies that could not be recorded in
+    /// [`PendingRepoints`], so no repair will happen for them.
+    pub unrecorded: Vec<PathBuf>,
 }
 
-impl UndoReport {
-    pub fn complete(&self) -> bool {
-        self.left == 0 && self.unmatched == 0
+impl Leftovers {
+    /// Nothing was left behind.
+    pub fn is_clean(&self) -> bool {
+        self.left == 0 && self.unmatched == 0 && self.duplicated == 0
+    }
+
+    /// Clips ended up in both folders, so the move counts as split.
+    fn split(&self) -> bool {
+        self.left > 0 || self.unmatched > 0
+    }
+
+    fn add(&mut self, other: Leftovers) {
+        self.left += other.left;
+        self.unmatched += other.unmatched;
+        self.duplicated += other.duplicated;
+        self.unrecorded.extend(other.unrecorded);
+    }
+
+    /// The sentences about the library for an error message (not about `left`).
+    pub fn note(&self) -> String {
+        let mut parts = Vec::new();
+        if self.unmatched > 0 {
+            parts.push(format!(
+                "{} clips could not be matched to their library entries yet.",
+                self.unmatched
+            ));
+        }
+        if self.duplicated > 0 {
+            parts.push(format!(
+                "{} clips could not be removed from the folder they were copied from and \
+                 exist in both places.",
+                self.duplicated
+            ));
+        }
+        if self.unmatched + self.duplicated > self.unrecorded.len() {
+            parts.push(if self.unrecorded.is_empty() {
+                "Overworld will fix this at the next rescan or start.".to_string()
+            } else {
+                "Overworld will fix the others at the next rescan or start.".to_string()
+            });
+        }
+        if !self.unrecorded.is_empty() {
+            let names: Vec<String> = self
+                .unrecorded
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            parts.push(format!(
+                "{} of them could not be recorded for repair and may show up as new clips \
+                 without their names and tags: {}.",
+                self.unrecorded.len(),
+                names.join(", ")
+            ));
+        }
+        if parts.is_empty() {
+            return "Every clip is still in the library.".to_string();
+        }
+        parts.join(" ")
     }
 }
 
@@ -370,34 +597,31 @@ impl Moved {
         ops: &impl MoveOps,
         journal: &MoveJournal,
         pending: &PendingRepoints,
-    ) -> UndoReport {
-        let mut report = UndoReport::default();
+    ) -> Leftovers {
+        let mut tally = Leftovers::default();
         for (from, to) in self.done.iter().rev() {
-            match transfer(ops, journal, pending, to, from) {
+            match transfer(ops, journal, pending, to, from, &mut tally) {
                 Step::Done => {}
-                Step::Unchanged(_) => report.left += 1,
-                Step::Stuck(_) => report.unmatched += 1,
+                // Still in the new folder, with its row.
+                Step::Unchanged(_) => tally.left += 1,
+                // Back in the old folder; its row is counted as unmatched.
+                Step::Stuck(_) => {}
             }
         }
         for dir in &self.created {
             remove_empty_dirs(dir);
         }
-        report
+        tally
     }
 }
 
 #[derive(Debug)]
 pub enum MoveError {
-    /// Nothing moved, or everything was moved back: all clips are still in the old folder.
-    Unchanged(AppError),
+    /// Nothing moved, or everything was moved back: all clips (the originals) are in the
+    /// old folder. Stray copies may be left in the new one.
+    Unchanged(AppError, Leftovers),
     /// The move failed and could not be fully undone. Clips are in both folders.
-    /// - `left`: files left in the new folder, with rows pointing at them.
-    /// - `unmatched`: stuck files, recorded in [`PendingRepoints`].
-    Split {
-        error: AppError,
-        left: usize,
-        unmatched: usize,
-    },
+    Split(AppError, Leftovers),
 }
 
 /// Moves each game folder of `old_dir` (a first-level folder directly holding an `.mp4`)
@@ -411,14 +635,15 @@ pub fn move_game_folders(
     old_dir: &Path,
     new_dir: &Path,
 ) -> std::result::Result<Moved, MoveError> {
+    let unchanged = |e| MoveError::Unchanged(e, Leftovers::default());
     if is_within(new_dir, old_dir) || is_within(old_dir, new_dir) {
-        return Err(MoveError::Unchanged(AppError::InvalidInput(format!(
+        return Err(unchanged(AppError::InvalidInput(format!(
             "{} and {} must not be inside one another",
             old_dir.display(),
             new_dir.display()
         ))));
     }
-    let sources = game_folders(old_dir).map_err(MoveError::Unchanged)?;
+    let sources = game_folders(old_dir).map_err(unchanged)?;
     let mut plan = Vec::new();
     let mut created = Vec::new();
     for source in &sources {
@@ -429,10 +654,10 @@ pub fn move_game_folders(
         if !target.exists() {
             created.push(target.clone());
         }
-        list_files(source, &target, &mut plan).map_err(MoveError::Unchanged)?;
+        list_files(source, &target, &mut plan).map_err(unchanged)?;
     }
     if let Some((_, taken)) = plan.iter().find(|(_, to)| to.exists()) {
-        return Err(MoveError::Unchanged(AppError::InvalidInput(format!(
+        return Err(unchanged(AppError::InvalidInput(format!(
             "{} already exists",
             taken.display()
         ))));
@@ -443,29 +668,29 @@ pub fn move_game_folders(
         sources,
         created,
     };
+    let mut tally = Leftovers::default();
     for (from, to) in plan {
         let step = match to.parent().map(fs::create_dir_all) {
             Some(Err(e)) => Step::Unchanged(e.into()),
-            _ => transfer(ops, journal, pending, &from, &to),
+            _ => transfer(ops, journal, pending, &from, &to, &mut tally),
         };
-        let (error, stuck) = match step {
+        let error = match step {
             Step::Done => {
                 moved.done.push((from, to));
                 continue;
             }
-            Step::Unchanged(e) => (e, 0),
-            Step::Stuck(e) => (e, 1),
-        };
-        let undo = moved.undo(ops, journal, pending);
-        let (left, unmatched) = (undo.left + stuck, undo.unmatched + stuck);
-        return Err(if left == 0 && unmatched == 0 {
-            MoveError::Unchanged(error)
-        } else {
-            MoveError::Split {
-                error,
-                left,
-                unmatched,
+            Step::Unchanged(e) => e,
+            Step::Stuck(e) => {
+                // In the new folder; its row is counted as unmatched.
+                tally.left += 1;
+                e
             }
+        };
+        tally.add(moved.undo(ops, journal, pending));
+        return Err(if tally.split() {
+            MoveError::Split(error, tally)
+        } else {
+            MoveError::Unchanged(error, tally)
         });
     }
     Ok(moved)
@@ -483,20 +708,22 @@ enum Step {
     Stuck(AppError),
 }
 
-/// Moves one file and repoints its row. The journal lock covers only the repoint and the
-/// journal entry, not the copy.
+/// Moves one file and repoints its row; stuck files and stray copies are recorded and
+/// counted in `tally`. The journal lock covers only the repoint and the journal entry, not
+/// the copy.
 fn transfer(
     ops: &impl MoveOps,
     journal: &MoveJournal,
     pending: &PendingRepoints,
     from: &Path,
     to: &Path,
+    tally: &mut Leftovers,
 ) -> Step {
     match ops.move_file(from, to) {
         Ok(()) => {}
         Err(MoveFileError::Unchanged(e)) => return Step::Unchanged(e),
         Err(MoveFileError::Duplicated(e)) => {
-            record_stray(pending, to, from);
+            record(pending, stray(to, from), tally);
             return Step::Unchanged(e);
         }
     }
@@ -527,33 +754,28 @@ fn transfer(
     match back {
         Ok(()) => Step::Unchanged(repoint_error),
         Err(MoveFileError::Duplicated(_)) => {
-            // Back at `from` (which counts), with a stray copy left at `to`.
-            record_stray(pending, to, from);
+            // Back at `from`, where the row points, with a stray copy left at `to`.
+            record(pending, stray(to, from), tally);
             Step::Unchanged(repoint_error)
         }
         Err(MoveFileError::Unchanged(_)) => {
-            record(
-                pending,
-                PendingRepoint {
-                    file: to.to_path_buf(),
-                    row: from.to_path_buf(),
-                    stray_copy: false,
-                },
-            );
+            let entry = PendingRepoint {
+                file: to.to_path_buf(),
+                row: from.to_path_buf(),
+                stray_copy: false,
+            };
+            record(pending, entry, tally);
             Step::Stuck(repoint_error)
         }
     }
 }
 
-fn record_stray(pending: &PendingRepoints, copy: &Path, original: &Path) {
-    record(
-        pending,
-        PendingRepoint {
-            file: copy.to_path_buf(),
-            row: original.to_path_buf(),
-            stray_copy: true,
-        },
-    );
+fn stray(copy: &Path, original: &Path) -> PendingRepoint {
+    PendingRepoint {
+        file: copy.to_path_buf(),
+        row: original.to_path_buf(),
+        stray_copy: true,
+    }
 }
 
 fn retry(mut f: impl FnMut() -> Result<()>) -> Result<()> {
@@ -582,7 +804,7 @@ pub struct SwitchDeps<'a, O: MoveOps> {
 }
 
 /// Switches the clips folder from `old_dir` to `new_dir`, first moving the game folders when
-/// `move_files` is set. The outcomes:
+/// `move_files` is set. Refused while earlier repairs are outstanding. The outcomes:
 /// - **Success:** the folder switches, the emptied old folders are removed, and the new
 ///   folder is rescanned.
 /// - **Move undone** (`MoveError::Unchanged`): the error is returned and nothing switches.
@@ -591,7 +813,8 @@ pub struct SwitchDeps<'a, O: MoveOps> {
 /// - **Settings save fails after a successful move:** the move is undone, the error is
 ///   returned, and the folder stays as it was.
 ///
-/// The save redirection journal is cleared when the switch ends, whatever the outcome.
+/// The move marker is removed and the save redirection journal cleared when the switch
+/// ends, whatever the outcome.
 pub fn switch_clips_dir<O: MoveOps>(
     deps: SwitchDeps<'_, O>,
     old_dir: Option<&Path>,
@@ -608,8 +831,13 @@ pub fn switch_clips_dir<O: MoveOps>(
         new_dir,
         move_files,
     );
+    deps.pending.end_move();
     deps.journal.clear();
     result
+}
+
+fn message(text: String) -> AppError {
+    AppError::Io(std::io::Error::other(text))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -623,74 +851,84 @@ fn switch<O: MoveOps>(
     new_dir: &Path,
     move_files: bool,
 ) -> Result<Settings> {
+    // A stuck file must not be moved again before its row is repaired: its row would then
+    // be lost.
+    pending.repair(ops).map_err(|e| {
+        message(format!(
+            "The clips folder cannot be changed yet: {e}. Try again after a rescan."
+        ))
+    })?;
+
     let mut moved = None;
     let mut split = None;
     if move_files {
         if let Some(old) = old_dir.filter(|old| old.is_dir()) {
+            pending.begin_move(old, new_dir)?;
             match move_game_folders(ops, journal, pending, old, new_dir) {
-                Ok(done) => moved = Some(done),
-                Err(MoveError::Unchanged(e)) => return Err(e),
-                Err(MoveError::Split {
-                    error, unmatched, ..
-                }) => split = Some((old.to_path_buf(), error, unmatched)),
+                Ok(done) => moved = Some((done, old)),
+                Err(MoveError::Unchanged(e, leftovers)) => {
+                    if leftovers.is_clean() && leftovers.unrecorded.is_empty() {
+                        return Err(e);
+                    }
+                    return Err(message(format!(
+                        "Moving the clips failed ({e}); the clips are still in {}. {}",
+                        old.display(),
+                        leftovers.note()
+                    )));
+                }
+                Err(MoveError::Split(e, leftovers)) => split = Some((old, e, leftovers)),
             }
         }
     }
 
     let committed = commit(new_dir);
 
-    if let Some((old, error, unmatched)) = split {
-        let now = if committed.is_ok() {
-            new_dir
-        } else {
-            old.as_path()
-        };
-        return Err(AppError::Io(std::io::Error::other(format!(
+    if let Some((old, error, leftovers)) = split {
+        let now = if committed.is_ok() { new_dir } else { old };
+        return Err(message(format!(
             "Moving the clips failed ({error}) and could not be fully undone: some clips \
              remain in {} and others are in {}. The clips folder is now {}. {}",
             old.display(),
             new_dir.display(),
             now.display(),
-            library_note(unmatched)
-        ))));
+            leftovers.note()
+        )));
     }
     let saved = match committed {
         Ok(saved) => saved,
         Err(e) => {
-            if let Some(done) = moved {
+            if let Some((done, old)) = moved {
                 let undo = done.undo(ops, journal, pending);
-                if !undo.complete() {
-                    return Err(AppError::Io(std::io::Error::other(format!(
-                        "The clips folder could not be switched ({e}), and {} clips could not \
-                         be moved back; they remain in {}. {}",
-                        undo.left + undo.unmatched,
-                        new_dir.display(),
-                        library_note(undo.unmatched)
-                    ))));
+                if !undo.is_clean() || !undo.unrecorded.is_empty() {
+                    let mut text = format!(
+                        "The clips folder could not be switched ({e}); it is still {}.",
+                        old.display()
+                    );
+                    if undo.left > 0 {
+                        text.push_str(&format!(
+                            " {} clips could not be moved back and remain in {}, still in \
+                             the library.",
+                            undo.left,
+                            new_dir.display()
+                        ));
+                    }
+                    text.push(' ');
+                    text.push_str(&undo.note());
+                    return Err(message(text));
                 }
             }
             return Err(e);
         }
     };
-    if let Some(done) = moved {
+    if let Some((done, _)) = moved {
         done.finish();
     }
+    pending.end_move();
     // The folder has switched either way; a failed rescan only delays the library.
     if let Err(e) = rescan(new_dir) {
         eprintln!("rescan of {} failed: {e}", new_dir.display());
     }
     Ok(saved)
-}
-
-fn library_note(unmatched: usize) -> String {
-    if unmatched == 0 {
-        "Every clip is still in the library.".to_string()
-    } else {
-        format!(
-            "{unmatched} clips could not be matched to their library entries yet; Overworld \
-             will fix them at the next rescan or start."
-        )
-    }
 }
 
 // ---- file helpers ----

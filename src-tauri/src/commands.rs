@@ -110,7 +110,7 @@ pub async fn set_clip_mix(app: AppHandle, id: i64, tracks: Vec<u32>) -> Result<C
 
 #[tauri::command]
 pub async fn delete_clip(app: AppHandle, id: i64) -> Result<()> {
-    blocking(move || app::change_library(&app, |library| library.delete_clip(id))).await
+    blocking(move || app::delete_clip(&app, id)).await
 }
 
 #[tauri::command]

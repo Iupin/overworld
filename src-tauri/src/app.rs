@@ -66,6 +66,8 @@ pub struct AppPaths {
     pub encoder_cache: PathBuf,
     /// Clips whose library entry does not point at them yet (see `clips_move`).
     pub pending_repoints: PathBuf,
+    /// Marks a clips-folder move as in progress, for repairs after a crash.
+    pub move_marker: PathBuf,
 }
 
 impl AppPaths {
@@ -79,6 +81,7 @@ impl AppPaths {
             buffer_root: temp_dir.join("overworld-buffer"),
             encoder_cache: data_dir.join("encoder.json"),
             pending_repoints: data_dir.join("pending-repoints.json"),
+            move_marker: data_dir.join("move-in-progress.json"),
         }
     }
 }
@@ -104,7 +107,8 @@ pub struct AppState {
     scan_or_move: Mutex<()>,
     /// Where moved clips went, for a save that finishes during a move.
     journal: MoveJournal,
-    /// Stuck files of failed moves, repaired before every rescan and at startup.
+    /// What failed or crashed moves left to repair; repaired at startup and before every
+    /// rescan and move.
     pending: PendingRepoints,
 }
 
@@ -115,7 +119,10 @@ impl AppState {
             library,
             recorder: OnceLock::new(),
             current_game: Mutex::new(None),
-            pending: PendingRepoints::new(paths.pending_repoints.clone()),
+            pending: PendingRepoints::new(
+                paths.pending_repoints.clone(),
+                paths.move_marker.clone(),
+            ),
             paths,
             settings_write: Mutex::new(()),
             saving: AtomicBool::new(false),
@@ -223,13 +230,12 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
     std::thread::Builder::new()
         .name("overworld-startup".into())
         .spawn(move || {
-            // Repairs left by a move that failed in an earlier run.
+            // Repairs left by a move that failed or was cut off in an earlier run, before
+            // the first rescan.
             if let Ok(state) = state(&handle) {
-                let outstanding = state.pending.apply(&LibraryMoves(&state.library));
-                if outstanding > 0 {
-                    eprintln!(
-                        "{outstanding} clips still wait to be matched to their library entries"
-                    );
+                let _no_moves = lock(&state.scan_or_move);
+                if let Err(e) = state.pending.repair(&LibraryMoves(&state.library)) {
+                    eprintln!("library repairs postponed: {e}");
                 }
             }
             init_recorder(&handle);
@@ -776,6 +782,18 @@ pub fn change_library<T>(app: &AppHandle, f: impl FnOnce(&Library) -> Result<T>)
     Ok(result)
 }
 
+/// Deletes a clip (its file goes to the Recycle Bin). For a clip still waiting to be
+/// matched to its file after a failed move, that file goes too (see
+/// [`clips_move::delete_clip`]).
+pub fn delete_clip(app: &AppHandle, id: i64) -> Result<()> {
+    let state = state(app)?;
+    clips_move::delete_clip(&state.library, &state.pending, id, |path| {
+        trash::delete(path).map_err(|e| AppError::Io(io::Error::other(e.to_string())))
+    })?;
+    let _ = app.emit(events::LIBRARY_CHANGED, ());
+    Ok(())
+}
+
 /// Rebuilds the clip's mix track with the bundled ffmpeg, then records the new selection.
 pub fn set_clip_mix(app: &AppHandle, id: i64, tracks: &[u32]) -> Result<Clip> {
     let ffmpeg = ffmpeg_path();
@@ -789,7 +807,8 @@ pub fn set_clip_mix(app: &AppHandle, id: i64, tracks: &[u32]) -> Result<Clip> {
 /// Reconciles the library with the clips folder; emits `library-changed` if it changed.
 /// Without a clips folder there is nothing to scan. While the clips folder is being moved
 /// the rescan is skipped (the move rescans when it ends) and the clips are listed as they
-/// are.
+/// are. While a failed move still has repairs outstanding, the rescan is refused with an
+/// error the UI shows (background rescans only log it).
 pub fn rescan_library(app: &AppHandle) -> Result<Vec<Clip>> {
     let state = state(app)?;
     let gate = match state.scan_or_move.try_lock() {
@@ -1011,6 +1030,10 @@ mod tests {
         assert_eq!(
             p.pending_repoints,
             PathBuf::from(r"C:\Data\pending-repoints.json")
+        );
+        assert_eq!(
+            p.move_marker,
+            PathBuf::from(r"C:\Data\move-in-progress.json")
         );
     }
 
