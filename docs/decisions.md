@@ -1062,8 +1062,11 @@ installed app's profile or its autostart entry.
 - **Hover preview.** After 450 ms the thumbnail is replaced by a muted video that follows the
   pointer. The video is loaded only then, released when the pointer leaves, and only one exists
   at a time. None with reduced motion, a hidden window, or after a load error.
-- **Nothing runs while hidden.** Animations pause and the applications list stops refreshing
-  when the window is hidden (`visibilitychange`); reduced motion turns transitions off.
+- **Nothing runs while hidden.** Animations pause, previews stop and the applications list stops
+  refreshing while the window is hidden to the tray or minimised; reduced motion turns
+  transitions off. WebView2 keeps `document.visibilityState` at "visible" in both cases (seen in
+  a smoke run), so Rust emits `main-window-shown` (false on close-to-tray and minimise, true on
+  show and restore) and the interface treats it like a hidden document.
 - **No dependencies.** No UI library, CSS framework, web font or icon font: system fonts
   (Segoe UI Variable) and inline SVG icons.
 

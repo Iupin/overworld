@@ -20,7 +20,7 @@ game by anyone.
 What has been verified, all on one development machine (an NVIDIA RTX 3080 system on
 Windows 11):
 
-- Unit tests: 465 Rust tests and 204 interface tests pass.
+- Unit tests: 465 Rust tests and 205 interface tests pass.
 - Live tests against the bundled ffmpeg: recording, saving, re-mixing, restarts, saves while
   stopping, long and non-ASCII paths, and audio capture through Windows.
 - An end-to-end test with real window capture and real audio capture. It uses a small test

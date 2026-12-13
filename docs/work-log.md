@@ -535,7 +535,21 @@ A preview harness (`preview/`, run with `node preview/shoot.mjs <folder>`) rende
 interface in headless Edge with mocked Tauri calls and generated artwork, and captures the
 screenshots used to review the work; `preview/contrast.py` measures text contrast from them.
 
-Verification: `npm test` 204 passed (17 files); `npm run build` succeeded; `cargo test` 465
-passed, 50 ignored; `cargo clippy --all-targets` no warnings. Not verified on screen: window
-drag, snap and edge resize of the undecorated window, the theme cross-fade with a real game,
-and the hover preview in WebView2 (manual checklist U1–U8).
+A smoke run of the release build (temporary `OVERWORLD_DATA_DIR`, page read over WebView2's
+DevTools protocol) showed that WebView2 keeps `document.visibilityState` at "visible" while the
+window is minimised or hidden to the tray, so nothing paused. Fixed: Rust emits
+`main-window-shown` on hide, show, minimise and restore, and the interface uses it. In the
+second smoke run the window commands (maximise, restore, minimise, start dragging, close) were
+allowed by the capability, close hid the window and left the app running, minimise and close
+marked the page hidden, a second launch showed the window again, and the console had no errors.
+
+The first smoke run picked up a game the owner had running and buffered it for about 10 seconds
+before the run was stopped by process id; nothing was saved and the temporary folder held the
+buffer. The second run put that game's executable on its own ignore list and stopped itself if
+any game was picked up (none was).
+
+Verification: `npm test` 205 passed (17 files); `npm run build` succeeded; `cargo test` 465
+passed, 50 ignored; `cargo clippy --all-targets` no warnings; `npm run tauri build` produced the
+signed-update installer. Not verified on screen: window drag, snap and edge resize of the
+undecorated window, the theme cross-fade with a real game, and the hover preview in WebView2
+(manual checklist U1–U8).
