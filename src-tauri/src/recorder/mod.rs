@@ -95,6 +95,10 @@ struct SessionHandle {
 }
 
 impl Recorder {
+    /// `on_status` is called with every status change. It runs on the session thread (and
+    /// on the caller's thread for `start`/`stop`), so it must return quickly, must not block,
+    /// and must not call back into this `Recorder` (that would deadlock): hand the status
+    /// to another thread or an event loop instead.
     pub fn new(
         deps: RecorderDeps,
         on_status: impl Fn(RecorderStatus) + Send + Sync + 'static,
@@ -187,8 +191,18 @@ impl Recorder {
                 return Err(err);
             }
         };
-        lock(&inner.state).session = Some(handle);
-        self.set_status(status);
+        // Installed together with its starting status, under one lock: the session thread
+        // can only publish once its id is current, so a newer status is never overwritten.
+        let changed = {
+            let mut state = lock(&inner.state);
+            state.session = Some(handle);
+            let changed = state.status != status;
+            state.status = status.clone();
+            changed
+        };
+        if changed {
+            (inner.on_status)(status);
+        }
         Ok(())
     }
 
@@ -210,7 +224,8 @@ impl Recorder {
         self.send(Command::Foreground(game_is_foreground));
     }
 
-    /// Stops both ffmpeg processes and the audio capture and deletes the buffer.
+    /// Stops both ffmpeg processes and the audio capture at once and deletes the buffer;
+    /// if a save is still reading the buffer, the last such save deletes it when it ends.
     pub fn stop(&self) {
         let _control = lock(&self.inner.control);
         let session = lock(&self.inner.state).session.take();
@@ -223,7 +238,9 @@ impl Recorder {
     /// Saves the last `settings.clip_seconds` to
     /// `<clips_dir>\<game>\<game> YYYY-MM-DD HH-mm-ss.mp4` with a thumbnail in `thumbs_dir`.
     /// `NotRecording` when idle; `ClipsDirUnavailable` when the folder cannot be created or
-    /// written (recording continues either way).
+    /// written (recording continues either way). A save that has begun completes even if
+    /// the recording is stopped or replaced meanwhile. What housekeeping keeps is set by
+    /// `start` and [`Recorder::set_clip_seconds`], not by this call.
     pub fn save_clip(&self, settings: &Settings, thumbs_dir: &Path) -> Result<SavedClip> {
         let view = {
             let state = lock(&self.inner.state);
@@ -235,8 +252,10 @@ impl Recorder {
         };
         let (buffer, labels, game_name) = {
             let mut v = lock(&view);
+            if v.ended {
+                return Err(AppError::NotRecording);
+            }
             v.saves += 1;
-            v.keep_seconds = settings.clip_seconds;
             (v.buffer.clone(), v.labels.clone(), v.game.name.clone())
         };
         let _guard = SaveGuard(&view);
@@ -249,6 +268,25 @@ impl Recorder {
             clip_seconds: settings.clip_seconds,
             thumbs_dir,
         })
+    }
+
+    /// Sets the clip length the rolling buffer keeps (it keeps `seconds + 5`), from now on:
+    /// lowering it lets the next housekeeping trim, raising it keeps more from now on.
+    /// No-op when not recording; `start` takes it from its settings.
+    pub fn set_clip_seconds(&self, seconds: u32) {
+        let view = lock(&self.inner.state)
+            .session
+            .as_ref()
+            .map(|s| s.view.clone());
+        if let Some(view) = view {
+            lock(&view).keep_seconds = seconds;
+        }
+    }
+
+    /// Makes the session behave as if window capture had failed twice (tests only).
+    #[cfg(test)]
+    pub(crate) fn force_monitor_fallback(&self) {
+        self.send(Command::FallBackToMonitor);
     }
 
     pub fn status(&self) -> RecorderStatus {
@@ -343,11 +381,26 @@ fn run_session(session: Session, commands: std::sync::mpsc::Receiver<Command>, s
     }
 }
 
-/// Stops a session's thread (which stops its processes) and deletes its buffer.
+/// Stops a session's thread (which stops its processes) and deletes its buffer, or hands
+/// the deletion to the last save still reading it.
 fn end_session(session: SessionHandle) {
     let _ = session.commands.send(Command::Stop);
     let _ = session.thread.join();
-    remove_dir_patiently(&session.dir);
+    release_buffer(&session.view, session.dir);
+}
+
+/// Marks the session ended (no new save can begin) and deletes `dir` now if no save is
+/// running; otherwise the last [`SaveGuard`] deletes it.
+fn release_buffer(view: &Mutex<View>, dir: PathBuf) {
+    {
+        let mut view = lock(view);
+        view.ended = true;
+        if view.saves > 0 {
+            view.delete_when_saved = Some(dir);
+            return;
+        }
+    }
+    remove_dir_patiently(&dir);
 }
 
 fn remove_dir_patiently(dir: &Path) {
@@ -370,12 +423,22 @@ fn remove_stale_sessions(buffer_root: &Path) {
     }
 }
 
-/// Ends a save's claim on the buffer.
+/// Ends a save's claim on the buffer; the last save of an ended session deletes it.
 struct SaveGuard<'a>(&'a Mutex<View>);
 
 impl Drop for SaveGuard<'_> {
     fn drop(&mut self) {
-        let mut view = lock(self.0);
-        view.saves = view.saves.saturating_sub(1);
+        let orphaned = {
+            let mut view = lock(self.0);
+            view.saves = view.saves.saturating_sub(1);
+            if view.saves == 0 {
+                view.delete_when_saved.take()
+            } else {
+                None
+            }
+        };
+        if let Some(dir) = orphaned {
+            remove_dir_patiently(&dir);
+        }
     }
 }

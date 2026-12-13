@@ -72,21 +72,26 @@ fn with_dir(dir: &Path, segments: Vec<Segment>) -> Vec<Segment> {
         .collect()
 }
 
-/// Deletes every `<prefix>NNNNNN.ts` in `dir` numbered below the first of the segments
-/// needed for the last `keep` seconds (listed or not: partial segments of killed runs go
-/// too). Nothing is deleted while nothing is listed.
-pub(crate) fn trim(dir: &Path, prefix: &str, segments: &[Segment], keep: u32) {
+/// Every `<prefix>NNNNNN.ts` in `dir` numbered below the first of the segments needed for
+/// the last `keep` seconds (listed or not: partial segments of killed runs go too), for the
+/// caller to delete. None while nothing is listed.
+pub(crate) fn trim_victims(
+    dir: &Path,
+    prefix: &str,
+    segments: &[Segment],
+    keep: u32,
+) -> Vec<PathBuf> {
     let Some(first_kept) = select_tail(segments, keep)
         .first()
         .and_then(|s| segment_number(&s.file, prefix))
     else {
-        return;
+        return Vec::new();
     };
-    for (number, path) in numbered_files(dir, prefix) {
-        if number < first_kept {
-            let _ = std::fs::remove_file(path);
-        }
-    }
+    numbered_files(dir, prefix)
+        .into_iter()
+        .filter(|(number, _)| *number < first_kept)
+        .map(|(_, path)| path)
+        .collect()
 }
 
 fn segment_number(path: &Path, prefix: &str) -> Option<u64> {
@@ -180,6 +185,28 @@ mod tests {
     }
 
     #[test]
+    fn video_lists_take_only_run_lists_in_numeric_order() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "video-000010.csv",
+            "video-2.csv",
+            "video.csv",
+            "video-x.csv",
+            "audio.csv",
+            "video-000003.txt",
+        ] {
+            std::fs::write(dir.path().join(name), b"").unwrap();
+        }
+        let numbers: Vec<u64> = video_lists(dir.path())
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(numbers, [2, 10]);
+        assert_eq!(video_list_name(7), "video-000007.csv");
+        assert!(video_lists(&dir.path().join("missing")).is_empty());
+    }
+
+    #[test]
     fn next_number_is_above_every_segment_file() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(next_number(dir.path(), "v_"), 0);
@@ -206,14 +233,16 @@ mod tests {
             .iter()
             .map(|&n| seg(&format!("v_{n:06}.ts"), n as f64, n as f64 + 1.0))
             .collect();
-        trim(dir.path(), "v_", &listed, 2);
+        for victim in trim_victims(dir.path(), "v_", &listed, 2) {
+            std::fs::remove_file(victim).unwrap();
+        }
         let mut left: Vec<u64> = numbered_files(dir.path(), "v_")
             .into_iter()
             .map(|(n, _)| n)
             .collect();
         left.sort();
         assert_eq!(left, [6, 7]);
-        trim(dir.path(), "v_", &[], 2);
+        assert!(trim_victims(dir.path(), "v_", &[], 2).is_empty());
         assert_eq!(
             numbered_files(dir.path(), "v_").len(),
             2,
