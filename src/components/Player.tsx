@@ -24,7 +24,7 @@ interface Props {
   onDeleted?: (id: number) => void;
 }
 
-/** Longest the last frame is held if the reloaded video never reports back. */
+/** Longest the last frame is held once the source is back, if the video never reports back. */
 const HOLD_LIMIT_MS = 6000;
 
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
@@ -85,27 +85,33 @@ export default function Player({ clip, onClose, onChanged, onDeleted }: Props) {
     }
   }
 
+  // Focus moves into the player once, when it opens. Callers may pass a new onClose on every
+  // render; re-running this on each would pull focus away from the control in use.
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   useEffect(() => {
     dialogRef.current?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") onCloseRef.current();
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, []);
 
-  // Never hold the last frame forever.
+  // The held frame goes when the new file has loaded (or failed). Only as a last resort, if the
+  // source is back and the video never reports at all, it goes after a while; the remix itself
+  // may take as long as it needs.
   useEffect(() => {
-    if (!holding) return;
+    if (!holding || released || unplayable) return;
     const timer = window.setTimeout(() => setHolding(false), HOLD_LIMIT_MS);
     return () => window.clearTimeout(timer);
-  }, [holding]);
+  }, [holding, released, unplayable]);
 
   const ticked = pending ?? clip.tracks.filter((t) => t.inMix).map((t) => t.index);
 
   async function toggle(index: number, on: boolean) {
-    // The switches are disabled while a change runs, so changes never overlap and the
-    // result is always the last choice.
+    // The switches do nothing while a change runs (aria-disabled, so focus stays on them), so
+    // changes never overlap and the result is always the last choice.
     if (pending !== null) return;
     const next = on ? [...ticked, index].sort((a, b) => a - b) : ticked.filter((i) => i !== index);
     setPending(next);
@@ -216,15 +222,9 @@ export default function Player({ clip, onClose, onChanged, onDeleted }: Props) {
 
       <div className="ow-player-body">
         <div className="ow-player-stage">
-          {unplayable ? (
-            <p className="ow-error" role="alert">
-              This clip could not be played: <span className="ow-path">{clip.path}</span>
-            </p>
-          ) : null}
           <div
             className="ow-video-frame"
             data-testid="video-frame"
-            hidden={unplayable}
             style={{ "--ratio": ratio } as CSSProperties}
           >
             <video
@@ -239,13 +239,18 @@ export default function Player({ clip, onClose, onChanged, onDeleted }: Props) {
               onLoadedData={onLoadedData}
               onSeeked={onSeeked}
               // While the file is let go for a remix there is no source; that is not a failure.
+              // The frame keeps its box (and a held last frame) and says so inside it.
               onError={() => {
                 if (released) return;
                 setUnplayable(true);
-                setHolding(false);
               }}
             />
             <canvas ref={holdRef} className="ow-video-hold" hidden={!holding} aria-hidden="true" />
+            {unplayable && (
+              <p className="ow-error ow-video-error" role="alert">
+                This clip could not be played: <span className="ow-path">{clip.path}</span>
+              </p>
+            )}
             {mixBusy && (
               <span className="ow-video-busy" role="status">
                 <span className="ow-spinner" aria-hidden="true" />
@@ -275,7 +280,7 @@ export default function Player({ clip, onClose, onChanged, onDeleted }: Props) {
                         type="checkbox"
                         className="ow-switch"
                         checked={on}
-                        disabled={mixBusy}
+                        aria-disabled={mixBusy}
                         aria-busy={toggling === t.index}
                         onChange={(e) => void toggle(t.index, e.target.checked)}
                       />

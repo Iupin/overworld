@@ -114,21 +114,35 @@ describe("Player", () => {
     expect(screen.getByRole("checkbox", { name: "Microphone" })).not.toBeChecked();
   });
 
-  it("disables the boxes and says so while the mix is updating", async () => {
+  it("marks the switches unavailable while the mix is updating, without taking focus away", async () => {
     const pending = deferred<Clip>();
     vi.mocked(setClipMix).mockReturnValue(pending.promise);
     const user = userEvent.setup();
     render(<Harness />);
-    await user.click(screen.getByRole("checkbox", { name: "Microphone" }));
+    const mic = screen.getByRole("checkbox", { name: "Microphone" });
+    const game = screen.getByRole("checkbox", { name: "Game" });
+    await user.click(mic);
 
-    expect(screen.getByRole("checkbox", { name: "Game" })).toBeDisabled();
-    expect(screen.getByRole("checkbox", { name: "Microphone" })).toBeDisabled();
-    expect(screen.getByRole("checkbox", { name: "Microphone" })).not.toBeChecked();
+    // Disabled elements lose keyboard focus; aria-disabled keeps it where the user is.
+    expect(mic).toHaveFocus();
+    expect(mic).toBeEnabled();
+    expect(mic).toHaveAttribute("aria-disabled", "true");
+    expect(game).toHaveAttribute("aria-disabled", "true");
+    expect(mic).not.toBeChecked();
     expect(screen.getByText("Updating mix…")).toBeInTheDocument();
+
+    // Activating a switch meanwhile does nothing: no second remix, no change shown.
+    await user.click(game);
+    await user.keyboard(" ");
+    expect(setClipMix).toHaveBeenCalledTimes(1);
+    expect(game).toBeChecked();
+    expect(mic).not.toBeChecked();
 
     await act(async () => pending.resolve({ ...clip, tracks: [clip.tracks[0], { ...clip.tracks[1], inMix: false }] }));
     expect(screen.queryByText("Updating mix…")).not.toBeInTheDocument();
-    expect(screen.getByRole("checkbox", { name: "Game" })).toBeEnabled();
+    expect(game).toHaveAttribute("aria-disabled", "false");
+    // The re-render with the updated clip does not pull focus back to the dialog.
+    expect(game).toHaveFocus();
   });
 
   it("shows an error from setClipMix and reverts the tick", async () => {
@@ -262,6 +276,59 @@ describe("Player", () => {
     expect(frame.getAttribute("style")).toBe(before.style);
     expect(screen.queryByText("Updating mix…")).not.toBeInTheDocument();
     expect(screen.getByRole("checkbox", { name: "Microphone" })).toHaveAttribute("aria-busy", "false");
+  });
+
+  describe("the held last frame", () => {
+    // jsdom cannot draw: give the video a size and the canvas a context that accepts a frame.
+    function drawable() {
+      Object.defineProperty(video(), "videoWidth", { configurable: true, get: () => 1920 });
+      Object.defineProperty(video(), "videoHeight", { configurable: true, get: () => 1080 });
+      vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+        drawImage: vi.fn(),
+      } as unknown as CanvasRenderingContext2D);
+    }
+    const hold = () => document.querySelector("canvas.ow-video-hold") as HTMLCanvasElement;
+    const remixed = { ...clip, tracks: [clip.tracks[0], { ...clip.tracks[1], inMix: false }] };
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("stays up for a remix that takes long, and goes once the new file has loaded", async () => {
+      const pending = deferred<Clip>();
+      vi.mocked(setClipMix).mockReturnValue(pending.promise);
+      render(<Harness />);
+      drawable();
+      vi.useFakeTimers();
+      fireEvent.click(screen.getByRole("checkbox", { name: "Microphone" }));
+      expect(hold()).toBeVisible();
+
+      // A long clip: the remix runs far longer than any fixed limit.
+      act(() => vi.advanceTimersByTime(60_000));
+      expect(hold()).toBeVisible();
+
+      await act(async () => pending.resolve(remixed));
+      expect(hold()).toBeVisible();
+      fireEvent.loadedMetadata(video());
+      fireEvent.loadedData(video());
+      expect(hold()).not.toBeVisible();
+    });
+
+    it("keeps the frame's box and shows the error inside it when the remixed file fails to load", async () => {
+      vi.mocked(setClipMix).mockResolvedValue(remixed);
+      render(<Harness />);
+      drawable();
+      const frame = screen.getByTestId("video-frame");
+      const style = frame.getAttribute("style");
+      fireEvent.click(screen.getByRole("checkbox", { name: "Microphone" }));
+      await vi.waitFor(() => expect(screen.queryByText("Updating mix…")).not.toBeInTheDocument());
+
+      fireEvent.error(video());
+      expect(frame).toBeVisible();
+      expect(frame.getAttribute("style")).toBe(style);
+      expect(within(frame).getByRole("alert")).toHaveTextContent("This clip could not be played");
+      expect(hold()).toBeVisible();
+    });
   });
 
   it("keeps the box at the clip's own shape once the video reported it", async () => {
