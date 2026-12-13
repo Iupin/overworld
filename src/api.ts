@@ -10,6 +10,8 @@ import type {
   Clip,
   ClipSaveFailed,
   GameCount,
+  MicLevel,
+  MicTestEnded,
   RecorderStatus,
   Settings,
   Theme,
@@ -70,6 +72,16 @@ export const rescanLibrary = () => invoke<Clip[]>("rescan_library");
 
 export const getAbout = () => invoke<About>("get_about");
 
+/**
+ * Starts the microphone test with the saved settings (stopping one already running). Resolves
+ * with the test's id once the microphone and the output are open; rejects with a message for
+ * the user (no microphone, device in use, no output device). Levels arrive through
+ * `onMicLevel`, the end through `onMicTestEnded`.
+ */
+export const startMicTest = () => invoke<number>("start_mic_test");
+
+export const stopMicTest = () => invoke<void>("stop_mic_test");
+
 // ---- Events ----
 
 export const EVENTS = {
@@ -79,6 +91,8 @@ export const EVENTS = {
   clipSaveFailed: "clip-save-failed",
   libraryChanged: "library-changed",
   mainWindowShown: "main-window-shown",
+  micLevel: "mic-level",
+  micTestEnded: "mic-test-ended",
 } as const;
 
 function subscribe<T>(event: string, handler: (payload: T) => void): Promise<UnlistenFn> {
@@ -102,3 +116,8 @@ export const onMainWindowShown = (handler: (shown: boolean) => void) =>
 
 export const onLibraryChanged = (handler: () => void) =>
   subscribe<null>(EVENTS.libraryChanged, () => handler());
+
+export const onMicLevel = (handler: (level: MicLevel) => void) => subscribe(EVENTS.micLevel, handler);
+
+export const onMicTestEnded = (handler: (ended: MicTestEnded) => void) =>
+  subscribe(EVENTS.micTestEnded, handler);

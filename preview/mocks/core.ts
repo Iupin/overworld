@@ -36,6 +36,12 @@ const COMMANDS: Record<string, (args: Record<string, unknown>) => unknown> = {
   delete_clip: () => undefined,
   reveal_clip: () => undefined,
   get_about: () => about,
+  start_mic_test: () => {
+    if (params.get("mic") === "error")
+      throw { kind: "micTest", message: "The microphone is in use by another program in exclusive mode." };
+    return 1;
+  },
+  stop_mic_test: () => undefined,
 };
 
 export async function invoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {

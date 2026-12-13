@@ -22,6 +22,7 @@ import {
   updateSettings,
 } from "../api";
 import { HotkeyInput } from "../components/HotkeyInput";
+import MicTest from "../components/MicTest";
 import {
   DriveIcon,
   FolderIcon,
@@ -33,7 +34,14 @@ import {
 } from "../components/Icons";
 import { errorMessage } from "../lib/errors";
 import { isDocumentHidden, onVisibilityChange } from "../lib/visibility";
-import type { AudioApp, AudioDevice, AudioSettings, BitratePreset, Settings as AppSettings } from "../types";
+import type {
+  AudioApp,
+  AudioDevice,
+  AudioSettings,
+  BitratePreset,
+  MicNoiseGate,
+  Settings as AppSettings,
+} from "../types";
 import About from "./About";
 
 const MIN_CLIP_SECONDS = 15;
@@ -50,6 +58,12 @@ const MAX_ALLOWED_APPS = 6;
 export const AUDIO_APPS_REFRESH_MS = 3000;
 /** Select value for "No microphone" (device ids are never empty). */
 const NO_MIC = "";
+/** Noise gate threshold range and default (the backend clamps to the same range). */
+const GATE_MIN_DB = -70;
+const GATE_MAX_DB = -10;
+const DEFAULT_GATE: MicNoiseGate = { enabled: false, thresholdDb: -45 };
+/** The microphone's noise gate; absent in settings from older versions. */
+const gateOf = (audio: AudioSettings): MicNoiseGate => audio.micNoiseGate ?? DEFAULT_GATE;
 
 export type SectionId = "recording" | "audio" | "games" | "hotkey" | "storage" | "about";
 const SECTIONS: { id: SectionId; label: string; icon: ReactNode }[] = [
@@ -136,6 +150,7 @@ export default function Settings({ settings, onChange, initialSection = "recordi
   const [legacy, setLegacy] = useState(false);
   const [lengthDraft, setLengthDraft] = useState(String(settings.clipSeconds));
   const [volumeDraft, setVolumeDraft] = useState(settings.audio.micVolume);
+  const [thresholdDraft, setThresholdDraft] = useState(gateOf(settings.audio).thresholdDb);
   const [pendingDir, setPendingDir] = useState<string | null>(null);
   const [moving, setMoving] = useState(false);
   const [exeDraft, setExeDraft] = useState("");
@@ -150,6 +165,8 @@ export default function Settings({ settings, onChange, initialSection = "recordi
   }, [settings]);
   useEffect(() => setLengthDraft(String(settings.clipSeconds)), [settings.clipSeconds]);
   useEffect(() => setVolumeDraft(settings.audio.micVolume), [settings.audio.micVolume]);
+  const savedThreshold = gateOf(settings.audio).thresholdDb;
+  useEffect(() => setThresholdDraft(savedThreshold), [savedThreshold]);
 
   /** Queues a change; resolves true when it was saved (or there was nothing to save). */
   const run = useCallback(
@@ -291,6 +308,22 @@ export default function Settings({ settings, onChange, initialSection = "recordi
 
   function commitVolume() {
     void setAudio("micVolume", volumeDraft).then(() => setVolumeDraft(confirmed.current.audio.micVolume));
+  }
+
+  /** Changes the noise gate (keeping its other field). */
+  const setGate = (patch: Partial<MicNoiseGate>) =>
+    update((s) => {
+      const gate = gateOf(s.audio);
+      const next = { ...gate, ...patch };
+      return next.enabled === gate.enabled && next.thresholdDb === gate.thresholdDb
+        ? s
+        : { ...s, audio: { ...s.audio, micNoiseGate: next } };
+    });
+
+  function commitThreshold() {
+    void setGate({ thresholdDb: thresholdDraft }).then(() =>
+      setThresholdDraft(gateOf(confirmed.current.audio).thresholdDb),
+    );
   }
 
   // ---- Lists ----
@@ -547,6 +580,11 @@ export default function Settings({ settings, onChange, initialSection = "recordi
             setVolumeDraft={setVolumeDraft}
             onMicrophone={(id) => void setAudio("microphone", id)}
             onCommitVolume={commitVolume}
+            onSuppression={(on) => void setAudio("micNoiseSuppression", on ? "on" : "off")}
+            onGate={(enabled) => void setGate({ enabled })}
+            thresholdDraft={thresholdDraft}
+            setThresholdDraft={setThresholdDraft}
+            onCommitThreshold={commitThreshold}
             onAllow={(exe) => void addAllowed(exe)}
             onDisallow={removeAllowed}
             onAddTyped={addTypedApp}
@@ -839,6 +877,11 @@ function AudioSection({
   setVolumeDraft,
   onMicrophone,
   onCommitVolume,
+  onSuppression,
+  onGate,
+  thresholdDraft,
+  setThresholdDraft,
+  onCommitThreshold,
   onAllow,
   onDisallow,
   onAddTyped,
@@ -856,12 +899,19 @@ function AudioSection({
   setVolumeDraft: (n: number) => void;
   onMicrophone: (id: string | null) => void;
   onCommitVolume: () => void;
+  onSuppression: (on: boolean) => void;
+  onGate: (enabled: boolean) => void;
+  thresholdDraft: number;
+  setThresholdDraft: (db: number) => void;
+  onCommitThreshold: () => void;
   onAllow: (exe: string) => void;
   onDisallow: (exe: string) => void;
   onAddTyped: () => void;
 }) {
   const mic = settings.audio.microphone;
   const allowed = settings.audio.allowedApps;
+  const gate = gateOf(settings.audio);
+  const thresholdFill = ((thresholdDraft - GATE_MIN_DB) / (GATE_MAX_DB - GATE_MIN_DB)) * 100;
 
   // Every application with sound (playing ones first, as listed), then allowed ones that
   // have none right now, so they can still be switched off.
@@ -933,6 +983,42 @@ function AudioSection({
           />
           <span className="ow-range-value">{volumeDraft}</span>
         </Setting>
+        <SwitchSetting
+          id="settings-noise-suppression"
+          label="Noise suppression"
+          description="Removes steady background noise such as fans, hum and keyboard clatter from your voice."
+          checked={settings.audio.micNoiseSuppression === "on"}
+          disabled={mic === null}
+          onChange={onSuppression}
+        />
+        <SwitchSetting
+          id="settings-noise-gate"
+          label="Noise gate"
+          description="Silences the microphone while you are not speaking: it opens when your voice is louder than the threshold."
+          checked={gate.enabled}
+          disabled={mic === null}
+          onChange={onGate}
+        />
+        <Setting label="Gate threshold" htmlFor="settings-gate-threshold" wide>
+          <input
+            id="settings-gate-threshold"
+            className="ow-range"
+            type="range"
+            min={GATE_MIN_DB}
+            max={GATE_MAX_DB}
+            step={1}
+            value={thresholdDraft}
+            aria-valuetext={`${thresholdDraft} dB`}
+            style={{ "--fill": `${thresholdFill}%` } as CSSProperties}
+            disabled={mic === null || !gate.enabled}
+            onChange={(e) => setThresholdDraft(Number(e.target.value))}
+            onPointerUp={onCommitThreshold}
+            onKeyUp={onCommitThreshold}
+            onBlur={onCommitThreshold}
+          />
+          <span className="ow-range-value ow-range-db">{thresholdDraft} dB</span>
+        </Setting>
+        <MicTest disabled={mic === null} gateEnabled={gate.enabled} thresholdDb={thresholdDraft} />
       </div>
 
       <fieldset className="ow-card-group" disabled={legacy}>

@@ -11,6 +11,10 @@ vi.mock("../api", () => ({
   listMicrophones: vi.fn(),
   listAudioApps: vi.fn(),
   getAbout: vi.fn(),
+  startMicTest: vi.fn(),
+  stopMicTest: vi.fn(),
+  onMicLevel: vi.fn(async () => () => {}),
+  onMicTestEnded: vi.fn(async () => () => {}),
 }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 
@@ -21,6 +25,8 @@ import {
   listMicrophones,
   moveClipsDir,
   pickFolder,
+  startMicTest,
+  stopMicTest,
   updateSettings,
 } from "../api";
 import Settings, { AUDIO_APPS_REFRESH_MS } from "./Settings";
@@ -266,6 +272,59 @@ describe("Settings", () => {
     await vi.waitFor(() => expect(lastUpdate()?.audio.micVolume).toBe(40));
   });
 
+  it("switches noise suppression on and off", async () => {
+    const user = userEvent.setup();
+    renderSettings({ ...base, audio: { ...base.audio, microphone: "{mic-usb}" } });
+    openSection("Audio");
+    const suppression = screen.getByRole("checkbox", { name: "Noise suppression" });
+    expect(suppression).not.toBeChecked();
+    await user.click(suppression);
+    await vi.waitFor(() => expect(lastUpdate()?.audio.micNoiseSuppression).toBe("on"));
+    await vi.waitFor(() => expect(suppression).toBeChecked());
+    await user.click(suppression);
+    await vi.waitFor(() => expect(lastUpdate().audio.micNoiseSuppression).toBe("off"));
+  });
+
+  it("switches the noise gate on with the default threshold and saves a new threshold on release", async () => {
+    const user = userEvent.setup();
+    renderSettings({ ...base, audio: { ...base.audio, microphone: "{mic-usb}" } });
+    openSection("Audio");
+    const threshold = screen.getByRole("slider", { name: "Gate threshold" });
+    expect(threshold).toBeDisabled();
+    expect(threshold).toHaveValue("-45");
+    expect(screen.getByText("-45 dB")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("checkbox", { name: "Noise gate" }));
+    await vi.waitFor(() => expect(lastUpdate()?.audio.micNoiseGate).toEqual({ enabled: true, thresholdDb: -45 }));
+    await vi.waitFor(() => expect(threshold).toBeEnabled());
+
+    fireEvent.change(threshold, { target: { value: "-38" } });
+    expect(threshold).toHaveAttribute("aria-valuetext", "-38 dB");
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    fireEvent.pointerUp(threshold);
+    await vi.waitFor(() => expect(lastUpdate().audio.micNoiseGate).toEqual({ enabled: true, thresholdDb: -38 }));
+  });
+
+  it("disables the microphone effects and the test without a microphone", () => {
+    renderSettings();
+    openSection("Audio");
+    expect(screen.getByRole("checkbox", { name: "Noise suppression" })).toBeDisabled();
+    expect(screen.getByRole("checkbox", { name: "Noise gate" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Test microphone" })).toBeDisabled();
+  });
+
+  it("stops a running microphone test when another section is opened", async () => {
+    vi.mocked(startMicTest).mockReset().mockResolvedValue(1);
+    vi.mocked(stopMicTest).mockReset().mockResolvedValue(undefined);
+    const user = userEvent.setup();
+    renderSettings({ ...base, audio: { ...base.audio, microphone: "{mic-usb}" } });
+    openSection("Audio");
+    await user.click(screen.getByRole("button", { name: "Test microphone" }));
+    await screen.findByRole("button", { name: "Stop test" });
+    openSection("Games");
+    expect(stopMicTest).toHaveBeenCalledTimes(1);
+  });
+
   it("lists applications with sound as tick boxes, playing first, and ticks and unticks them", async () => {
     const user = userEvent.setup();
     renderSettings();
@@ -319,7 +378,7 @@ describe("Settings", () => {
       await vi.waitFor(() => expect(listAudioApps).toHaveBeenCalledTimes(2));
       // The rows stay where they were; only the "playing" mark moves.
       await vi.waitFor(() =>
-        expect(screen.getAllByRole("checkbox").map((r) => r.closest("label")?.textContent)).toEqual([
+        expect(within(screen.getByRole("list", { name: "Applications" })).getAllByRole("checkbox").map((r) => r.closest("label")?.textContent)).toEqual([
           "Music Playerplayer.exe",
           "Discorddiscord.exeplaying",
         ]),
@@ -347,12 +406,12 @@ describe("Settings", () => {
     });
     await screen.findByText("playing", { selector: ".ow-chip-playing" });
     await vi.waitFor(() =>
-      expect(screen.getAllByRole("checkbox")[1].closest("label")).toHaveTextContent("playing"),
+      expect(within(screen.getByRole("list", { name: "Applications" })).getAllByRole("checkbox")[1].closest("label")).toHaveTextContent("playing"),
     );
     await user.click(screen.getByRole("tab", { name: "Games" }));
     await user.click(screen.getByRole("tab", { name: "Audio" }));
     await vi.waitFor(() =>
-      expect(screen.getAllByRole("checkbox")[0].closest("label")).toHaveTextContent("Discord"),
+      expect(within(screen.getByRole("list", { name: "Applications" })).getAllByRole("checkbox")[0].closest("label")).toHaveTextContent("Discord"),
     );
   });
 

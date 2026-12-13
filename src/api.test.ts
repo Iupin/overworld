@@ -3,7 +3,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
 
-import { completeSetup, getSettings, moveClipsDir, setClipMix } from "./api";
+const listen = vi.fn();
+vi.mock("@tauri-apps/api/event", () => ({ listen: (...args: unknown[]) => listen(...args) }));
+
+import { completeSetup, EVENTS, getSettings, moveClipsDir, onMicLevel, onMicTestEnded, setClipMix, startMicTest, stopMicTest } from "./api";
 
 describe("api command wrappers", () => {
   beforeEach(() => {
@@ -32,5 +35,29 @@ describe("api command wrappers", () => {
   it("sends the selected mix tracks", async () => {
     await setClipMix(7, [1, 3]);
     expect(invoke).toHaveBeenCalledWith("set_clip_mix", { id: 7, tracks: [1, 3] });
+  });
+
+  it("starts and stops the microphone test", async () => {
+    invoke.mockResolvedValueOnce(3);
+    await expect(startMicTest()).resolves.toBe(3);
+    expect(invoke).toHaveBeenCalledWith("start_mic_test");
+    await stopMicTest();
+    expect(invoke).toHaveBeenLastCalledWith("stop_mic_test");
+  });
+});
+
+describe("api events", () => {
+  it("names the microphone test events as the backend emits them", async () => {
+    listen.mockResolvedValue(() => {});
+    expect(EVENTS.micLevel).toBe("mic-level");
+    expect(EVENTS.micTestEnded).toBe("mic-test-ended");
+    const levels: unknown[] = [];
+    await onMicLevel((l) => levels.push(l));
+    expect(listen).toHaveBeenCalledWith("mic-level", expect.any(Function));
+    const handler = listen.mock.calls[0][1] as (e: { payload: unknown }) => void;
+    handler({ payload: { id: 1, db: -20, peakDb: -10, gateOpen: true, playback: true } });
+    expect(levels).toEqual([{ id: 1, db: -20, peakDb: -10, gateOpen: true, playback: true }]);
+    await onMicTestEnded(() => {});
+    expect(listen).toHaveBeenLastCalledWith("mic-test-ended", expect.any(Function));
   });
 });

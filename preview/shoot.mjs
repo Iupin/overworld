@@ -76,6 +76,21 @@ for (const [label, id] of [["Recording", "recording"], ["Audio", "audio"], ["Gam
 scene("settings-audio-dark-1920", "theme=dark", { width: 1920, actions: [click(".ow-rail-settings"), wait(400), sectionTab("Audio"), wait(800)] });
 scene("settings-recording-960", "theme=default", { width: 960, actions: [click(".ow-rail-settings"), wait(600)] });
 scene("settings-audio-960", "theme=default", { width: 960, actions: [click(".ow-rail-settings"), wait(400), sectionTab("Audio"), wait(800)] });
+// Microphone test (Settings → Audio): idle, running with the gate marker, and an error.
+const audioSection = [click(".ow-rail-settings"), wait(400), sectionTab("Audio"), wait(800)];
+const showMicTest = evaluate("document.querySelector('.ow-mic-test').scrollIntoView({ block: 'center' })");
+const micLevel = (db, peakDb, gateOpen) =>
+  evaluate(`window.__harness.emit("mic-level", { id: 1, db: ${db}, peakDb: ${peakDb}, gateOpen: ${gateOpen}, playback: true })`);
+scene("mic-test-idle-1280", "theme=bright", { actions: [...audioSection, showMicTest, wait(300)] });
+scene("mic-test-running-gate-open-1280", "theme=bright&gate=on", {
+  actions: [...audioSection, showMicTest, { do: "clickText", selector: ".ow-mic-test button", text: "Test microphone" }, wait(300), micLevel(-24.6, -14.2, true), wait(300)],
+});
+scene("mic-test-running-gate-closed-dark-1280", "theme=dark&gate=on", {
+  actions: [...audioSection, showMicTest, { do: "clickText", selector: ".ow-mic-test button", text: "Test microphone" }, wait(300), micLevel(-55.3, -31, false), wait(300)],
+});
+scene("mic-test-error-1280", "theme=default&mic=error", {
+  actions: [...audioSection, showMicTest, { do: "clickText", selector: ".ow-mic-test button", text: "Test microphone" }, wait(400)],
+});
 scene("about-1280", "theme=dark", { actions: [click(".ow-rail-about"), wait(800)] });
 scene("about-960", "theme=default", { width: 960, actions: [click(".ow-rail-about"), wait(800)] });
 scene("setup-1280", "setup=1", { ready: ".ow-setup-card" });

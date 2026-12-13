@@ -67,6 +67,42 @@ export interface AudioSettings {
   micVolume: number;
   /** Exe file names, lowercase, e.g. "discord.exe". */
   allowedApps: string[];
+  /** RNNoise noise suppression on the microphone. Absent = "off". */
+  micNoiseSuppression?: MicNoiseSuppression;
+  /** Noise gate on the microphone. Absent = off at -45 dB. */
+  micNoiseGate?: MicNoiseGate;
+}
+
+export type MicNoiseSuppression = "off" | "on";
+
+export interface MicNoiseGate {
+  enabled: boolean;
+  /** dBFS RMS at which the gate opens, -70..-10 (the backend clamps); it closes 6 dB lower. */
+  thresholdDb: number;
+}
+
+/** Payload of the `mic-level` event, about 25 times a second during a microphone test. */
+export interface MicLevel {
+  /** The test it belongs to (as `startMicTest` resolved). */
+  id: number;
+  /** After volume and suppression, before the gate: dBFS RMS of the last 40 ms; -100 = silence. */
+  db: number;
+  /** Sample peak, held for a second then falling, dBFS. */
+  peakDb: number;
+  /** Whether the noise gate is open (always true with the gate off). */
+  gateOpen: boolean;
+  /** Whether the sound is played back (false while a recording would capture it). */
+  playback: boolean;
+}
+
+export type MicTestEndReason = "stopped" | "timeout" | "error";
+
+/** Payload of the `mic-test-ended` event. */
+export interface MicTestEnded {
+  id: number;
+  reason: MicTestEndReason;
+  /** For "error": what happened, for the user. */
+  message: string | null;
 }
 
 export interface AudioDevice {
@@ -175,7 +211,9 @@ export type AppErrorKind =
   /** Recording is off; the message says why (e.g. "Finish setup first"). */
   | "recordingOff"
   /** Another save (hotkey, tray or the header button) is still running. */
-  | "saveInProgress";
+  | "saveInProgress"
+  /** The microphone test could not start; the message says why. */
+  | "micTest";
 
 /** What a rejected command promise carries (Rust `AppError`). */
 export interface AppError {

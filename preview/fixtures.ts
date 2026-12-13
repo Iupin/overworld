@@ -4,6 +4,8 @@
 //   setup=1                        first run (Setup view)
 //   clips=normal|empty|unavailable the library (unavailable: the clips folder is gone)
 //   mix=pending                    a mix change never finishes (the "Updating mix…" state)
+//   gate=on                        the microphone's noise suppression and gate are on
+//   mic=error                      the microphone test cannot start (device in use)
 // Fictional games only; all artwork is generated (art.ts).
 
 import type { About, AudioApp, AudioDevice, Clip, GameCount, RecorderStatus, Settings, Theme } from "../src/types";
@@ -101,7 +103,13 @@ export const settings: Settings = {
   manualGames: ["C:\\Games\\Tidebreaker\\Tidebreaker.exe"],
   ignoredExes: ["launcher.exe", "overlay-helper.exe"],
   forceLegacyCapture: false,
-  audio: { microphone: "{mic-usb}", micVolume: 80, allowedApps: ["voicechat.exe"] },
+  audio: {
+    microphone: "{mic-usb}",
+    micVolume: 80,
+    allowedApps: ["voicechat.exe"],
+    micNoiseSuppression: params.get("gate") === "on" ? "on" : "off",
+    micNoiseGate: { enabled: params.get("gate") === "on", thresholdDb: -42 },
+  },
   saveSound: true,
   ingameNotification: true,
 };
