@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW, KillTimer,
     PostQuitMessage, RegisterClassW, SetTimer, ShowWindow, TranslateMessage, CS_HREDRAW,
     CS_VREDRAW, CW_USEDEFAULT, MSG, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_DESTROY, WM_PAINT,
-    WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 const TIMER_ID: usize = 1;
@@ -104,7 +104,7 @@ fn main() -> windows::core::Result<()> {
             WINDOW_EX_STYLE(0),
             class_name,
             w!("Overworld end-to-end test window"),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             640,
@@ -114,7 +114,8 @@ fn main() -> windows::core::Result<()> {
             None,
             None,
         )?;
-        // Shown without taking the focus from whatever the user is doing.
+        // Created hidden (no WS_VISIBLE, which would show and activate it), then shown with
+        // SW_SHOWNOACTIVATE so the test never takes the focus from whatever the user is doing.
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(Some(hwnd), TIMER_ID, 16, None);
         let mut msg = MSG::default();

@@ -317,6 +317,148 @@ fn a_start_while_another_game_is_current_replaces_it() {
 }
 
 #[test]
+fn a_start_replacing_another_game_shows_the_default_theme_at_once() {
+    let (f, release) = Fixture::gated();
+    let f = f.with_recorder();
+    f.engine.on_detect(started("steam:1", 7));
+    release.send(()).unwrap();
+    eventually("first theme", || {
+        f.shell.themes() == [Some("steam:1".to_string())]
+    });
+    f.engine.on_detect(started("steam:2", 9));
+    // The second fetch is still waiting: the old game's theme must not linger meanwhile.
+    assert_eq!(f.shell.themes(), [Some("steam:1".to_string()), None]);
+    release.send(()).unwrap();
+    eventually("second theme", || {
+        f.shell.themes() == [Some("steam:1".to_string()), None, Some("steam:2".to_string())]
+    });
+}
+
+#[test]
+fn a_second_start_of_the_same_game_keeps_its_theme() {
+    let f = Fixture::new().with_recorder();
+    f.engine.on_detect(started("steam:1", 7));
+    eventually("theme", || f.shell.themes().len() == 1);
+    f.engine.on_detect(started("steam:1", 8));
+    settle();
+    assert!(
+        !f.shell.themes().contains(&None),
+        "{:?}",
+        f.shell.themes()
+    );
+}
+
+/// A re-probe that answers from a script (`true` = an encoder works), counting its calls,
+/// noting the thread it ran on, and optionally waiting for the test before answering.
+struct Reprobes {
+    answers: Mutex<Vec<bool>>,
+    calls: Mutex<u32>,
+    threads: Mutex<Vec<std::thread::ThreadId>>,
+    gate: Mutex<Option<Receiver<()>>>,
+}
+
+impl Reprobes {
+    fn new(answers: &[bool], gate: Option<Receiver<()>>) -> Arc<Self> {
+        Arc::new(Reprobes {
+            answers: Mutex::new(answers.iter().rev().copied().collect()),
+            calls: Mutex::new(0),
+            threads: Mutex::new(Vec::new()),
+            gate: Mutex::new(gate),
+        })
+    }
+
+    fn install(self: &Arc<Self>, engine: &Engine<FakeRecorder>) {
+        let me = self.clone();
+        engine.set_reprobe(Arc::new(move || {
+            *lock(&me.calls) += 1;
+            lock(&me.threads).push(std::thread::current().id());
+            if let Some(gate) = lock(&me.gate).as_ref() {
+                let _ = gate.recv_timeout(Duration::from_secs(5));
+            }
+            let works = lock(&me.answers).pop().unwrap_or(false);
+            works.then(FakeRecorder::default)
+        }));
+    }
+
+    fn calls(&self) -> u32 {
+        *lock(&self.calls)
+    }
+}
+
+fn no_encoder() -> RecorderStatus {
+    RecorderStatus::Failed {
+        message: NO_ENCODER_MESSAGE.into(),
+    }
+}
+
+#[test]
+fn without_an_encoder_the_next_game_start_probes_again_in_the_background() {
+    let f = Fixture::new();
+    let probes = Reprobes::new(&[false, true], None);
+    probes.install(&f.engine);
+    f.engine.set_no_encoder();
+
+    f.engine.on_detect(started("steam:1", 7));
+    eventually("first re-probe", || probes.calls() == 1);
+    settle();
+    assert!(f.engine.recorder().is_none());
+    assert_eq!(f.engine.status(), no_encoder());
+    f.engine.on_detect(DetectEvent::GameStopped);
+
+    f.engine.on_detect(started("steam:2", 9));
+    eventually("recording started", || {
+        f.calls() == ["start steam:2 pid 9 fps 60"]
+    });
+    assert_eq!(probes.calls(), 2);
+    assert_eq!(f.engine.status(), buffering("steam:2"));
+    eventually("status shown", || {
+        f.shell.statuses().last() == Some(&buffering("steam:2"))
+    });
+    let test_thread = std::thread::current().id();
+    assert!(lock(&probes.threads).iter().all(|t| *t != test_thread));
+}
+
+#[test]
+fn only_one_re_probe_runs_at_a_time() {
+    let f = Fixture::new();
+    let (release, gate) = mpsc::sync_channel(0);
+    let probes = Reprobes::new(&[true], Some(gate));
+    probes.install(&f.engine);
+    f.engine.set_no_encoder();
+
+    f.engine.on_detect(started("steam:1", 7));
+    eventually("re-probe running", || probes.calls() == 1);
+    f.engine.on_detect(started("steam:2", 9));
+    f.engine
+        .on_detect(DetectEvent::TargetChanged { target: target(10) });
+    settle();
+    assert_eq!(probes.calls(), 1, "a second probe must not start");
+    release.send(()).unwrap();
+    // The recording starts for the game current when the probe ends, at its latest target.
+    eventually("recording started", || {
+        f.calls() == ["start steam:2 pid 10 fps 60"]
+    });
+}
+
+#[test]
+fn a_re_probe_that_ends_after_the_game_stopped_starts_nothing() {
+    let f = Fixture::new();
+    let (release, gate) = mpsc::sync_channel(0);
+    let probes = Reprobes::new(&[true], Some(gate));
+    probes.install(&f.engine);
+    f.engine.set_no_encoder();
+
+    f.engine.on_detect(started("steam:1", 7));
+    eventually("re-probe running", || probes.calls() == 1);
+    f.engine.on_detect(DetectEvent::GameStopped);
+    release.send(()).unwrap();
+    eventually("recorder installed", || f.engine.recorder().is_some());
+    settle();
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+    assert_eq!(f.engine.status(), RecorderStatus::Idle);
+}
+
+#[test]
 fn foreground_reports_go_to_the_recorder() {
     let f = Fixture::new().with_recorder();
     f.engine.on_detect(started("steam:1", 7));

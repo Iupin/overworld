@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+﻿import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { AudioDevice, Settings } from "../types";
@@ -34,7 +34,7 @@ describe("Setup", () => {
   it("has the four inputs with their defaults", async () => {
     render(<Setup onComplete={() => {}} />);
     expect(screen.getByRole("button", { name: "Browse" })).toBeInTheDocument();
-    expect(screen.getByLabelText("Save hotkey")).toHaveValue("Alt+F10");
+    expect(screen.getByLabelText("Save hotkey")).toHaveValue("Ctrl+Shift+F8");
     expect(screen.getByLabelText("Clip length (seconds)")).toHaveValue(30);
     expect(await screen.findByLabelText("Microphone")).toHaveValue("{mic-array}");
   });
@@ -81,7 +81,7 @@ describe("Setup", () => {
     await chooseFolder(user);
     await user.click(screen.getByRole("button", { name: "Finish" }));
 
-    expect(completeSetup).toHaveBeenCalledWith("D:\\Clips", "Alt+F10", 30, "{mic-array}");
+    expect(completeSetup).toHaveBeenCalledWith("D:\\Clips", "Ctrl+Shift+F8", 30, "{mic-array}");
     expect(onComplete).toHaveBeenCalledWith(finished);
   });
 
@@ -93,7 +93,7 @@ describe("Setup", () => {
     await chooseFolder(user);
     await user.click(screen.getByRole("button", { name: "Finish" }));
 
-    expect(completeSetup).toHaveBeenCalledWith("D:\\Clips", "Alt+F10", 30, null);
+    expect(completeSetup).toHaveBeenCalledWith("D:\\Clips", "Ctrl+Shift+F8", 30, null);
   });
 
   it("shows an error from completeSetup", async () => {

@@ -90,12 +90,7 @@ const REASON_LINES: usize = 6;
 /// `exit code <n>; <last stderr lines joined by " | ">` (`no exit code` when the process
 /// ended without one, `no output` when stderr was empty).
 pub fn failure_reason(code: Option<i32>, stderr: &str) -> String {
-    let lines: Vec<&str> = stderr
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    let tail = lines[lines.len().saturating_sub(REASON_LINES)..].join(" | ");
+    let tail = crate::applog::last_lines(stderr, REASON_LINES);
     let code = code.map_or_else(|| "no exit code".to_string(), |c| format!("exit code {c}"));
     if tail.is_empty() {
         format!("{code}; no output")

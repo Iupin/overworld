@@ -61,8 +61,13 @@ impl LogFile {
     }
 
     /// Appends one line (a newline is added). Write failures are ignored: logging must
-    /// never break the app.
+    /// never break the app. If the file is not open (reopening it after a rotation
+    /// failed, e.g. while another program held it), opening it is tried again first, so
+    /// logging resumes once that works.
     pub fn write_line(&mut self, line: &str) {
+        if self.file.is_none() {
+            self.reopen();
+        }
         let bytes = line.len() as u64 + 1;
         if self.size > 0 && self.size + bytes > self.cap {
             self.rotate();
@@ -88,6 +93,14 @@ impl LogFile {
             .ok();
         self.size = 0;
     }
+
+    /// Opens the file again for appending; on failure it stays closed until the next try.
+    fn reopen(&mut self) {
+        if let Ok(file) = OpenOptions::new().create(true).append(true).open(&self.path) {
+            self.size = file.metadata().map_or(0, |m| m.len());
+            self.file = Some(file);
+        }
+    }
 }
 
 /// `2026-12-13 10:15:00.123 [WARN] message`, with line breaks in the message flattened so
@@ -110,6 +123,12 @@ pub fn last_lines(text: &str, n: usize) -> String {
     lines[lines.len().saturating_sub(n)..].join(" | ")
 }
 
+/// Writes one line to `out` (stderr in the app), ignoring failures: unlike `eprintln!`,
+/// which panics when stderr cannot be written, logging must never stop the app.
+pub fn write_console_line(out: &mut impl Write, line: &str) {
+    let _ = writeln!(out, "{line}");
+}
+
 static LOG: OnceLock<Mutex<LogFile>> = OnceLock::new();
 
 /// Starts logging to `<dir>\overworld.log`. Later calls do nothing. On failure lines keep
@@ -122,7 +141,10 @@ pub fn init(dir: &Path) {
         Ok(file) => {
             let _ = LOG.set(Mutex::new(file));
         }
-        Err(e) => eprintln!("cannot open the log file in {}: {e}", dir.display()),
+        Err(e) => write_console_line(
+            &mut std::io::stderr(),
+            &format!("cannot open the log file in {}: {e}", dir.display()),
+        ),
     }
 }
 
@@ -131,7 +153,7 @@ pub fn log(level: Level, message: &str) {
         .format("%Y-%m-%d %H:%M:%S%.3f")
         .to_string();
     let line = format_line(&timestamp, level, message);
-    eprintln!("{line}");
+    write_console_line(&mut std::io::stderr(), &line);
     if let Some(file) = LOG.get() {
         file.lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -202,6 +224,69 @@ mod tests {
         assert!(!previous.contains("line 49"));
         // Only the two generations exist.
         assert_eq!(fs::read_dir(dir.path().join("logs")).unwrap().count(), 2);
+    }
+
+    /// A stderr that is gone (a release build has no console; a closed pipe).
+    struct BrokenStream;
+
+    impl Write for BrokenStream {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("the stream is closed"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::other("the stream is closed"))
+        }
+    }
+
+    #[test]
+    fn a_broken_stderr_does_not_panic() {
+        write_console_line(&mut BrokenStream, "encoder chosen");
+        let mut ok = Vec::new();
+        write_console_line(&mut ok, "encoder chosen");
+        assert_eq!(ok, b"encoder chosen\n");
+    }
+
+    #[test]
+    fn a_failed_reopen_is_retried_on_later_writes() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overworld.log");
+        let mut log = LogFile::open(&path, 1000).unwrap();
+        log.write_line("first");
+        // As after a rotation whose reopen failed.
+        log.file = None;
+        // Another process holds the file exclusively: reopening fails.
+        let blocker = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        log.write_line("lost while the file is held");
+        drop(blocker);
+        log.write_line("second");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "first\nsecond\n");
+    }
+
+    #[test]
+    fn a_rotation_whose_reopen_failed_recovers() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overworld.log");
+        let mut log = LogFile::open(&path, 30).unwrap();
+        log.write_line("a line of twenty-two");
+        // Close our handle so the blocker can take the file exclusively, as if the file
+        // had been closed for the rotation.
+        log.file = None;
+        let blocker = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        log.write_line("triggers a rotation that cannot reopen");
+        drop(blocker);
+        log.write_line("after");
+        let current = fs::read_to_string(&path).unwrap();
+        assert!(current.ends_with("after\n"), "{current}");
     }
 
     #[test]

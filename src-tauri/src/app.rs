@@ -55,8 +55,11 @@ pub const FFMPEG_LICENSE_PLACEHOLDER: &str = "FFmpeg is licensed under the GNU L
      Public License, version 3 (LGPL v3). Overworld runs an unmodified LGPL build of FFmpeg \
      as a separate program. The full licence text is installed with Overworld.";
 const NO_GAME_MESSAGE: &str = "No game is being recorded";
-/// Environment variable that moves the app's data folder (settings, library, caches, log
-/// and the recording buffer) elsewhere, for development and tests.
+/// Developer and testing switch, not a user setting: an environment variable that moves
+/// the app's data folder (settings, library, caches, log, the recording buffer and the
+/// WebView2 profile) elsewhere, so a development or test run shares nothing with the
+/// installed app's profile. While it is set, autostart is not managed (the installed app's
+/// autostart entry is left as it is; see [`apply_autostart`]). Logged at startup when set.
 pub const DATA_DIR_ENV: &str = "OVERWORLD_DATA_DIR";
 
 /// The folder named by [`DATA_DIR_ENV`], if set and not empty.
@@ -251,6 +254,12 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
         data_dir.display(),
         if overridden.is_some() { format!(" (from {DATA_DIR_ENV})") } else { String::new() }
     ));
+    if overridden.is_some() {
+        applog::info(&format!(
+            "{DATA_DIR_ENV} is set: a developer/testing switch; this run uses its own data \
+             folder and does not manage autostart"
+        ));
+    }
     let settings = settings::load(&paths.settings_file);
     let library = match Library::open(&paths.db_file) {
         Ok(library) => {
@@ -1127,7 +1136,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(calls, vec!["Alt+F10".to_string()]);
+        assert_eq!(calls, vec!["Ctrl+Shift+F8".to_string()]);
         assert!(settings::load(&file).setup_complete);
     }
 

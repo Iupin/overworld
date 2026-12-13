@@ -528,7 +528,8 @@ a clip.
 ### Hotkey must include a modifier unless it is F1–F24
 
 **Decision.** A save hotkey must include Ctrl, Alt, Shift or the Windows key, unless the key is a
-function key F1–F24. The default is Alt+F10. The UI's hotkey field already ignores a bare letter,
+function key F1–F24. The default is Ctrl+Shift+F8 (changed from Alt+F10 in Task 17: NVIDIA's
+overlay holds Alt+F10 on most NVIDIA systems, so it failed to register there). The UI's hotkey field already ignores a bare letter,
 digit or Space. The backend hotkey parser (not built yet) must apply the same rule and accept what
 the UI produces: the `Super+` prefix for the Windows key, browser key names such as `ArrowUp` and
 `PageDown`, and letters and digits by physical key.

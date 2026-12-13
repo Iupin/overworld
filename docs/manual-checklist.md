@@ -33,7 +33,7 @@ profile then live there, and autostart is left alone). The log is
 | 8 | Change frame rate / maximum height / bitrate while a game runs | Takes effect at the next game start, not mid-game | NOT RUN — for the owner. Covered by unit test `quality_settings_apply_at_the_next_game_start` |
 | 9 | Alt-tab to other windows during recording, then save | Other windows never appear in the clip (window capture) | NOT RUN — for the owner |
 | 10 | Resize the game window (or change its resolution) mid-recording, then save across the change (Review Focus 3) | Recording continues; the clip plays across the change | NOT RUN — for the owner |
-| 11 | Quit the game | Header returns to `Idle`, the default theme returns, no `ffmpeg.exe` is left | NOT RUN — for the owner with a game. With the test window: idle 1.0–1.3 s after the window closed, default theme emitted, both ffmpeg processes gone (end-to-end test) |
+| 11 | Quit the game | Header returns to `Idle`, the default theme returns, no `ffmpeg.exe` is left | NOT RUN — for the owner with a game. With the test window: idle 1.2–1.4 s after the window closed, default theme emitted, both ffmpeg processes gone (end-to-end test) |
 | 12 | A game window that stays static (paused menu) for a while, then save | Known limit: window capture delivers no frames while the picture does not change; the clip ends where the picture stopped | NOT RUN — for the owner (the test window animates continuously by design) |
 | 13 | Exclusive-fullscreen game | Recording works; the hotkey still saves (some games swallow hotkeys) | NOT RUN — for the owner |
 | 14 | Watch for a yellow capture border around the game window, or a capture permission prompt | No prompt. Border: unknown (ffmpeg's `display_border` is off by default; whether Windows honours that for an unpackaged app is unverified) | NOT RUN — for the owner. The end-to-end test recorded without any prompt blocking it (segments arrived ~0.4 s after start); whether a border was drawn could not be seen |
@@ -67,7 +67,7 @@ profile then live there, and autostart is left alone). The log is
 | 27 | Windows 10 machine | Monitor capture and system sound; Settings shows the legacy note | NOT RUN — for the owner (no Windows 10 machine) |
 | 28 | AMD or Intel GPU | The log shows `encoder chosen: h264_amf` / `h264_qsv`, or each rejected encoder with its exit code and ffmpeg's last lines, then a working fallback | NOT RUN — for the owner (development machine is NVIDIA only). On this machine the log showed `encoder chosen: h264_nvenc` |
 | 29 | Second monitor: game on the second monitor | Recording follows the game's window | NOT RUN — for the owner |
-| 30 | No working encoder (e.g. ffmpeg missing) | Header shows `No working video encoder`; the probe runs again at the next start | VERIFIED in release smoke run 3 (no ffmpeg beside the exe): page text showed the message, the log showed each encoder rejected with its reason; nothing is cached for a failure (unit test `none_result_is_not_cached`) |
+| 30 | No working encoder (e.g. ffmpeg missing) | Header shows `No working video encoder`; the probes run again in the background when the next game starts (and at the next app start); if an encoder then works, that game is recorded | VERIFIED in release smoke run 3 (no ffmpeg beside the exe): page text showed the message, the log showed each encoder rejected with its reason; nothing is cached for a failure (unit test `none_result_is_not_cached`) |
 
 ## End-to-end test (no game)
 
@@ -80,10 +80,10 @@ Graphics Capture of the window through the bundled ffmpeg, WASAPI process loopba
 window and checks the recorder returns to Idle with no ffmpeg left.
 
 
-Last results (2026-12-13, NVIDIA RTX, Windows build 26300): 6 runs, all passed. Window start
+Last results (2026-12-13, NVIDIA RTX, Windows build 26300): 7 runs, all passed. Window start
 → `Buffering` 2.11 s; → first 1-s video segment 2.42–2.51 s; clip 9.00–10.00 s, 540–600
 decoded frames (60 fps, no dropped frames with the animated window); streams: H.264 video,
-audio 0 `Mix` (default), audio 1 `Game`; window closed → `Idle` 1.21–1.36 s; both ffmpeg
+audio 0 `Mix` (default), audio 1 `Game`; window closed → `Idle` 1.2–1.4 s; both ffmpeg
 processes gone; no consent prompt. A yellow capture border could not be observed.
 
 ## Smoke runs (2026-12-13, all with `OVERWORLD_DATA_DIR` set to a temporary folder)
@@ -96,7 +96,7 @@ logging on), plus the log file and the process output.
 | Run | Build | Profile | Observed |
 |-----|-------|---------|----------|
 | 1 | debug + Vite dev server | empty | Setup screen rendered (microphones listed); log: library opened, `encoder chosen: h264_nvenc`, watcher started; no panics, no capability or CSP errors; only console error: `favicon.ico` 404 from the dev server (harmless). WebView2 profile created inside the temporary folder |
-| 2 | debug + Vite | setup complete, hotkey `Alt+F10` | Library rendered, status `Idle`; log: `save hotkey Alt+F10 not registered: hotkey Alt+F10 is already in use` (another program on this machine holds Alt+F10, the default) and a notification was requested; autostart left unchanged |
+| 2 | debug + Vite | setup complete, hotkey `Alt+F10` | Library rendered, status `Idle`; log: `save hotkey Alt+F10 not registered: hotkey Alt+F10 is already in use` (another program on this machine holds Alt+F10, the default at the time; NVIDIA's overlay holds it on most NVIDIA systems, so the default is now `Ctrl+Shift+F8`) and a notification was requested; autostart left unchanged |
 | 2b | debug + Vite | same, hotkey `Ctrl+Alt+Shift+F11` | log: `save hotkey registered: Ctrl+Alt+Shift+F11`; encoder taken from the cache |
 | 3 | release (`tauri build --no-bundle`), Vite stopped, no ffmpeg beside the exe | setup complete | Page served from `http://tauri.localhost/` with the configured CSP header; zero console errors; header shows `No working video encoder`; log lists each rejected encoder with its reason, then the error |
 | 3b/3c | release | same | An image in the thumbnails folder loads through `http://asset.localhost/…` under the CSP, also with a `?v=` query (the player's cache-busting form) |

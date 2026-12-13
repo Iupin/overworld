@@ -6,7 +6,8 @@ import { HotkeyInput } from "../components/HotkeyInput";
 import { errorMessage } from "../lib/errors";
 import type { AudioDevice, Settings } from "../types";
 
-const DEFAULT_HOTKEY = "Alt+F10";
+// Not Alt+F10: NVIDIA's overlay holds it on most NVIDIA systems.
+const DEFAULT_HOTKEY = "Ctrl+Shift+F8";
 const DEFAULT_CLIP_SECONDS = 30;
 const MIN_CLIP_SECONDS = 15;
 const MAX_CLIP_SECONDS = 300;

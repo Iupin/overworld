@@ -285,9 +285,11 @@ fn join_error(folder: &Path, temp: &Path, buffer: &Path, stderr: &str) -> AppErr
     }
 }
 
+/// How many trailing stderr lines an ffmpeg error keeps.
+const ERROR_LINES: usize = 5;
+
 fn last_lines(text: &str) -> String {
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    lines[lines.len().saturating_sub(5)..].join("; ")
+    crate::applog::last_lines(text, ERROR_LINES)
 }
 
 /// `<thumbs_dir>\<clip stem>.jpg` (made unique); `None` if it cannot be made.

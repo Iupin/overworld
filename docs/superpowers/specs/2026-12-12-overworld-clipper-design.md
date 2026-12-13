@@ -86,7 +86,7 @@ giving the most confidence in AMD support without AMD hardware.
 
 ### First launch
 A setup screen with four things: the clips folder (folder picker, required), the save
-hotkey (default Alt+F10), the clip length (default 30 seconds), and the microphone
+hotkey (default Ctrl+Shift+F8), the clip length (default 30 seconds), and the microphone
 (a list of the PC's microphones plus "No microphone"; the Windows default microphone is
 pre-selected **(call)**). A "Finish" button is
 disabled until a writable folder is chosen. Setup never appears again once finished;
@@ -269,7 +269,8 @@ Rust modules, each with one job and a narrow interface:
 - Thumbnails live in the app data folder, not beside the clips.
 
 ### 8.6 Hotkey
-- Registered system-wide through Tauri's global shortcut plugin. Default Alt+F10. If
+- Registered system-wide through Tauri's global shortcut plugin. Default Ctrl+Shift+F8 (not Alt+F10, which
+  NVIDIA's overlay holds on most NVIDIA systems). If
   the chosen combination is already taken, Settings says so and keeps the old one.
 - Known limit, to state in the README: a few games running in exclusive fullscreen or
   with aggressive anti-cheat can swallow global hotkeys.

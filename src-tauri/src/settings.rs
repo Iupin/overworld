@@ -19,7 +19,8 @@ impl Default for Settings {
         Settings {
             setup_complete: false,
             clips_dir: None,
-            hotkey: "Alt+F10".to_string(),
+            // Not Alt+F10: NVIDIA's overlay holds it on most NVIDIA systems.
+            hotkey: "Ctrl+Shift+F8".to_string(),
             clip_seconds: 30,
             max_height: 1440,
             fps: 60,
@@ -184,7 +185,8 @@ mod tests {
         let s = Settings::default();
         assert!(!s.setup_complete);
         assert_eq!(s.clips_dir, None);
-        assert_eq!(s.hotkey, "Alt+F10");
+        assert_eq!(s.hotkey, "Ctrl+Shift+F8");
+        assert!(crate::hotkey::validate(&s.hotkey).is_ok());
         assert_eq!(s.clip_seconds, 30);
         assert_eq!(s.fps, 60);
         assert_eq!(s.max_height, 1440);

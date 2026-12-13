@@ -80,17 +80,30 @@ impl Recording for Recorder {
 pub type SettingsSource = Arc<dyn Fn() -> Settings + Send + Sync>;
 /// Builds a game's theme; may block (network). Runs on a thread of its own.
 pub type ThemeFetch = Arc<dyn Fn(&Game) -> Theme + Send + Sync>;
+/// Probes the encoders again and builds the recorder; `None` when still none works.
+/// Blocks (up to ~40 s); the engine runs it on a thread of its own.
+pub type Reprobe<R> = Arc<dyn Fn() -> Option<R> + Send + Sync>;
 
 pub struct Engine<R: Recording> {
     shell: Arc<dyn Shell>,
     settings: SettingsSource,
     fetch_theme: ThemeFetch,
-    /// Set once the encoder is known; never set when no encoder works.
+    /// Set once the encoder is known; not set while no encoder works.
     recorder: OnceLock<R>,
     no_encoder: AtomicBool,
+    /// Probes the encoders again after none worked (see [`Engine::set_reprobe`]).
+    reprobe: Mutex<Option<Reprobe<R>>>,
+    /// A re-probe is running; another is not started.
+    probing: AtomicBool,
+    /// Held around every decision to start or stop the recording (game start and stop on
+    /// the watcher's thread, the end of a re-probe on its own), so they never interleave.
+    /// Taken before `current`.
+    lifecycle: Mutex<()>,
     /// The game the watcher last reported as started. Also held while a theme is emitted,
     /// so a theme for a game that has stopped is never emitted after the default theme.
     current: Mutex<Option<Game>>,
+    /// The current game's latest capture target (for a recording started by a re-probe).
+    target: Mutex<Option<CaptureTarget>>,
     /// Why the last start failed; shown as the status until the next start or stop.
     start_error: Mutex<Option<String>>,
     /// Ids of games whose theme the engine is fetching, so a second sighting does not
@@ -138,7 +151,11 @@ impl<R: Recording> Engine<R> {
             fetch_theme,
             recorder: OnceLock::new(),
             no_encoder: AtomicBool::new(false),
+            reprobe: Mutex::new(None),
+            probing: AtomicBool::new(false),
+            lifecycle: Mutex::new(()),
             current: Mutex::new(None),
+            target: Mutex::new(None),
             start_error: Mutex::new(None),
             theme_fetches: Mutex::new(HashSet::new()),
             theme_locks: Mutex::new(HashMap::new()),
@@ -168,10 +185,18 @@ impl<R: Recording> Engine<R> {
     }
 
     /// Records that no encoder works: the status is `Failed` with [`NO_ENCODER_MESSAGE`]
-    /// for the rest of this run (the probes run again at the next start of the app).
+    /// until a re-probe (see [`Engine::set_reprobe`]) finds one.
     pub fn set_no_encoder(&self) {
         self.no_encoder.store(true, Ordering::SeqCst);
         self.publish(self.status());
+    }
+
+    /// Sets how the encoders are probed again while none works: at each game start, on a
+    /// thread of its own and never two at once (so a first-launch antivirus scan of ffmpeg
+    /// or a driver installed meanwhile does not need an app restart). When it finds one,
+    /// the recorder is installed and the current game, if any, is recorded.
+    pub fn set_reprobe(&self, reprobe: Reprobe<R>) {
+        *lock(&self.reprobe) = Some(reprobe);
     }
 
     pub fn recorder(&self) -> Option<&R> {
@@ -204,6 +229,7 @@ impl<R: Recording> Engine<R> {
         match event {
             DetectEvent::GameStarted { game, target } => self.game_started(game, target),
             DetectEvent::TargetChanged { target } => {
+                let _lifecycle = lock(&self.lifecycle);
                 if lock(&self.current).is_none() {
                     applog::warn("target change without a current game ignored");
                     return;
@@ -212,6 +238,7 @@ impl<R: Recording> Engine<R> {
                     "capture target changed: pid {}, {}x{}, monitor {}",
                     target.pid, target.width, target.height, target.monitor_index
                 ));
+                *lock(&self.target) = Some(target.clone());
                 if let Some(recorder) = self.recorder() {
                     if let Err(e) = recorder.retarget(target) {
                         applog::error(&format!("retarget failed: {e}"));
@@ -223,7 +250,18 @@ impl<R: Recording> Engine<R> {
     }
 
     fn game_started(self: &Arc<Self>, game: Game, target: CaptureTarget) {
-        let previous = lock(&self.current).replace(game.clone());
+        let lifecycle = lock(&self.lifecycle);
+        let previous = {
+            let mut current = lock(&self.current);
+            let previous = current.replace(game.clone());
+            if previous.as_ref().is_some_and(|p| p.id != game.id) {
+                // The old game's theme must not linger while the new one is fetched. Under
+                // the lock: a fetch of the new game finishing now emits after this.
+                self.shell.theme_changed(&theme::default_theme());
+            }
+            previous
+        };
+        *lock(&self.target) = Some(target.clone());
         if let Some(previous) = previous {
             applog::warn(&format!(
                 "{} started while {} was current; recording switches to it",
@@ -234,27 +272,85 @@ impl<R: Recording> Engine<R> {
             "game started: {} ({}), pid {}, {}x{}",
             game.name, game.id, target.pid, target.width, target.height
         ));
-        let had_error = lock(&self.start_error).take().is_some();
         if let Some(recorder) = self.recorder() {
-            // Read now, so frame rate, height and bitrate changes apply from this start.
-            let settings = (self.settings)();
-            if let Err(e) = recorder.start(game.clone(), target, &settings) {
-                let message = format!("Recording could not start: {e}");
-                applog::error(&message);
-                *lock(&self.start_error) = Some(message);
-                self.publish(self.status());
-            } else if had_error {
-                self.publish(self.status());
-            }
+            self.start_recording(recorder, game.clone(), target);
         } else if self.no_encoder.load(Ordering::SeqCst) {
-            applog::warn("not recording: no working video encoder");
+            self.reprobe_in_background();
         } else {
             applog::warn("not recording yet: the encoder is still being chosen");
         }
+        drop(lifecycle);
         self.request_theme(game);
     }
 
+    /// Starts recording `game`, showing why if that fails. The caller holds `lifecycle`.
+    fn start_recording(&self, recorder: &R, game: Game, target: CaptureTarget) {
+        let had_error = lock(&self.start_error).take().is_some();
+        // Read now, so frame rate, height and bitrate changes apply from this start.
+        let settings = (self.settings)();
+        if let Err(e) = recorder.start(game, target, &settings) {
+            let message = format!("Recording could not start: {e}");
+            applog::error(&message);
+            *lock(&self.start_error) = Some(message);
+            self.publish(self.status());
+        } else if had_error {
+            self.publish(self.status());
+        }
+    }
+
+    /// Probes the encoders again on a thread of its own, unless no re-probe is set or one
+    /// is already running. The caller holds `lifecycle`.
+    fn reprobe_in_background(self: &Arc<Self>) {
+        let Some(reprobe) = lock(&self.reprobe).clone() else {
+            applog::warn("not recording: no working video encoder");
+            return;
+        };
+        if self.probing.swap(true, Ordering::SeqCst) {
+            applog::info("not recording yet: the encoders are being probed again");
+            return;
+        }
+        applog::info("no working video encoder: probing the encoders again");
+        let engine = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("overworld-reprobe".into())
+            .spawn(move || {
+                let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reprobe()))
+                    .unwrap_or_else(|_| {
+                        applog::error("the encoder re-probe panicked");
+                        None
+                    });
+                engine.reprobe_finished(found);
+            });
+        if let Err(e) = spawned {
+            self.probing.store(false, Ordering::SeqCst);
+            applog::error(&format!("cannot start the encoder re-probe: {e}"));
+        }
+    }
+
+    /// Installs the recorder a re-probe built and records the current game, if any.
+    fn reprobe_finished(&self, found: Option<R>) {
+        let _lifecycle = lock(&self.lifecycle);
+        self.probing.store(false, Ordering::SeqCst);
+        let Some(recorder) = found else {
+            applog::warn("still no working video encoder; probing again at the next game start");
+            return;
+        };
+        self.set_recorder(recorder);
+        self.no_encoder.store(false, Ordering::SeqCst);
+        let game = self.current_game();
+        let target = lock(&self.target).clone();
+        match (self.recorder(), game, target) {
+            (Some(recorder), Some(game), Some(target)) => {
+                applog::info(&format!("an encoder works now; recording {}", game.name));
+                self.start_recording(recorder, game, target);
+            }
+            _ => applog::info("an encoder works now"),
+        }
+        self.publish(self.status());
+    }
+
     fn game_stopped(&self) {
+        let _lifecycle = lock(&self.lifecycle);
         if lock(&self.current).is_none() {
             applog::warn("game stop without a current game ignored");
             return;
@@ -266,6 +362,7 @@ impl<R: Recording> Engine<R> {
         if lock(&self.start_error).take().is_some() {
             self.publish(self.status());
         }
+        *lock(&self.target) = None;
         let mut current = lock(&self.current);
         *current = None;
         // Under the lock: a theme fetch finishing now cannot emit after this.
@@ -394,6 +491,7 @@ fn log_status(last: Option<&RecorderStatus>, status: &RecorderStatus) {
 }
 
 /// What [`init_recorder`] needs besides the settings.
+#[derive(Clone)]
 pub struct RecorderInit {
     pub ffmpeg: PathBuf,
     pub buffer_root: PathBuf,
@@ -404,11 +502,27 @@ pub struct RecorderInit {
 /// Chooses the encoder (cached for this driver and app version, else probed, which can
 /// take up to ~40 s), logging the choice and every rejected encoder with its reason, then
 /// creates the recorder. With no working encoder the status becomes `Failed`
-/// ([`NO_ENCODER_MESSAGE`]) and no recorder is created. Call on a background thread.
+/// ([`NO_ENCODER_MESSAGE`]), no recorder is created, and the engine probes again at the
+/// next game start (see [`Engine::set_reprobe`]). Call on a background thread.
 pub fn init_recorder(engine: &Arc<Engine<Recorder>>, init: RecorderInit) {
     if engine.recorder().is_some() {
         return;
     }
+    if let Some(recorder) = choose_recorder(engine, init.clone()) {
+        engine.set_recorder(recorder);
+        return;
+    }
+    // A weak link: the engine keeps the re-probe, which must not keep the engine alive.
+    let weak = Arc::downgrade(engine);
+    engine.set_reprobe(Arc::new(move || {
+        let engine = weak.upgrade()?;
+        choose_recorder(&engine, init.clone())
+    }));
+    engine.set_no_encoder();
+}
+
+/// Chooses the encoder and builds the recorder; `None` when no encoder works. Blocks.
+fn choose_recorder(engine: &Arc<Engine<Recorder>>, init: RecorderInit) -> Option<Recorder> {
     let driver = encoder::gpu_driver_version();
     let key = encoder::cache_key(&driver, &init.app_version);
     if driver.is_empty() {
@@ -432,11 +546,10 @@ pub fn init_recorder(engine: &Arc<Engine<Recorder>>, init: RecorderInit) {
         );
     let Some(chosen) = chosen else {
         applog::error(&format!(
-            "no working video encoder (ffmpeg: {}); recording is off until the app restarts",
+            "no working video encoder (ffmpeg: {}); probing again when a game starts",
             init.ffmpeg.display()
         ));
-        engine.set_no_encoder();
-        return;
+        return None;
     };
     let modes = platform::modes_for_build(
         platform::windows_build(),
@@ -454,7 +567,7 @@ pub fn init_recorder(engine: &Arc<Engine<Recorder>>, init: RecorderInit) {
         encoder: chosen,
         modes,
     };
-    engine.set_recorder(Recorder::new(deps, engine.status_sink()));
+    Some(Recorder::new(deps, engine.status_sink()))
 }
 
 impl Engine<Recorder> {
