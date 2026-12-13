@@ -383,4 +383,87 @@ describe("Player", () => {
     await user.click(screen.getByRole("button", { name: "Close" }));
     expect(onClose).toHaveBeenCalledTimes(2);
   });
+
+  describe("clicking empty space", () => {
+    const dialog = () => screen.getByRole("dialog");
+    const stage = () => document.querySelector(".ow-player-stage") as HTMLElement;
+
+    it("closes on a plain click on the background around the video and panels", async () => {
+      const onClose = vi.fn();
+      const user = userEvent.setup();
+      render(<Harness onClose={onClose} />);
+      await user.click(dialog());
+      expect(onClose).toHaveBeenCalledTimes(1);
+      await user.click(stage());
+      expect(onClose).toHaveBeenCalledTimes(2);
+    });
+
+    it("does not close on the video, the panels, the title or a right click", async () => {
+      const onClose = vi.fn();
+      const user = userEvent.setup();
+      render(<Harness onClose={onClose} />);
+      await user.click(video());
+      await user.click(screen.getByTestId("video-frame"));
+      await user.click(screen.getByRole("complementary", { name: "Clip details" }));
+      await user.click(screen.getByRole("heading", { name: clip.name }));
+      await user.click(document.querySelector(".ow-player-head") as HTMLElement);
+      await user.pointer({ keys: "[MouseRight]", target: dialog() });
+      await user.keyboard("{Control>}");
+      await user.click(dialog());
+      await user.keyboard("{/Control}");
+      expect(onClose).not.toHaveBeenCalled();
+    });
+
+    it("does not close when a press starts elsewhere and ends on empty space", async () => {
+      const onClose = vi.fn();
+      const user = userEvent.setup();
+      render(<Harness onClose={onClose} />);
+      // A drag from the video (e.g. its scrubber) or a text selection ending outside.
+      await user.pointer([
+        { keys: "[MouseLeft>]", target: video() },
+        { target: dialog() },
+        { keys: "[/MouseLeft]", target: dialog() },
+      ]);
+      await user.pointer([
+        { keys: "[MouseLeft>]", target: screen.getByRole("heading", { name: clip.name }) },
+        { target: stage() },
+        { keys: "[/MouseLeft]", target: stage() },
+      ]);
+      // And the reverse: starting on empty space and ending on a panel.
+      await user.pointer([
+        { keys: "[MouseLeft>]", target: dialog() },
+        { target: screen.getByRole("complementary", { name: "Clip details" }) },
+        { keys: "[/MouseLeft]", target: screen.getByRole("complementary", { name: "Clip details" }) },
+      ]);
+      expect(onClose).not.toHaveBeenCalled();
+    });
+
+    it("first dismisses an open delete confirmation", async () => {
+      const onClose = vi.fn();
+      const user = userEvent.setup();
+      render(<Harness onClose={onClose} />);
+      await user.click(screen.getByRole("button", { name: "Delete" }));
+      expect(screen.getByRole("group", { name: "Confirm delete" })).toBeInTheDocument();
+      await user.click(dialog());
+      expect(screen.queryByRole("group", { name: "Confirm delete" })).toBeNull();
+      expect(onClose).not.toHaveBeenCalled();
+      await user.click(dialog());
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not close while a context menu is open", async () => {
+      const onClose = vi.fn();
+      const user = userEvent.setup();
+      render(<Harness onClose={onClose} />);
+      const menu = document.createElement("div");
+      menu.setAttribute("role", "menu");
+      document.body.append(menu);
+      try {
+        await user.click(dialog());
+        expect(onClose).not.toHaveBeenCalled();
+      } finally {
+        menu.remove();
+      }
+    });
+  });
 });

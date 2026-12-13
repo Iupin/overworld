@@ -8,7 +8,15 @@
 // loaded at the old position.
 
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from "react";
 import { deleteClip, revealClip, setClipMix } from "../api";
 import { errorMessage } from "../lib/errors";
 import { formatDuration } from "../lib/filter";
@@ -190,6 +198,32 @@ export default function Player({ clip, onClose, onChanged, onDeleted }: Props) {
     revealClip(clip.id).catch((e) => setRevealError(errorMessage(e)));
   }
 
+  // A plain primary click that starts and ends on the empty background (around the video and
+  // the panels, not on them or the title) closes the player, like Back. A press that starts
+  // elsewhere (the video's scrubber, a text selection) never counts. While the delete
+  // confirmation or a menu is open, the click only dismisses that.
+  const pressOnEmpty = useRef(false);
+  const isEmpty = (target: EventTarget | null) =>
+    target instanceof HTMLElement && target.matches(".ow-player, .ow-player-body, .ow-player-stage");
+  function onBackgroundPointerDown(e: ReactPointerEvent<HTMLDivElement>) {
+    const plain = e.button === 0 && !e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey;
+    pressOnEmpty.current = plain && isEmpty(e.target) && !document.querySelector("[role=menu]");
+  }
+  function onBackgroundPointerUp(e: ReactPointerEvent<HTMLDivElement>) {
+    // The click of a press that ends on a panel goes to the common ancestor: not empty space.
+    if (!isEmpty(e.target)) pressOnEmpty.current = false;
+  }
+  function onBackgroundClick(e: ReactMouseEvent<HTMLDivElement>) {
+    const pressed = pressOnEmpty.current;
+    pressOnEmpty.current = false;
+    if (!pressed || !isEmpty(e.target) || e.button !== 0) return;
+    if (confirmingDelete) {
+      setConfirmingDelete(false);
+      return;
+    }
+    onClose();
+  }
+
   const date = new Date(clip.createdAt * 1000);
   const mixBusy = pending !== null;
 
@@ -201,6 +235,9 @@ export default function Player({ clip, onClose, onChanged, onDeleted }: Props) {
       aria-modal="true"
       aria-label={clip.name}
       tabIndex={-1}
+      onPointerDown={onBackgroundPointerDown}
+      onPointerUp={onBackgroundPointerUp}
+      onClick={onBackgroundClick}
     >
       <div className="ow-player-head">
         <button
