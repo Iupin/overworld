@@ -8,12 +8,14 @@
 //!
 //! Latency by design (not measured): a WASAPI capture packet (about 10 ms, the engine
 //! period), re-cutting into 10 ms blocks (up to 10 ms), RNNoise's own delay (10 ms, only
-//! with suppression on), at most [`MAX_QUEUE_FRAMES`] waiting (20 ms, usually less) and at
-//! most [`OUTPUT_TARGET_FRAMES`] in the output buffer (20 ms), plus the output engine's
-//! period and the device: typically 40–70 ms, under 100 ms.
+//! with suppression on), the playout cushion (about 25 ms in the output device and the
+//! queue together, kept between 20 and 40 ms, see [`super::playout`]), plus the output
+//! engine's period and the device: typically 50–80 ms, under 100 ms.
+//!
+//! The test's thread runs as a "Pro Audio" thread (MMCSS) and does not allocate or take a
+//! contended lock per packet.
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -21,35 +23,35 @@ use std::time::{Duration, Instant};
 use super::dsp::{Blocks, Meter, MeterReading, BLOCK_FRAMES};
 use super::micfx::{FxControl, FxSettings, MicChain};
 use super::mixer::{gain, mix, RATE};
+use super::monitor_mute::MuteBoard;
+use super::playout::Playout;
 use crate::types::AudioSettings;
 
 /// The test stops by itself after this long.
 pub const MAX_DURATION: Duration = Duration::from_secs(120);
 /// A level is reported every this many blocks (40 ms: 25 a second).
 const LEVEL_EVERY_BLOCKS: usize = 4;
-/// Most processed frames waiting for room in the output (20 ms); older ones are dropped.
-pub const MAX_QUEUE_FRAMES: usize = 2 * BLOCK_FRAMES;
-/// Most frames kept in the output device's buffer (20 ms).
-pub const OUTPUT_TARGET_FRAMES: usize = 2 * BLOCK_FRAMES;
-/// How often the run loop asks whether playback is allowed.
-const PLAYBACK_CHECK: Duration = Duration::from_millis(250);
 /// How long `start` waits for the devices to open.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long stopping waits for the thread before detaching it.
 const JOIN_BUDGET: Duration = Duration::from_millis(500);
+/// A failed output is reopened (it follows a new default device) at most this often;
+/// failing again sooner ends the test.
+const REOPEN_INTERVAL: Duration = Duration::from_secs(1);
 
 // ---- the processing (pure) ----
 
 /// Microphone audio in, processed audio and levels out: volume (as the recorder applies
-/// it), then suppression and gate ([`MicChain`]). The meter measures the level after
-/// suppression and before the gate, which is what the gate compares with its threshold.
+/// it), then suppression and gate ([`MicChain`]), then the playout cushion. The meter
+/// measures the level after suppression and before the gate, which is what the gate
+/// compares with its threshold.
 #[derive(Default)]
 pub struct Monitor {
     blocks: Blocks,
     chain: MicChain,
     meter: Meter,
     scratch: Vec<f32>,
-    queue: VecDeque<f32>,
+    playout: Playout,
     blocks_since_level: usize,
 }
 
@@ -64,41 +66,47 @@ impl Monitor {
     /// Processes captured interleaved stereo audio at `volume` with `fx`, queues it for the
     /// output and calls `on_level` for every 40 ms processed.
     pub fn push(&mut self, captured: &[f32], volume: u8, fx: FxSettings, mut on_level: impl FnMut(Level)) {
-        let Monitor { blocks, chain, meter, scratch, queue, blocks_since_level } = self;
+        let Monitor { blocks, chain, meter, scratch, playout, blocks_since_level } = self;
         scratch.resize(BLOCK_FRAMES * 2, 0.0);
         let gain = gain(volume);
         blocks.push(captured, |block| {
             mix(&[(&*block, gain)], scratch);
             chain.process(scratch, fx, |pre_gate| meter.add(pre_gate));
-            queue.extend(scratch.iter().copied());
+            playout.push(scratch);
             *blocks_since_level += 1;
             if *blocks_since_level == LEVEL_EVERY_BLOCKS {
                 *blocks_since_level = 0;
                 on_level(Level { reading: meter.reading(), gate_open: chain.gate_open() });
             }
         });
-        let excess = self.queue.len().saturating_sub(MAX_QUEUE_FRAMES * 2);
-        self.queue.drain(..excess);
     }
 
-    /// Replaces `out` with up to `frames` processed frames, oldest first.
-    pub fn pop(&mut self, frames: usize, out: &mut Vec<f32>) {
-        out.clear();
-        let n = self.queue.len().min(frames * 2);
-        out.extend(self.queue.drain(..n));
+    /// Replaces `out` with what to write to the output, which holds `padding` frames.
+    pub fn fill(&mut self, padding: usize, out: &mut Vec<f32>) {
+        self.playout.fill(padding, out);
+    }
+
+    /// While muted, silence is written in place of the sound (the level is still measured).
+    pub fn set_muted(&mut self, muted: bool) {
+        self.playout.set_muted(muted);
     }
 
     /// Frames processed and waiting for the output.
     pub fn queued_frames(&self) -> usize {
-        self.queue.len() / 2
+        self.playout.queued_frames()
     }
 
     /// After a device change: drops partial and queued audio and restarts the effects.
     pub fn reset(&mut self) {
         self.blocks.clear();
         self.chain.reset();
-        self.queue.clear();
+        self.playout.reset();
         self.blocks_since_level = 0;
+    }
+
+    /// After the output was emptied or reopened: starts the cushion again.
+    pub fn reset_output(&mut self) {
+        self.playout.reset();
     }
 }
 
@@ -107,18 +115,24 @@ impl Monitor {
 /// What a running test uses, changed live from settings.
 pub struct MicTestControl {
     device: Mutex<String>,
+    /// Bumped whenever `device` changes, so the loop only locks it then.
+    device_gen: AtomicU64,
     volume: AtomicU8,
     fx: FxControl,
     stop: AtomicBool,
+    /// Never play (a debug aid: `OVERWORLD_MIC_TEST_SILENT` in debug builds).
+    silent: bool,
 }
 
 impl MicTestControl {
-    fn new(device: String, settings: &AudioSettings) -> MicTestControl {
+    fn new(device: String, settings: &AudioSettings, silent: bool) -> MicTestControl {
         MicTestControl {
             device: Mutex::new(device),
+            device_gen: AtomicU64::new(0),
             volume: AtomicU8::new(settings.mic_volume.min(100)),
             fx: FxControl::new(FxSettings::from_audio(settings)),
             stop: AtomicBool::new(false),
+            silent,
         }
     }
 
@@ -129,8 +143,17 @@ impl MicTestControl {
         self.volume.store(settings.mic_volume.min(100), Ordering::SeqCst);
         self.fx.set(FxSettings::from_audio(settings));
         if let Some(device) = &settings.microphone {
-            *self.device.lock().unwrap_or_else(|p| p.into_inner()) = device.clone();
+            let mut current = self.device.lock().unwrap_or_else(|p| p.into_inner());
+            if *current != *device {
+                current.clone_from(device);
+                self.device_gen.fetch_add(1, Ordering::SeqCst);
+            }
         }
+    }
+
+    /// A gate threshold to try, not saved (while the slider is dragged).
+    pub fn preview_threshold(&self, threshold_db: f32) {
+        self.fx.set_threshold(threshold_db);
     }
 
     fn device(&self) -> String {
@@ -158,7 +181,7 @@ pub enum MicTestEnd {
 pub struct LevelReport {
     pub level: Level,
     /// Whether the processed sound is being played (false while muted, see
-    /// [`MicTest::start`]).
+    /// [`super::monitor_mute`]).
     pub playback: bool,
 }
 
@@ -166,29 +189,38 @@ pub struct LevelReport {
 
 /// The microphone and output the run loop talks to: WASAPI in the app, fakes in tests.
 pub(crate) trait Endpoints {
-    /// Opens the output (the default render device).
+    /// Opens the output (the default render device), replacing one opened before.
     fn open_output(&mut self) -> Result<(), String>;
     /// Opens the microphone `device`, closing one opened before.
     fn open_mic(&mut self, device: &str) -> Result<(), String>;
     /// Waits briefly (about 10–20 ms) for captured audio and appends what arrived
     /// (interleaved stereo at 48 kHz) to `out`.
     fn read_mic(&mut self, out: &mut Vec<f32>) -> Result<(), String>;
-    /// Frames the output takes now without holding more than [`OUTPUT_TARGET_FRAMES`].
-    fn output_room(&mut self) -> Result<usize, String>;
+    /// Frames in the output's buffer not yet played.
+    fn output_padding(&mut self) -> Result<usize, String>;
     /// Writes interleaved stereo frames to the output.
     fn write_output(&mut self, samples: &[f32]) -> Result<(), String>;
+    /// Throws away everything written and not yet played.
+    fn flush_output(&mut self) -> Result<(), String>;
 }
 
 /// Runs a test until it is stopped, times out or fails. `ready` is called once, with the
 /// result of opening the devices; on an error there the test ends at once.
+///
+/// Before every write the loop asks `board` whether a capture could record Overworld's
+/// sound; when a new capture appears it empties the output and acknowledges, and writes
+/// silence while any is open.
 pub(crate) fn run(
     control: &MicTestControl,
     io: &mut dyn Endpoints,
     max_duration: Duration,
-    playback_allowed: &dyn Fn() -> bool,
+    board: &Arc<MuteBoard>,
     on_level: &mut dyn FnMut(LevelReport),
     ready: impl FnOnce(Result<(), String>),
 ) -> MicTestEnd {
+    let _monitoring = board.monitor();
+    let mut seen_epoch = board.state().1;
+    let mut device_gen = control.device_gen.load(Ordering::SeqCst);
     let mut device = control.device();
     if let Err(message) = io.open_output().and_then(|()| io.open_mic(&device)) {
         ready(Err(message.clone()));
@@ -197,10 +229,10 @@ pub(crate) fn run(
     ready(Ok(()));
     let started = Instant::now();
     let mut monitor = Monitor::default();
-    let mut captured = Vec::new();
-    let mut out = Vec::new();
-    let mut playback = playback_allowed();
-    let mut checked = Instant::now();
+    let mut captured = Vec::with_capacity(BLOCK_FRAMES * 8);
+    let mut out = Vec::with_capacity(BLOCK_FRAMES * 8);
+    let mut playback = !control.silent && !board.state().0;
+    let mut last_reopen: Option<Instant> = None;
     loop {
         if control.stopped() {
             return MicTestEnd::Stopped;
@@ -208,13 +240,10 @@ pub(crate) fn run(
         if started.elapsed() >= max_duration {
             return MicTestEnd::TimedOut;
         }
-        if checked.elapsed() >= PLAYBACK_CHECK {
-            playback = playback_allowed();
-            checked = Instant::now();
-        }
-        let wanted = control.device();
-        if wanted != device {
-            device = wanted;
+        let wanted_gen = control.device_gen.load(Ordering::SeqCst);
+        if wanted_gen != device_gen {
+            device_gen = wanted_gen;
+            device = control.device();
             monitor.reset();
             if let Err(message) = io.open_mic(&device) {
                 return MicTestEnd::Failed(message);
@@ -227,16 +256,31 @@ pub(crate) fn run(
         let volume = control.volume.load(Ordering::SeqCst);
         let fx = control.fx.get();
         monitor.push(&captured, volume, fx, |level| on_level(LevelReport { level, playback }));
-        let room = match io.output_room() {
-            Ok(room) => room,
-            Err(message) => return MicTestEnd::Failed(message),
-        };
-        monitor.pop(room, &mut out);
-        if !playback {
-            out.fill(0.0);
-        }
-        if let Err(message) = io.write_output(&out) {
-            return MicTestEnd::Failed(message);
+
+        let (capture_open, epoch) = board.state();
+        let written = (|| -> Result<(), String> {
+            if epoch != seen_epoch {
+                if capture_open {
+                    io.flush_output()?;
+                    monitor.reset_output();
+                }
+                board.acknowledge(epoch);
+                seen_epoch = epoch;
+            }
+            playback = !control.silent && !capture_open;
+            monitor.set_muted(!playback);
+            let padding = io.output_padding()?;
+            monitor.fill(padding, &mut out);
+            io.write_output(&out)
+        })();
+        if let Err(message) = written {
+            // The output failed (unplugged, or the default device changed under a stream
+            // that could not follow): open the default output again, once a second at most.
+            if last_reopen.is_some_and(|t| t.elapsed() < REOPEN_INTERVAL) || io.open_output().is_err() {
+                return MicTestEnd::Failed(message);
+            }
+            last_reopen = Some(Instant::now());
+            monitor.reset_output();
         }
     }
 }
@@ -254,27 +298,30 @@ impl MicTest {
     /// Opens the microphone of `settings` and the default output and starts playing.
     /// Returns once both are open, or with a message for the user if they cannot be.
     ///
-    /// `playback_allowed` is asked every 250 ms; while it says no, the output plays
-    /// silence (the level is still reported). `on_level` runs on the test's thread every
-    /// 40 ms and `on_end` once when it ends (also when stopped); neither may block.
+    /// The output plays silence while a capture could record it (see
+    /// [`super::monitor_mute`]) or when `silent`; the level is still reported. `on_level`
+    /// runs on the test's thread every 40 ms and `on_end` once when it ends (also when
+    /// stopped); neither may block.
     pub fn start(
         id: u64,
         settings: &AudioSettings,
-        playback_allowed: impl Fn() -> bool + Send + 'static,
+        silent: bool,
         on_level: impl FnMut(LevelReport) + Send + 'static,
         on_end: impl FnOnce(MicTestEnd) + Send + 'static,
     ) -> Result<MicTest, String> {
-        MicTest::start_with(id, settings, MAX_DURATION, wasapi_io::open, playback_allowed, on_level, on_end)
+        MicTest::start_with(id, settings, silent, MAX_DURATION, wasapi_io::open, MuteBoard::global(), on_level, on_end)
     }
 
-    /// [`MicTest::start`] with the endpoints and the time limit passed in. `endpoints`
-    /// runs on the test's thread (after COM is initialised for the real ones).
+    /// [`MicTest::start`] with the endpoints, the time limit and the mute board passed in.
+    /// `endpoints` runs on the test's thread (after COM is initialised for the real ones).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_with<E: Endpoints + 'static>(
         id: u64,
         settings: &AudioSettings,
+        silent: bool,
         max_duration: Duration,
         endpoints: impl FnOnce() -> Result<E, String> + Send + 'static,
-        playback_allowed: impl Fn() -> bool + Send + 'static,
+        board: Arc<MuteBoard>,
         mut on_level: impl FnMut(LevelReport) + Send + 'static,
         on_end: impl FnOnce(MicTestEnd) + Send + 'static,
     ) -> Result<MicTest, String> {
@@ -282,7 +329,7 @@ impl MicTest {
             .microphone
             .clone()
             .ok_or_else(|| "Choose a microphone first.".to_string())?;
-        let control = Arc::new(MicTestControl::new(device, settings));
+        let control = Arc::new(MicTestControl::new(device, settings, silent));
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread_control = control.clone();
         let thread = std::thread::Builder::new()
@@ -292,14 +339,7 @@ impl MicTest {
                     let _ = ready_tx.send(result);
                 };
                 let end = match endpoints() {
-                    Ok(mut io) => run(
-                        &thread_control,
-                        &mut io,
-                        max_duration,
-                        &playback_allowed,
-                        &mut on_level,
-                        ready,
-                    ),
+                    Ok(mut io) => run(&thread_control, &mut io, max_duration, &board, &mut on_level, ready),
                     Err(message) => {
                         ready(Err(message.clone()));
                         MicTestEnd::Failed(message)
@@ -330,8 +370,18 @@ impl MicTest {
         self.control.update(settings);
     }
 
+    /// Tries a gate threshold live without saving it.
+    pub fn preview_threshold(&self, threshold_db: f32) {
+        self.control.preview_threshold(threshold_db);
+    }
+
     /// Stops the test, waiting up to half a second for its thread.
     pub fn stop(self) {}
+
+    #[cfg(test)]
+    pub(crate) fn volume(&self) -> u8 {
+        self.control.volume.load(Ordering::SeqCst)
+    }
 }
 
 impl Drop for MicTest {
@@ -349,15 +399,27 @@ impl Drop for MicTest {
     }
 }
 
+/// A test running on fake devices that deliver a tone and take anything (for tests of
+/// the code around it).
+#[cfg(test)]
+pub(crate) fn fake_test(id: u64, settings: &AudioSettings) -> MicTest {
+    let script = Arc::new(Mutex::new(tests::Script::default()));
+    MicTest::start_with(id, settings, true, MAX_DURATION, move || Ok(tests::Fake(script)), Arc::new(MuteBoard::default()), |_| {}, |_| {})
+        .expect("fake devices open")
+}
+
 // ---- WASAPI ----
 
 mod wasapi_io {
-    use super::{Endpoints, OUTPUT_TARGET_FRAMES, RATE};
+    use super::{Endpoints, RATE};
     use std::collections::VecDeque;
     use wasapi::{
         AudioCaptureClient, AudioClient, AudioRenderClient, DeviceEnumerator, Direction, Handle,
         SampleType, StreamMode, WaveFormat,
     };
+    use windows::core::w;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Threading::{AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW};
 
     /// WASAPI buffer requested for both streams (100 ms; the latency is kept low by how
     /// much is written, not by the buffer's size).
@@ -378,25 +440,45 @@ mod wasapi_io {
 
     /// Shared-mode WASAPI streams at 48 kHz stereo f32 with Windows' own format conversion
     /// (as the recorder captures), so any microphone works whatever its own rate and
-    /// channels.
+    /// channels. The output is opened through the default render device's interface, so
+    /// Windows moves it to a new default device by itself.
     pub(super) struct Wasapi {
         mic: Option<Mic>,
         output: Option<Output>,
         bytes: VecDeque<u8>,
+        out_bytes: Vec<u8>,
         com: bool,
+        mmcss: Option<HANDLE>,
     }
 
-    /// Initialises COM for the calling (test) thread; released when the endpoints drop.
+    /// Initialises COM for the calling (test) thread and registers it with the multimedia
+    /// scheduler as a "Pro Audio" thread; both are undone when the endpoints drop.
     pub(super) fn open() -> Result<Wasapi, String> {
         if wasapi::initialize_mta().is_err() {
             return Err("Windows audio could not be initialised.".into());
         }
-        Ok(Wasapi { mic: None, output: None, bytes: VecDeque::new(), com: true })
+        let mut task = 0u32;
+        // SAFETY: a static wide string and a valid out pointer; the handle is reverted on
+        // this same thread in `Drop`.
+        let mmcss = unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task) }.ok();
+        if mmcss.is_none() {
+            crate::applog::warn("microphone test: could not raise the thread's audio priority");
+        }
+        Ok(Wasapi {
+            mic: None,
+            output: None,
+            bytes: VecDeque::with_capacity(64 * 1024),
+            out_bytes: Vec::with_capacity(64 * 1024),
+            com: true,
+            mmcss,
+        })
     }
 
     fn format() -> WaveFormat {
         WaveFormat::new(32, 32, SampleType::Float, RATE as usize, 2, None)
     }
+
+    const OUTPUT_LOST: &str = "The output device was disconnected.";
 
     /// A message for the user from a WASAPI error when opening `what`.
     fn open_error(what: &str, err: &wasapi::WasapiError) -> String {
@@ -418,6 +500,9 @@ mod wasapi_io {
 
     impl Endpoints for Wasapi {
         fn open_output(&mut self) -> Result<(), String> {
+            if let Some(old) = self.output.take() {
+                let _ = old.client.stop_stream();
+            }
             let opened = (|| -> Result<Output, wasapi::WasapiError> {
                 let mut client = AudioClient::new_default_device_client(Direction::Render)?;
                 let mode = StreamMode::PollingShared { autoconvert: true, buffer_duration_hns: BUFFER_HNS };
@@ -474,13 +559,10 @@ mod wasapi_io {
             Ok(())
         }
 
-        fn output_room(&mut self) -> Result<usize, String> {
-            let Some(output) = &self.output else { return Ok(0) };
-            let padding = output
-                .client
-                .get_current_padding()
-                .map_err(|_| "The output device was disconnected.".to_string())?;
-            Ok(OUTPUT_TARGET_FRAMES.saturating_sub(padding as usize))
+        fn output_padding(&mut self) -> Result<usize, String> {
+            let Some(output) = &self.output else { return Ok(usize::MAX / 2) };
+            let padding = output.client.get_current_padding().map_err(|_| OUTPUT_LOST.to_string())?;
+            Ok(padding as usize)
         }
 
         fn write_output(&mut self, samples: &[f32]) -> Result<(), String> {
@@ -488,11 +570,17 @@ mod wasapi_io {
             if samples.is_empty() {
                 return Ok(());
             }
-            let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-            output
-                .render
-                .write_to_device(&bytes, None)
-                .map_err(|_| "The output device was disconnected.".to_string())
+            self.out_bytes.clear();
+            self.out_bytes.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+            output.render.write_to_device(&self.out_bytes, None).map_err(|_| OUTPUT_LOST.to_string())
+        }
+
+        fn flush_output(&mut self) -> Result<(), String> {
+            let Some(output) = &self.output else { return Ok(()) };
+            let lost = |_| OUTPUT_LOST.to_string();
+            output.client.stop_stream().map_err(lost)?;
+            output.client.reset_stream().map_err(lost)?;
+            output.client.start_stream().map_err(lost)
         }
     }
 
@@ -503,6 +591,10 @@ mod wasapi_io {
             }
             if let Some(output) = self.output.take() {
                 let _ = output.client.stop_stream();
+            }
+            if let Some(handle) = self.mmcss.take() {
+                // SAFETY: the handle came from AvSetMmThreadCharacteristicsW on this thread.
+                let _ = unsafe { AvRevertMmThreadCharacteristics(handle) };
             }
             if self.com {
                 // SAFETY: balances the successful initialisation in `open`; every COM
@@ -515,7 +607,7 @@ mod wasapi_io {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::audio::dsp::tests::{noise, sine};
     use crate::audio::dsp::SILENCE_DB;
@@ -539,24 +631,15 @@ mod tests {
         // Volume 50: amplitude 0.25, RMS -15.05 dB.
         assert!((levels[0].reading.db + 15.05).abs() < 0.5, "{levels:?}");
         assert!(levels[0].gate_open);
-        let mut out = Vec::new();
-        monitor.pop(ms(10), &mut out);
-        // Only the newest 20 ms (60..80 ms) are still queued.
-        let mut expected = vec![0.0; ms(10) * 2];
-        mix(&[(&input[ms(60) * 2..ms(70) * 2], 0.5)], &mut expected);
-        assert_eq!(out, expected, "same arithmetic as the recorder's mix");
-    }
 
-    #[test]
-    fn monitor_keeps_at_most_20_ms_waiting() {
         let mut monitor = Monitor::default();
-        monitor.push(&sine(500.0, 0.1, ms(200), 0), 100, OFF, |_| {});
-        assert_eq!(monitor.queued_frames(), MAX_QUEUE_FRAMES);
-        // The newest audio is the one kept.
+        monitor.push(&input[..ms(20) * 2], 50, OFF, |_| {});
         let mut out = Vec::new();
-        monitor.pop(MAX_QUEUE_FRAMES, &mut out);
-        let input = sine(500.0, 0.1, ms(200), 0);
-        assert_eq!(out, input[input.len() - MAX_QUEUE_FRAMES * 2..]);
+        // An output already holding 15 ms takes the first 10 ms block as it is.
+        monitor.fill(ms(15), &mut out);
+        let mut expected = vec![0.0; ms(10) * 2];
+        mix(&[(&input[..ms(10) * 2], 0.5)], &mut expected);
+        assert_eq!(out, expected, "same arithmetic as the recorder's mix");
     }
 
     #[test]
@@ -569,8 +652,11 @@ mod tests {
         assert!(!last.gate_open);
         assert!(last.reading.db > -50.0 && last.reading.db < -35.0, "{last:?}");
         let mut out = Vec::new();
-        monitor.pop(ms(10), &mut out);
-        assert!(out.iter().all(|s| *s == 0.0), "but nothing is played");
+        monitor.fill(ms(15), &mut out);
+        // (The first 2 ms fade out of the oldest audio, from before the gate closed: the
+        // queue was cut back to its newest 40 ms.)
+        let after_splice = &out[crate::audio::micfx::SPLICE_FRAMES * 2..];
+        assert!(!after_splice.is_empty() && after_splice.iter().all(|s| *s == 0.0), "but nothing is played");
     }
 
     #[test]
@@ -586,23 +672,45 @@ mod tests {
 
     // ---- run loop with fake endpoints ----
 
+    #[derive(Debug, Clone, PartialEq)]
+    enum Event {
+        /// A write, and whether it was all silence.
+        Write { silent: bool },
+        Flush,
+        OpenOutput,
+    }
+
     #[derive(Default)]
-    struct Script {
+    pub(crate) struct Script {
         opened_mics: Vec<String>,
         written: Vec<f32>,
+        events: Vec<Event>,
         reads: usize,
         fail_output: Option<String>,
         fail_mic: Option<String>,
         /// The read at which the microphone fails.
         fail_read_at: Option<usize>,
+        /// Writes from this one on fail (the output went away).
+        fail_write_from: Option<usize>,
+        /// Whether the output can be opened again after `fail_write_from`.
+        reopen_fails: bool,
     }
 
-    /// Delivers 10 ms of a 0.25 tone per read and always has room for it.
-    struct Fake(Arc<Mutex<Script>>);
+    /// Delivers 10 ms of a 0.25 tone per read; the output always holds 15 ms.
+    pub(crate) struct Fake(pub(crate) Arc<Mutex<Script>>);
 
     impl Endpoints for Fake {
         fn open_output(&mut self) -> Result<(), String> {
-            self.0.lock().unwrap().fail_output.clone().map_or(Ok(()), Err)
+            let mut script = self.0.lock().unwrap();
+            let reopening = script.events.contains(&Event::OpenOutput);
+            script.events.push(Event::OpenOutput);
+            if reopening && script.fail_write_from.is_some() {
+                if script.reopen_fails {
+                    return Err("gone".into());
+                }
+                script.fail_write_from = None;
+            }
+            script.fail_output.clone().map_or(Ok(()), Err)
         }
         fn open_mic(&mut self, device: &str) -> Result<(), String> {
             let mut script = self.0.lock().unwrap();
@@ -619,11 +727,21 @@ mod tests {
             out.extend(sine(440.0, 0.25, ms(10), 0));
             Ok(())
         }
-        fn output_room(&mut self) -> Result<usize, String> {
-            Ok(OUTPUT_TARGET_FRAMES)
+        fn output_padding(&mut self) -> Result<usize, String> {
+            Ok(ms(15))
         }
         fn write_output(&mut self, samples: &[f32]) -> Result<(), String> {
-            self.0.lock().unwrap().written.extend_from_slice(samples);
+            let mut script = self.0.lock().unwrap();
+            let writes = script.events.iter().filter(|e| matches!(e, Event::Write { .. })).count();
+            if script.fail_write_from.is_some_and(|n| writes >= n) {
+                return Err("The output device was disconnected.".into());
+            }
+            script.events.push(Event::Write { silent: samples.iter().all(|s| *s == 0.0) });
+            script.written.extend_from_slice(samples);
+            Ok(())
+        }
+        fn flush_output(&mut self) -> Result<(), String> {
+            self.0.lock().unwrap().events.push(Event::Flush);
             Ok(())
         }
     }
@@ -638,7 +756,7 @@ mod tests {
         script: &Arc<Mutex<Script>>,
         settings: &AudioSettings,
         max: Duration,
-        playback: Arc<AtomicBool>,
+        board: Arc<MuteBoard>,
     ) -> (Result<MicTest, String>, Ends, Arc<Mutex<Vec<LevelReport>>>) {
         let ends: Ends = Arc::default();
         let levels: Arc<Mutex<Vec<LevelReport>>> = Arc::default();
@@ -646,13 +764,18 @@ mod tests {
         let test = MicTest::start_with(
             7,
             settings,
+            false,
             max,
             move || Ok(Fake(s)),
-            move || playback.load(Ordering::SeqCst),
+            board,
             move |r| l.lock().unwrap().push(r),
             move |end| e.lock().unwrap().push(end),
         );
         (test, ends, levels)
+    }
+
+    fn board() -> Arc<MuteBoard> {
+        Arc::new(MuteBoard::default())
     }
 
     fn wait_until(what: impl Fn() -> bool) {
@@ -666,7 +789,7 @@ mod tests {
     #[test]
     fn a_test_without_a_microphone_is_refused() {
         let script = Arc::new(Mutex::new(Script::default()));
-        let (test, _, _) = start_fake(&script, &audio(None), MAX_DURATION, Arc::new(AtomicBool::new(true)));
+        let (test, _, _) = start_fake(&script, &audio(None), MAX_DURATION, board());
         assert_eq!(test.err().as_deref(), Some("Choose a microphone first."));
     }
 
@@ -678,7 +801,7 @@ mod tests {
                 fail_mic: mic.map(str::to_string),
                 ..Script::default()
             }));
-            let (test, ends, _) = start_fake(&script, &audio(Some("{mic}")), MAX_DURATION, Arc::new(AtomicBool::new(true)));
+            let (test, ends, _) = start_fake(&script, &audio(Some("{mic}")), MAX_DURATION, board());
             let expected = output.or(mic).unwrap().to_string();
             assert_eq!(test.err(), Some(expected.clone()));
             wait_until(|| !ends.lock().unwrap().is_empty());
@@ -689,8 +812,7 @@ mod tests {
     #[test]
     fn a_running_test_plays_reports_levels_and_stops_once_when_stopped() {
         let script = Arc::new(Mutex::new(Script::default()));
-        let (test, ends, levels) =
-            start_fake(&script, &audio(Some("{mic}")), MAX_DURATION, Arc::new(AtomicBool::new(true)));
+        let (test, ends, levels) = start_fake(&script, &audio(Some("{mic}")), MAX_DURATION, board());
         let test = test.unwrap();
         assert_eq!(test.id(), 7);
         wait_until(|| levels.lock().unwrap().len() >= 3);
@@ -709,8 +831,7 @@ mod tests {
     #[test]
     fn a_test_times_out() {
         let script = Arc::new(Mutex::new(Script::default()));
-        let (test, ends, _) =
-            start_fake(&script, &audio(Some("{mic}")), Duration::from_millis(100), Arc::new(AtomicBool::new(true)));
+        let (test, ends, _) = start_fake(&script, &audio(Some("{mic}")), Duration::from_millis(100), board());
         let test = test.unwrap();
         wait_until(|| !ends.lock().unwrap().is_empty());
         assert_eq!(*ends.lock().unwrap(), [MicTestEnd::TimedOut]);
@@ -720,8 +841,7 @@ mod tests {
     #[test]
     fn a_microphone_that_disappears_ends_the_test_with_a_message() {
         let script = Arc::new(Mutex::new(Script { fail_read_at: Some(5), ..Script::default() }));
-        let (test, ends, _) =
-            start_fake(&script, &audio(Some("{mic}")), MAX_DURATION, Arc::new(AtomicBool::new(true)));
+        let (test, ends, _) = start_fake(&script, &audio(Some("{mic}")), MAX_DURATION, board());
         let _test = test.unwrap();
         wait_until(|| !ends.lock().unwrap().is_empty());
         assert_eq!(
@@ -731,10 +851,28 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_output_is_reopened_once_and_ends_the_test_if_it_stays_gone() {
+        let script = Arc::new(Mutex::new(Script { fail_write_from: Some(5), ..Script::default() }));
+        let (test, ends, levels) = start_fake(&script, &audio(Some("{mic}")), MAX_DURATION, board());
+        let test = test.unwrap();
+        wait_until(|| levels.lock().unwrap().len() >= 6);
+        assert!(test.is_running(), "a new default output was opened");
+        let opens = script.lock().unwrap().events.iter().filter(|e| **e == Event::OpenOutput).count();
+        assert_eq!(opens, 2);
+        test.stop();
+        assert_eq!(*ends.lock().unwrap(), [MicTestEnd::Stopped]);
+
+        let script = Arc::new(Mutex::new(Script { fail_write_from: Some(5), reopen_fails: true, ..Script::default() }));
+        let (test, ends, _) = start_fake(&script, &audio(Some("{mic}")), MAX_DURATION, board());
+        let _test = test.unwrap();
+        wait_until(|| !ends.lock().unwrap().is_empty());
+        assert_eq!(*ends.lock().unwrap(), [MicTestEnd::Failed("The output device was disconnected.".into())]);
+    }
+
+    #[test]
     fn settings_apply_live_and_another_microphone_is_opened() {
         let script = Arc::new(Mutex::new(Script::default()));
-        let (test, _, levels) =
-            start_fake(&script, &audio(Some("{mic}")), MAX_DURATION, Arc::new(AtomicBool::new(true)));
+        let (test, _, levels) = start_fake(&script, &audio(Some("{mic}")), MAX_DURATION, board());
         let test = test.unwrap();
         wait_until(|| levels.lock().unwrap().len() >= 2);
         let changed = AudioSettings {
@@ -752,25 +890,56 @@ mod tests {
         // Volume 10: about -35 dB, below the -10 dB threshold: the gate has closed.
         assert!((last.level.reading.db + 35.05).abs() < 0.5, "{last:?}");
         assert!(!last.level.gate_open);
-        assert_eq!(script.lock().unwrap().opened_mics, ["{mic}", "{other}"]);
+        // A previewed threshold below the level opens it again, without new settings.
+        test.preview_threshold(-50.0);
+        let seen = levels.lock().unwrap().len();
+        wait_until(|| levels.lock().unwrap().len() >= seen + 3);
+        assert!(levels.lock().unwrap().last().unwrap().level.gate_open);
+        test.update(&changed);
+        assert_eq!(script.lock().unwrap().opened_mics, ["{mic}", "{other}"], "same device: not reopened");
         test.stop();
     }
 
     #[test]
-    fn playback_that_is_not_allowed_writes_silence_but_still_reports_levels() {
+    fn while_a_capture_could_record_it_the_test_writes_silence_but_still_reports_levels() {
         let script = Arc::new(Mutex::new(Script::default()));
-        let (test, _, levels) =
-            start_fake(&script, &audio(Some("{mic}")), MAX_DURATION, Arc::new(AtomicBool::new(false)));
+        let board = board();
+        let guard = board.capture();
+        let (test, _, levels) = start_fake(&script, &audio(Some("{mic}")), MAX_DURATION, board.clone());
         let test = test.unwrap();
         wait_until(|| levels.lock().unwrap().len() >= 3);
         test.stop();
+        drop(guard);
         let levels = levels.lock().unwrap();
         assert!(levels.iter().all(|l| !l.playback && l.level.reading.db > SILENCE_DB));
         assert!(script.lock().unwrap().written.iter().all(|s| *s == 0.0));
     }
 
+    #[test]
+    fn a_capture_that_starts_during_the_test_empties_the_output_before_it_opens() {
+        let script = Arc::new(Mutex::new(Script::default()));
+        let board = board();
+        let (test, _, levels) = start_fake(&script, &audio(Some("{mic}")), MAX_DURATION, board.clone());
+        let test = test.unwrap();
+        wait_until(|| script.lock().unwrap().written.iter().any(|s| *s != 0.0));
+        let guard = board.capture();
+        // The capture may open now: the output was emptied, and only silence follows.
+        let at_open = script.lock().unwrap().events.clone();
+        let flush = at_open.iter().rposition(|e| *e == Event::Flush).expect("emptied before the capture opened");
+        assert!(at_open[flush..].iter().all(|e| !matches!(e, Event::Write { silent: false })));
+        let seen = levels.lock().unwrap().len();
+        wait_until(|| levels.lock().unwrap().len() >= seen + 3);
+        assert!(!levels.lock().unwrap().last().unwrap().playback);
+        let events = script.lock().unwrap().events.clone();
+        assert!(events[flush..].iter().all(|e| !matches!(e, Event::Write { silent: false })));
+        // Closed again: playback resumes.
+        drop(guard);
+        wait_until(|| script.lock().unwrap().events.last() == Some(&Event::Write { silent: false }));
+        test.stop();
+    }
+
     /// Opens the real default microphone and output and checks that the test runs and
-    /// stops. Plays silence only (playback not allowed), keeps nothing, logs no samples.
+    /// stops. Plays silence only (`silent`), keeps nothing, logs no samples.
     #[test]
     #[ignore = "opens the real microphone and output device; run with --ignored"]
     fn real_devices_open_and_stop_with_silent_playback() {
@@ -786,7 +955,7 @@ mod tests {
         let test = MicTest::start(
             1,
             &audio(Some(&mic.id)),
-            || false,
+            true,
             move |_| *counter.lock().unwrap() += 1,
             move |end| e.lock().unwrap().push(end),
         )

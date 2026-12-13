@@ -268,8 +268,17 @@ pub struct Source {
 impl Source {
     /// Starts capturing `kind` through WASAPI on a new thread. A failure to start shows
     /// as [`SourceState::Failed`], never as an error here.
+    ///
+    /// A source that could record Overworld's own sound holds a
+    /// [`super::monitor_mute::CaptureGuard`] from before its loopback opens until it has
+    /// closed, so a running microphone test plays silence meanwhile.
     pub fn spawn(kind: SourceKind) -> Source {
-        Source::spawn_with(kind, capture_thread)
+        use super::monitor_mute::{could_capture_overworld, MuteBoard};
+        let guard = could_capture_overworld(&kind).then(|| MuteBoard::global().capture());
+        Source::spawn_with(kind, move |kind, context| {
+            let _guard = guard;
+            capture_thread(kind, context)
+        })
     }
 
     /// Runs `body` on a new source thread: `Ok` ends as [`SourceState::Stopped`], `Err` as

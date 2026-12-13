@@ -53,6 +53,7 @@ pub fn run() {
                 .build(),
         )
         .on_window_event(app::on_window_event)
+        .on_page_load(app::on_page_load)
         .setup(app::setup)
         .invoke_handler(tauri::generate_handler![
             commands::get_settings,
@@ -78,6 +79,7 @@ pub fn run() {
             commands::get_about,
             commands::start_mic_test,
             commands::stop_mic_test,
+            commands::preview_mic_threshold,
         ])
         .build(tauri::generate_context!());
     match built {

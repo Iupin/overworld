@@ -63,6 +63,12 @@ impl FxControl {
         self.gate.store(fx.gate, Ordering::SeqCst);
     }
 
+    /// Changes only the gate threshold (clamped to the allowed range).
+    pub fn set_threshold(&self, threshold_db: f32) {
+        let clamped = crate::types::MicNoiseGate { enabled: true, threshold_db }.clamped().threshold_db;
+        self.threshold_bits.store(clamped.to_bits(), Ordering::SeqCst);
+    }
+
     pub fn get(&self) -> FxSettings {
         FxSettings {
             suppression: self.suppression.load(Ordering::SeqCst),

@@ -540,6 +540,16 @@ fn stop_mic_test_unseen(window: &Window) {
     }
 }
 
+/// A page (re)load in the main window: the new page knows of no running microphone test,
+/// so one left by the previous page is stopped.
+pub fn on_page_load(webview: &tauri::Webview, payload: &tauri::webview::PageLoadPayload<'_>) {
+    if webview.label() == MAIN_WINDOW && payload.event() == tauri::webview::PageLoadEvent::Started {
+        if let Ok(state) = state(webview.app_handle()) {
+            state.mic.stop_detached();
+        }
+    }
+}
+
 /// Closing the main window hides it; the app keeps running in the tray. Hiding, minimising
 /// and restoring are reported to the interface ([`events::MAIN_WINDOW_SHOWN`]). Hiding and
 /// minimising stop the microphone test.

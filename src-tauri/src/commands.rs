@@ -149,6 +149,14 @@ pub async fn start_mic_test(app: AppHandle) -> Result<u64> {
     .await
 }
 
+/// Tries a gate threshold in the running microphone test while the slider is dragged,
+/// without saving it (the slider saves on release). Does nothing if no test runs.
+#[tauri::command]
+pub fn preview_mic_threshold(app: AppHandle, threshold_db: f32) -> Result<()> {
+    app::state(&app)?.mic.preview_threshold(threshold_db);
+    Ok(())
+}
+
 /// Stops the microphone test; does nothing if none runs.
 #[tauri::command]
 pub async fn stop_mic_test(app: AppHandle) -> Result<()> {

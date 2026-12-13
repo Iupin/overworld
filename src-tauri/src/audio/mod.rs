@@ -14,6 +14,8 @@ pub mod dsp;
 pub mod mic_test;
 pub mod micfx;
 pub mod mixer;
+pub mod monitor_mute;
+pub mod playout;
 mod pipe;
 #[cfg(test)]
 mod isolation_tests;
