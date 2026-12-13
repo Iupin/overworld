@@ -220,13 +220,32 @@ machine to confirm.
 versions). The encoder probe runs the real codec arguments (without the capture filters) and tries
 an encoder's quality mode first, then its constant-bitrate arguments, before the next encoder; the
 chosen mode is cached with the encoder (a cache from an earlier version, without a mode, means
-constant bitrate, but the app version in the cache key makes an update probe again anyway). While
-recording, a hardware encoder in its quality mode whose video process ends within 3 s switches the
-session to constant bitrate on the same encoder at once, before the retries, the monitor-capture
-fallback and the CPU fallback (logged). If that run lasts 3 s in the same capture mode, later
-sessions of this app run start with constant bitrate (after a fall-back to monitor capture the
-cause is unclear, so only that session keeps constant bitrate); the cache on disk is not changed,
-so the next app run tries the quality mode once more.
+constant bitrate, but the app version in the cache key makes an update probe again anyway).
+Constant bitrate is cached only when the quality probe was *rejected* (`encoder::is_encoder_rejection`:
+ffmpeg's "Error while opening encoder" / "Could not open encoder", NVENC's `InitializeEncoder
+failed`, AMF's `Init() failed`; not `OpenEncodeSessionEx`, which is the session limit or no
+device, and not a timeout). After any other quality-probe failure the session records in constant
+bitrate, nothing is cached, and the quality mode is probed again in the background at each game
+start until it works; then it is cached and used from the next recording.
+
+While recording, a quality-mode video run of NVENC or AMF counts as a rejection only if it ends
+within 3 s **and** its stderr shows one of those encoder-open errors **and** no quality-mode run
+has yet lasted 3 s in this app run. A splash or launcher window closing at once, or a driver reset
+after the quality mode has worked, is therefore never taken for a rejection; those go through the
+ordinary retries and fallbacks. A recognised rejection switches the session to constant bitrate on
+the same encoder at once, before the retries, the monitor-capture fallback and the CPU fallback
+(logged as "… rejected its quality mode (…); retrying with constant bitrate"). If that run lasts
+3 s in the same capture mode, later sessions of this app run also start with constant bitrate
+(after a fall-back to monitor capture, or a new capture target, the cause is unclear, so only that
+session keeps constant bitrate); the cache on disk is not changed, so the next app run tries the
+quality mode once more.
+
+**AMF level direction (unverified).** The bundled ffmpeg's help (`-h encoder=h264_amf`) says only
+"`-qvbr_quality_level` Sets the QVBR quality level (from -1 to 51) (default -1)" and does not say
+which way the scale runs; no local AMF documentation states it either. We assume it runs like
+`-cq` / QP (lower number = higher quality, larger file), hence 23 / 28 / 32 for High / Medium /
+Low. Checklist row Q6 asks the AMD tester to confirm that High > Medium > Low in both file size
+and detail; if the order is inverted, `command::quality_level` must be reversed for AMF.
 
 **Why.** Constant bitrate spends the same bits on a menu as on a firefight. The research measured
 19 % smaller Medium clips (14 % Low, 21 % High) at equal VMAF, with no encoder cost and no change
@@ -244,6 +263,19 @@ QVBR's level scale is not the same as NVENC's `-cq`, so an AMD tester should cal
 the same few seconds at QVBR 23 / 28 / 32 and in constant bitrate 20 Mbit/s and compare size and
 picture; `-rc hqvbr` is the alternative if `qvbr` is rejected. A GPU that rejects the quality mode
 only while recording costs one failed start per app run.
+
+**Left as they are (review of 2026-12-13).**
+- *Mixed-mode epoch*: a session that falls back to constant bitrate mid-buffer keeps its earlier
+  quality-mode segments; a clip spanning the switch joins segments of both modes. Same codec,
+  size and keyframe cadence, so the join is valid; the bitrate simply steps.
+- *Double toast*: a video-setting change at the same moment a game starts can show "Recording
+  restarted" next to the game-start notice. Harmless and rare.
+- *Module cycle*: `encoder` uses `recorder::command::codec_args` (so the probe runs the real
+  arguments) while the recorder uses `encoder` types. Rust allows it; splitting the argument
+  builder into its own module is a refactor for later.
+- *Probe worst case*: six probes (NVENC and AMF in two modes, QSV, CPU) at up to 10 s each is
+  about 60 s on a machine where everything hangs. It runs in the background, once per driver and
+  app version.
 
 ---
 

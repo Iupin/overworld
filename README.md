@@ -373,8 +373,8 @@ the log attached.
 
 **A "Recording stopped" notification.** The recording of the running game stopped because
 of an error, and the notification says why. The log has the details (ffmpeg's last lines).
-Recording starts again when the game restarts. If the hardware encoder stops at once in its
-quality mode (some older graphics cards or drivers), Overworld first switches that recording
+Recording starts again when the game restarts. If the hardware encoder refuses its quality
+mode when it opens (some older graphics cards or drivers), Overworld first switches that recording
 to a constant bitrate on the same encoder (the log says `retrying with constant bitrate`).
 If Overworld's hardware encoder keeps failing
 while recording, Overworld switches that recording to the CPU encoder once before it gives
