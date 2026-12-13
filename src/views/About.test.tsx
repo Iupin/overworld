@@ -1,10 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import type { About as AboutInfo } from "../types";
 
 vi.mock("../api", () => ({ getAbout: vi.fn() }));
+vi.mock("@tauri-apps/plugin-shell", () => ({ open: vi.fn() }));
 
 import { getAbout } from "../api";
+import { open } from "@tauri-apps/plugin-shell";
 import About from "./About";
 
 const info: AboutInfo = {
@@ -34,6 +36,15 @@ describe("About", () => {
     );
     const link = screen.getByRole("link", { name: info.ffmpegSourceUrl });
     expect(link).toHaveAttribute("href", info.ffmpegSourceUrl);
+  });
+
+  it("opens the source link in the browser, not the app window", async () => {
+    render(<About />);
+    const link = await screen.findByRole("link", { name: info.ffmpegSourceUrl });
+    vi.mocked(open).mockReset().mockResolvedValue(undefined);
+    const notCancelled = fireEvent.click(link);
+    expect(notCancelled).toBe(false);
+    expect(open).toHaveBeenCalledWith(info.ffmpegSourceUrl);
   });
 
   it("carries the privacy note", async () => {
