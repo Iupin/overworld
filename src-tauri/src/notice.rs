@@ -176,6 +176,44 @@ pub fn show(app: &AppHandle, mut notice: InGameNotice, game_hwnd: Option<isize>)
     true
 }
 
+/// Debug builds only: with this variable set (and detection switched off, see
+/// `app::NO_DETECTION_ENV`), the app shows a sample saved card and then a sample failure on
+/// the primary monitor shortly after it starts, to check the window by eye. The value
+/// `visible` also lifts the capture exclusion, so a screenshot can show the card.
+#[cfg(debug_assertions)]
+pub const DEBUG_ENV: &str = "OVERWORLD_DEBUG_NOTICE";
+
+#[cfg(debug_assertions)]
+pub fn debug_demo(app: &AppHandle) {
+    use crate::types::NoticeKind;
+    let Some(value) = std::env::var_os(DEBUG_ENV).filter(|v| !v.is_empty()) else { return };
+    if value == "visible" {
+        if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
+            let _ = window.set_content_protected(false);
+        }
+    }
+    applog::info(&format!("{DEBUG_ENV} is set: showing sample in-game cards"));
+    let app = app.clone();
+    let _ = std::thread::Builder::new().name("overworld-notice-demo".into()).spawn(move || {
+        let sample = |kind: NoticeKind, title: &str, message: Option<&str>| InGameNotice {
+            id: 0,
+            kind,
+            title: title.into(),
+            game_name: Some("Sample Game".into()),
+            duration_ms: Some(30_000),
+            message: message.map(Into::into),
+            theme: crate::theme::default_theme(),
+            show_ms: SHOW_MS,
+        };
+        std::thread::sleep(Duration::from_secs(6));
+        let shown = show(&app, sample(NoticeKind::Saved, "Clip saved", None), None);
+        applog::info(&format!("sample saved card shown: {shown}"));
+        std::thread::sleep(Duration::from_secs(6));
+        let shown = show(&app, sample(NoticeKind::Failed, "Clip not saved", Some("Recording is off: sample")), None);
+        applog::info(&format!("sample failure card shown: {shown}"));
+    });
+}
+
 mod win32 {
     use windows::Win32::Foundation::{HWND, POINT, RECT};
     use windows::Win32::Graphics::Gdi::{

@@ -73,6 +73,17 @@ const RECORDING_STOPPED_TITLE: &str = "Recording stopped";
 /// autostart entry is left as it is; see [`apply_autostart`]). Logged at startup when set.
 pub const DATA_DIR_ENV: &str = "OVERWORLD_DATA_DIR";
 
+/// Developer and testing switch, not a user setting: while this environment variable is set
+/// (to anything but empty or `0`), the app neither chooses an encoder nor starts the game
+/// watcher, so no game is detected or recorded in that run. Use it with [`DATA_DIR_ENV`] for
+/// any test run on a machine where games may be running. Logged at startup when set.
+pub const NO_DETECTION_ENV: &str = "OVERWORLD_NO_DETECTION";
+
+/// Whether [`NO_DETECTION_ENV`] is set to switch detection off.
+pub fn detection_disabled(value: Option<OsString>) -> bool {
+    value.is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 /// The folder named by [`DATA_DIR_ENV`], if set and not empty.
 pub fn data_dir_override(value: Option<OsString>) -> Option<PathBuf> {
     value.filter(|v| !v.is_empty()).map(PathBuf::from)
@@ -281,6 +292,13 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
              folder and does not manage autostart"
         ));
     }
+    let no_detection = detection_disabled(std::env::var_os(NO_DETECTION_ENV));
+    if no_detection {
+        applog::info(&format!(
+            "{NO_DETECTION_ENV} is set: a developer/testing switch; this run detects and records \
+             no game (no encoder choice, no game watcher)"
+        ));
+    }
     let settings = match settings::try_load(&paths.settings_file) {
         Ok(settings) => settings,
         Err(e) => {
@@ -334,6 +352,10 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
 
     build_tray(&handle)?;
     notice::create(&handle);
+    #[cfg(debug_assertions)]
+    if no_detection {
+        notice::debug_demo(&handle);
+    }
     if !std::env::args().any(|a| a == MINIMIZED_ARG) {
         show_main_window(&handle);
     }
@@ -380,6 +402,13 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
             }
             // Clips left in an earlier clips folder stay playable.
             allow_library_dirs(&handle, &state);
+            if no_detection {
+                applog::info("game detection and recording are off for this run");
+                if setup_complete {
+                    rescan_in_background(&handle);
+                }
+                return;
+            }
             let ffmpeg = ffmpeg_path();
             applog::info(&format!(
                 "bundled ffmpeg: {}{}",
@@ -1457,6 +1486,14 @@ mod tests {
             p.move_marker,
             PathBuf::from(r"C:\Data\move-in-progress.json")
         );
+    }
+
+    #[test]
+    fn detection_switch_is_on_only_when_set_to_something_other_than_zero() {
+        assert!(!detection_disabled(None));
+        assert!(!detection_disabled(Some(OsString::new())));
+        assert!(!detection_disabled(Some(OsString::from("0"))));
+        assert!(detection_disabled(Some(OsString::from("1"))));
     }
 
     #[test]
