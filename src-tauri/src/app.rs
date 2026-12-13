@@ -547,7 +547,7 @@ pub fn tooltip_for(status: &RecorderStatus) -> String {
 }
 
 /// Shows a Windows notification titled "Overworld". Notifications are silent: the save
-/// result has its own sound (see [`play_save_sound`]), which Windows does not suppress
+/// result has its own sound (see [`save_sound_alias`]), which Windows does not suppress
 /// during full-screen games the way it suppresses toasts.
 pub(crate) fn notify(app: &AppHandle, body: &str) {
     notify_titled(app, APP_NAME, body);
@@ -988,8 +988,8 @@ fn no_scans_or_moves<'a>(
     }
 }
 
-/// Renames a clip (its library entry; the file keeps its name). Refused as busy during a
-/// clips-folder move, like [`delete_clip`].
+/// Renames a clip (its file first, then its library entry; see `Library::rename_clip`).
+/// Refused as busy during a clips-folder move, like [`delete_clip`].
 pub fn rename_clip(app: &AppHandle, id: i64, name: &str) -> Result<Clip> {
     let state = state(app)?;
     let _no_scans_or_moves = no_scans_or_moves(&state.scan_or_move, &state.moving)?;

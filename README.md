@@ -93,6 +93,8 @@ The first time Overworld starts, it shows a setup screen with four choices:
   if you do not want it recorded.
 
 Click **Finish**. You can change all of these later in Settings. Setup does not appear again.
+Nothing is recorded until setup is finished; a game that is already running is recorded from
+then on.
 
 Overworld then lives in the system tray. Closing the window hides it to the tray. The tray
 menu has **Open**, **Save clip** and **Quit**. By default Overworld starts with Windows,
@@ -126,13 +128,37 @@ under **Ignored executables** in the same section.
 ### Saving a clip
 
 Press the save hotkey while the game runs. Overworld saves the last N seconds (your clip
-length). You hear a short sound and see a notification, "Clip saved — <game>". If the
-recording holds less than N seconds, what exists is saved. If no game is being recorded, a
-notification says so.
+length). If the recording holds less than N seconds, what exists is saved.
+
+- **A sound tells you the result.** A short sound plays when the clip is saved (the Windows
+  "Notification" sound in your sound scheme), and a different one when the save fails (the
+  Windows "Critical Stop" sound). Overworld plays these itself, so you hear them during a
+  full-screen game, when Windows hides notifications. Turn them off in Settings, **Games and
+  startup**, "Play a sound when a clip is saved".
+- **A notification** ("Clip saved — <game>", or why it failed) also appears, without a sound
+  of its own. Windows may hold it back while a game is in full screen.
+- **A failed save** is also shown at the top of the Overworld window until you dismiss it or
+  the next clip is saved.
+
+Why a save can fail, and what the message says:
+
+- "No game is being recorded": no game is running, or none was detected.
+- "Recording is off: No working video encoder" (or "Recording is off: Recording could not
+  start: …"): a game is running but Overworld cannot record it; see Troubleshooting.
+- "Recording has stopped — nothing new to save: <reason>": the recording stopped because of an
+  error (you were told with a "Recording stopped" notification), and what is left in the
+  rolling recording is more than 10 seconds old. Overworld does not save old footage as if it
+  were new. A recording that is running but whose picture is still (a paused game, see "Known
+  limitations") is saved as usual.
+- "Finish setup first": setup has not been completed.
 
 You can also save from the tray menu (**Save clip**).
 
 Recording continues while a clip is saved.
+
+If recording stops because of an error while a game is running (for example ffmpeg keeps
+failing), a notification titled **Recording stopped** says why. It is shown once, not again
+while the problem lasts. The header shows the same message.
 
 ### The library
 
@@ -148,11 +174,19 @@ tags. The list on the left shows your games; choose one to see only its clips.
   tags. A clip must have all the selected tags.
 - **Sort:** Newest, Oldest, Name (A–Z), Name (Z–A), Longest, Shortest.
 - **Show in folder:** opens File Explorer with the clip selected.
-- **Delete:** asks for confirmation, then moves the file to the Recycle Bin.
+- **Delete:** asks for confirmation, then deletes the clip. The file goes to the Recycle Bin
+  if its drive has one.
 
 The library rescans the clips folder when the app starts and when its window gets focus.
 Clips you delete by hand disappear from it. MP4 files you put into a game's folder are added
-without tags.
+without tags. A clip Overworld made that is found again this way (for example after the
+library was reset) gets its audio tracks back, so its mix can be changed; other MP4 files get
+no tracks. Overworld's own temporary files are never added.
+
+Clips stay playable after you change the clips folder and choose not to move them: Overworld
+lets its player read every folder that holds clips in the library. If a clip cannot be played
+(for example its file is gone or its drive is unplugged), the player says "This clip could not
+be played" and shows the file's path.
 
 ### Changing a clip's mix
 
@@ -209,19 +243,24 @@ name in that file.
 | Microphone volume (`audio.micVolume`) | 100 | 0–100 | Applies at once. |
 | Allowed applications (`audio.allowedApps`) | none | up to 6 exe names | Windows 11 only. |
 | Start with Windows (`autostart`) | on | on, off | Starts minimised to the tray. |
+| Save sound (`saveSound`) | on | true, false | A short sound when a clip is saved, a different one when a save fails. Settings, Games and startup. |
 | Manually added games (`manualGames`) | none | exe paths | |
-| Ignored executables (`ignoredExes`) | none | exe names | |
+| Ignored executables (`ignoredExes`) | none | exe names | Stored as the file name only, in lower case; a full path you paste is shortened to its file name. |
 | Legacy capture (`forceLegacyCapture`) | off | true, false | Only in the settings file, for testing. Forces the Windows 10 path (monitor capture, all system sound). Needs an app restart. |
 
-If the settings file cannot be read, it is kept as `settings.json.bad` and the defaults are
-used.
+If the settings file is busy (another program, such as a virus scanner or a backup tool, holds
+it), Overworld tries again for about a second. If it still cannot read it, it leaves the file
+alone, shows a notification asking you to close that program and restart Overworld, and runs
+with the defaults for that session. A file that can be read but is damaged is kept as
+`settings.json.bad` and the defaults are used.
 
 ## Where files live
 
 - **Clips:** `<clips folder>\<Game>\<Game> YYYY-MM-DD HH-mm-ss.mp4`, in local time.
   Characters Windows does not allow in file names are replaced. If a name is taken, " (2)",
   " (3)" and so on is added. While a clip is being written, a temporary file named
-  `.overworld-clip-….tmp.mp4` exists in the game's folder.
+  `.overworld-clip-….tmp.mp4` exists in the game's folder (`.overworld-remix-….tmp.mp4` while
+  a mix is changed). Such files left behind by a crash are deleted when Overworld starts.
 - **App data:** `%LOCALAPPDATA%\app.overworld.clipper`, which holds:
   - `settings.json`: your settings;
   - `library.db`: the clip library (names, tags, mix choices);
@@ -263,6 +302,16 @@ driver; on a Windows "N" edition, install the Media Feature Pack. Overworld test
 encoders again when the next game starts and at the next app start. Please report it with
 the log attached.
 
+**A "Recording stopped" notification.** The recording of the running game stopped because
+of an error, and the notification says why. The log has the details (ffmpeg's last lines).
+Recording starts again when the game restarts. If Overworld's hardware encoder keeps failing
+while recording, Overworld switches that recording to the CPU encoder once before it gives
+up (the log says `retrying with the CPU encoder`); if that works, it keeps using the CPU
+encoder until Overworld is restarted. Please report it with the log attached.
+
+**"This clip could not be played".** The player could not open the clip's file. Check that the
+file at the path shown still exists and that its drive is connected.
+
 **No audio, or a "Missing: Microphone" chip.** Check that the microphone is plugged in and
 selected in Settings, Audio. If it was unplugged, plug it back in; it is retried every few
 seconds. If the saved microphone is not connected, Settings shows "Saved microphone (not
@@ -286,7 +335,10 @@ to.
 
 - **A static or minimised game window stops the picture.** Window capture gets no new frames
   while the window does not change or is minimised. A clip saved during that time ends where
-  the picture stopped.
+  the picture stopped. (Such a save is not refused: the "nothing new to save" refusal applies
+  only after the recording has stopped because of an error.)
+- **The save sound depends on your Windows sound scheme.** If the scheme has no sound for
+  "Notification" or "Critical Stop", or system sounds are muted, the save is silent.
 - **Some application sound is not captured.** If an allowed application plays its sound
   from a child process with a different exe name, that sound is not recorded.
 - **Monitor capture** (Windows 10, or the fallback when window capture fails for a game)

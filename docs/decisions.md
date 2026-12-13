@@ -228,6 +228,24 @@ running).
 2.5 s wait plus the join). Stale `session-*` folders from a crash are removed when the recorder is
 next created.
 
+### A failed recording does not save old footage as a new clip
+
+**Decision.** A save from a session whose status is Failed is refused ("Recording has stopped —
+nothing new to save: <reason>") when its newest video segment was last written more than 10 s
+ago (or there is none). Within 10 s the footage is still saved. A session that is running is
+never refused, however old its newest segment. With no session at all the save is "No game is
+being recorded", as before. The refusal is decided in the save path (`save::check_fresh`).
+
+**Why.** After a failure the buffer stays on disk, and the hotkey used to save it as a fresh
+"Clip saved". Segments are 1 s long and a save waits up to 2.5 s for the next one, so 10 s is far
+beyond normal lag. Age alone cannot be the rule: in window-capture mode a static or minimised
+window writes no new segments for as long as the picture does not change, and that is a working
+recording whose save must succeed.
+
+**Cost.** A failed session's last 10 s can still be saved after the failure, which is intended.
+The rule uses the segment file's modification time, so a wrong system clock change during a game
+could misjudge it.
+
 ### Housekeeping is capped and never deletes during a save
 
 **Decision.** Housekeeping keeps the last clip length plus 5 seconds of both lists. It chooses what
@@ -291,6 +309,25 @@ capture fails for a game.
 
 **Cost.** The window-to-monitor fallback is tested only as a pure decision, not with real capture,
 because running it for real would record the real desktop.
+
+### A hardware encoder that fails while recording falls back to the CPU encoder once
+
+**Decision.** When a session's video restarts run out (the step that used to end in Failed) and
+the session uses a hardware encoder, the session tries once more with the CPU encoder (`h264_mf`),
+with fresh restarts and capture back in its configured mode. If the CPU run lasts 3 s, the
+recorder uses the CPU encoder for every later session of this app run. If the CPU encoder also
+gives up, the status becomes Failed as before. The fallback is logged and never written to the
+encoder cache, so the next app start uses the cached (or newly probed) hardware encoder again.
+This lives in the session supervisor (`Session::fall_back_to_cpu`).
+
+**Why.** The start-up probe encodes CPU frames, but recording feeds the encoder GPU frames.
+On some hybrid-GPU laptops a hardware encoder may pass the probe and still fail at recording time;
+the user would then get no recording at all.
+
+**Cost.** CPU encoding uses more processor time. A failure that is not the encoder's fault costs
+about 7 s more before Failed (and the CPU encoder is not remembered, because its run does not
+last). Tested with a test source whose "hardware" codec does not exist, not with a real failing
+GPU encoder.
 
 ---
 
@@ -583,9 +620,11 @@ checked by content, not extension, because a captive portal can return HTML with
 ### Settings survive damage and upgrades
 
 **Decision.** Settings are stored as JSON and written to a temporary file then renamed into place.
-On load, a missing file gives defaults silently. Any other read error, and any file that does not
-parse (including invalid UTF-8), is moved to `settings.json.bad` (or copied there if it cannot be
-moved) before defaults are used. Every settings structure has a container-level serde default, so
+On load, a missing file gives defaults silently. A read that fails (locked by another program,
+access denied) is tried 5 times, 200 ms apart; if it still fails, the file is left untouched, the
+error is logged and shown in a notification, and that run uses the defaults. A file that was read
+but does not parse (including invalid UTF-8) is moved to `settings.json.bad` (or copied there if
+it cannot be moved) before defaults are used. Every settings structure has a container-level serde default, so
 a file missing fields (for example one written by an older version) loads with those fields at
 their defaults. Every read-modify-write of the settings is serialised in the app shell.
 
@@ -593,9 +632,10 @@ their defaults. Every read-modify-write of the settings is serialised in the app
 the bad file means a later save cannot destroy the user's only copy. The temporary file has a fixed
 name, so two saves at once could collide; serialising them prevents that.
 
-**Cost.** A file that is briefly locked by another program at startup is treated as unreadable,
-moved to `.bad`, and the user sees defaults for that run. Retrying before giving up is worth
-considering. Values in a file that parses are not range-checked on load.
+**Cost.** If the file stays locked for the whole second, that run shows setup again with the
+defaults, and finishing setup or changing a setting then would save over the file. The
+notification asks the user to restart instead. Values in a file that parses are not range-checked
+on load.
 
 ### Clip file names are sanitised; clashes get " (2)"
 
@@ -623,7 +663,12 @@ rescan began. New `.mp4` files directly inside a first-level game folder are add
 folder is matched to a known game when the folder name equals the game's name, or equals the
 sanitised game name, ignoring case; an exact match wins. Otherwise the game id is
 `folder:<lowercased name>`. If a rescan adds a just-saved clip before the save flow does, the save
-flow fills in that row's game, tracks, duration and thumbnail instead of failing.
+flow fills in that row's game, tracks, duration and thumbnail instead of failing. The recorder's
+temporary files (`.overworld-clip-<pid>-<n>.tmp.mp4`, `.overworld-remix-<pid>-<n>.tmp.mp4`) are
+never added, and ones left in the clips folder's game folders by an earlier run are deleted at
+start-up, before the first rescan. A new file whose first audio track is titled `Mix` (an Overworld
+clip) gets its source track titles as tracks, all in the mix; other files get none. Each `ffmpeg
+-i` of a new file is killed after 10 s and the file then counts as unreadable.
 
 **Why.** An unplugged drive must not empty the library. Game folders are created from sanitised
 names, so a folder named `Game Subtitle` must match the game `Game: Subtitle`. A row added by a
@@ -634,8 +679,10 @@ path with unpaired UTF-16 surrogates (very rare) would be stored lossily.
 
 ### Delete goes to the Recycle Bin; renames move the file first
 
-**Decision.** Delete sends the file to the Recycle Bin, then removes the row; the thumbnail is
-removed only after the database change commits. If the file's existence cannot be determined,
+**Decision.** Delete sends the file to the Recycle Bin, then removes the row (the UI says the file
+goes to the Recycle Bin "if the drive has one": network shares and some removable drives have
+none). Delete, rename and mix changes are refused as busy while the clips folder is being moved.
+The thumbnail is removed only after the database change commits. If the file's existence cannot be determined,
 nothing changes. Rename renames the file first, then the row; if the file rename fails the row is
 unchanged. Changing the mix calls ffmpeg first and updates the rows only if it succeeds.
 
@@ -754,7 +801,9 @@ game's colours. Two fetches of the same game at once would share temporary file 
 ### No encoder: a re-probe at the next game start
 
 **Decision.** If no encoder works at start-up, the status is "No working video encoder" (there is
-no silent CPU fallback). Each later game start then runs at most one new probe, on its own thread.
+no silent CPU fallback at start-up; for a hardware encoder that passes the probe but fails while
+recording, see "A hardware encoder that fails while recording falls back to the CPU encoder
+once"). Each later game start then runs at most one new probe, on its own thread.
 If it finds an encoder, the recorder is created and the game that is current at that moment is
 recorded, at its latest target.
 
@@ -763,6 +812,21 @@ must not wait up to 40 s for a probe.
 
 **Cost.** None found. (A game seen while the first probe at start-up is still running is covered
 by the "already running" rule above.)
+
+### Nothing is recorded before setup is complete
+
+**Decision.** The engine starts no recording while first-run setup is incomplete. A game seen
+before then is remembered, and its recording starts when setup completes. A save before setup
+says "Finish setup first". With a game running but recording off, a save says why
+("Recording is off: No working video encoder", or the failed start's message) instead of "No game
+is being recorded". When the status turns Failed, one "Recording stopped" notification gives the
+reason; it is not repeated while the status stays Failed.
+
+**Why.** Before setup there is no clips folder, so a recording could not be saved, and a save used
+to fail with "the clips folder  is not available" (an empty path). Users should learn that
+recording stopped when it happens, not when a save fails.
+
+**Cost.** None found.
 
 ### The log file
 
@@ -853,8 +917,37 @@ and the asset protocol, and connections only to the app's own IPC.
 **Why.** Least privilege: the webview cannot reach the network or files outside these folders.
 
 **Cost.** Tauri's scope has no "un-allow", so after a clips-folder move the old folder stays
-readable by the webview until the app restarts. A file the user picks in the exe dialog is also
+readable by the webview until the app restarts (and longer if clips are still there, see below). A file the user picks in the exe dialog is also
 added to the scope by the dialog plugin; that only happens through an explicit choice.
+
+### Clips in earlier clips folders stay playable
+
+**Decision.** At start-up, and after every rescan and clips-folder move, each distinct folder that
+holds library clips is added to the asset scope: the parent of each clip's game folder, if it
+exists. The player shows "This clip could not be played" with the file's path when a video fails
+to load.
+
+**Why.** After "Don't move" the old clips stay in the library, but after a restart only the
+current clips folder was in the scope, so they showed a blank player.
+
+**Cost.** The webview can read those whole folders, not only the clip files in them. A clip saved
+directly in a drive root adds nothing (no drive is allowed whole that way), but a clips folder that
+is itself a drive root is allowed whole, as before.
+
+### Save feedback is a sound Overworld plays itself
+
+**Decision.** A save plays a sound directly with `PlaySound` (asynchronous, system-sounds volume,
+nothing if the sound scheme has none): the Windows "Notification" sound for a saved clip (also
+when only adding it to the library failed: the file exists), "Critical Stop" for a failed save.
+The setting `saveSound` (default on) turns both off. Toasts carry no sound of their own. The UI
+also shows the `clip-save-failed` message at the top of the window until dismissed or the next
+save.
+
+**Why.** By default Windows suppresses toasts and their sounds while a full-screen game runs, which
+is exactly when the hotkey is pressed. A sound of the toast's plus our own would play twice.
+
+**Cost.** The sounds follow the user's Windows sound scheme, so they may differ between machines
+or be absent. Whether they are audible over a game was not checked (owner check).
 
 ### `OVERWORLD_DATA_DIR` is a developer switch
 

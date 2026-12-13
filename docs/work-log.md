@@ -440,3 +440,38 @@ the recorder, audio, app shell, clips-folder move, engine, hotkey and release de
 added this log's entries from Task 6 onwards. Commands, paths, setting names and defaults were
 checked against the code and configuration by reading them; no build or test was run for this
 task.
+
+## 2026-12-13: final whole-branch review and fix wave (on `shell`)
+
+A review of the whole branch found no critical problems, but a list of cross-module issues.
+They were fixed in two commits, the first before the owner's first test with a real game:
+
+- **Before the owner's test.** Library rescans added the recorder's own temporary files as clips
+  (now one shared name check; leftovers are deleted at start-up). A failed recorder was not
+  reported, and the hotkey then saved the stale buffer as "Clip saved" (now one "Recording
+  stopped" notification, and a failed session refuses footage older than 10 s; a running session
+  still saves a still picture). With no working encoder the hotkey said "No game is being
+  recorded" (now "Recording is off: No working video encoder"). Save feedback depended on the
+  Windows toast, which Windows hides during full-screen games (now Overworld plays its own save
+  and failure sounds, setting `saveSound`, and shows a failed save in the window; toasts are
+  silent). Before setup, the tray's Save clip said "the clips folder  is not available" and the
+  engine recorded anyway (now "Finish setup first", and recording starts when setup completes).
+- **Before public release.** Clips left in an old folder after "Don't move" did not play after a
+  restart (every clip folder is now in the asset scope; the player shows an error instead of a
+  blank). A hardware encoder failing at recording time had no fallback (now one CPU retry per
+  session, kept for the run if it works, never cached). Rescanned Overworld clips lost their
+  tracks (now read from the file; probes time out after 10 s). Rename and mix changes ignored a
+  running folder move (now refused as busy, like delete). A briefly locked settings file was set
+  aside as `.bad` (now retried; a lasting read error leaves it alone). Updates postponed for a game
+  and failed installs were silent (now notifications). Ignored executables pasted as full paths
+  did not match (now stored as file names). The delete button promised the Recycle Bin
+  unconditionally (now "if the drive has one").
+
+Not changed (accepted or documented): "Move clips" moving whole first-level folders, the monitor
+index on multi-adapter machines, capture-target stickiness, and the rest of the deferred list.
+
+Verification after the fixes: `cargo test` 446 passed, 48 ignored; `cargo clippy --all-targets`
+no warnings; `npm test` 150 passed; `npm run build` succeeded; the end-to-end test with the
+animated test window passed 3 runs out of 3 (clips of 9–10 s at 60 fps, idle 1.1–1.3 s after the
+window closed); the 30 ignored recorder tests (live ffmpeg) all passed, including the two new CPU-fallback tests. Details are in the fix report
+(`.superpowers/sdd/2026-12-12-overworld-clipper/final-fix-report.md` in the main checkout).

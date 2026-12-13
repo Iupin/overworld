@@ -28,7 +28,7 @@ profile then live there, and autostart is left alone). The log is
 | # | Step | Expected | Result |
 |---|------|----------|--------|
 | 5 | Start a Steam game | Within ~5 s the header shows `Buffering: <game>` and the colours change to the game's theme | NOT RUN — for the owner. The same path was run end to end with a test window of our own instead of a game (see "End-to-end test"): buffering ~2 s after the window appeared, first 1-s segment ~2.5 s |
-| 6 | Press the hotkey in game | A notification with a sound; the clip appears in the library and plays with sound | NOT RUN — for the owner. Saving through the same engine call the hotkey uses was run in the end-to-end test (clip written, added to the library) |
+| 6 | Press the hotkey in game | The save sound plays; a (silent) notification may appear; the clip appears in the library and plays with sound | NOT RUN — for the owner. Saving through the same engine call the hotkey uses was run in the end-to-end test (clip written, added to the library) |
 | 7 | Change the clip length (e.g. 30 → 60 s) while a game runs, wait 60 s, save | The clip is ~60 s long | NOT RUN — for the owner. The wiring (`Recorder::set_clip_seconds` on change) is covered by the unit test `clip_length_applies_at_once_and_audio_goes_to_the_recorder` |
 | 8 | Change frame rate / maximum height / bitrate while a game runs | Takes effect at the next game start, not mid-game | NOT RUN — for the owner. Covered by unit test `quality_settings_apply_at_the_next_game_start` |
 | 9 | Alt-tab to other windows during recording, then save | Other windows never appear in the clip (window capture) | NOT RUN — for the owner |
@@ -36,6 +36,10 @@ profile then live there, and autostart is left alone). The log is
 | 11 | Quit the game | Header returns to `Idle`, the default theme returns, no `ffmpeg.exe` is left | NOT RUN — for the owner with a game. With the test window: idle 1.2–1.4 s after the window closed, default theme emitted, both ffmpeg processes gone (end-to-end test) |
 | 12 | A game window that stays static (paused menu) for a while, then save | Known limit: window capture delivers no frames while the picture does not change; the clip ends where the picture stopped | NOT RUN — for the owner (the test window animates continuously by design) |
 | 13 | Exclusive-fullscreen game | Recording works; the hotkey still saves (some games swallow hotkeys) | NOT RUN — for the owner |
+| 14a | Press the hotkey in a full-screen game | **Do you hear the save sound in game? Does the toast appear** (on screen, or only later in the notification centre)? Note both answers; the sound is the one that must work | NOT RUN — for the owner |
+| 14b | In Settings untick "Play a sound when a clip is saved", save again | No sound; the clip is saved | NOT RUN — for the owner |
+| 14c | **Pull the plug on recording** while a game runs: in Task Manager end every `ffmpeg.exe` each time one appears, until none comes back (about 10 times over half a minute: Overworld retries after 1, 2 and 4 s, then once more with the CPU encoder) | **Is a failure reported?** One "Recording stopped" notification with the reason; the header shows it; the log says `retrying with the CPU encoder` first if the encoder was a hardware one. Then press the hotkey after 15 s: "Recording has stopped — nothing new to save: …" with the failure sound, and the message also at the top of the Overworld window | NOT RUN — for the owner. Covered by unit tests (`a_failure_is_reported_once_while_it_lasts_and_again_after_a_recovery`, `a_stopped_recorder_refuses_only_old_footage`) and the ignored recorder test `a_failing_hardware_encoder_falls_back_to_cpu_for_the_rest_of_the_run` |
+| 14d | Before finishing setup on a fresh profile, choose **Save clip** in the tray | "Finish setup first"; nothing is recorded while setup is open, even with a game running | NOT RUN — for the owner. Covered by engine unit tests |
 | 14 | Watch for a yellow capture border around the game window, or a capture permission prompt | No prompt. Border: unknown (ffmpeg's `display_border` is off by default; whether Windows honours that for an unpackaged app is unverified) | NOT RUN — for the owner. The end-to-end test recorded without any prompt blocking it (segments arrived ~0.4 s after start); whether a border was drawn could not be seen |
 
 ## Audio
@@ -55,9 +59,10 @@ profile then live there, and autostart is left alone). The log is
 | # | Step | Expected | Result |
 |---|------|----------|--------|
 | 22 | Rename a clip, tag it, filter by the tag, sort by each key | All work; the file is renamed on disk | NOT RUN — for the owner (needs clicks; covered by UI and library unit tests) |
-| 23 | Delete a clip | It goes to the Recycle Bin | NOT RUN — for the owner |
+| 23 | Delete a clip | The confirmation says it goes to the Recycle Bin if the drive has one; it does | NOT RUN — for the owner |
 | 24 | Clips folder on a drive that is unplugged or full at save time (Review Focus 2) | Failure notification; recording continues; the next save works once fixed | NOT RUN — for the owner |
-| 25 | Move the clips folder (with and without moving files) | Clips follow; the library points at the new files | NOT RUN — for the owner |
+| 25 | Move the clips folder (with and without moving files) | Clips follow; the library points at the new files |
+| 25a | Change the clips folder with **Don't move**, restart Overworld, play an old clip | It plays (it does not show a blank player) | NOT RUN — for the owner. The folder list is unit-tested (`playable_folders_are_the_existing_parents_of_the_clips_game_folders`) | NOT RUN — for the owner |
 
 ## Platform and hardware
 
