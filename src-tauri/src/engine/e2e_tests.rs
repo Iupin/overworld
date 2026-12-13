@@ -56,6 +56,7 @@ impl Shell for RecordingShell {
     fn recording_stopped(&self, reason: &str) {
         lock(&self.stopped).push(reason.to_string());
     }
+    fn recording_restarted(&self) {}
 }
 
 /// Kills the test window if the test ends early.

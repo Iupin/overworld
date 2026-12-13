@@ -166,6 +166,15 @@ describe("Settings", () => {
     expect(screen.getByText(/only the data a scene needs for this quality, up to a cap/)).toBeInTheDocument();
   });
 
+  it("notes that changing video settings during a game restarts the buffer", () => {
+    renderSettings();
+    expect(
+      screen.getByText(
+        "Changing these while a game is being recorded restarts the recording: the buffer starts again from then.",
+      ),
+    ).toBeInTheDocument();
+  });
+
   it("shows the value updateSettings returns", async () => {
     vi.mocked(updateSettings).mockImplementation(async (s) => ({ ...s, maxHeight: 720 }));
     const user = userEvent.setup();

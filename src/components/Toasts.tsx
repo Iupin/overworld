@@ -1,9 +1,10 @@
-// In-app toasts at the bottom right: a short "Clip saved" that goes away by itself, and the
+// In-app toasts at the bottom right: a short "Clip saved" that goes away by itself, a notice
+// that the recording restarted with new video settings (also going away by itself), and the
 // last failed save, which stays until dismissed or a clip is saved (Windows may hide its own
 // notification during a game; this one waits for the user).
 
 import { useEffect } from "react";
-import { AlertIcon, CheckIcon, CloseIcon } from "./Icons";
+import { AlertIcon, CheckIcon, CloseIcon, InfoIcon } from "./Icons";
 
 export interface SavedToast {
   id: number;
@@ -13,20 +14,38 @@ export interface SavedToast {
 
 /** How long a "Clip saved" toast stays. */
 export const SAVED_TOAST_MS = 4500;
+/** How long the "Recording restarted" toast stays. */
+export const RESTARTED_TOAST_MS = 6000;
 
 interface Props {
   saved: SavedToast | null;
   onSavedExpired: (id: number) => void;
+  /** Id of the latest restart notice, or null when none shows. */
+  restarted?: number | null;
+  onRestartedExpired?: (id: number) => void;
   saveError: string | null;
   onDismissSaveError: () => void;
 }
 
-export default function Toasts({ saved, onSavedExpired, saveError, onDismissSaveError }: Props) {
+export default function Toasts({
+  saved,
+  onSavedExpired,
+  restarted = null,
+  onRestartedExpired,
+  saveError,
+  onDismissSaveError,
+}: Props) {
   useEffect(() => {
     if (!saved) return;
     const timer = window.setTimeout(() => onSavedExpired(saved.id), SAVED_TOAST_MS);
     return () => window.clearTimeout(timer);
   }, [saved, onSavedExpired]);
+
+  useEffect(() => {
+    if (restarted === null || !onRestartedExpired) return;
+    const timer = window.setTimeout(() => onRestartedExpired(restarted), RESTARTED_TOAST_MS);
+    return () => window.clearTimeout(timer);
+  }, [restarted, onRestartedExpired]);
 
   return (
     <div className="ow-toasts">
@@ -47,6 +66,26 @@ export default function Toasts({ saved, onSavedExpired, saveError, onDismissSave
             aria-label="Dismiss"
             data-tip="Dismiss"
             onClick={() => onSavedExpired(saved.id)}
+          >
+            <CloseIcon size={16} />
+          </button>
+        </div>
+      )}
+      {restarted !== null && (
+        <div className="ow-toast" role="status" key={`restarted-${restarted}`}>
+          <span className="ow-toast-icon" aria-hidden="true">
+            <InfoIcon size={16} />
+          </span>
+          <span className="ow-toast-text">
+            <span className="ow-toast-title">Recording restarted with the new settings</span>
+            <span className="ow-toast-body">The buffer starts again from now.</span>
+          </span>
+          <button
+            type="button"
+            className="ow-icon-button"
+            aria-label="Dismiss"
+            data-tip="Dismiss"
+            onClick={() => onRestartedExpired?.(restarted)}
           >
             <CloseIcon size={16} />
           </button>

@@ -301,9 +301,9 @@ name in that file.
 | Clips folder (`clipsDir`) | none, chosen at setup | a writable folder | Changing it asks whether to move existing clips. |
 | Save hotkey (`hotkey`) | `Ctrl+Shift+F8` | a key with Ctrl, Alt, Shift or Win; F1–F24 may be used alone | If the combination is already in use, Settings says so and keeps the old one. |
 | Clip length (`clipSeconds`) | 30 | 15–300 seconds | Applies at once, also during a game. |
-| Maximum height (`maxHeight`) | 1440 | 720, 1080, 1440, 2160 | Window capture only. Applies at the next game start. |
-| Frame rate (`fps`) | 60 | 30, 60 | Applies at the next game start. |
-| Picture quality (`bitrate`) | Medium | Low, Medium, High | NVIDIA and AMD encoders keep a picture quality and use only the data a scene needs, capped at 12, 20 or 35 Mbit/s at 1080p and 60 fps (scaled by picture size, 0.6 times at 30 fps, never above 60 Mbit/s), so calm scenes give smaller clips. Intel and the CPU encoder record at that bitrate. Applies at the next game start. |
+| Maximum height (`maxHeight`) | 1440 | 720, 1080, 1440, 2160 | Window capture only. Applies at once: changing it while a game is recorded restarts the recording, and the buffer starts again from then. |
+| Frame rate (`fps`) | 60 | 30, 60 | Applies at once: changing it while a game is recorded restarts the recording, and the buffer starts again from then. |
+| Picture quality (`bitrate`) | Medium | Low, Medium, High | NVIDIA and AMD encoders keep a picture quality and use only the data a scene needs, capped at 12, 20 or 35 Mbit/s at 1080p and 60 fps (scaled by picture size, 0.6 times at 30 fps, never above 60 Mbit/s), so calm scenes give smaller clips. Intel and the CPU encoder record at that bitrate. Applies at once: changing it while a game is recorded restarts the recording, and the buffer starts again from then. |
 | Microphone (`audio.microphone`) | the Windows default, chosen at setup | a microphone, or none | |
 | Microphone volume (`audio.micVolume`) | 100 | 0–100 | Applies at once. |
 | Noise suppression (`audio.micNoiseSuppression`) | `off` | `off`, `on` | Applies at once. |

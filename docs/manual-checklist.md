@@ -30,7 +30,7 @@ profile then live there, and autostart is left alone). The log is
 | 5 | Start a Steam game | Within ~5 s the header shows `Buffering: <game>` and the colours change to the game's theme | NOT RUN — for the owner. The same path was run end to end with a test window of our own instead of a game (see "End-to-end test"): buffering ~2 s after the window appeared, first 1-s segment ~2.5 s |
 | 6 | Press the hotkey in game | Overworld's save chime plays; the in-game card (N1) appears, or a (silent) notification when the card is off; the clip appears in the library and plays with sound | NOT RUN — for the owner. Saving through the same engine call the hotkey uses was run in the end-to-end test (clip written, added to the library) |
 | 7 | Change the clip length (e.g. 30 → 60 s) while a game runs, wait 60 s, save | The clip is ~60 s long | NOT RUN — for the owner. The wiring (`Recorder::set_clip_seconds` on change) is covered by the unit test `clip_length_applies_at_once_and_audio_goes_to_the_recorder` |
-| 8 | Change frame rate / maximum height / bitrate while a game runs | Takes effect at the next game start, not mid-game | NOT RUN — for the owner. Covered by unit test `quality_settings_apply_at_the_next_game_start` |
+| 8 | Change frame rate, maximum height or picture quality while a game runs (see Q8) | The recording restarts at once with the new settings; the toast "Recording restarted with the new settings. The buffer starts again from now." shows | NOT RUN — for the owner. Covered by the engine unit tests `each_video_setting_restarts_a_running_recording_at_once`, `other_setting_changes_do_not_restart`, `several_changes_saved_together_restart_once` |
 | 9 | Alt-tab to other windows during recording, then save | Other windows never appear in the clip (window capture) | NOT RUN — for the owner |
 | 10 | Resize the game window (or change its resolution) mid-recording, then save across the change (Review Focus 3) | Recording continues; the clip plays across the change | NOT RUN — for the owner |
 | 11 | Quit the game | Header returns to `Idle`, the default theme returns, no `ffmpeg.exe` is left | NOT RUN — for the owner with a game. With the test window: idle 1.2–1.4 s after the window closed, default theme emitted, both ffmpeg processes gone (end-to-end test) |
@@ -133,7 +133,7 @@ M5, M7). Use headphones for M1–M4.
 | M9 | With a game recording, start the microphone test, then stop it | The recording keeps going (header still "Buffering", microphone symbol still shown); a clip saved afterwards has a normal Microphone track | NOT RUN — for the owner (the test opens its own capture; the recorder's stream is not touched by design) |
 | M10 | Switch on, as an allowed app, the program you started Overworld from (for example the Steam client, if you start Overworld through it); start a game, then the microphone test | Playback is muted with the note "Playback is muted while a recording could capture it…"; the meter still moves. Switch the app off again afterwards | NOT RUN — for the owner |
 
-## Smaller clips: quality-targeted encoding (2026-12-13)
+## Smaller clips and live video settings (2026-12-13)
 
 Compare against the previous installed version (keep one of its clips of each scene). The file
 size is in the library card; `ffmpeg -i clip.mp4` prints the bitrate.
@@ -147,6 +147,8 @@ size is in the library card; `ffmpeg -i clip.mp4` prints the bitrate.
 | Q5 | Look at the log after the first start of the new version | `encoder chosen: h264_nvenc with Quality rate control`; if the GPU rejects the quality mode, `rejected in its quality mode` then `with Constant rate control` | NOT RUN — for the owner |
 | Q6 | **AMD (untested on hardware):** start the new version on an AMD GPU, record and save | The log shows `h264_amf with Quality rate control` (or the quality mode rejected, then constant bitrate); the clip plays. **Calibrate:** record the same few seconds at Low / Medium / High (QVBR 32 / 28 / 23) and with the old version (constant bitrate), compare size and picture, and report; if `qvbr` is rejected, note the log lines (`-rc hqvbr` is the alternative to try) | NOT RUN — for the AMD tester |
 | Q7 | **Intel (untested on hardware):** the same on an Intel GPU | Unchanged from the old version: QSV keeps constant bitrate (`with Constant rate control`) | NOT RUN — for an Intel tester |
+| Q8 | While a game is recorded, change the frame rate (60 → 30), then the maximum height (e.g. 1440 → 720), each time wait ~10 s and save; also change two of them at once | Each change shows the toast once (two changed at once: one toast) and the header returns to `Buffering`; each clip starts after the change and has the new frame rate / height (`ffmpeg -i clip.mp4`: `30 fps`, `…x720`); the game keeps running smoothly | NOT RUN — for the owner. Engine unit tests and the bundled-ffmpeg test `a_save_in_progress_finishes_on_the_old_footage_when_video_settings_restart_the_recording` cover the restart and a save that was running |
+| Q9 | Press the save hotkey and change the frame rate within a second | The clip is saved (with the footage from before the change) and the recording restarts | NOT RUN — for the owner (covered by the bundled-ffmpeg test above) |
 
 ## Platform and hardware
 

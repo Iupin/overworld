@@ -267,6 +267,10 @@ impl Shell for TauriShell {
     fn recording_stopped(&self, reason: &str) {
         notify_titled(&self.app, RECORDING_STOPPED_TITLE, reason);
     }
+
+    fn recording_restarted(&self) {
+        let _ = self.app.emit(events::RECORDING_RESTARTED, ());
+    }
 }
 
 /// The Tauri `setup` hook. In order: data folder and log, settings, library, engine, tray
@@ -987,8 +991,9 @@ pub fn ignore_current_game(app: &AppHandle) -> Result<Settings> {
 /// to the recorder (which decides whether to restart); autostart follows the setting.
 ///
 /// Clip length applies at once: the next save uses it and the buffer keeps that much from
-/// now on (`Recorder::set_clip_seconds`). Frame rate, height and bitrate apply at the next
-/// game start (see [`Engine::settings_changed`]).
+/// now on (`Recorder::set_clip_seconds`). A change of frame rate, height or picture quality
+/// restarts a running recording with the new settings at once, clearing its buffer (see
+/// [`Engine::settings_changed`]).
 pub fn update_settings(app: &AppHandle, incoming: Settings) -> Result<Settings> {
     let state = state(app)?;
     let _write = lock(&state.settings_write);

@@ -10,6 +10,7 @@ import {
   onClipSaveFailed,
   onStatusChanged,
   onMainWindowShown,
+  onRecordingRestarted,
   onThemeChanged,
 } from "./api";
 import Backdrop from "./components/Backdrop";
@@ -53,6 +54,8 @@ export default function App() {
   // Windows may hide the toast during a game; this stays.
   const [saveError, setSaveError] = useState<string | null>(null);
   const [savedToast, setSavedToast] = useState<SavedToast | null>(null);
+  // Id of the "recording restarted with the new settings" notice while it shows.
+  const [restartedToast, setRestartedToast] = useState<number | null>(null);
   const [view, setView] = useState<View>("library");
   const [theme, setTheme] = useState<Theme | null>(null);
   // Once an event has arrived, the initial fetch is stale and must not overwrite it.
@@ -122,6 +125,10 @@ export default function App() {
     (id: number) => setSavedToast((t) => (t?.id === id ? null : t)),
     [],
   );
+  const expireRestartedToast = useCallback(
+    (id: number) => setRestartedToast((t) => (t === id ? null : t)),
+    [],
+  );
 
   // CSS pauses every animation while the window is hidden (see styles/base.css).
   useEffect(() => {
@@ -173,6 +180,7 @@ export default function App() {
         setSavedToast({ id: ++toastId, clipName: clip.name, gameName: clip.gameName });
       }),
       onMainWindowShown(setWindowShown),
+      onRecordingRestarted(() => setRestartedToast(++toastId)),
       onThemeChanged((t) => {
         themeEventSeen.current = true;
         rememberThemeArt(t);
@@ -275,6 +283,8 @@ export default function App() {
       <Toasts
         saved={savedToast}
         onSavedExpired={expireSavedToast}
+        restarted={restartedToast}
+        onRestartedExpired={expireRestartedToast}
         saveError={saveError}
         onDismissSaveError={() => setSaveError(null)}
       />

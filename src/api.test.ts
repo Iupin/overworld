@@ -6,7 +6,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(
 const listen = vi.fn();
 vi.mock("@tauri-apps/api/event", () => ({ listen: (...args: unknown[]) => listen(...args) }));
 
-import { completeSetup, EVENTS, getSettings, moveClipsDir, onMicLevel, onMicTestEnded, previewMicThreshold, setClipMix, startMicTest, stopMicTest } from "./api";
+import { completeSetup, EVENTS, getSettings, moveClipsDir, onMicLevel, onMicTestEnded, onRecordingRestarted, previewMicThreshold, setClipMix, startMicTest, stopMicTest } from "./api";
 
 describe("api command wrappers", () => {
   beforeEach(() => {
@@ -61,5 +61,16 @@ describe("api events", () => {
     expect(levels).toEqual([{ id: 1, db: -20, peakDb: -10, gateOpen: true, playback: true }]);
     await onMicTestEnded(() => {});
     expect(listen).toHaveBeenLastCalledWith("mic-test-ended", expect.any(Function));
+  });
+
+  it("names the recording-restarted event as the backend emits it (types.rs RECORDING_RESTARTED)", async () => {
+    listen.mockResolvedValue(() => {});
+    expect(EVENTS.recordingRestarted).toBe("recording-restarted");
+    let restarts = 0;
+    await onRecordingRestarted(() => restarts++);
+    expect(listen).toHaveBeenLastCalledWith("recording-restarted", expect.any(Function));
+    const handler = listen.mock.calls[listen.mock.calls.length - 1][1] as (e: { payload: unknown }) => void;
+    handler({ payload: null });
+    expect(restarts).toBe(1);
   });
 });

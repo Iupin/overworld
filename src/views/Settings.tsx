@@ -540,6 +540,10 @@ export default function Settings({ settings, onChange, initialSection = "recordi
                   onChange={(v) => void setField("bitrate", v as BitratePreset)}
                 />
               </Setting>
+              <p className="ow-note">
+                Changing these while a game is being recorded restarts the recording: the buffer starts again from
+                then.
+              </p>
             </div>
 
             <div className="ow-card-group">

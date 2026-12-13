@@ -1166,6 +1166,87 @@ fn a_save_in_progress_survives_a_replacing_start() {
     pids.assert_all_gone();
 }
 
+/// A shell that counts restart notices and ignores the rest.
+#[derive(Default)]
+struct RestartShell {
+    restarts: std::sync::atomic::AtomicU32,
+}
+
+impl crate::engine::Shell for RestartShell {
+    fn status_changed(&self, _: &RecorderStatus) {}
+    fn theme_changed(&self, _: &crate::types::Theme) {}
+    fn recording_stopped(&self, _: &str) {}
+    fn recording_restarted(&self) {
+        self.restarts.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg for about 8 s"]
+fn a_save_in_progress_finishes_on_the_old_footage_when_video_settings_restart_the_recording() {
+    use crate::engine::Engine;
+    use crate::types::DetectEvent;
+    let root = tempfile::tempdir().unwrap();
+    let (recorder, _) = recorder(&root.path().join("buffer"), Arc::new(ToneAudio));
+    let shell = Arc::new(RestartShell::default());
+    let current = Arc::new(Mutex::new(Settings {
+        setup_complete: true,
+        ..settings(5, &root.path().join("clips"), false)
+    }));
+    let source = current.clone();
+    let engine = Engine::new(
+        shell.clone(),
+        Arc::new(move || lock(&source).clone()),
+        Arc::new(|_: &Game| crate::theme::default_theme()),
+    );
+    engine.set_recorder(recorder);
+    engine.on_detect(DetectEvent::GameStarted {
+        game: game("Hades"),
+        target: target(),
+    });
+    let recorder = engine.recorder().unwrap();
+    let mut pids = Pids::default();
+    record_for(recorder, &mut pids, 4.0);
+    let old_session = session_dir(recorder);
+
+    // A save picks its segments and is held there.
+    let gate = Arc::new(save::SaveGate::hold());
+    recorder.gate_next_saves(gate.clone(), 1);
+    let save = {
+        let (engine, s) = (engine.clone(), lock(&current).clone());
+        let thumbs = root.path().join("thumbs");
+        std::thread::spawn(move || engine.save_clip(&s, &thumbs))
+    };
+    assert!(gate.wait_arrived(1, Duration::from_secs(15)), "the save never chose its segments");
+
+    // The frame rate changes meanwhile: the recording restarts at once, in a new session.
+    let previous = lock(&current).clone();
+    let next = Settings {
+        fps: 60,
+        ..previous.clone()
+    };
+    *lock(&current) = next.clone();
+    engine.settings_changed(&previous, &next);
+    assert_eq!(shell.restarts.load(Ordering::SeqCst), 1);
+    assert_ne!(session_dir(recorder), old_session, "a new session (and buffer)");
+    assert!(old_session.exists(), "the old buffer stays while the save reads it");
+
+    // The save finishes on the old footage, then the old buffer goes.
+    gate.release();
+    let (_, saved) = save.join().unwrap().expect("the save in progress must succeed");
+    assert!(saved.duration_ms >= 3000, "{} ms", saved.duration_ms);
+    assert!(probe(&saved.path).duration >= 3.0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while old_session.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!old_session.exists(), "the old buffer is deleted after the save");
+    record_for(recorder, &mut pids, 1.5);
+    assert!(is_buffering(&recorder.status()));
+    engine.shutdown();
+    pids.assert_all_gone();
+}
+
 #[test]
 #[ignore = "runs the bundled ffmpeg for about 6 s"]
 fn retarget_after_a_fallback_and_a_pause_records_again() {

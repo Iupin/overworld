@@ -335,17 +335,37 @@ child cannot run any code before it is in the job.
 remain, but it would never run. Closing that gap fully needs a hand-written process launch, judged
 too fragile.
 
-### Clip length applies at once; quality applies at the next game start
+### Clip length applies at once; a video-setting change restarts the recording
 
 **Decision.** A clip-length change in Settings is passed to the running recorder at once, which
-changes what housekeeping keeps. Frame rate, maximum height and bitrate are read when a game's
-recording starts, so they apply from the next game start. Adding or removing a source type
-restarts the recording; changing the microphone device or its volume does not.
+changes what housekeeping keeps. A change of frame rate, maximum height or picture quality
+(`bitrate`) while a game is recorded (buffering, or paused in the background) restarts that
+game's recording with the new settings at once: `Engine::settings_changed` takes the lifecycle
+lock and goes through the usual start path, which replaces the session. Several changes saved
+together cause one restart (one `update_settings` call is one `settings_changed`); the new session
+also takes the clip length and audio sources from the new settings, so no separate update follows.
+Nothing restarts when no relevant field changed, when no game is recorded (no game, a failed
+start, a session that failed by itself), before setup is complete, or after shutdown. After a
+restart the backend emits `recording-restarted` and the app shows the toast "Recording restarted
+with the new settings. The buffer starts again from now."; the Recording settings say that
+changing these while a game is recorded restarts the buffer. The header shows the new session's
+status as soon as it starts. If the restart fails, the status shows "Recording could not start: …"
+and the "Recording stopped" notification follows, as for any failed start; the settings stay
+saved. Adding or removing a source type restarts the recording; changing the microphone device
+or its volume does not.
 
-**Why.** Without the immediate update, raising the clip length mid-game meant the next save could
-only hold what the old length had kept.
+**Why.** The owner expects video settings to apply while playing. A running ffmpeg cannot change
+its frame rate, size or rate control, and segments of different settings cannot be byte-joined
+into one clip, so the buffer must start again; the user is told because a save right after the
+change holds only what was recorded since.
 
-**Cost.** Quality changes mid-game are not visible until the game restarts.
+**Cost.** The rolling buffer is cleared by every such change. A save already in progress finishes
+on the old footage: the replacing start ends the old session, whose buffer is handed to the save
+and deleted when it is done ("Saves survive a stop" above); tested end to end with the bundled
+ffmpeg (`a_save_in_progress_finishes_on_the_old_footage_when_video_settings_restart_the_recording`).
+A height change also restarts a monitor-capture recording, where the height cap does not apply
+(the engine does not know the capture mode). The header shows the encoder, not the frame rate or
+size, so it looks the same after a restart.
 
 ### Video crashes back off, then fall back
 

@@ -20,6 +20,9 @@ pub mod events {
     pub const CLIP_SAVE_FAILED: &str = "clip-save-failed";
     /// Payload: `()`.
     pub const LIBRARY_CHANGED: &str = "library-changed";
+    /// Payload: `()`. A running recording was restarted because a video setting changed;
+    /// its buffer starts again from now.
+    pub const RECORDING_RESTARTED: &str = "recording-restarted";
     /// Payload: `bool`, whether the main window can be seen (not hidden to the tray, not
     /// minimised). WebView2 keeps `document.visibilityState` at "visible" in both cases, so
     /// the interface pauses its timers and animations on this instead.

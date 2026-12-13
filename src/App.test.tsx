@@ -33,6 +33,7 @@ vi.mock("./api", () => ({
   onClipSaveFailed: vi.fn(),
   onLibraryChanged: vi.fn(),
   onMainWindowShown: vi.fn(),
+  onRecordingRestarted: vi.fn(),
   listAudioApps: vi.fn(),
   getAbout: vi.fn(),
   ignoreCurrentGame: vi.fn(),
@@ -61,6 +62,7 @@ import {
   onClipSaveFailed,
   onLibraryChanged,
   onMainWindowShown,
+  onRecordingRestarted,
   onStatusChanged,
   onThemeChanged,
   rescanLibrary,
@@ -68,7 +70,7 @@ import {
 } from "./api";
 import { applyTheme } from "./theme";
 import App from "./App";
-import { SAVED_TOAST_MS } from "./components/Toasts";
+import { RESTARTED_TOAST_MS, SAVED_TOAST_MS } from "./components/Toasts";
 
 beforeEach(() => {
   appWindow.isVisible.mockReset().mockResolvedValue(true);
@@ -143,6 +145,7 @@ let statusHandler: (s: RecorderStatus) => void;
 let savedHandlers: ((c: Clip) => void)[] = [];
 let windowShownHandler: ((shown: boolean) => void) | null = null;
 let saveFailedHandler: (f: { message: string }) => void;
+let restartedHandler: (() => void) | null = null;
 let themeHandler: (t: Theme) => void;
 const unlistenStatus = vi.fn();
 const unlistenTheme = vi.fn();
@@ -182,6 +185,13 @@ describe("App", () => {
       });
     savedHandlers = [];
     windowShownHandler = null;
+    restartedHandler = null;
+    vi.mocked(onRecordingRestarted)
+      .mockReset()
+      .mockImplementation(async (h) => {
+        restartedHandler = h;
+        return () => {};
+      });
     vi.mocked(onLibraryChanged).mockReset().mockResolvedValue(() => {});
     vi.mocked(onMainWindowShown)
       .mockReset()
@@ -676,6 +686,25 @@ describe("App", () => {
           vi.advanceTimersByTime(SAVED_TOAST_MS);
         });
         expect(screen.queryByText("Clip saved")).not.toBeInTheDocument();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("says when the recording restarted with new settings, and the toast goes away", async () => {
+      render(<App />);
+      await screen.findByRole("heading", { name: "Library" });
+      await vi.waitFor(() => expect(restartedHandler).not.toBeNull());
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        act(() => restartedHandler?.());
+        const toast = screen.getByText("Recording restarted with the new settings").closest(".ow-toast") as HTMLElement;
+        expect(toast).toHaveAttribute("role", "status");
+        expect(toast).toHaveTextContent("The buffer starts again from now.");
+        act(() => {
+          vi.advanceTimersByTime(RESTARTED_TOAST_MS);
+        });
+        expect(screen.queryByText("Recording restarted with the new settings")).not.toBeInTheDocument();
       } finally {
         vi.useRealTimers();
       }

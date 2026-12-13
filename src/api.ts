@@ -92,6 +92,7 @@ export const EVENTS = {
   clipSaved: "clip-saved",
   clipSaveFailed: "clip-save-failed",
   libraryChanged: "library-changed",
+  recordingRestarted: "recording-restarted",
   mainWindowShown: "main-window-shown",
   micLevel: "mic-level",
   micTestEnded: "mic-test-ended",
@@ -118,6 +119,10 @@ export const onMainWindowShown = (handler: (shown: boolean) => void) =>
 
 export const onLibraryChanged = (handler: () => void) =>
   subscribe<null>(EVENTS.libraryChanged, () => handler());
+
+/** A running recording restarted because a video setting changed; its buffer starts again. */
+export const onRecordingRestarted = (handler: () => void) =>
+  subscribe<null>(EVENTS.recordingRestarted, () => handler());
 
 export const onMicLevel = (handler: (level: MicLevel) => void) => subscribe(EVENTS.micLevel, handler);
 

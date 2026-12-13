@@ -58,6 +58,8 @@ enum Shown {
     Theme(Option<String>),
     /// A "Recording stopped" notice with its reason.
     Stopped(String),
+    /// The "recording restarted with the new settings" notice.
+    Restarted,
 }
 
 #[derive(Default)]
@@ -79,6 +81,9 @@ impl Shell for FakeShell {
     }
     fn recording_stopped(&self, reason: &str) {
         lock(&self.shown).push(Shown::Stopped(reason.to_string()));
+    }
+    fn recording_restarted(&self) {
+        lock(&self.shown).push(Shown::Restarted);
     }
 }
 
@@ -104,6 +109,12 @@ impl FakeShell {
             })
             .collect()
     }
+    fn restarts(&self) -> usize {
+        self.shown()
+            .iter()
+            .filter(|s| **s == Shown::Restarted)
+            .count()
+    }
     fn statuses(&self) -> Vec<RecorderStatus> {
         self.shown()
             .into_iter()
@@ -118,6 +129,8 @@ impl FakeShell {
 #[derive(Default)]
 struct FakeRecorder {
     calls: Mutex<Vec<String>>,
+    /// The settings of every start, in order.
+    started_with: Mutex<Vec<Settings>>,
     status: Mutex<Option<RecorderStatus>>,
     fail_start: AtomicBool,
 }
@@ -134,6 +147,7 @@ impl Recording for FakeRecorder {
             "start {} pid {} fps {}",
             game.id, target.pid, settings.fps
         ));
+        lock(&self.started_with).push(settings.clone());
         if self.fail_start.load(Ordering::SeqCst) {
             return Err(AppError::Ffmpeg("ffmpeg.exe is missing".into()));
         }
@@ -723,7 +737,7 @@ fn clip_length_applies_at_once_and_audio_goes_to_the_recorder() {
     assert_eq!(
         f.calls(),
         ["clip seconds 90"],
-        "quality waits for the next start"
+        "no game is recording: nothing to restart"
     );
 
     let mut with_mic = next.clone();
@@ -734,14 +748,167 @@ fn clip_length_applies_at_once_and_audio_goes_to_the_recorder() {
     assert_eq!(f.calls().len(), 2, "no change, no call");
 }
 
-#[test]
-fn quality_settings_apply_at_the_next_game_start() {
+/// The fixture recording `steam:1` (pid 7) with complete default settings.
+fn recording() -> Fixture {
     let f = Fixture::new().with_recorder();
     f.engine.on_detect(started("steam:1", 7));
-    lock(&f.settings).fps = 30;
-    f.engine.on_detect(DetectEvent::GameStopped);
-    f.engine.on_detect(started("steam:1", 8));
+    assert_eq!(f.calls().len(), 1);
+    f
+}
+
+/// Saves `change` applied to the current settings, as `update_settings` does: the new
+/// settings are stored first, then the engine is told.
+fn change_settings(f: &Fixture, change: impl FnOnce(&mut Settings)) {
+    let previous = lock(&f.settings).clone();
+    let mut next = previous.clone();
+    change(&mut next);
+    *lock(&f.settings) = next.clone();
+    f.engine.settings_changed(&previous, &next);
+}
+
+fn started_with(f: &Fixture) -> Vec<Settings> {
+    f.engine
+        .recorder()
+        .map(|r| lock(&r.started_with).clone())
+        .unwrap_or_default()
+}
+
+#[test]
+fn each_video_setting_restarts_a_running_recording_at_once() {
+    type Change = fn(&mut Settings);
+    let changes: [(&str, Change); 3] = [
+        ("fps", |s| s.fps = 30),
+        ("max height", |s| s.max_height = 720),
+        ("bitrate", |s| s.bitrate = BitratePreset::High),
+    ];
+    for (what, change) in changes {
+        let f = recording();
+        change_settings(&f, change);
+        assert_eq!(f.calls().len(), 2, "{what}: {:?}", f.calls());
+        assert!(f.calls()[1].starts_with("start steam:1 pid 7"), "{what}");
+        let expected = lock(&f.settings).clone();
+        assert_eq!(started_with(&f)[1], expected, "{what}: restarted with the new settings");
+        assert_eq!(f.shell.restarts(), 1, "{what}: the user is told");
+        assert_eq!(f.engine.status(), buffering("steam:1"), "{what}");
+    }
+}
+
+#[test]
+fn the_restart_records_the_latest_target() {
+    let f = recording();
+    let mut bigger = target(8);
+    bigger.width = 2560;
+    f.engine
+        .on_detect(DetectEvent::TargetChanged { target: bigger });
+    change_settings(&f, |s| s.fps = 30);
     assert_eq!(f.calls()[2], "start steam:1 pid 8 fps 30");
+}
+
+#[test]
+fn other_setting_changes_do_not_restart() {
+    let f = recording();
+    change_settings(&f, |s| {
+        s.clip_seconds = 90;
+        s.audio.microphone = Some("{mic}".into());
+        s.autostart = !s.autostart;
+        s.hotkey = "Ctrl+Alt+F9".into();
+        s.save_sound = !s.save_sound;
+        s.ingame_notification = !s.ingame_notification;
+        s.ignored_exes.push("tool.exe".into());
+    });
+    assert_eq!(
+        f.calls()[1..],
+        ["clip seconds 90", "audio Some(\"{mic}\") []"]
+    );
+    change_settings(&f, |_| {});
+    assert_eq!(f.calls().len(), 3, "no change, no call");
+    assert_eq!(f.shell.restarts(), 0);
+}
+
+#[test]
+fn several_changes_saved_together_restart_once() {
+    let f = recording();
+    change_settings(&f, |s| {
+        s.fps = 30;
+        s.max_height = 1080;
+        s.bitrate = BitratePreset::Low;
+        s.clip_seconds = 120;
+        s.audio.microphone = Some("{mic}".into());
+    });
+    // The new session takes the clip length and the sources from the settings it starts with.
+    assert_eq!(f.calls()[1..], ["start steam:1 pid 7 fps 30"]);
+    assert_eq!(started_with(&f)[1], lock(&f.settings).clone());
+    assert_eq!(f.shell.restarts(), 1);
+}
+
+#[test]
+fn video_setting_changes_restart_nothing_without_a_recording() {
+    // No game.
+    let f = Fixture::new().with_recorder();
+    change_settings(&f, |s| s.fps = 30);
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+
+    // A game whose start failed is not recording.
+    let f = Fixture::new().with_recorder();
+    f.engine.recorder().unwrap().fail_start.store(true, Ordering::SeqCst);
+    f.engine.on_detect(started("steam:1", 7));
+    change_settings(&f, |s| s.fps = 30);
+    assert_eq!(f.calls().len(), 1, "{:?}", f.calls());
+
+    // A game seen before setup is complete is not recorded yet; changing quality in the
+    // same save that has not completed setup records nothing.
+    let f = Fixture::new().with_recorder();
+    lock(&f.settings).setup_complete = false;
+    f.engine.on_detect(started("steam:1", 7));
+    change_settings(&f, |s| s.fps = 30);
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+
+    // A recording whose session failed by itself.
+    let f = recording();
+    *lock(&f.engine.recorder().unwrap().status) = Some(failed("video capture keeps failing"));
+    change_settings(&f, |s| s.fps = 30);
+    assert_eq!(f.calls().len(), 1, "{:?}", f.calls());
+    assert_eq!(f.shell.restarts(), 0);
+}
+
+#[test]
+fn completing_setup_with_new_video_settings_starts_once() {
+    let f = Fixture::new().with_recorder();
+    lock(&f.settings).setup_complete = false;
+    f.engine.on_detect(started("steam:1", 7));
+    change_settings(&f, |s| {
+        s.setup_complete = true;
+        s.fps = 30;
+    });
+    assert_eq!(f.calls(), ["start steam:1 pid 7 fps 30"]);
+    assert_eq!(f.shell.restarts(), 0, "a first start is no restart");
+}
+
+#[test]
+fn a_failed_restart_is_reported_like_a_failed_start_and_the_settings_stay() {
+    let f = recording();
+    f.engine.recorder().unwrap().fail_start.store(true, Ordering::SeqCst);
+    change_settings(&f, |s| s.fps = 30);
+    assert_eq!(f.calls().len(), 2);
+    let failed_to_start = |m: &str| m.starts_with("Recording could not start");
+    assert!(
+        matches!(f.engine.status(), RecorderStatus::Failed { ref message } if failed_to_start(message)),
+        "{:?}",
+        f.engine.status()
+    );
+    eventually("the failure is reported", || f.shell.stopped().len() == 1);
+    assert!(failed_to_start(&f.shell.stopped()[0]), "{:?}", f.shell.stopped());
+    assert_eq!(f.shell.restarts(), 0);
+    assert_eq!(lock(&f.settings).fps, 30, "the new settings stay saved");
+}
+
+#[test]
+fn a_restart_after_shutdown_starts_nothing() {
+    let f = recording();
+    f.engine.shutdown();
+    change_settings(&f, |s| s.fps = 30);
+    assert_eq!(f.calls().last().map(String::as_str), Some("stop"));
+    assert_eq!(f.shell.restarts(), 0);
 }
 
 #[test]

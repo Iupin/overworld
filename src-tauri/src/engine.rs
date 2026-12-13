@@ -44,6 +44,9 @@ pub trait Shell: Send + Sync + 'static {
     /// Called from the status thread once when the status turns `Failed` (not again while
     /// it stays failed): tells the user that recording stopped and why.
     fn recording_stopped(&self, reason: &str);
+    /// Called once after a running recording was restarted because a video setting changed
+    /// (see [`Engine::settings_changed`]): tells the user that the buffer starts again.
+    fn recording_restarted(&self);
 }
 
 /// The recorder operations the engine uses ([`Recorder`] in the app; fakes in tests).
@@ -377,11 +380,12 @@ impl<R: Recording> Engine<R> {
         self.request_theme(game);
     }
 
-    /// Starts recording `game`, showing why if that fails. The caller holds `lifecycle`.
-    fn start_recording(&self, recorder: &R, game: Game, target: CaptureTarget) {
+    /// Starts recording `game`, showing why if that fails; true if it started. The caller
+    /// holds `lifecycle`.
+    fn start_recording(&self, recorder: &R, game: Game, target: CaptureTarget) -> bool {
         if self.shut_down.load(Ordering::SeqCst) {
             applog::info("not recording: the app is shutting down");
-            return;
+            return false;
         }
         // Read now, so frame rate, height and bitrate changes apply from this start.
         let settings = (self.settings)();
@@ -389,7 +393,7 @@ impl<R: Recording> Engine<R> {
             applog::info(
                 "not recording: first-run setup is not complete; recording starts when it is",
             );
-            return;
+            return false;
         }
         let had_error = lock(&self.start_error).take().is_some();
         if let Err(e) = recorder.start(game, target, &settings) {
@@ -397,8 +401,12 @@ impl<R: Recording> Engine<R> {
             applog::error(&message);
             *lock(&self.start_error) = Some(message);
             self.publish(self.status());
-        } else if had_error {
-            self.publish(self.status());
+            false
+        } else {
+            if had_error {
+                self.publish(self.status());
+            }
+            true
         }
     }
 
@@ -517,8 +525,11 @@ impl<R: Recording> Engine<R> {
     }
 
     /// Applies a settings change to a running recording: the clip length at once, audio
-    /// sources through the recorder (which restarts only for a new slot layout). Frame
-    /// rate, height and bitrate apply at the next game start, which reads the settings.
+    /// sources through the recorder (which restarts only for a new slot layout). A change of
+    /// frame rate, height or bitrate restarts a running recording with the new settings at
+    /// once (see [`Engine::restart_for_video_settings`]); the new session also takes the
+    /// clip length and audio sources from them. `next` must already be what the settings
+    /// source returns (the recording reads it when it starts).
     ///
     /// When first-run setup completes while a game is current, that game's recording starts
     /// (nothing is recorded before setup is complete).
@@ -534,6 +545,10 @@ impl<R: Recording> Engine<R> {
                 applog::info(&format!("setup complete; recording {}", game.name));
                 self.start_recording(recorder, game, target);
             }
+        } else if video_settings_changed(previous, next)
+            && self.restart_for_video_settings(recorder)
+        {
+            return;
         }
         if next.clip_seconds != previous.clip_seconds {
             recorder.set_clip_seconds(next.clip_seconds);
@@ -541,6 +556,37 @@ impl<R: Recording> Engine<R> {
         if next.audio != previous.audio {
             recorder.update_audio(next.audio.clone());
         }
+    }
+
+    /// Restarts the recording of the current game with the current settings, if a game is
+    /// being recorded (buffering, or paused in the background) and setup is complete: the
+    /// usual start path under `lifecycle`, which replaces the running session and so clears
+    /// its buffer. A save already in progress finishes on the old footage (the old buffer
+    /// is deleted only after it). Tells the user once it has restarted; a failed start is
+    /// shown and reported like any other. True if a start was attempted.
+    fn restart_for_video_settings(&self, recorder: &R) -> bool {
+        let _lifecycle = lock(&self.lifecycle);
+        let game = self.current_game();
+        let target = lock(&self.target).clone();
+        let (Some(game), Some(target)) = (game, target) else {
+            return false;
+        };
+        let recording = matches!(
+            recorder.status(),
+            RecorderStatus::Buffering { .. } | RecorderStatus::Paused { .. }
+        );
+        if !recording || lock(&self.start_error).is_some() || self.shut_down.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        applog::info(&format!(
+            "video settings changed; restarting the recording of {} (the buffer starts again)",
+            game.name
+        ));
+        if self.start_recording(recorder, game, target) {
+            self.shell.recording_restarted();
+        }
+        true
     }
 
     /// Starts the game watcher, feeding this engine. `build_catalogue` lists the games to
@@ -573,6 +619,14 @@ impl<R: Recording> Engine<R> {
             recorder.stop();
         }
     }
+}
+
+/// Whether a change from `previous` to `next` affects the video encode of a recording: frame
+/// rate, maximum height or bitrate (picture quality).
+fn video_settings_changed(previous: &Settings, next: &Settings) -> bool {
+    previous.fps != next.fps
+        || previous.max_height != next.max_height
+        || previous.bitrate != next.bitrate
 }
 
 /// The reason of `status` if it is a failure that `last` was not (so a failure is reported
