@@ -245,7 +245,20 @@ New clips mix every source.
 - **Game audio** is always recorded and cannot be removed. On Windows 11 this is the sound
   of the game's own processes only.
 - **Microphone:** the one you selected, with its own volume (0 to 100). Volume changes apply
-  at once.
+  at once. Two optional effects, both off by default and both applied at once, also during a
+  game: **Noise suppression** removes steady background noise (fans, hum, keyboard) with
+  RNNoise; it makes a stereo microphone mono and delays the microphone track by 10 ms. The
+  **Noise gate** silences the microphone while you are not speaking: it opens when your voice is
+  louder than the threshold (-70 to -10 dB, default -45) and closes 6 dB lower after a short
+  hold, fading in and out so nothing clicks. The order is volume, suppression, gate. Only the
+  microphone is affected.
+- **Test microphone** (Settings, Audio) plays your microphone back to you with the volume,
+  suppression and gate applied, so you hear what will be recorded, and shows its level in dB
+  with a marker at the gate threshold and whether the gate is open. Use headphones. The test
+  stops when you press the button again, leave the section or Settings, hide or minimise the
+  window, after two minutes, or if a device fails. It does not disturb a recording. While a game
+  is recorded with all system sound (Windows 10), the playback is muted so that it does not end
+  up in the clip; the meter still works.
 - **Other applications** (Windows 11 only): up to 6 programs whose sound is also recorded,
   for example a voice-chat app. Settings, Audio lists every program that has sound on any
   output device, programs playing right now first (marked "playing"). The list refreshes by
@@ -291,6 +304,8 @@ name in that file.
 | Bitrate (`bitrate`) | Medium | Low, Medium, High | 12, 20 or 35 Mbit/s at 1080p and 60 fps, scaled by picture size, 0.6 times at 30 fps, never above 60 Mbit/s. Applies at the next game start. |
 | Microphone (`audio.microphone`) | the Windows default, chosen at setup | a microphone, or none | |
 | Microphone volume (`audio.micVolume`) | 100 | 0–100 | Applies at once. |
+| Noise suppression (`audio.micNoiseSuppression`) | `off` | `off`, `on` | Applies at once. |
+| Noise gate (`audio.micNoiseGate`) | `{ "enabled": false, "thresholdDb": -45 }` | threshold -70 to -10 dB | Applies at once. A threshold outside the range is moved to the nearest end. |
 | Other applications (`audio.allowedApps`) | none | up to 6 exe names | Windows 11 only. The applications switched on; typed names get `.exe` added if missing. |
 | Start with Windows (`autostart`) | on | on, off | Starts minimised to the tray. |
 | Save sound (`saveSound`) | on | true, false | A short sound when a clip is saved, a different one when a save fails. Settings, Recording. |
@@ -419,7 +434,9 @@ to.
 
 ## Privacy
 
-Overworld has no account and no telemetry. Your recordings stay on your disk.
+Overworld has no account and no telemetry. Your recordings stay on your disk. Noise
+suppression runs on your PC with a model built into the app. The microphone test plays your
+microphone straight back to you and keeps nothing.
 
 The app makes network requests for two things only:
 
@@ -546,8 +563,12 @@ an otherwise idle machine; some have tight timing limits.
 # Recorder: rolling buffer, saves, restarts, re-mix (bundled ffmpeg with a test pattern; no capture)
 cargo test --manifest-path src-tauri/Cargo.toml --lib recorder:: -- --ignored
 
-# Audio: Windows audio capture through the named pipe (one at a time)
+# Audio: Windows audio capture through the named pipe (one at a time). Includes a test that opens
+# the default microphone and output for half a second, playing silence only.
 cargo test --manifest-path src-tauri/Cargo.toml --lib audio:: -- --ignored --test-threads=1 --nocapture
+
+# Cost of noise suppression per second of audio (release build)
+cargo test --manifest-path src-tauri/Cargo.toml --release --lib suppression_cpu_cost -- --ignored --nocapture
 
 # Encoders: real probes (one test needs an NVIDIA card)
 cargo test --manifest-path src-tauri/Cargo.toml --lib encoder -- --include-ignored
@@ -607,6 +628,10 @@ download address and hashes are in `scripts/fetch-ffmpeg.ps1`.
 
 A legal check of the H.264 and AAC encoders contained in the bundled ffmpeg binary is still
 owed before the first public release.
+
+**Noise suppression.** Overworld includes `nnnoiseless` (a Rust port of RNNoise, BSD-3-Clause)
+and the small MIT-licensed libraries it uses. Their notices are installed as
+`%LOCALAPPDATA%\Overworld\resources\THIRD-PARTY-NOTICES.txt`.
 
 ## More documentation
 

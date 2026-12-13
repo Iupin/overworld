@@ -1212,6 +1212,10 @@ These are stated plainly so that users and contributors are not surprised.
 - **Exclusive fullscreen and anti-cheat.** Some games in exclusive fullscreen or with aggressive
   anti-cheat may not be detectable or capturable, or may swallow the save hotkey.
 - **Legacy capture needs a restart.** `forceLegacyCapture` takes effect at the next app start.
+- **Microphone effects.** With noise suppression on, the microphone track is 10 ms late against
+  the others and a stereo microphone becomes dual mono. In System audio mode, a game that starts
+  during a microphone test can catch up to about a quarter of a second of the test's playback
+  before it is muted.
 - **Not checked yet:** whether Windows draws its yellow capture border for this unpackaged app;
   multi-monitor and DPI-scaled displays; real allowed apps through process loopback; whether
   capture of an exited process errors or goes silent; Steam artwork for recent games with hashed
@@ -1228,6 +1232,9 @@ These are stated plainly so that users and contributors are not surprised.
 - A mirror of the pinned ffmpeg archive in a location the project controls (optional but
   advised).
 - Test reports from an AMD card, an Intel GPU and Windows 10.
+- A complete third-party notices file: `THIRD-PARTY-NOTICES.txt` lists only the noise
+  suppression crates (nnnoiseless and its dependencies); the app's other Rust and npm
+  dependencies are not listed yet.
 
 The step-by-step list is `docs/release-checklist.md`.
 
@@ -1362,3 +1369,126 @@ round (tag filter, player background click).
   not count; an open delete confirmation is dismissed instead; with a menu open nothing closes.
 - **Developer switch `OVERWORLD_NO_DETECTION`.** Skips the encoder choice and the game watcher
   for a test run (logged). Debug builds add `OVERWORLD_DEBUG_NOTICE` to show sample cards.
+
+## Microphone noise suppression, noise gate and microphone test (2026-12-13)
+
+Requested by the owner: noise suppression and a noise gate for the microphone, and a way to
+hear oneself in Settings.
+
+### Settings
+
+`audio.micNoiseSuppression`: `"off"` (default) or `"on"`. `audio.micNoiseGate`:
+`{ enabled: false, thresholdDb: -45 }` by default; the threshold is clamped to -70..-10 dB when
+read (from the file and from the interface), so an older or hand-edited file never fails to load.
+Both are missing from older files and take these defaults. Neither changes the slot layout, so
+both apply in place during a recording (no restart, no buffer reset).
+
+### Noise suppression: nnnoiseless (RNNoise in pure Rust)
+
+**Decision.** [`nnnoiseless`](https://crates.io/crates/nnnoiseless) 0.5.2, licence
+BSD-3-Clause, with default features off (they only add its command-line tool). It is a Rust
+port of Xiph's RNNoise with the model compiled in: no C toolchain, no model download, no
+network. Its additional dependencies (rustfft, realfft, easyfft, transpose, strength_reduce,
+primal-check, array-init, generic_singleton, anymap3) are MIT or MIT/Apache-2.0. The BSD
+notice and the MIT notices are in `src-tauri/resources/THIRD-PARTY-NOTICES.txt`, installed
+beside `FFMPEG-LICENSE.txt`.
+
+API used: `DenoiseState::new()` and `process_frame(out, in)` on 480 mono samples at 48 kHz,
+scaled like 16-bit integers.
+
+**How it is fed.** The microphone is already captured at the pipeline's internal format, 48 kHz
+stereo f32, by WASAPI's own conversion (`autoconvert`), whatever the device's own rate and
+channels. The writer's tick is 480 frames (10 ms), exactly one RNNoise frame, so the recorder
+needs no extra buffering; the microphone test re-cuts its capture packets into 480-frame blocks
+(`dsp::Blocks`). The two channels are averaged to mono, denoised, and written to both channels:
+with suppression on, a stereo microphone becomes dual mono (a microphone is one voice; a mono
+microphone already arrives as two equal channels).
+
+**Costs.** Measured on the development machine (release build, 20 s of noise,
+`suppression_cpu_cost`): about 6.3 ms of CPU per second of audio, 0.6 % of one core, on the
+audio writer thread. RNNoise delays the microphone by one frame (10 ms) relative to the other
+tracks while suppression is on; this is not compensated. Its first frame after a (re)start has
+fade-in artefacts.
+
+**What the tests show, honestly.** With synthetic signals only: white noise at -31 dB drops
+about 14 dB, low-frequency rumble about 43 dB, pink noise only about 8 dB (RNNoise takes much of
+it for voice); a crude voiced signal (a 140 Hz harmonic series with vibrato in 250 ms
+"syllables") keeps its level within 0.1 dB, and in a voice-plus-noise mix the pauses drop about
+20 dB. These check that the wrapper feeds RNNoise correctly (scale, mono, block size, state),
+not how well it works on real rooms and real voices. That is for the owner's ears.
+
+### Noise gate
+
+A gate on interleaved stereo (`audio/dsp.rs`): one RMS level detector for both channels
+(exponential, 10 ms time constant), open at the threshold, closed 6 dB below it (hysteresis)
+after a 150 ms hold, with a 5 ms linear attack ramp and a 150 ms linear release ramp of the
+gain. The gain changes by at most 1/240 per sample, so opening and closing never click. Closed
+means silent. A new gate starts open, so switching it on never cuts a word already spoken.
+Thresholds are dBFS of the RMS value with a full-scale square wave at 0 dB (a full-scale sine
+reads -3 dB); the meter in Settings uses the same measure, so the marker means what it says.
+
+### Order and where it runs
+
+Volume, then suppression, then gate, on the microphone slot only. In the recorder this happens in
+the writer: the slot is mixed with its volume exactly as before (`mixer::mix`), then
+`MicChain` processes it. With both effects off (and nothing fading out) the chain is not called
+and the samples are bit-identical to before (test
+`tick_mixer_with_effects_off_is_bit_identical_to_the_plain_mix`); the game and app slots are
+never touched. Switching suppression on or off cross-fades over one 10 ms block; switching the
+gate off ramps its gain back to 1 before it is removed. When the microphone slot's source
+changes (another device, a restarted source) the effects start afresh (a new denoiser, an open
+gate). Timing and the track layout are unchanged.
+
+### Microphone test
+
+- Commands `start_mic_test` (resolves with a test id once the microphone and the default output
+  are open, or rejects with a message for the user: kind `micTest`) and `stop_mic_test`.
+  Events, to the main window only: `mic-level` `{ id, db, peakDb, gateOpen, playback }` every
+  40 ms (25 a second), and `mic-test-ended` `{ id, reason: "stopped" | "timeout" | "error",
+  message }` once. The ids let the interface ignore a previous test's late events.
+- The test opens its own shared-mode capture of the selected microphone (48 kHz stereo f32 with
+  Windows' conversion, as the recorder), so a recording's own microphone stream is never
+  touched or restarted. It runs the same `MicChain` after the same volume arithmetic, so the
+  user hears what is recorded.
+- The meter shows the level after volume and suppression and before the gate (what the gate
+  compares with its threshold), so the level stays visible while the gate is closed; playback is
+  after the gate. Peak: the highest sample peak, held 1 s, then falling 20 dB/s.
+- Playback: the default render device, shared mode, polled after each capture wait. At most
+  20 ms of processed audio waits, and at most 20 ms is kept in the output buffer; older audio is
+  dropped, so latency cannot grow. Latency by design (not measured): about 10 ms capture
+  packet + up to 10 ms re-cutting + 10 ms RNNoise (when on) + up to 20 ms queue + up to 20 ms
+  output buffer + the output engine and device: typically 40–70 ms, under 100 ms.
+- Settings changes apply live: volume and effects on the next block, another microphone is
+  opened on the next round (the processing restarts); "No microphone" stops the test.
+- It stops: on the button; when the Audio section or Settings is left (the component unmounts);
+  when the window is hidden or minimised (the interface, and independently the backend's window
+  hooks: close to tray, minimise, hide, destroy); on exit; when the microphone or the output
+  fails (shown inline); after 2 minutes (said inline). A start that completes after a stop was
+  asked for is stopped at once. Nothing restarts it by itself.
+- Errors are shown inline in the Audio section: no microphone chosen, a device in exclusive use
+  by another program, a microphone that is not connected, no output device, a device that
+  disappears during the test.
+
+### Can the played-back sound land in a clip?
+
+- **Game track (Process mode):** no. It is the process-loopback capture of the game's process
+  tree, which never contains Overworld.
+- **System-sound track (System mode, Windows 10 or `forceLegacyCapture`):** it would, since that
+  track is the default output device. Prevented: while a recording runs in System mode, the test
+  plays silence (the meter keeps working) and says so ("Playback is muted while a game is recorded
+  with all system sound"). The check runs every 250 ms, so if a game starts mid-test up to about
+  a quarter of a second (plus 20 ms of output buffer) could reach the start of the buffer.
+- **Allowed-app tracks:** only if Overworld's own exe is added as an allowed app (the picker
+  never lists it, but it can be typed); handled the same way (muted while recording).
+- **Microphone track:** played through loudspeakers, the sound reaches the microphone
+  acoustically and is recorded like any room sound (and can feed back). The interface says "Use
+  headphones to avoid feedback." while testing.
+
+### Unverified
+
+Nothing here has been heard: suppression quality, gate feel, the test's latency, and the
+absence of clicks were checked with synthetic signals and arithmetic only. The real microphone
+and output were opened once by an ignored test that plays silence (`real_devices_open_and_stop_with_silent_playback`:
+25 level reports a second, stopped in 6 ms). The app itself was not run with these changes.
+The owner's checks are in `docs/manual-checklist.md` (M1–M9).
+

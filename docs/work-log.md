@@ -584,3 +584,26 @@ instance would have handed over to it (single instance). The card window was che
 unit tests (geometry, routing, content, theme choice, page behaviour) and harness screenshots
 of the real card page; its window behaviour (no activation, click-through, capture exclusion,
 transparency, placement, Alt-Tab) is in the manual checklist (N1–N8) for the owner.
+
+## 2026-12-13 — Microphone noise suppression, noise gate and microphone test (on `shell`)
+
+Requested by the owner. See decisions, "Microphone noise suppression, noise gate and
+microphone test".
+
+- Settings `audio.micNoiseSuppression` (`off`/`on`) and `audio.micNoiseGate` (`enabled`,
+  `thresholdDb` -70..-10, default -45; clamped when read). Defaults when missing.
+- Noise suppression with `nnnoiseless` 0.5.2 (RNNoise in pure Rust, BSD-3-Clause, model built
+  in); noise gate with RMS detector, 6 dB hysteresis, 5 ms attack, 150 ms hold, 150 ms
+  release. Order: volume, suppression, gate; microphone slot only; applied in place during a
+  recording. With both off the microphone samples are bit-identical to before (tested).
+- Measured cost of suppression: about 6.3 ms of CPU per second of audio (release build).
+- Microphone test in Settings → Audio: `start_mic_test` / `stop_mic_test`, events `mic-level`
+  and `mic-test-ended`; its own shared-mode capture; plays on the default output after the
+  same processing; live dB meter with peak, gate threshold marker and gate state; stops on the
+  button, leaving the section or Settings, hiding or minimising the window, exit, device
+  failure or after 2 minutes; muted while a recording could capture the playback.
+- `THIRD-PARTY-NOTICES.txt` (nnnoiseless and its dependencies) bundled beside the ffmpeg licence.
+
+Not heard and not run in the app: the real microphone and output were opened once by an ignored
+test playing silence. The owner's checks are M1–M9 in the manual checklist.
+

@@ -111,6 +111,25 @@ recording) and, in a debug build, `OVERWORLD_DEBUG_NOTICE=1` (sample cards on th
 | N12 | Library: in **Filter by tag** type part of a tag; pick a suggestion with the mouse, and with the arrow keys and Enter; clear the field; press Enter on text that is no tag | The list narrows while typing; a picked suggestion becomes a filter chip at once; clearing restores the list; Enter on unknown text does nothing else | PARTLY VERIFIED — UI tests; the real datalist pick in WebView2: NOT RUN — for the owner |
 | N13 | In the player, click the empty background beside the video and below the panels; drag from the video's scrubber out onto the background; click the background while the delete confirmation is open | A plain click returns to the library; the drag does not; with the confirmation open the click only closes the confirmation | PARTLY VERIFIED — UI tests; in the real window: NOT RUN — for the owner |
 
+## Microphone effects and test (2026-12-13)
+
+Checked with unit tests on synthetic signals, the browser harness (screenshots in
+`.superpowers/sdd/2026-12-12-overworld-clipper/mic-shots/`) and one ignored test that opened the
+real default microphone and output while playing silence. Nothing was heard and the app was not
+started in this round. Use headphones for M1–M4.
+
+| # | Step | Expected | Result |
+|---|------|----------|--------|
+| M1 | Settings → Audio, pick your microphone, press **Test microphone** and speak | You hear yourself in the headphones; the bar moves with your voice, with a peak tick and the dB value; "Use headphones to avoid feedback." shows | PARTLY VERIFIED — real devices open and report 25 levels a second (silent playback, ignored test); harness shot `mic-test-running-gate-open-1280.png`; hearing yourself: NOT RUN — for the owner |
+| M2 | During the test, judge the delay between speaking and hearing | Short enough not to be distracting (designed for 40–70 ms; about 10 ms more with suppression on) | NOT RUN — for the owner |
+| M3 | During the test, with a fan, hum or keyboard noise, switch **Noise suppression** on and off | With it on the noise drops clearly and the voice stays natural; switching makes no click | PARTLY VERIFIED — synthetic noise drops 14–43 dB in unit tests; by ear: NOT RUN — for the owner |
+| M4 | Switch **Noise gate** on, then move **Gate threshold** while silent and while speaking | A white marker on the bar follows the slider; "Gate closed" while silent (your voice is not heard, the bar dims), "Gate open" while speaking above the marker; no clicks or chopped word starts | PARTLY VERIFIED — gate unit tests (attack, hold, hysteresis, no jumps); harness shots `mic-test-running-gate-*.png`; by ear: NOT RUN — for the owner |
+| M5 | Start the test, then: open another Settings section; start it again and open the Library; start it again and minimise; start it again and close the window to the tray | Each time the test stops at once (no sound continues); back in Audio the button reads "Test microphone" | PARTLY VERIFIED — UI tests (section change, unmount, window hidden) and backend window hooks; in the real window: NOT RUN — for the owner |
+| M6 | Start the test and wait two minutes | It stops by itself and says "The test stopped after 2 minutes." | PARTLY VERIFIED — unit test with a short limit; NOT RUN — for the owner |
+| M7 | Start the test and unplug a USB microphone; also try with a microphone another program holds exclusively | The test stops and the reason shows in the Audio section | PARTLY VERIFIED — unit tests and harness shot `mic-test-error-1280.png`; with real devices: NOT RUN — for the owner |
+| M8 | With a game recording, turn on suppression and the gate, talk with pauses, save a clip | The clip's Microphone track has the noise removed and is silent in the pauses; the Game track has no trace of the microphone test if one ran during the game | NOT RUN — for the owner |
+| M9 | With a game recording, start the microphone test, then stop it | The recording keeps going (header still "Buffering", microphone symbol still shown); a clip saved afterwards has a normal Microphone track | NOT RUN — for the owner (the test opens its own capture; the recorder's stream is not touched by design) |
+
 ## Platform and hardware
 
 | # | Step | Expected | Result |
