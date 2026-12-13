@@ -153,8 +153,9 @@ fn encoder_args(encoder: &VideoEncoder, fps: u32, b: u32, q: u32, mode: RateCont
 ///
 /// - [`RateControl::Quality`] (docs/decisions.md, "Recorded format"): NVENC
 ///   `-rc vbr -cq q -b:v 0` and AMF `-rc qvbr -qvbr_quality_level q`, both capped at
-///   `-maxrate B` with a `2B` buffer, so a clip never averages more than in constant
-///   bitrate. AMF is untested on hardware.
+///   `-maxrate B` with a `2B` buffer: calm scenes take less, and at the cap a clip is about
+///   the size of constant bitrate (measured within 1 %, see docs/decisions.md). AMF is
+///   untested on hardware.
 /// - [`RateControl::Constant`]: constant bitrate `B` (`-b:v B -maxrate B -bufsize 2B`), the
 ///   arguments of earlier versions.
 ///

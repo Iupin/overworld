@@ -24,7 +24,7 @@ use super::folder::{
 use super::save::next_backoff;
 use super::RecordSource;
 use crate::audio::{self, slot_labels, SourceReport};
-use crate::encoder::{has_quality_mode, RateControl};
+use crate::encoder::{has_quality_mode, is_encoder_rejection, RateControl};
 use crate::error::{AppError, Result};
 use crate::types::{
     AudioMode, AudioSettings, CaptureMode, CaptureTarget, Game, RecorderStatus, Settings,
@@ -167,6 +167,12 @@ pub(crate) struct SessionConfig {
     /// bitrate (see [`Session::fall_back_to_constant_bitrate`]). Never written to the
     /// encoder cache.
     pub constant_fallback: Arc<AtomicBool>,
+    /// Shared with the recorder: set once a quality-mode video run has lasted
+    /// [`FALLBACK_PROVEN`] in this app run. After that no exit counts as a rejection of the
+    /// quality mode (see [`quality_rejected`]).
+    pub quality_proven: Arc<AtomicBool>,
+    /// Start with video paused (Monitor capture only): the game is not in the foreground.
+    pub start_in_background: bool,
 }
 
 struct VideoRun {
@@ -239,6 +245,7 @@ impl Session {
             #[cfg(test)]
             audio_gave_up: false,
         }));
+        let paused = cfg.start_in_background && cfg.capture_mode == CaptureMode::Monitor;
         let mut session = Session {
             mode: cfg.capture_mode.clone(),
             cfg,
@@ -254,7 +261,7 @@ impl Session {
             audio_attempts: 0,
             audio_started: Instant::now(),
             report: SourceReport::default(),
-            paused: false,
+            paused,
             failed: None,
             graveyard: Vec::new(),
             last_housekeeping: Instant::now(),
@@ -348,6 +355,9 @@ impl Session {
         }
         self.video_restarts = VideoRestarts::default();
         self.video_restart_at = None;
+        // A new target may explain an early exit: a constant-bitrate run from now on proves
+        // nothing about the quality mode.
+        self.constant_trial = false;
         let audio_follows_pid = new_process && self.cfg.audio_mode == AudioMode::Process;
         if audio_follows_pid || self.failed.is_some() {
             self.failed = None;
@@ -449,6 +459,16 @@ impl Session {
                  encoder for the rest of this run (the encoder choice on disk is unchanged)",
             );
         }
+        if self.cfg.rate_control == RateControl::Quality
+            && has_quality_mode(&self.cfg.encoder)
+            && !self.cfg.quality_proven.load(Ordering::SeqCst)
+            && self
+                .video
+                .as_ref()
+                .is_some_and(|run| run.child.age() >= FALLBACK_PROVEN)
+        {
+            self.cfg.quality_proven.store(true, Ordering::SeqCst);
+        }
         if self.constant_trial
             && self
                 .video
@@ -494,7 +514,8 @@ impl Session {
     }
 
     fn on_video_exit(&mut self, age: Duration, message: &str) {
-        if quality_rejected(&self.cfg.encoder, self.cfg.rate_control, age) {
+        let proven = self.cfg.quality_proven.load(Ordering::SeqCst);
+        if quality_rejected(&self.cfg.encoder, self.cfg.rate_control, age, message, proven) {
             self.fall_back_to_constant_bitrate(message);
             return;
         }
@@ -547,14 +568,15 @@ impl Session {
         self.start_video_or_retry();
     }
 
-    /// The hardware encoder ended at once in its quality mode (an older GPU or driver may
-    /// reject it while recording although the probe passed): before any other fallback,
+    /// The hardware encoder refused its quality mode when it opened (an older GPU or driver
+    /// may reject it while recording although the probe passed; see [`quality_rejected`]):
+    /// before any other fallback,
     /// this session tries the same encoder and capture with the constant-bitrate arguments
     /// of earlier versions, with fresh retries. If that fails too, the usual chain follows
     /// (retries, monitor capture, the CPU encoder).
     fn fall_back_to_constant_bitrate(&mut self, message: &str) {
         crate::applog::warn(&format!(
-            "video with {} in its quality mode ended at once ({}); retrying with constant bitrate",
+            "{} rejected its quality mode ({}); retrying with constant bitrate",
             crate::encoder::ffmpeg_name(self.cfg.encoder.clone()),
             crate::applog::last_lines(message, 3)
         ));
@@ -662,7 +684,7 @@ impl Session {
         let mut args = video_args(&spec);
         set_segment_list(&mut args, &self.dir.join(video_list_name(start_number)));
         if self.cfg.source != RecordSource::Capture {
-            args = test_source_args(args, self.cfg.settings.fps, self.test_encoder_works());
+            args = test_source_args(args, self.cfg.settings.fps, self.test_codec());
         }
         let child = FfmpegChild::spawn(&self.cfg.ffmpeg, &args)?;
         lock(&self.view).video_pid = Some(child.id());
@@ -670,16 +692,22 @@ impl Session {
         Ok(())
     }
 
-    /// Whether the test source's video process records (see [`test_source_args`]): with the
-    /// CPU encoder always; with a hardware one only for `LavfiQualityRejected` in constant
-    /// bitrate.
-    fn test_encoder_works(&self) -> bool {
+    /// What the test source's video process does (see [`test_source_args`]): with the CPU
+    /// encoder it records; with a hardware one the encoder is missing, except for
+    /// `LavfiQualityRejected`, where it records in constant bitrate and refuses its
+    /// parameters in the quality mode.
+    fn test_codec(&self) -> TestCodec {
+        if self.cfg.encoder == VideoEncoder::Cpu {
+            return TestCodec::Works;
+        }
         #[cfg(test)]
         if self.cfg.source == RecordSource::LavfiQualityRejected {
-            return self.cfg.encoder == VideoEncoder::Cpu
-                || self.cfg.rate_control == RateControl::Constant;
+            return match self.cfg.rate_control {
+                RateControl::Constant => TestCodec::Works,
+                RateControl::Quality => TestCodec::Rejects,
+            };
         }
-        self.cfg.encoder == VideoEncoder::Cpu
+        TestCodec::Missing
     }
 
     /// The target, with the monitor's native size in Monitor mode (detection reports the
@@ -842,21 +870,43 @@ fn set_segment_list(args: &mut [String], list: &Path) {
     }
 }
 
-/// Whether a video run that ended after `age` counts as `encoder` rejecting its quality
-/// mode: an early exit (within [`EARLY_EXIT`]) of an encoder that has one, running in it.
-fn quality_rejected(encoder: &VideoEncoder, mode: RateControl, age: Duration) -> bool {
-    mode == RateControl::Quality && has_quality_mode(encoder) && age < EARLY_EXIT
+/// Whether a video run that ended after `age` with `message` (exit and stderr tail) counts as
+/// `encoder` rejecting its quality mode: an encoder that has one, running in it, that ended
+/// within [`EARLY_EXIT`] with an encoder-open error (see [`is_encoder_rejection`]), and only
+/// while no quality-mode run has yet lasted [`FALLBACK_PROVEN`] in this app run (`proven`): a
+/// window that closes at once or a driver reset is no rejection.
+fn quality_rejected(
+    encoder: &VideoEncoder,
+    mode: RateControl,
+    age: Duration,
+    message: &str,
+    proven: bool,
+) -> bool {
+    mode == RateControl::Quality
+        && has_quality_mode(encoder)
+        && age < EARLY_EXIT
+        && !proven
+        && is_encoder_rejection(message)
+}
+
+/// What the test source's encoder does.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TestCodec {
+    /// A software codec that records.
+    Works,
+    /// A codec ffmpeg does not have: fails at once like a hardware encoder that cannot record.
+    Missing,
+    /// A software codec given parameters it refuses when it opens, like an encoder rejecting
+    /// its quality mode.
+    Rejects,
 }
 
 /// Test source: the window or monitor input becomes a real-time `testsrc` and the encoder a
-/// software one, keeping the epoch, keyframe and segment arguments. Unless the encoder
-/// `works`, the codec is one ffmpeg does not have, so the video process fails at once like
-/// a hardware encoder that cannot record (for the fallback tests).
-fn test_source_args(args: Vec<String>, fps: u32, works: bool) -> Vec<String> {
-    let codec = if works {
-        "mpeg2video"
-    } else {
-        "overworld_unavailable_test_encoder"
+/// software one, keeping the epoch, keyframe and segment arguments (see [`TestCodec`]).
+fn test_source_args(args: Vec<String>, fps: u32, codec: TestCodec) -> Vec<String> {
+    let name = match codec {
+        TestCodec::Works | TestCodec::Rejects => "mpeg2video",
+        TestCodec::Missing => "overworld_unavailable_test_encoder",
     };
     let input = args.iter().position(|a| a == "-i").map(|i| i + 1);
     let filters = args.iter().position(|a| a == "-vf");
@@ -870,13 +920,17 @@ fn test_source_args(args: Vec<String>, fps: u32, works: bool) -> Vec<String> {
         "-vf",
         &format!("fps={fps}"),
         "-c:v",
-        codec,
+        name,
         "-g",
         &fps.to_string(),
         "-b:v",
         "2000k",
     ] {
         out.push(a.to_string());
+    }
+    if codec == TestCodec::Rejects {
+        // "bitrate above max bitrate": mpeg2video refuses to open.
+        out.extend(["-maxrate", "1k", "-bufsize", "1k"].map(String::from));
     }
     out.extend_from_slice(&args[keyframes..]);
     out
@@ -958,18 +1012,42 @@ mod tests {
         );
     }
 
+    const REJECTED: &str = "exit code -22: [h264_nvenc @ 0] InitializeEncoder failed: invalid param (8) | \
+        [vost#0:0/h264_nvenc] Error while opening encoder - maybe incorrect parameters such as bit_rate";
+    const WINDOW_GONE: &str =
+        "exit code 1: [gfxcapture @ 0] Capture item closed | Error during demuxing: I/O error";
+
     #[test]
-    fn only_an_early_exit_in_a_quality_mode_counts_as_its_rejection() {
-        use VideoEncoder::{Amf, Cpu, Nvenc, Qsv};
+    fn a_genuine_rejection_of_the_quality_mode_is_recognised() {
+        use VideoEncoder::{Amf, Nvenc};
         let early = Duration::from_millis(400);
         for encoder in [Nvenc, Amf] {
-            assert!(quality_rejected(&encoder, RateControl::Quality, early));
-            assert!(!quality_rejected(&encoder, RateControl::Quality, EARLY_EXIT));
-            assert!(!quality_rejected(&encoder, RateControl::Constant, early));
+            assert!(quality_rejected(&encoder, RateControl::Quality, early, REJECTED, false));
+            assert!(!quality_rejected(&encoder, RateControl::Constant, early, REJECTED, false));
         }
-        // No quality mode: nothing to fall back from.
-        for encoder in [Qsv, Cpu] {
-            assert!(!quality_rejected(&encoder, RateControl::Quality, early));
+    }
+
+    #[test]
+    fn a_splash_window_closing_at_once_is_no_rejection() {
+        let early = Duration::from_millis(400);
+        assert!(!quality_rejected(&VideoEncoder::Nvenc, RateControl::Quality, early, WINDOW_GONE, false));
+    }
+
+    #[test]
+    fn a_driver_reset_after_the_quality_mode_worked_is_no_rejection() {
+        // The quality mode already recorded for 3 s in this app run: a later early failure,
+        // even one that reads like a rejection while the driver resets, is not one.
+        let early = Duration::from_millis(400);
+        assert!(!quality_rejected(&VideoEncoder::Nvenc, RateControl::Quality, early, REJECTED, true));
+        // A run that lasted is no rejection either.
+        assert!(!quality_rejected(&VideoEncoder::Nvenc, RateControl::Quality, EARLY_EXIT, REJECTED, false));
+    }
+
+    #[test]
+    fn encoders_without_a_quality_mode_have_nothing_to_fall_back_from() {
+        let early = Duration::from_millis(400);
+        for encoder in [VideoEncoder::Qsv, VideoEncoder::Cpu] {
+            assert!(!quality_rejected(&encoder, RateControl::Quality, early, REJECTED, false));
         }
     }
 
@@ -1010,7 +1088,7 @@ mod tests {
             buffer_dir: PathBuf::from(r"C:\b"),
             start_number: 4,
         };
-        let args = test_source_args(video_args(&spec), 30, true);
+        let args = test_source_args(video_args(&spec), 30, TestCodec::Works);
         let joined = args.join(" ");
         assert!(
             joined.contains(

@@ -142,9 +142,16 @@ impl FakeRecorder {
 }
 
 impl Recording for FakeRecorder {
-    fn start(&self, game: Game, target: CaptureTarget, settings: &Settings) -> Result<()> {
+    fn start(
+        &self,
+        game: Game,
+        target: CaptureTarget,
+        settings: &Settings,
+        game_is_foreground: bool,
+    ) -> Result<()> {
+        let background = if game_is_foreground { "" } else { " background" };
         self.note(format!(
-            "start {} pid {} fps {}",
+            "start {} pid {} fps {}{background}",
             game.id, target.pid, settings.fps
         ));
         lock(&self.started_with).push(settings.clone());
@@ -1029,4 +1036,82 @@ fn a_save_while_recording_normally_is_allowed() {
     let f = Fixture::new().with_recorder();
     f.engine.on_detect(started("steam:1", 7));
     assert!(f.engine.check_can_save(&complete_settings()).is_ok());
+}
+
+// ---- every start begins paused while the game is in the background (Monitor capture) ----
+
+#[test]
+fn a_settings_restart_while_the_game_is_in_the_background_starts_paused() {
+    let f = recording();
+    f.engine.on_foreground(false);
+    change_settings(&f, |s| s.fps = 30);
+    assert_eq!(f.calls().last().unwrap(), "start steam:1 pid 7 fps 30 background");
+    f.engine.on_foreground(true);
+    change_settings(&f, |s| s.fps = 60);
+    assert_eq!(f.calls().last().unwrap(), "start steam:1 pid 7 fps 60");
+}
+
+#[test]
+fn completing_setup_while_the_game_is_in_the_background_starts_paused() {
+    let f = Fixture::new().with_recorder();
+    lock(&f.settings).setup_complete = false;
+    f.engine.on_detect(started("steam:1", 7));
+    f.engine.on_foreground(false);
+    change_settings(&f, |s| s.setup_complete = true);
+    assert_eq!(f.calls(), ["foreground false", "start steam:1 pid 7 fps 60 background"]);
+}
+
+#[test]
+fn a_recorder_arriving_while_the_game_is_in_the_background_starts_paused() {
+    let f = Fixture::new();
+    f.engine.on_detect(started("steam:1", 7));
+    f.engine.on_foreground(false);
+    f.engine.set_recorder(FakeRecorder::default());
+    assert_eq!(f.calls(), ["start steam:1 pid 7 fps 60 background"]);
+}
+
+#[test]
+fn a_re_probe_finishing_while_the_game_is_in_the_background_starts_paused() {
+    let f = Fixture::new();
+    let (release, gate) = mpsc::channel();
+    let probes = Reprobes::new(&[true], Some(gate));
+    probes.install(&f.engine);
+    f.engine.set_no_encoder();
+    f.engine.on_detect(started("steam:1", 7));
+    eventually("re-probe running", || probes.calls() == 1);
+    f.engine.on_foreground(false);
+    release.send(()).unwrap();
+    eventually("recording started", || {
+        f.calls() == ["start steam:1 pid 7 fps 60 background"]
+    });
+}
+
+#[test]
+fn a_game_start_uses_what_is_known_about_its_foreground() {
+    let f = Fixture::new().with_recorder();
+    // Not known yet: started as if in front (the watcher reports it right after).
+    f.engine.on_detect(started("steam:1", 7));
+    assert_eq!(f.calls(), ["start steam:1 pid 7 fps 60"]);
+    // The same game started again while in the background: paused.
+    f.engine.on_foreground(false);
+    f.engine.on_detect(started("steam:1", 7));
+    assert_eq!(f.calls()[2], "start steam:1 pid 7 fps 60 background");
+    // Another game, or the same after a stop: not known again.
+    f.engine.on_detect(started("steam:2", 9));
+    assert_eq!(f.calls()[3], "start steam:2 pid 9 fps 60");
+    f.engine.on_foreground(false);
+    f.engine.on_detect(DetectEvent::GameStopped);
+    f.engine.on_detect(started("steam:2", 9));
+    assert_eq!(f.calls().last().unwrap(), "start steam:2 pid 9 fps 60");
+}
+
+#[test]
+fn a_failed_session_revived_by_a_target_change_uses_the_current_video_settings() {
+    let f = recording();
+    *lock(&f.engine.recorder().unwrap().status) = Some(failed("video capture keeps failing"));
+    change_settings(&f, |s| s.fps = 30);
+    assert_eq!(f.calls().len(), 1, "a failed session is not restarted by the change");
+    f.engine
+        .on_detect(DetectEvent::TargetChanged { target: target(8) });
+    assert_eq!(f.calls()[1..], ["start steam:1 pid 8 fps 30"]);
 }

@@ -41,7 +41,20 @@ pub struct RecorderDeps {
     /// The mode the encoder passed its probe in.
     pub rate_control: RateControl,
     pub modes: (CaptureMode, AudioMode),
+    /// Set when constant bitrate was chosen only because the quality probe failed for a
+    /// reason other than a rejection (a timeout, the session limit): probes the quality mode
+    /// again; true if it works now. Run in the background at each start until it succeeds,
+    /// after which later sessions use the quality mode.
+    pub quality_reprobe: Option<QualityReprobe>,
 }
+
+/// See [`RecorderDeps::quality_reprobe`]. Blocks for up to one probe (about 10 s at most).
+pub type QualityReprobe = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// What a save gets while a replacing start has ended the old session and the new one is
+/// not yet running.
+pub const RESTARTING_MESSAGE: &str =
+    "Recording is restarting with the new settings. Try again in a moment.";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SavedClip {
@@ -93,6 +106,13 @@ struct Inner {
     /// Set by a session whose encoder rejected its quality mode and whose constant-bitrate
     /// fallback works: later sessions of this app run start with constant bitrate.
     constant_fallback: Arc<AtomicBool>,
+    /// Set once a quality-mode video run has lasted a few seconds in this app run (see
+    /// `supervisor::quality_rejected`).
+    quality_proven: Arc<AtomicBool>,
+    /// The quality re-probe (see [`RecorderDeps::quality_reprobe`]) succeeded.
+    quality_restored: Arc<AtomicBool>,
+    /// A quality re-probe is running.
+    reprobing: Arc<AtomicBool>,
     /// One-shot hook that holds the next save open after it selected its segments.
     #[cfg(test)]
     save_gate: Mutex<Option<(Arc<save::SaveGate>, u32)>>,
@@ -101,6 +121,8 @@ struct Inner {
 struct State {
     status: RecorderStatus,
     session: Option<SessionHandle>,
+    /// A start is replacing a session: saves get [`RESTARTING_MESSAGE`] meanwhile.
+    restarting: bool,
 }
 
 struct SessionHandle {
@@ -144,12 +166,16 @@ impl Recorder {
                 state: Mutex::new(State {
                     status: RecorderStatus::Idle,
                     session: None,
+                    restarting: false,
                 }),
                 control: Mutex::new(()),
                 notify: Mutex::new(()),
                 sessions: AtomicU64::new(0),
                 cpu_fallback: Arc::new(AtomicBool::new(false)),
                 constant_fallback: Arc::new(AtomicBool::new(false)),
+                quality_proven: Arc::new(AtomicBool::new(false)),
+                quality_restored: Arc::new(AtomicBool::new(false)),
+                reprobing: Arc::new(AtomicBool::new(false)),
                 #[cfg(test)]
                 save_gate: Mutex::new(None),
             }),
@@ -160,13 +186,84 @@ impl Recorder {
     /// `settings.audio`; if audio cannot start, video is recorded alone. Errors if the
     /// buffer folder cannot be created or the video ffmpeg cannot be started.
     pub fn start(&self, game: Game, target: CaptureTarget, settings: &Settings) -> Result<()> {
+        self.start_with_foreground(game, target, settings, true)
+    }
+
+    /// [`Recorder::start`], with whether the game is in the foreground: in Monitor capture a
+    /// game in the background starts paused (no video process, nothing of the desktop is
+    /// recorded) until [`Recorder::set_foreground`] reports it in front.
+    pub fn start_with_foreground(
+        &self,
+        game: Game,
+        target: CaptureTarget,
+        settings: &Settings,
+        game_is_foreground: bool,
+    ) -> Result<()> {
         let inner = &self.inner;
         let _control = lock(&inner.control);
         // Its own statement: the state lock must not be held while the old session ends.
-        let old = lock(&inner.state).session.take();
+        let old = {
+            let mut state = lock(&inner.state);
+            state.restarting = state.session.is_some();
+            state.session.take()
+        };
         if let Some(old) = old {
             end_session(old);
         }
+        let result = self.start_session(game, target, settings, game_is_foreground);
+        lock(&inner.state).restarting = false;
+        if result.is_ok() {
+            self.reprobe_quality_in_background();
+        }
+        result
+    }
+
+    /// The mode the next session records in: constant bitrate after a proven fallback, the
+    /// quality mode after a successful re-probe, else the probed mode.
+    fn next_rate_control(&self) -> RateControl {
+        let inner = &self.inner;
+        if inner.constant_fallback.load(Ordering::SeqCst) {
+            RateControl::Constant
+        } else if inner.quality_restored.load(Ordering::SeqCst) {
+            RateControl::Quality
+        } else {
+            inner.deps.rate_control
+        }
+    }
+
+    /// Runs the quality re-probe on a thread of its own, if one is set, has not yet
+    /// succeeded and is not already running. Its result applies from the next start.
+    fn reprobe_quality_in_background(&self) {
+        let inner = &self.inner;
+        let Some(reprobe) = inner.deps.quality_reprobe.clone() else {
+            return;
+        };
+        if inner.quality_restored.load(Ordering::SeqCst) || inner.reprobing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (restored, reprobing) = (inner.quality_restored.clone(), inner.reprobing.clone());
+        let spawned = std::thread::Builder::new()
+            .name("overworld-quality-probe".into())
+            .spawn(move || {
+                let works = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reprobe())).unwrap_or(false);
+                if works {
+                    restored.store(true, Ordering::SeqCst);
+                }
+                reprobing.store(false, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
+            inner.reprobing.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn start_session(
+        &self,
+        game: Game,
+        target: CaptureTarget,
+        settings: &Settings,
+        game_is_foreground: bool,
+    ) -> Result<()> {
+        let inner = &self.inner;
         let id = inner.sessions.fetch_add(1, Ordering::SeqCst) + 1;
         let dir = inner
             .deps
@@ -178,11 +275,7 @@ impl Recorder {
         } else {
             inner.deps.encoder.clone()
         };
-        let rate_control = if inner.constant_fallback.load(Ordering::SeqCst) {
-            RateControl::Constant
-        } else {
-            inner.deps.rate_control
-        };
+        let rate_control = self.next_rate_control();
         let cfg = SessionConfig {
             ffmpeg: inner.deps.ffmpeg.clone(),
             encoder,
@@ -197,6 +290,8 @@ impl Recorder {
             cpu_fallback: inner.cpu_fallback.clone(),
             rate_control,
             constant_fallback: inner.constant_fallback.clone(),
+            quality_proven: inner.quality_proven.clone(),
+            start_in_background: !game_is_foreground,
         };
         let started = Session::start(cfg, tx.clone()).and_then(|(session, view)| {
             let status = session.status();
@@ -232,6 +327,7 @@ impl Recorder {
         let changed = {
             let mut state = lock(&inner.state);
             state.session = Some(handle);
+            state.restarting = false;
             let changed = state.status != status;
             state.status = status.clone();
             changed
@@ -285,7 +381,7 @@ impl Recorder {
                 .session
                 .as_ref()
                 .map(|s| s.view.clone())
-                .ok_or(AppError::NotRecording)?
+                .ok_or_else(|| no_session_error(state.restarting))?
         };
         // A failed session keeps its buffer but records nothing new (see `save::check_fresh`).
         let stopped = match self.status() {
@@ -412,6 +508,15 @@ impl Recorder {
 impl Drop for Recorder {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// Why a save finds no session: a replacing start in progress, or nothing being recorded.
+fn no_session_error(restarting: bool) -> AppError {
+    if restarting {
+        AppError::RecordingOff(RESTARTING_MESSAGE.into())
+    } else {
+        AppError::NotRecording
     }
 }
 

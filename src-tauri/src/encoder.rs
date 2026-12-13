@@ -67,17 +67,81 @@ fn modes_to_try(e: &VideoEncoder) -> &'static [RateControl] {
     }
 }
 
-/// The first candidate, in [`CANDIDATES`] order, for which `probe` returns true in one of
-/// its modes, with that mode. An encoder that rejects its quality mode is tried with
-/// constant bitrate before the next encoder is tried.
-pub fn select(probe: impl Fn(VideoEncoder, RateControl) -> bool) -> Option<(VideoEncoder, RateControl)> {
-    CANDIDATES.into_iter().find_map(|e| {
-        modes_to_try(&e)
-            .iter()
-            .copied()
-            .find(|&mode| probe(e.clone(), mode))
-            .map(|mode| (e, mode))
-    })
+/// The outcome of one probe encode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeResult {
+    Works,
+    /// The encoder refused the arguments (see [`is_encoder_rejection`]).
+    Rejected,
+    /// Anything else: a timeout, the session limit, a missing encoder or driver.
+    Failed,
+}
+
+impl From<bool> for ProbeResult {
+    /// `true` works; `false` counts as a rejection.
+    fn from(works: bool) -> Self {
+        if works {
+            ProbeResult::Works
+        } else {
+            ProbeResult::Rejected
+        }
+    }
+}
+
+impl From<std::result::Result<(), String>> for ProbeResult {
+    /// `Err` holds the failure reason (exit code and ffmpeg's last lines).
+    fn from(result: std::result::Result<(), String>) -> Self {
+        match result {
+            Ok(()) => ProbeResult::Works,
+            Err(reason) if is_encoder_rejection(&reason) => ProbeResult::Rejected,
+            Err(_) => ProbeResult::Failed,
+        }
+    }
+}
+
+/// Whether ffmpeg's output (or a failure reason holding its last lines) says the encoder
+/// refused its parameters when it was opened: NVENC `InitializeEncoder failed`, or ffmpeg's
+/// generic "Error while opening encoder" / "Could not open encoder" (also AMF's
+/// `Init() failed`). Not when the encoder session itself could not be opened
+/// (`OpenEncodeSessionEx`, e.g. the session limit or no device), and not a timeout, a missing
+/// encoder or a capture failure.
+pub fn is_encoder_rejection(output: &str) -> bool {
+    let opened = ["InitializeEncoder failed", "Error while opening encoder", "Could not open encoder", "Init() failed"]
+        .iter()
+        .any(|marker| output.contains(marker));
+    opened && !output.contains("OpenEncodeSessionEx") && !output.starts_with("no result within")
+}
+
+/// A selection: the encoder, its mode, and whether the result may be cached (not when the
+/// quality mode failed for a reason other than a rejection: it is probed again next time).
+struct Selection {
+    encoder: VideoEncoder,
+    mode: RateControl,
+    cacheable: bool,
+}
+
+fn select_detailed<R: Into<ProbeResult>>(probe: impl Fn(VideoEncoder, RateControl) -> R) -> Option<Selection> {
+    for e in CANDIDATES {
+        let mut cacheable = true;
+        for &mode in modes_to_try(&e) {
+            match probe(e.clone(), mode).into() {
+                ProbeResult::Works => return Some(Selection { encoder: e, mode, cacheable }),
+                ProbeResult::Rejected => {}
+                ProbeResult::Failed => cacheable &= mode != RateControl::Quality,
+            }
+        }
+    }
+    None
+}
+
+/// The first candidate, in [`CANDIDATES`] order, for which `probe` works in one of its
+/// modes, with that mode. An encoder whose quality mode fails is tried with constant bitrate
+/// before the next encoder is tried. `probe` returns a `bool` or the `Result` of
+/// [`probe_with_reason`].
+pub fn select<R: Into<ProbeResult>>(
+    probe: impl Fn(VideoEncoder, RateControl) -> R,
+) -> Option<(VideoEncoder, RateControl)> {
+    select_detailed(probe).map(|s| (s.encoder, s.mode))
 }
 
 /// ffmpeg arguments (without the program) for a short test encode with `e` in `mode`
@@ -216,10 +280,14 @@ fn constant_bitrate() -> RateControl {
 /// `driver_version` (driver unknown) never uses or writes the cache: it would match every
 /// other machine state whose driver is also unknown. Pass [`cache_key`] as
 /// `driver_version` so an app update probes again.
-pub fn cached_or_select(
+///
+/// Constant bitrate chosen because the quality probe failed for another reason than a
+/// rejection (a timeout, the session limit) is not cached, so the quality mode is probed
+/// again next time.
+pub fn cached_or_select<R: Into<ProbeResult>>(
     cache_file: &Path,
     driver_version: &str,
-    probe: impl Fn(VideoEncoder, RateControl) -> bool,
+    probe: impl Fn(VideoEncoder, RateControl) -> R,
 ) -> Option<(VideoEncoder, RateControl)> {
     if driver_version.is_empty() {
         return select(probe);
@@ -229,15 +297,31 @@ pub fn cached_or_select(
             return Some((cache.encoder, cache.rate_control));
         }
     }
-    let chosen = select(probe)?;
+    let chosen = select_detailed(probe)?;
+    if chosen.cacheable {
+        let cache = EncoderCache {
+            driver_version: driver_version.to_owned(),
+            encoder: chosen.encoder.clone(),
+            rate_control: chosen.mode,
+        };
+        // A cache that cannot be written only costs a re-probe next start.
+        let _ = write_cache(cache_file, &cache);
+    }
+    Some((chosen.encoder, chosen.mode))
+}
+
+/// Writes `encoder` in `mode` as the cached choice for `driver_version` (after a later
+/// quality re-probe succeeded). Nothing for an unknown driver.
+pub fn cache_choice(cache_file: &Path, driver_version: &str, encoder: VideoEncoder, mode: RateControl) {
+    if driver_version.is_empty() {
+        return;
+    }
     let cache = EncoderCache {
         driver_version: driver_version.to_owned(),
-        encoder: chosen.0.clone(),
-        rate_control: chosen.1,
+        encoder,
+        rate_control: mode,
     };
-    // A cache that cannot be written only costs a re-probe next start.
     let _ = write_cache(cache_file, &cache);
-    Some(chosen)
 }
 
 fn read_cache(cache_file: &Path) -> Option<EncoderCache> {
@@ -358,6 +442,63 @@ mod tests {
         });
         assert_eq!(chosen, Some((Nvenc, Constant)));
         assert_eq!(calls.into_inner(), vec![(Nvenc, Quality), (Nvenc, Constant)]);
+    }
+
+    /// stderr of the bundled ffmpeg when NVENC refuses its parameters (measured).
+    const NVENC_REJECTS: &str = "[h264_nvenc @ 0000025ea6e90a00] InitializeEncoder failed: invalid param (8): Invalid Level.\n\
+        [vost#0:0/h264_nvenc @ 0000025ea6e90780] [enc:h264_nvenc @ 0000025ea4cab1c0] Error while opening encoder - maybe incorrect parameters such as bit_rate, rate, width or height.\n\
+        [vf#0:0 @ 0000025ea6f90940] Error sending frames to consumers: Invalid argument";
+
+    #[test]
+    fn encoder_rejections_are_told_apart_from_other_failures() {
+        assert!(is_encoder_rejection(NVENC_REJECTS));
+        assert!(is_encoder_rejection(&failure_reason(Some(-22), NVENC_REJECTS)));
+        assert!(is_encoder_rejection(
+            "[h264_amf @ 0] encoder->Init() failed with error 4 | [vost#0:0/h264_amf] Could not open encoder before EOF"
+        ));
+        // Not a rejection of the arguments: the session limit, a timeout, a missing encoder,
+        // a capture that ended.
+        assert!(!is_encoder_rejection(
+            "[h264_nvenc @ 0] OpenEncodeSessionEx failed: out of memory (10) | Error while opening encoder"
+        ));
+        assert!(!is_encoder_rejection("no result within 10 s; no exit code; no output"));
+        assert!(!is_encoder_rejection("Unknown encoder 'h264_nvenc' | Error selecting an encoder"));
+        assert!(!is_encoder_rejection(
+            "[gfxcapture @ 0] Window closed | Error during demuxing: I/O error"
+        ));
+        assert!(!is_encoder_rejection(""));
+    }
+
+    #[test]
+    fn a_transient_quality_probe_failure_is_not_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("encoder.json");
+        let flaky = |e: VideoEncoder, r: RateControl| -> std::result::Result<(), String> {
+            match (e, r) {
+                (Nvenc, Quality) => Err("no result within 10 s; no exit code; no output".into()),
+                (Nvenc, Constant) => Ok(()),
+                _ => Err(NVENC_REJECTS.into()),
+            }
+        };
+        assert_eq!(cached_or_select(&cache, "1.0", flaky), Some((Nvenc, Constant)));
+        assert!(!cache.exists(), "a timeout is no rejection: probe the quality mode again");
+        // The next start probes again, and the quality mode works this time.
+        assert_eq!(cached_or_select(&cache, "1.0", |_, _| true), Some((Nvenc, Quality)));
+    }
+
+    #[test]
+    fn a_rejected_quality_mode_is_cached_as_constant_bitrate() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("encoder.json");
+        let old_gpu = |e: VideoEncoder, r: RateControl| -> std::result::Result<(), String> {
+            match (e, r) {
+                (Nvenc, Quality) => Err(NVENC_REJECTS.into()),
+                (Nvenc, Constant) => Ok(()),
+                _ => Err("not here".into()),
+            }
+        };
+        assert_eq!(cached_or_select(&cache, "1.0", old_gpu), Some((Nvenc, Constant)));
+        assert_eq!(cached_or_select(&cache, "1.0", |_, _| true), Some((Nvenc, Constant)));
     }
 
     #[test]

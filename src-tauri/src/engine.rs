@@ -51,7 +51,15 @@ pub trait Shell: Send + Sync + 'static {
 
 /// The recorder operations the engine uses ([`Recorder`] in the app; fakes in tests).
 pub trait Recording: Send + Sync + 'static {
-    fn start(&self, game: Game, target: CaptureTarget, settings: &Settings) -> Result<()>;
+    /// Starts (or restarts) recording; with `game_is_foreground` false a Monitor-capture
+    /// recording starts paused.
+    fn start(
+        &self,
+        game: Game,
+        target: CaptureTarget,
+        settings: &Settings,
+        game_is_foreground: bool,
+    ) -> Result<()>;
     fn retarget(&self, target: CaptureTarget) -> Result<()>;
     fn stop(&self);
     fn set_foreground(&self, game_is_foreground: bool);
@@ -61,8 +69,14 @@ pub trait Recording: Send + Sync + 'static {
 }
 
 impl Recording for Recorder {
-    fn start(&self, game: Game, target: CaptureTarget, settings: &Settings) -> Result<()> {
-        Recorder::start(self, game, target, settings)
+    fn start(
+        &self,
+        game: Game,
+        target: CaptureTarget,
+        settings: &Settings,
+        game_is_foreground: bool,
+    ) -> Result<()> {
+        Recorder::start_with_foreground(self, game, target, settings, game_is_foreground)
     }
     fn retarget(&self, target: CaptureTarget) -> Result<()> {
         Recorder::retarget(self, target)
@@ -116,6 +130,10 @@ pub struct Engine<R: Recording> {
     current: Mutex<Option<Game>>,
     /// The current game's latest capture target (for a recording started by a re-probe).
     target: Mutex<Option<CaptureTarget>>,
+    /// The watcher's last foreground report for the current game (`None` before the first),
+    /// so every start of its recording begins paused while it is in the background (Monitor
+    /// capture). Written under `lifecycle`.
+    foreground: Mutex<Option<bool>>,
     /// Why the last start failed; shown as the status until the next start or stop.
     start_error: Mutex<Option<String>>,
     /// Ids of games whose theme the engine is fetching, so a second sighting does not
@@ -173,6 +191,7 @@ impl<R: Recording> Engine<R> {
             shut_down: AtomicBool::new(false),
             current: Mutex::new(None),
             target: Mutex::new(None),
+            foreground: Mutex::new(None),
             start_error: Mutex::new(None),
             theme_fetches: Mutex::new(HashSet::new()),
             theme_locks: Mutex::new(HashMap::new()),
@@ -335,7 +354,16 @@ impl<R: Recording> Engine<R> {
                 ));
                 *lock(&self.target) = Some(target.clone());
                 if let Some(recorder) = self.recorder() {
-                    if let Err(e) = recorder.retarget(target) {
+                    let session_failed = matches!(recorder.status(), RecorderStatus::Failed { .. })
+                        && lock(&self.start_error).is_none();
+                    if session_failed {
+                        // A failed session would start over with the settings it began with;
+                        // a fresh start uses the current ones (which may have changed).
+                        if let Some(game) = self.current_game() {
+                            applog::info("capture target changed after a failure; starting the recording again");
+                            self.start_recording(recorder, game, target);
+                        }
+                    } else if let Err(e) = recorder.retarget(target) {
                         applog::error(&format!("retarget failed: {e}"));
                     }
                 }
@@ -349,6 +377,11 @@ impl<R: Recording> Engine<R> {
         let previous = {
             let mut current = lock(&self.current);
             let previous = current.replace(game.clone());
+            if previous.as_ref().is_none_or(|p| p.id != game.id) {
+                // Another game: its foreground state is not known yet (the watcher reports
+                // it right after the start).
+                *lock(&self.foreground) = None;
+            }
             if previous.as_ref().is_some_and(|p| p.id != game.id) {
                 // The old game's theme must not linger while the new one is fetched. Under
                 // the lock: a fetch of the new game finishing now emits after this.
@@ -396,7 +429,8 @@ impl<R: Recording> Engine<R> {
             return false;
         }
         let had_error = lock(&self.start_error).take().is_some();
-        if let Err(e) = recorder.start(game, target, &settings) {
+        let game_is_foreground = lock(&self.foreground).unwrap_or(true);
+        if let Err(e) = recorder.start(game, target, &settings, game_is_foreground) {
             let message = format!("Recording could not start: {e}");
             applog::error(&message);
             *lock(&self.start_error) = Some(message);
@@ -466,6 +500,7 @@ impl<R: Recording> Engine<R> {
             self.publish(self.status());
         }
         *lock(&self.target) = None;
+        *lock(&self.foreground) = None;
         let mut current = lock(&self.current);
         *current = None;
         // Under the lock: a theme fetch finishing now cannot emit after this.
@@ -517,8 +552,13 @@ impl<R: Recording> Engine<R> {
         (self.fetch_theme)(game)
     }
 
-    /// The watcher's foreground report: pauses or resumes monitor capture.
+    /// The watcher's foreground report: pauses or resumes monitor capture, and is
+    /// remembered so a later start of this game's recording begins in the same state. Under
+    /// `lifecycle`, so it cannot fall between a restart's end of the old session and its start
+    /// of the new one.
     pub fn on_foreground(&self, game_is_foreground: bool) {
+        let _lifecycle = lock(&self.lifecycle);
+        *lock(&self.foreground) = Some(game_is_foreground);
         if let Some(recorder) = self.recorder() {
             recorder.set_foreground(game_is_foreground);
         }
@@ -710,21 +750,26 @@ fn choose_recorder(engine: &Arc<Engine<Recorder>>, init: RecorderInit) -> Option
         applog::warn("GPU driver version unknown: probing encoders without the cache");
     }
     let ffmpeg = init.ffmpeg.clone();
+    // Encoders whose quality probe failed for a reason other than a rejection.
+    let transient = Mutex::new(Vec::<&str>::new());
     let chosen = encoder::cached_or_select(&init.encoder_cache, &key, |e, mode| {
-        match encoder::probe_with_reason(&ffmpeg, e.clone(), mode) {
-            Ok(()) => true,
-            Err(reason) => {
-                let what = match mode {
-                    RateControl::Quality => "its quality mode (trying constant bitrate next)",
-                    RateControl::Constant => "constant bitrate",
-                };
-                applog::warn(&format!(
-                    "encoder {} rejected in {what}: {reason}",
-                    encoder::ffmpeg_name(e)
-                ));
-                false
-            }
+        let result = encoder::probe_with_reason(&ffmpeg, e.clone(), mode);
+        if let Err(reason) = &result {
+            let rejected = encoder::is_encoder_rejection(reason);
+            let what = match (mode, rejected) {
+                (RateControl::Quality, true) => "its quality mode (trying constant bitrate next)",
+                (RateControl::Quality, false) => {
+                    lock(&transient).push(encoder::ffmpeg_name(e.clone()));
+                    "its quality mode, not as a rejection (trying constant bitrate now, the quality mode again later)"
+                }
+                (RateControl::Constant, _) => "constant bitrate",
+            };
+            applog::warn(&format!(
+                "encoder {} failed in {what}: {reason}",
+                encoder::ffmpeg_name(e)
+            ));
         }
+        result
     });
     let Some((chosen, rate_control)) = chosen else {
         applog::error(&format!(
@@ -743,12 +788,35 @@ fn choose_recorder(engine: &Arc<Engine<Recorder>>, init: RecorderInit) -> Option
         modes.0,
         modes.1
     ));
+    let retry_quality = rate_control == RateControl::Constant
+        && lock(&transient).contains(&encoder::ffmpeg_name(chosen.clone()));
+    let quality_reprobe: Option<crate::recorder::QualityReprobe> = retry_quality.then(|| {
+        let (ffmpeg, cache, encoder) = (init.ffmpeg.clone(), init.encoder_cache.clone(), chosen.clone());
+        Arc::new(move || match encoder::probe_with_reason(&ffmpeg, encoder.clone(), RateControl::Quality) {
+            Ok(()) => {
+                applog::info(&format!(
+                    "{} works in its quality mode now: using it from the next recording",
+                    encoder::ffmpeg_name(encoder.clone())
+                ));
+                encoder::cache_choice(&cache, &key, encoder.clone(), RateControl::Quality);
+                true
+            }
+            Err(reason) => {
+                applog::warn(&format!(
+                    "{} still fails in its quality mode: {reason}",
+                    encoder::ffmpeg_name(encoder.clone())
+                ));
+                false
+            }
+        }) as crate::recorder::QualityReprobe
+    });
     let deps = RecorderDeps {
         ffmpeg: init.ffmpeg,
         buffer_root: init.buffer_root,
         encoder: chosen,
         rate_control,
         modes,
+        quality_reprobe,
     };
     Some(Recorder::new(deps, engine.status_sink()))
 }

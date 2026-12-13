@@ -91,6 +91,7 @@ fn recorder_with_source(
         encoder,
         rate_control: RateControl::Quality,
         modes,
+        quality_reprobe: None,
     };
     let recorder = Recorder::with_parts(deps, source, audio, move |s| {
         lock(&sink).push(s)
@@ -376,6 +377,7 @@ fn start_with_a_missing_ffmpeg_fails_and_leaves_nothing() {
         encoder: VideoEncoder::Cpu,
         rate_control: RateControl::Constant,
         modes: (CaptureMode::Window, AudioMode::Process),
+        quality_reprobe: None,
     };
     let recorder = Recorder::with_parts(deps, RecordSource::Lavfi, Arc::new(NoAudio), |_| {});
     let result = recorder.start(game("Hades"), target(), &settings(30, root.path(), false));
@@ -386,6 +388,101 @@ fn start_with_a_missing_ffmpeg_fails_and_leaves_nothing() {
         0,
         "buffer folder left behind"
     );
+}
+
+#[test]
+fn a_save_while_a_start_replaces_the_session_says_the_recording_is_restarting() {
+    match no_session_error(true) {
+        AppError::RecordingOff(message) => assert_eq!(message, RESTARTING_MESSAGE),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(no_session_error(false), AppError::NotRecording));
+}
+
+/// A recorder that chose constant bitrate after a transient quality-probe failure, with a
+/// re-probe answering `works` and counting its calls.
+fn reprobing_recorder(root: &Path, works: bool) -> (Recorder, Arc<std::sync::atomic::AtomicU32>) {
+    let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let counter = calls.clone();
+    let deps = RecorderDeps {
+        ffmpeg: root.join("no-ffmpeg.exe"),
+        buffer_root: root.to_path_buf(),
+        encoder: VideoEncoder::Nvenc,
+        rate_control: RateControl::Constant,
+        modes: (CaptureMode::Window, AudioMode::Process),
+        quality_reprobe: Some(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            works
+        })),
+    };
+    (Recorder::with_parts(deps, RecordSource::Lavfi, Arc::new(NoAudio), |_| {}), calls)
+}
+
+fn wait_until_true(what: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !what() {
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+#[test]
+fn a_transient_quality_probe_failure_is_probed_again_and_applies_from_the_next_start() {
+    let root = tempfile::tempdir().unwrap();
+    let (recorder, calls) = reprobing_recorder(root.path(), true);
+    assert_eq!(recorder.next_rate_control(), RateControl::Constant);
+    recorder.reprobe_quality_in_background();
+    assert!(wait_until_true(|| recorder.next_rate_control() == RateControl::Quality));
+    // Once it worked it is not probed again.
+    recorder.reprobe_quality_in_background();
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_quality_re_probe_that_fails_again_keeps_constant_bitrate_and_tries_at_the_next_start() {
+    let root = tempfile::tempdir().unwrap();
+    let (recorder, calls) = reprobing_recorder(root.path(), false);
+    recorder.reprobe_quality_in_background();
+    assert!(wait_until_true(|| calls.load(Ordering::SeqCst) == 1 && !recorder.inner.reprobing.load(Ordering::SeqCst)));
+    assert_eq!(recorder.next_rate_control(), RateControl::Constant);
+    recorder.reprobe_quality_in_background();
+    assert!(wait_until_true(|| calls.load(Ordering::SeqCst) == 2));
+}
+
+#[test]
+fn a_proven_constant_fallback_wins_over_a_restored_quality_mode() {
+    let root = tempfile::tempdir().unwrap();
+    let (recorder, _) = reprobing_recorder(root.path(), true);
+    recorder.inner.quality_restored.store(true, Ordering::SeqCst);
+    recorder.inner.constant_fallback.store(true, Ordering::SeqCst);
+    assert_eq!(recorder.next_rate_control(), RateControl::Constant);
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg for about 4 s"]
+fn a_monitor_capture_started_in_the_background_records_no_video_until_the_game_is_in_front() {
+    let root = tempfile::tempdir().unwrap();
+    let (recorder, _) = recorder_with_modes(
+        &root.path().join("buffer"),
+        Arc::new(ToneAudio),
+        (CaptureMode::Monitor, AudioMode::Process),
+    );
+    let mut pids = Pids::default();
+    let s = settings(30, &root.path().join("clips"), false);
+    recorder
+        .start_with_foreground(game("Skyward Test"), target(), &s, false)
+        .unwrap();
+    assert!(matches!(recorder.status(), RecorderStatus::Paused { .. }), "{:?}", recorder.status());
+    record_for(&recorder, &mut pids, 1.5);
+    assert_eq!(recorder.pids().0, None, "no video process while the game is in the background");
+    recorder.set_foreground(true);
+    assert!(wait_for(&recorder, &mut pids, 3, |r| r.pids().0.is_some() && is_buffering(&r.status())));
+    recorder.stop();
+    pids.assert_all_gone();
 }
 
 #[test]
@@ -1201,7 +1298,7 @@ fn a_save_in_progress_finishes_on_the_old_footage_when_video_settings_restart_th
     );
     engine.set_recorder(recorder);
     engine.on_detect(DetectEvent::GameStarted {
-        game: game("Hades"),
+        game: game("Skyward Test"),
         target: target(),
     });
     let recorder = engine.recorder().unwrap();
@@ -1608,7 +1705,7 @@ fn a_rejected_quality_mode_falls_back_to_constant_bitrate_on_the_same_encoder_fi
     );
     let mut pids = Pids::default();
     let s = settings(30, &root.path().join("clips"), false);
-    recorder.start(game("Hades"), target(), &s).unwrap();
+    recorder.start(game("Skyward Test"), target(), &s).unwrap();
     // The quality run ends at once; constant bitrate follows at once, with no retry wait.
     assert!(
         wait_for(&recorder, &mut pids, 4, |r| r
@@ -1628,7 +1725,7 @@ fn a_rejected_quality_mode_falls_back_to_constant_bitrate_on_the_same_encoder_fi
     assert!(saved.duration_ms >= 2000, "{} ms", saved.duration_ms);
     // The next session of this run starts with constant bitrate: its first video process
     // keeps running.
-    recorder.start(game("Hades"), target(), &s).unwrap();
+    recorder.start(game("Skyward Test"), target(), &s).unwrap();
     let first = recorder.pids().0;
     record_for(&recorder, &mut pids, 1.5);
     assert!(first.is_some() && recorder.pids().0 == first);
