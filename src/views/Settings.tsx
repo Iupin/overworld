@@ -34,7 +34,8 @@ interface Props {
   onChange: (settings: AppSettings) => void;
 }
 
-type ErrorChannel = "general" | "hotkey";
+/** Where a failed change is shown: the top of the view, or inline next to its field. */
+type ErrorChannel = "general" | "hotkey" | "apps" | "ignored";
 
 /** Lists loaded when the view opens. Their errors stay until that list loads again. */
 type LoadSource = "mics" | "apps" | "about";
@@ -71,6 +72,8 @@ export default function Settings({ settings, onChange }: Props) {
     });
   }, []);
   const [hotkeyError, setHotkeyError] = useState<string | null>(null);
+  const [appsError, setAppsError] = useState<string | null>(null);
+  const [ignoredError, setIgnoredError] = useState<string | null>(null);
   const [mics, setMics] = useState<AudioDevice[] | null>(null);
   const [audioApps, setAudioApps] = useState<AudioApp[]>([]);
   const [legacy, setLegacy] = useState(false);
@@ -94,7 +97,9 @@ export default function Settings({ settings, onChange }: Props) {
 
   const run = useCallback(
     (op: (current: AppSettings) => Promise<AppSettings> | null, channel: ErrorChannel = "general") => {
-      const setChannelError = channel === "hotkey" ? setHotkeyError : setError;
+      const setChannelError = { general: setError, hotkey: setHotkeyError, apps: setAppsError, ignored: setIgnoredError }[
+        channel
+      ];
       const next = queue.current.then(async () => {
         try {
           // Inside the try: an op that throws synchronously must not break the queue.
@@ -204,10 +209,12 @@ export default function Settings({ settings, onChange }: Props) {
   function addAllowed(exe: string) {
     const name = exe.trim();
     if (!name) return;
-    void update((s) =>
-      includesName(s.audio.allowedApps, name) || s.audio.allowedApps.length >= MAX_ALLOWED_APPS
-        ? s
-        : { ...s, audio: { ...s.audio, allowedApps: [...s.audio.allowedApps, name] } },
+    void update(
+      (s) =>
+        includesName(s.audio.allowedApps, name) || s.audio.allowedApps.length >= MAX_ALLOWED_APPS
+          ? s
+          : { ...s, audio: { ...s.audio, allowedApps: [...s.audio.allowedApps, name] } },
+      "apps",
     );
   }
 
@@ -219,10 +226,13 @@ export default function Settings({ settings, onChange }: Props) {
   }
 
   function removeAllowed(exe: string) {
-    void update((s) => ({
-      ...s,
-      audio: { ...s.audio, allowedApps: s.audio.allowedApps.filter((a) => a !== exe) },
-    }));
+    void update(
+      (s) => ({
+        ...s,
+        audio: { ...s.audio, allowedApps: s.audio.allowedApps.filter((a) => a !== exe) },
+      }),
+      "apps",
+    );
   }
 
   async function addManualGame() {
@@ -240,8 +250,9 @@ export default function Settings({ settings, onChange }: Props) {
   function addIgnored() {
     const name = ignoreDraft.trim();
     if (!name) return;
-    void update((s) =>
-      includesName(s.ignoredExes, name) ? s : { ...s, ignoredExes: [...s.ignoredExes, name] },
+    void update(
+      (s) => (includesName(s.ignoredExes, name) ? s : { ...s, ignoredExes: [...s.ignoredExes, name] }),
+      "ignored",
     );
     setIgnoreDraft("");
   }
@@ -544,6 +555,11 @@ export default function Settings({ settings, onChange }: Props) {
             </button>
           </div>
           {appsFull && <p className="ow-note">Up to 6 applications</p>}
+          {appsError && (
+            <p className="ow-error" role="alert">
+              {appsError}
+            </p>
+          )}
         </fieldset>
 
         <p className="ow-note">
@@ -602,6 +618,7 @@ export default function Settings({ settings, onChange }: Props) {
 
         <div className="ow-field">
           <span className="ow-label">Ignored executables</span>
+          <p className="ow-note">Programs listed here are never treated as games.</p>
           {settings.ignoredExes.length > 0 && (
             <ul className="ow-list">
               {settings.ignoredExes.map((exe) => (
@@ -612,7 +629,7 @@ export default function Settings({ settings, onChange }: Props) {
                     className="ow-button ow-button-small"
                     aria-label={`Stop ignoring ${exe}`}
                     onClick={() =>
-                      void update((s) => ({ ...s, ignoredExes: s.ignoredExes.filter((x) => x !== exe) }))
+                      void update((s) => ({ ...s, ignoredExes: s.ignoredExes.filter((x) => x !== exe) }), "ignored")
                     }
                   >
                     Remove
@@ -625,7 +642,7 @@ export default function Settings({ settings, onChange }: Props) {
             <input
               className="ow-input"
               aria-label="Executable to ignore"
-              placeholder="e.g. launcher.exe"
+              placeholder="e.g. launcher.exe or launcher"
               spellCheck={false}
               value={ignoreDraft}
               onChange={(e) => setIgnoreDraft(e.target.value)}
@@ -635,6 +652,11 @@ export default function Settings({ settings, onChange }: Props) {
               Ignore
             </button>
           </div>
+          {ignoredError && (
+            <p className="ow-error" role="alert">
+              {ignoredError}
+            </p>
+          )}
         </div>
       </section>
     </div>

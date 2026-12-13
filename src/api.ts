@@ -33,6 +33,9 @@ export const listAudioApps = () => invoke<AudioApp[]>("list_audio_apps");
 export const updateSettings = (settings: Settings) =>
   invoke<Settings>("update_settings", { settings });
 
+/** Adds the program the current game is captured from to the ignored executables. */
+export const ignoreCurrentGame = () => invoke<Settings>("ignore_current_game");
+
 export const moveClipsDir = (newDir: string, moveFiles: boolean) =>
   invoke<Settings>("move_clips_dir", { newDir, moveFiles });
 

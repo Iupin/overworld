@@ -48,6 +48,12 @@ pub async fn update_settings(app: AppHandle, settings: Settings) -> Result<Setti
     blocking(move || app::update_settings(&app, settings)).await
 }
 
+/// Adds the current game's program to the ignored executables; returns the new settings.
+#[tauri::command]
+pub async fn ignore_current_game(app: AppHandle) -> Result<Settings> {
+    blocking(move || app::ignore_current_game(&app)).await
+}
+
 #[tauri::command]
 pub async fn move_clips_dir(
     app: AppHandle,

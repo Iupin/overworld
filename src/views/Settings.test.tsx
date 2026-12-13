@@ -71,11 +71,13 @@ const lastUpdate = () => vi.mocked(updateSettings).mock.calls.at(-1)?.[0] as App
 
 describe("Settings", () => {
   beforeEach(() => {
-    // The backend echoes what it is given (lower-casing exe names like the real one).
+    // The backend echoes what it is given (lower-casing exe names like the real one, and
+    // appending ".exe" to ignored names typed without it).
     vi.mocked(updateSettings)
       .mockReset()
       .mockImplementation(async (s) => ({
         ...s,
+        ignoredExes: s.ignoredExes.map((x) => (x.toLowerCase().endsWith(".exe") ? x : `${x}.exe`).toLowerCase()),
         audio: { ...s.audio, allowedApps: s.audio.allowedApps.map((a) => a.toLowerCase()) },
       }));
     vi.mocked(moveClipsDir)
@@ -419,6 +421,40 @@ describe("Settings", () => {
 
     await user.click(await screen.findByRole("button", { name: "Stop ignoring launcher.exe" }));
     await vi.waitFor(() => expect(lastUpdate().ignoredExes).toEqual([]));
+  });
+
+  it("shows the stored name of an ignored program typed without .exe, and the hint", async () => {
+    const user = userEvent.setup();
+    renderSettings();
+    expect(screen.getByText("Programs listed here are never treated as games.")).toBeInTheDocument();
+    await user.type(screen.getByLabelText("Executable to ignore"), "Overlay{Enter}");
+    expect(await screen.findByRole("button", { name: "Stop ignoring overlay.exe" })).toBeInTheDocument();
+    expect(screen.getByText("overlay.exe")).toBeInTheDocument();
+  });
+
+  it("shows a rejected ignored entry inline, next to the field", async () => {
+    vi.mocked(updateSettings).mockRejectedValueOnce({
+      kind: "invalidInput",
+      message: '".exe" is not a program name',
+    });
+    const user = userEvent.setup();
+    renderSettings();
+    const input = screen.getByLabelText("Executable to ignore");
+    await user.type(input, ".exe{Enter}");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent('".exe" is not a program name');
+    expect(input.closest(".ow-field")).toContainElement(alert);
+  });
+
+  it("shows a rejected application entry inline", async () => {
+    vi.mocked(updateSettings).mockRejectedValueOnce({ kind: "invalidInput", message: '"a?b" is not a program name' });
+    const user = userEvent.setup();
+    renderSettings();
+    const input = screen.getByLabelText("Executable name");
+    await user.type(input, "a?b{Enter}");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("is not a program name");
+    expect(input.closest("fieldset")).toContainElement(alert);
   });
 
   it("applies quick successive changes on top of each other", async () => {

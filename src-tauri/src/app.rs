@@ -725,10 +725,10 @@ fn save_failure_message(failure: &SaveFailure) -> String {
 
 // ---- settings ----
 
-/// Normalises allowed apps with [`settings::normalize_app`], dropping invalid entries and
-/// duplicates (first one wins). More than [`audio::MAX_APPS`] is `InvalidInput`.
+/// Normalises allowed apps with [`normalize_exe_names`]. More than [`audio::MAX_APPS`] is
+/// `InvalidInput`.
 pub fn normalize_apps(apps: &[String]) -> Result<Vec<String>> {
-    let out = normalize_exe_names(apps);
+    let out = normalize_exe_names(apps)?;
     if out.len() > audio::MAX_APPS {
         return Err(AppError::InvalidInput(format!(
             "at most {} applications can be recorded, got {}",
@@ -740,16 +740,21 @@ pub fn normalize_apps(apps: &[String]) -> Result<Vec<String>> {
 }
 
 /// Executables in the stored form ([`settings::normalize_app`]: file name only, lowercase,
-/// `.exe`), so a pasted full path matches; invalid entries and duplicates are dropped
-/// (first one wins). Used for allowed apps and ignored executables.
-pub fn normalize_exe_names(exes: &[String]) -> Vec<String> {
+/// `.exe` appended if missing), so a pasted full path or a bare name matches; duplicates
+/// are dropped (first one wins) and blank entries skipped. An entry that cannot be a
+/// program's file name is `InvalidInput` naming it, never dropped silently. Used for
+/// allowed apps and ignored executables.
+pub fn normalize_exe_names(exes: &[String]) -> Result<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
-    for exe in exes.iter().filter_map(|e| settings::normalize_app(e)) {
+    for entry in exes.iter().filter(|e| !e.trim().is_empty()) {
+        let exe = settings::normalize_app(entry).ok_or_else(|| {
+            AppError::InvalidInput(format!("\"{}\" is not a program name", entry.trim()))
+        })?;
         if !out.contains(&exe) {
             out.push(exe);
         }
     }
-    out
+    Ok(out)
 }
 
 /// The settings `update_settings` would store: `incoming` with allowed apps and ignored
@@ -760,9 +765,35 @@ pub fn merged_settings(previous: &Settings, incoming: Settings) -> Result<Settin
     next.clips_dir = previous.clips_dir.clone();
     next.setup_complete = previous.setup_complete;
     next.audio.allowed_apps = normalize_apps(&next.audio.allowed_apps)?;
-    next.ignored_exes = normalize_exe_names(&next.ignored_exes);
+    next.ignored_exes = normalize_exe_names(&next.ignored_exes)?;
     settings::validate(&next)?;
     Ok(next)
+}
+
+/// `previous` with the file name of `exe` added to the ignored executables (once).
+pub fn with_ignored(previous: &Settings, exe: &Path) -> Result<Settings> {
+    let name = exe
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| AppError::InvalidInput(format!("{} has no file name", exe.display())))?;
+    let mut next = previous.clone();
+    next.ignored_exes.push(name);
+    merged_settings(previous, next)
+}
+
+/// Adds the program the current game is captured from to the ignored executables, so the
+/// watcher's next poll stops treating it as a game. `InvalidInput` if no game is current.
+pub fn ignore_current_game(app: &AppHandle) -> Result<Settings> {
+    let state = state(app)?;
+    let exe = state
+        .engine
+        .current_target_exe()
+        .ok_or_else(|| AppError::InvalidInput("No game is being recorded".into()))?;
+    let _write = lock(&state.settings_write);
+    let previous = state.settings();
+    let next = with_ignored(&previous, &exe)?;
+    applog::info(&format!("ignoring {} from now on", exe.display()));
+    commit_settings(app, &state, &previous, next)
 }
 
 /// Stores new settings. A hotkey that cannot be registered fails with `HotkeyTaken`,
@@ -1434,7 +1465,7 @@ mod tests {
 
     #[test]
     fn apps_are_normalised_deduplicated_and_capped() {
-        let apps: Vec<String> = ["Discord.exe", r"C:\x\discord.EXE", "notes.txt", "obs64.exe"]
+        let apps: Vec<String> = ["Discord.exe", r"C:\x\discord.EXE", "  ", "obs64", "OBS64.exe"]
             .map(String::from)
             .to_vec();
         assert_eq!(
@@ -1447,6 +1478,21 @@ mod tests {
             Err(AppError::InvalidInput(_))
         ));
         assert_eq!(normalize_apps(&many[..6]).unwrap().len(), 6);
+    }
+
+    #[test]
+    fn an_entry_that_is_not_a_program_name_is_rejected_not_dropped() {
+        for bad in [".exe", r"C:\Apps\", "a?b"] {
+            let incoming = Settings { ignored_exes: vec![bad.into()], ..Settings::default() };
+            let err = merged_settings(&Settings::default(), incoming).unwrap_err();
+            assert!(
+                matches!(&err, AppError::InvalidInput(m) if m.contains(bad.trim())),
+                "{bad}: {err:?}"
+            );
+            let mut incoming = Settings::default();
+            incoming.audio.allowed_apps = vec![bad.into()];
+            assert!(merged_settings(&Settings::default(), incoming).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -1476,7 +1522,7 @@ mod tests {
     #[test]
     fn ignored_executables_are_stored_as_file_names() {
         let incoming = Settings {
-            ignored_exes: [r"C:\Games\X\Launcher.EXE", "launcher.exe", " crash.exe ", "notes.txt"]
+            ignored_exes: [r"C:\Games\X\Launcher.EXE", "launcher.exe", " crash.exe ", "", "Overlay"]
                 .map(String::from)
                 .to_vec(),
             ..Settings::default()
@@ -1484,8 +1530,17 @@ mod tests {
         let next = merged_settings(&Settings::default(), incoming).unwrap();
         assert_eq!(
             next.ignored_exes,
-            vec!["launcher.exe".to_string(), "crash.exe".to_string()]
+            vec!["launcher.exe".to_string(), "crash.exe".to_string(), "overlay.exe".to_string()]
         );
+    }
+
+    #[test]
+    fn ignoring_a_program_adds_its_file_name_once() {
+        let previous = Settings { ignored_exes: vec!["a.exe".into()], ..Settings::default() };
+        let next = with_ignored(&previous, Path::new(r"D:\Steam\common\Tool\Overlay.exe")).unwrap();
+        assert_eq!(next.ignored_exes, vec!["a.exe".to_string(), "overlay.exe".to_string()]);
+        let again = with_ignored(&next, Path::new(r"C:\elsewhere\OVERLAY.EXE")).unwrap();
+        assert_eq!(again.ignored_exes, next.ignored_exes);
     }
 
     #[test]

@@ -142,6 +142,9 @@ pub enum Found {
 /// foreground. Its capture target may change, preferring uncloaked windows but accepting
 /// cloaked ones (e.g. on another virtual desktop). Only once it has exited can another game
 /// be found, and starting a game always needs a visible, uncloaked window.
+///
+/// When the current target's exe has become ignored, the game stays current only if
+/// another non-ignored process of it has a window; a windowless helper does not keep it.
 pub fn find_game_keeping_current(
     current: Option<&(Game, CaptureTarget)>,
     catalogue: &[Game],
@@ -149,12 +152,18 @@ pub fn find_game_keeping_current(
     ignored_exes: &[String],
     foreground_pid: Option<u32>,
 ) -> Found {
-    if let Some((game, _)) = current {
+    if let Some((game, target)) = current {
         let only = std::slice::from_ref(game);
         if procs.iter().any(|proc| game_of(only, proc, ignored_exes).is_some()) {
-            return pick(only, procs, ignored_exes, foreground_pid, false)
-                .or_else(|| pick(only, procs, ignored_exes, foreground_pid, true))
-                .map_or(Found::CurrentWithoutWindow, |(game, target)| Found::Game(game, target));
+            let windowed = pick(only, procs, ignored_exes, foreground_pid, false)
+                .or_else(|| pick(only, procs, ignored_exes, foreground_pid, true));
+            match windowed {
+                Some((game, target)) => return Found::Game(game, target),
+                None if !is_ignored(&target.exe, ignored_exes) => {
+                    return Found::CurrentWithoutWindow
+                }
+                None => {}
+            }
         }
     }
     match find_game(catalogue, procs, ignored_exes, foreground_pid) {
@@ -495,6 +504,56 @@ mod tests {
             proc(8, r"D:\Steam\common\Other\other.exe", Some((80, 3840, 2160))),
         ];
         let found = find_game_keeping_current(Some(&current), &[hades(), other], &procs, &[], None);
+        assert_eq!(tracked_pid(found), Some(("steam:42".into(), 8)));
+    }
+
+    fn overlay_target() -> CaptureTarget {
+        CaptureTarget {
+            pid: 7,
+            hwnd: 70,
+            monitor_index: 0,
+            exe: PathBuf::from(r"C:\Games\Hades\Overlay.exe"),
+            width: 150,
+            height: 150,
+        }
+    }
+
+    #[test]
+    fn ignoring_the_current_target_stops_the_game_even_with_a_windowless_helper_alive() {
+        let current = (hades(), overlay_target());
+        let procs = [
+            proc(7, r"C:\Games\Hades\Overlay.exe", Some((70, 150, 150))),
+            proc(9, r"C:\Games\Hades\helper.exe", None),
+        ];
+        let ignored = ["overlay.exe".to_string()];
+        let found = find_game_keeping_current(Some(&current), &[hades()], &procs, &ignored, Some(7));
+        assert_eq!(found, Found::Nothing);
+        assert_eq!(next_event(Some(&current), None), Some(DetectEvent::GameStopped));
+    }
+
+    #[test]
+    fn ignoring_the_current_target_moves_to_another_window_of_the_game() {
+        let current = (hades(), overlay_target());
+        let procs = [
+            proc(7, r"C:\Games\Hades\Overlay.exe", Some((70, 150, 150))),
+            proc(8, r"C:\Games\Hades\Hades.exe", Some((80, 1920, 1080))),
+        ];
+        let ignored = ["overlay.exe".to_string()];
+        let found = find_game_keeping_current(Some(&current), &[hades()], &procs, &ignored, Some(7));
+        assert_eq!(tracked_pid(found), Some(("steam:1145360".into(), 8)));
+    }
+
+    #[test]
+    fn ignoring_the_current_target_lets_another_running_game_start() {
+        let other = steam_game(42, r"D:\Steam\common\Other");
+        let current = (hades(), overlay_target());
+        let procs = [
+            proc(7, r"C:\Games\Hades\Overlay.exe", Some((70, 150, 150))),
+            proc(8, r"D:\Steam\common\Other\other.exe", Some((80, 1920, 1080))),
+        ];
+        let ignored = ["Overlay".to_string()];
+        let found =
+            find_game_keeping_current(Some(&current), &[hades(), other], &procs, &ignored, None);
         assert_eq!(tracked_pid(found), Some(("steam:42".into(), 8)));
     }
 

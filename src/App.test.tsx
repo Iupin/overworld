@@ -22,6 +22,7 @@ vi.mock("./api", () => ({
   onLibraryChanged: vi.fn(),
   listAudioApps: vi.fn(),
   getAbout: vi.fn(),
+  ignoreCurrentGame: vi.fn(),
   updateSettings: vi.fn(),
   moveClipsDir: vi.fn(),
 }));
@@ -36,6 +37,7 @@ import {
   getSettings,
   getStatus,
   getTheme,
+  ignoreCurrentGame,
   listAudioApps,
   listClips,
   listGames,
@@ -178,6 +180,43 @@ describe("App", () => {
     render(<App />);
     expect(await screen.findByRole("button", { name: "Finish" })).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Library" })).not.toBeInTheDocument();
+  });
+
+  it("offers to stop recording the current program and ignores it after a confirmation", async () => {
+    vi.mocked(getStatus).mockResolvedValue(buffering());
+    vi.mocked(ignoreCurrentGame)
+      .mockReset()
+      .mockResolvedValue({ ...settings(true), ignoredExes: ["hades.exe"] });
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Don't record this" }));
+    expect(ignoreCurrentGame).not.toHaveBeenCalled();
+    const confirm = screen.getByRole("group", { name: "Stop recording this program?" });
+    expect(confirm).toHaveTextContent("Stop recording Hades");
+    await user.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    expect(ignoreCurrentGame).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: "Don't record this" }));
+    await user.click(screen.getByRole("button", { name: "Don't record" }));
+    await vi.waitFor(() => expect(ignoreCurrentGame).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() =>
+      expect(screen.queryByRole("group", { name: "Stop recording this program?" })).toBeNull(),
+    );
+    // The new settings reach the Settings view.
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    expect(await screen.findByRole("button", { name: "Stop ignoring hades.exe" })).toBeInTheDocument();
+  });
+
+  it("shows no 'Don't record this' while idle and shows a failure to ignore", async () => {
+    vi.mocked(ignoreCurrentGame).mockReset().mockRejectedValue({ kind: "invalidInput", message: "No game is being recorded" });
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByText("Idle");
+    expect(screen.queryByRole("button", { name: "Don't record this" })).toBeNull();
+    act(() => statusHandler(buffering()));
+    await user.click(await screen.findByRole("button", { name: "Don't record this" }));
+    await user.click(screen.getByRole("button", { name: "Don't record" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("No game is being recorded");
   });
 
   it("shows a failed save until it is dismissed or a clip is saved", async () => {

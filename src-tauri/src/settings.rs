@@ -161,14 +161,17 @@ pub fn validate(s: &Settings) -> Result<()> {
     Ok(())
 }
 
-/// Turns a user-entered program into the form stored in `allowed_apps`: trimmed, file name
-/// only, lowercase, ending in `.exe`. Anything else is `None`.
+/// Turns a user-entered program into the form stored in `allowed_apps` and `ignored_exes`:
+/// trimmed, file name only (a full path is reduced to it), lowercase, with `.exe` appended
+/// when it does not end in it. `None` if nothing usable is left (blank, a path ending in a
+/// separator, just `.exe`, or characters a file name cannot hold).
 pub fn normalize_app(exe: &str) -> Option<String> {
     let name = exe.trim().rsplit(['\\', '/']).next()?.trim().to_lowercase();
-    match name.strip_suffix(".exe") {
-        Some(stem) if !stem.is_empty() => Some(name),
-        _ => None,
+    if name.is_empty() || name.contains(['<', '>', ':', '"', '|', '?', '*']) {
+        return None;
     }
+    let name = if name.ends_with(".exe") { name } else { format!("{name}.exe") };
+    (name != ".exe").then_some(name)
 }
 
 /// True if `p` is an existing folder in which a file can be created (checked by creating
@@ -488,10 +491,16 @@ mod tests {
         );
         assert_eq!(normalize_app("C:/Apps/obs64.exe"), Some("obs64.exe".into()));
         assert_eq!(normalize_app("Spotify.exe"), Some("spotify.exe".into()));
-        assert_eq!(normalize_app("notes.txt"), None);
+        // A name typed without ".exe" gets it.
+        assert_eq!(normalize_app("Crosshair Tool"), Some("crosshair tool.exe".into()));
+        assert_eq!(normalize_app(" player "), Some("player.exe".into()));
+        assert_eq!(normalize_app(r"C:\Tools\Overlay"), Some("overlay.exe".into()));
+        assert_eq!(normalize_app("notes.txt"), Some("notes.txt.exe".into()));
+        // Nothing that could be a program's file name.
         assert_eq!(normalize_app(".exe"), None);
         assert_eq!(normalize_app("   "), None);
         assert_eq!(normalize_app("C:\\Apps\\"), None);
+        assert_eq!(normalize_app("a|b"), None);
     }
 
     #[test]

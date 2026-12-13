@@ -120,6 +120,16 @@ select {
   z-index: 1;
 }
 
+/* "Don't record this" confirmation, floating under the status at the header's right. */
+.ow-header-confirm {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 24px;
+  max-width: 420px;
+  z-index: 2;
+  box-shadow: 0 6px 24px color-mix(in srgb, black 40%, transparent);
+}
+
 .ow-brand {
   font-size: 22px;
   font-weight: 700;

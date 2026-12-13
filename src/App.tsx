@@ -5,6 +5,7 @@ import {
   getSettings,
   getStatus,
   getTheme,
+  ignoreCurrentGame,
   onClipSaved,
   onClipSaveFailed,
   onStatusChanged,
@@ -130,6 +131,7 @@ export default function App() {
         statusError={statusError}
         saveError={saveError}
         onDismissSaveError={() => setSaveError(null)}
+        onSettingsChange={setSettings}
       />
       <nav className="ow-rail" aria-label="Main">
         {NAV.map(({ view: v, label }) => (
@@ -175,14 +177,40 @@ function Header({
   statusError,
   saveError,
   onDismissSaveError,
+  onSettingsChange,
 }: {
   status: RecorderStatus | null;
   statusError: string | null;
   saveError: string | null;
   onDismissSaveError: () => void;
+  onSettingsChange: (settings: AppSettings) => void;
 }) {
   const buffering = status?.state === "buffering" ? status : null;
   const text = status ? statusText(status) : statusError;
+  const game = status?.state === "buffering" || status?.state === "paused" ? status.game : null;
+  const [confirmIgnore, setConfirmIgnore] = useState(false);
+  const [ignoreError, setIgnoreError] = useState<string | null>(null);
+  const [ignoring, setIgnoring] = useState(false);
+  // A new or no game closes a pending confirmation.
+  const gameId = game?.id ?? null;
+  useEffect(() => {
+    setConfirmIgnore(false);
+    setIgnoreError(null);
+  }, [gameId]);
+
+  async function ignoreGame() {
+    setIgnoring(true);
+    try {
+      onSettingsChange(await ignoreCurrentGame());
+      setConfirmIgnore(false);
+      setIgnoreError(null);
+    } catch (e) {
+      setIgnoreError(errorMessage(e));
+    } finally {
+      setIgnoring(false);
+    }
+  }
+
   return (
     <header className="ow-header">
       <span className="ow-brand">Overworld</span>
@@ -207,7 +235,40 @@ function Header({
             {text}
           </span>
         )}
+        {game && !confirmIgnore && (
+          <button
+            type="button"
+            className="ow-button ow-button-small"
+            title="Never treat this program as a game"
+            onClick={() => setConfirmIgnore(true)}
+          >
+            Don't record this
+          </button>
+        )}
       </div>
+      {game && confirmIgnore && (
+        <div className="ow-confirm ow-header-confirm" role="group" aria-label="Stop recording this program?">
+          <span>Stop recording {game.name} and never treat this program as a game?</span>
+          <div className="ow-row">
+            <button
+              type="button"
+              className="ow-button ow-button-primary"
+              disabled={ignoring}
+              onClick={() => void ignoreGame()}
+            >
+              Don't record
+            </button>
+            <button type="button" className="ow-button" disabled={ignoring} onClick={() => setConfirmIgnore(false)}>
+              Cancel
+            </button>
+          </div>
+          {ignoreError && (
+            <p className="ow-error" role="alert">
+              {ignoreError}
+            </p>
+          )}
+        </div>
+      )}
       {saveError && (
         <p className="ow-error ow-save-error" role="alert">
           <span>{saveError}</span>

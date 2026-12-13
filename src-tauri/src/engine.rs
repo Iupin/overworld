@@ -235,6 +235,12 @@ impl<R: Recording> Engine<R> {
         lock(&self.current).clone()
     }
 
+    /// The exe of the current game's capture target, if a game is current.
+    pub fn current_target_exe(&self) -> Option<std::path::PathBuf> {
+        lock(&self.current).as_ref()?;
+        lock(&self.target).as_ref().map(|t| t.exe.clone())
+    }
+
     /// What the header shows: no encoder, a failed start, else the recorder's own status
     /// (`Idle` while the encoder is still being chosen).
     pub fn status(&self) -> RecorderStatus {

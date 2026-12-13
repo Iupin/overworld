@@ -296,6 +296,19 @@ fn target_change_retargets_the_recorder() {
 }
 
 #[test]
+fn current_target_exe_follows_the_latest_target_and_clears_on_stop() {
+    let f = Fixture::new().with_recorder();
+    assert_eq!(f.engine.current_target_exe(), None);
+    f.engine.on_detect(started("steam:1", 7));
+    let mut overlay = target(8);
+    overlay.exe = PathBuf::from(r"C:\Games\x\overlay.exe");
+    f.engine.on_detect(DetectEvent::TargetChanged { target: overlay });
+    assert_eq!(f.engine.current_target_exe(), Some(PathBuf::from(r"C:\Games\x\overlay.exe")));
+    f.engine.on_detect(DetectEvent::GameStopped);
+    assert_eq!(f.engine.current_target_exe(), None);
+}
+
+#[test]
 fn game_stop_stops_the_recorder_clears_the_game_and_shows_the_default_theme() {
     let f = Fixture::new().with_recorder();
     f.engine.on_detect(started("steam:1", 7));

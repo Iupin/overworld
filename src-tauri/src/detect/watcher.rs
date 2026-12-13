@@ -506,6 +506,28 @@ mod tests {
     }
 
     #[test]
+    fn ignoring_the_running_program_stops_it_at_the_next_poll() {
+        let catalogue = [steam_game(1, r"C:\Games\Tool")];
+        let procs = [
+            proc(7, r"C:\Games\Tool\overlay.exe", 70, 150, 150),
+            windowless(9, r"C:\Games\Tool\updater.exe"),
+        ];
+        let mut state = WatchState::default();
+        poll(&mut state, &catalogue, &procs, Some(7));
+        let calls = RefCell::new(Vec::new());
+        state.poll(
+            &catalogue,
+            &procs,
+            &["overlay.exe".to_string()],
+            Some(7),
+            &|event| calls.borrow_mut().push(Call::Event(event)),
+            &|fg| calls.borrow_mut().push(Call::Foreground(fg)),
+        );
+        assert_eq!(kinds(&calls.into_inner()), ["stopped"]);
+        assert!(state.current().is_none());
+    }
+
+    #[test]
     fn panicking_callback_does_not_stop_later_polls() {
         let procs = RefCell::new(vec![proc(7, r"C:\Games\One\one.exe", 70, 1920, 1080)]);
         let builds = std::cell::Cell::new(0);
