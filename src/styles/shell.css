@@ -703,3 +703,17 @@ html[data-hero-layer="b"] .ow-hero-art > span[data-layer="b"] {
     transform: translateY(12px) scale(0.98);
   }
 }
+
+/* A game icon showing the game's artwork (cover, else hero), cropped to the tile. */
+.ow-game-art {
+  overflow: hidden;
+  padding: 0;
+  background: hsl(var(--hue) 40% 20%);
+}
+.ow-game-art img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 30%;
+}

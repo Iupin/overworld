@@ -287,8 +287,9 @@ describe("App", () => {
     await vi.waitFor(() => expect(onThemeChanged).toHaveBeenCalled());
     vi.mocked(applyTheme).mockClear();
 
-    act(() => themeHandler(theme));
-    expect(applyTheme).toHaveBeenCalledWith(theme);
+    const next = { ...theme, accent: "#00aaff" };
+    act(() => themeHandler(next));
+    expect(applyTheme).toHaveBeenCalledWith(next);
   });
 
   it("applies the current theme of the game on start", async () => {
@@ -434,13 +435,12 @@ describe("App", () => {
       vi.mocked(applyTheme).mockClear();
 
       await user.click(screen.getByRole("button", { name: "Halo 1" }));
-      expect(getTheme).toHaveBeenLastCalledWith("steam:1240440");
+      expect(getTheme).toHaveBeenCalledWith("steam:1240440");
       await vi.waitFor(() => expect(applyTheme).toHaveBeenCalledWith(haloTheme));
       expect(screen.queryByRole("article", { name: "Boss run" })).not.toBeInTheDocument();
       expect(screen.getByRole("article", { name: "Warthog" })).toBeInTheDocument();
 
       await user.click(screen.getByRole("button", { name: /^All clips/ }));
-      expect(getTheme).toHaveBeenLastCalledWith(null);
       await vi.waitFor(() => expect(applyTheme).toHaveBeenLastCalledWith(liveTheme));
       expect(screen.getByRole("article", { name: "Boss run" })).toBeInTheDocument();
     });
@@ -466,12 +466,11 @@ describe("App", () => {
         expect(screen.getByRole("button", { name: "All clips 1" })).toHaveAttribute("aria-pressed", "true"),
       );
       expect(screen.queryByRole("button", { name: /^Halo/ })).not.toBeInTheDocument();
-      expect(getTheme).toHaveBeenLastCalledWith(null);
       await vi.waitFor(() => expect(applyTheme).toHaveBeenLastCalledWith(liveTheme));
       expect(screen.getByRole("article", { name: "Boss run" })).toBeInTheDocument();
     });
 
-    it("keeps the selected game's theme when the live theme changes", async () => {
+    it("keeps the selected game's theme when the default live theme changes", async () => {
       vi.mocked(getTheme).mockImplementation(async (id) =>
         id === "steam:1240440" ? haloTheme : liveTheme,
       );
@@ -481,8 +480,82 @@ describe("App", () => {
       await vi.waitFor(() => expect(applyTheme).toHaveBeenCalledWith(haloTheme));
       vi.mocked(applyTheme).mockClear();
 
-      act(() => themeHandler(theme));
+      act(() => themeHandler({ ...liveTheme, accent: "#123456" }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
       expect(applyTheme).not.toHaveBeenCalled();
+    });
+
+    describe("while a game runs", () => {
+      const themes = async (id: string | null) =>
+        id === hades.id ? theme : id === "steam:1240440" ? haloTheme : liveTheme;
+
+      it("keeps the running game's theme when another game is picked in the rail", async () => {
+        vi.mocked(getStatus).mockResolvedValue(buffering());
+        vi.mocked(getTheme).mockImplementation(themes);
+        const user = userEvent.setup();
+        render(<App />);
+        await vi.waitFor(() => expect(applyTheme).toHaveBeenCalledWith(theme));
+
+        await user.click(await screen.findByRole("button", { name: "Halo 1" }));
+        // The rail still filters the Library ...
+        await vi.waitFor(() => expect(screen.queryByRole("article", { name: "Boss run" })).not.toBeInTheDocument());
+        expect(screen.getByRole("article", { name: "Warthog" })).toBeInTheDocument();
+        // ... and opening one of its clips does not change the theme either.
+        await user.click(screen.getByRole("button", { name: "Play Warthog" }));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(applyTheme).not.toHaveBeenCalledWith(haloTheme);
+        expect(applyTheme).toHaveBeenLastCalledWith(theme);
+      });
+
+      it("locks the theme also when the game is detected but not recorded", async () => {
+        vi.mocked(getTheme).mockImplementation(themes);
+        const user = userEvent.setup();
+        render(<App />);
+        await screen.findByRole("article", { name: "Warthog" });
+        act(() => themeHandler(theme)); // a game's live theme: that game is running
+        await user.click(screen.getByRole("button", { name: "Halo 1" }));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(applyTheme).not.toHaveBeenCalledWith(haloTheme);
+        expect(applyTheme).toHaveBeenLastCalledWith(theme);
+      });
+
+      it("follows the rail again when the game closes", async () => {
+        vi.mocked(getStatus).mockResolvedValue(buffering());
+        vi.mocked(getTheme).mockImplementation(themes);
+        const user = userEvent.setup();
+        render(<App />);
+        await user.click(await screen.findByRole("button", { name: "Halo 1" }));
+        await vi.waitFor(() => expect(applyTheme).toHaveBeenLastCalledWith(theme));
+
+        act(() => statusHandler({ state: "idle" }));
+        act(() => themeHandler(liveTheme)); // the engine's default theme after a stop
+        await vi.waitFor(() => expect(applyTheme).toHaveBeenLastCalledWith(haloTheme));
+      });
+
+      it("takes over at once when a game starts", async () => {
+        vi.mocked(getTheme).mockImplementation(themes);
+        const user = userEvent.setup();
+        render(<App />);
+        await user.click(await screen.findByRole("button", { name: "Halo 1" }));
+        await vi.waitFor(() => expect(applyTheme).toHaveBeenLastCalledWith(haloTheme));
+
+        act(() => statusHandler(buffering()));
+        // The game's theme (from its cache) before the engine's theme event arrives.
+        await vi.waitFor(() => expect(applyTheme).toHaveBeenLastCalledWith(theme));
+        expect(getTheme).toHaveBeenCalledWith(hades.id);
+      });
+
+      it("shows the default theme while a starting game's theme is still being fetched", async () => {
+        vi.mocked(getTheme).mockImplementation((id) => (id === hades.id ? new Promise<Theme>(() => {}) : themes(id)));
+        const user = userEvent.setup();
+        render(<App />);
+        await user.click(await screen.findByRole("button", { name: "Halo 1" }));
+        await vi.waitFor(() => expect(applyTheme).toHaveBeenLastCalledWith(haloTheme));
+
+        act(() => themeHandler(liveTheme));
+        act(() => statusHandler(buffering()));
+        await vi.waitFor(() => expect(applyTheme).toHaveBeenLastCalledWith(liveTheme));
+      });
     });
   });
 

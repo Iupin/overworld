@@ -18,7 +18,7 @@ import { errorMessage } from "../lib/errors";
 import { formatDuration } from "../lib/filter";
 import type { Clip } from "../types";
 import ContextMenu, { type MenuItem } from "./ContextMenu";
-import { Monogram } from "./GameRail";
+import GameIcon from "./GameIcon";
 import { useHoverPreview } from "./useHoverPreview";
 import { FolderIcon, MoreIcon, PlayIcon, TagIcon, TextIcon, TrashIcon } from "./Icons";
 import TagEditor from "./TagEditor";
@@ -212,7 +212,7 @@ export default function ClipCard({ clip, allTags, onOpen, onChanged, onDeleted }
           </span>
         )}
         {preview.video}
-        <Monogram id={clip.gameId} name={clip.gameName} className="ow-thumb-game" />
+        <GameIcon id={clip.gameId} name={clip.gameName} className="ow-thumb-game" />
         <span className="ow-thumb-play" aria-hidden="true">
           <PlayIcon size={18} />
         </span>

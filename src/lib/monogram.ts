@@ -1,6 +1,5 @@
-// A game's stand-in icon: up to two initials on a colour picked from its name. The library
-// only knows game names and ids, and fetching artwork per game just for icons would cost
-// network lookups, so every game gets a stable monogram instead.
+// A game's stand-in icon: up to two initials on a colour picked from its id, shown when the
+// game has no cached artwork (see lib/gameArt.ts) or its image fails to load.
 
 export function initials(name: string): string {
   const words = name

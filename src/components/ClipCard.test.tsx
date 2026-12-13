@@ -6,6 +6,8 @@ vi.mock("@tauri-apps/api/core", () => ({
   convertFileSrc: (path: string) => `http://asset.localhost/${encodeURIComponent(path)}`,
 }));
 vi.mock("../api", () => ({
+  // Game artwork for the icons: none cached (the default theme).
+  getTheme: vi.fn(async () => ({ gameId: null, dominant: "#1b1d23", accent: "#7aa2f7", surface: "#111318", text: "#f2f2f2", heroPath: null, coverPath: null, logoPath: null })),
   deleteClip: vi.fn(),
   renameClip: vi.fn(),
   revealClip: vi.fn(),

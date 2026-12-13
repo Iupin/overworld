@@ -20,6 +20,7 @@ import TitleBar from "./components/TitleBar";
 import Toasts, { type SavedToast } from "./components/Toasts";
 import TooltipLayer from "./components/TooltipLayer";
 import { errorMessage } from "./lib/errors";
+import { rememberThemeArt } from "./lib/gameArt";
 import { keepListening } from "./lib/listeners";
 import { isDocumentHidden, onVisibilityChange, setWindowShown, windowShownReports } from "./lib/visibility";
 import { readWindowShown } from "./lib/window";
@@ -38,6 +39,11 @@ const NAV: { view: View; label: string; icon: ReactNode }[] = [
   { view: "about", label: "About", icon: <InfoIcon size={22} /> },
 ];
 
+/** How long a starting game's theme may take before the default theme stands in. */
+const THEME_STAND_IN_MS = 400;
+
+const gameOf = (s: RecorderStatus) => (s.state === "buffering" || s.state === "paused" ? s.game.id : null);
+
 export default function App() {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -52,31 +58,56 @@ export default function App() {
   // Once an event has arrived, the initial fetch is stale and must not overwrite it.
   const statusEventSeen = useRef(false);
   const themeEventSeen = useRef(false);
-  // The game picked in the Library's rail (null = All clips). While one is picked its theme
-  // stays applied; live theme changes apply again once All clips is picked.
+  // The game picked in the Library's rail (null = All clips).
   const [railGame, setRailGame] = useState<string | null>(null);
-  const railGameRef = useRef<string | null>(null);
+  // The engine's live theme (theme-changed): a game's theme while that game runs, else the
+  // default theme.
+  const [liveTheme, setLiveTheme] = useState<Theme | null>(null);
+  // The game the recorder reports (buffering or paused).
+  const [statusGame, setStatusGame] = useState<string | null>(null);
   const themeRequest = useRef(0);
+  const shownTheme = useRef<Theme | null>(null);
   const [railReload, setRailReload] = useState(0);
 
   const showTheme = useCallback((t: Theme) => {
+    shownTheme.current = t;
     applyTheme(t);
     setTheme(t);
   }, []);
 
-  const selectRailGame = useCallback(
-    (gameId: string | null) => {
-      if (gameId === railGameRef.current) return;
-      railGameRef.current = gameId;
-      setRailGame(gameId);
-      const request = ++themeRequest.current;
-      // getTheme(null) is the live theme. A failed theme keeps the current colours.
-      getTheme(gameId)
-        .then((t) => request === themeRequest.current && showTheme(t))
-        .catch(() => {});
-    },
-    [showTheme],
-  );
+  // Theme lock: while a game runs (the recorder reports it, or the engine's live theme is a
+  // game's), the whole window wears that game's theme, whatever the rail shows. Otherwise
+  // the rail's game, else the live (default) theme.
+  const runningGame = statusGame ?? liveTheme?.gameId ?? null;
+  useEffect(() => {
+    const request = ++themeRequest.current;
+    if (runningGame !== null && liveTheme?.gameId === runningGame) {
+      showTheme(liveTheme);
+      return;
+    }
+    const wanted = runningGame ?? railGame;
+    if (wanted === null) {
+      if (liveTheme) showTheme(liveTheme);
+      return;
+    }
+    if (shownTheme.current?.gameId === wanted) return;
+    // A game that has just started: its theme at once (cached, else fetched), before the
+    // engine's theme event. If that takes a while (a first fetch), the default theme stands
+    // in, so another game's theme does not stay meanwhile. A failed theme keeps the current
+    // colours.
+    const standIn =
+      runningGame !== null
+        ? window.setTimeout(() => {
+            if (request === themeRequest.current && liveTheme?.gameId === null) showTheme(liveTheme);
+          }, THEME_STAND_IN_MS)
+        : undefined;
+    getTheme(wanted)
+      .then((t) => request === themeRequest.current && showTheme(t))
+      .catch(() => {});
+    return () => window.clearTimeout(standIn);
+  }, [runningGame, railGame, liveTheme, showTheme]);
+
+  const selectRailGame = useCallback((gameId: string | null) => setRailGame(gameId), []);
   const reloadRail = useCallback(() => setRailReload((n) => n + 1), []);
   const expireSavedToast = useCallback(
     (id: number) => setSavedToast((t) => (t?.id === id ? null : t)),
@@ -125,6 +156,7 @@ export default function App() {
       onStatusChanged((s) => {
         statusEventSeen.current = true;
         setStatus(s);
+        setStatusGame(gameOf(s));
       }),
       onClipSaveFailed((f) => setSaveError(f.message)),
       onClipSaved((clip) => {
@@ -134,20 +166,21 @@ export default function App() {
       onMainWindowShown(setWindowShown),
       onThemeChanged((t) => {
         themeEventSeen.current = true;
-        if (railGameRef.current !== null) return;
-        themeRequest.current++; // newer than any pending getTheme(null)
-        showTheme(t);
+        rememberThemeArt(t);
+        setLiveTheme(t);
       }),
     ]);
 
     getStatus().then(
       (s) => {
         if (cancelled) return;
-        if (!statusEventSeen.current) setStatus(s);
-        const game = s.state === "buffering" || s.state === "paused" ? s.game.id : null;
-        getTheme(game).then(
+        if (!statusEventSeen.current) {
+          setStatus(s);
+          setStatusGame(gameOf(s));
+        }
+        getTheme(gameOf(s)).then(
           (t) => {
-            if (!cancelled && !themeEventSeen.current && railGameRef.current === null) showTheme(t);
+            if (!cancelled && !themeEventSeen.current) setLiveTheme(t);
           },
           // A theme that fails to load keeps the current colours; it is not a status error.
           () => {},
@@ -162,7 +195,7 @@ export default function App() {
       cancelled = true;
       stopListening();
     };
-  }, [showTheme]);
+  }, []);
 
   let content: ReactNode;
   if (loadError) {

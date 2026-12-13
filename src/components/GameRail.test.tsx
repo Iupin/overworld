@@ -1,16 +1,32 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { act, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import type { GameCount } from "../types";
+import type { GameCount, Theme } from "../types";
 
 vi.mock("../api", () => ({
+  getTheme: vi.fn(),
   listGames: vi.fn(),
   onClipSaved: vi.fn(),
   onLibraryChanged: vi.fn(),
 }));
+vi.mock("@tauri-apps/api/core", () => ({
+  convertFileSrc: (path: string) => `http://asset.localhost/${encodeURIComponent(path)}`,
+}));
 
-import { listGames, onClipSaved, onLibraryChanged } from "../api";
+import { getTheme, listGames, onClipSaved, onLibraryChanged } from "../api";
+import { resetGameArt } from "../lib/gameArt";
 import GameRail from "./GameRail";
+
+const themeOf = (gameId: string | null, coverPath: string | null = null, heroPath: string | null = null): Theme => ({
+  gameId,
+  dominant: "#111111",
+  accent: "#7aa2f7",
+  surface: "#111318",
+  text: "#f2f2f2",
+  heroPath,
+  coverPath,
+  logoPath: null,
+});
 
 const games: GameCount[] = [
   { gameId: "steam:1145360", gameName: "Hades", clips: 12 },
@@ -22,6 +38,9 @@ let libraryChanged: () => void;
 
 describe("GameRail", () => {
   beforeEach(() => {
+    resetGameArt();
+    // No cached artwork: the default theme (no game id).
+    vi.mocked(getTheme).mockReset().mockResolvedValue(themeOf(null));
     vi.mocked(listGames).mockReset().mockResolvedValue(games);
     vi.mocked(onClipSaved)
       .mockReset()
@@ -42,6 +61,39 @@ describe("GameRail", () => {
     expect(await screen.findByRole("button", { name: "Hades 12" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Halo 4" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "All clips 16" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("shows each game's artwork, cropped, and the monogram when it has none", async () => {
+    vi.mocked(getTheme).mockImplementation(async (id) =>
+      id === "steam:1145360" ? themeOf(id, "C:\\cache\\hades\\cover.jpg") : themeOf(null),
+    );
+    render(<GameRail selected={null} onSelect={() => {}} reloadKey={0} />);
+    const hades = await screen.findByRole("button", { name: "Hades 12" });
+    const art = await vi.waitFor(() => {
+      const img = hades.querySelector("img");
+      expect(img).not.toBeNull();
+      return img as HTMLImageElement;
+    });
+    expect(art.getAttribute("src")).toBe(`http://asset.localhost/${encodeURIComponent("C:\\cache\\hades\\cover.jpg")}`);
+    expect(art).toHaveAttribute("alt", "");
+    const halo = screen.getByRole("button", { name: "Halo 4" });
+    expect(halo.querySelector("img")).toBeNull();
+    expect(within(halo).getByText("HA")).toBeInTheDocument();
+  });
+
+  it("uses the hero when there is no cover, and the monogram when the image fails", async () => {
+    vi.mocked(getTheme).mockImplementation(async (id) => themeOf(id, null, `C:\\cache\\${id}\\hero.jpg`));
+    render(<GameRail selected={null} onSelect={() => {}} reloadKey={0} />);
+    const halo = await screen.findByRole("button", { name: "Halo 4" });
+    const img = await vi.waitFor(() => {
+      const found = halo.querySelector("img");
+      expect(found).not.toBeNull();
+      return found as HTMLImageElement;
+    });
+    expect(img.getAttribute("src")).toContain("hero.jpg");
+    fireEvent.error(img);
+    expect(halo.querySelector("img")).toBeNull();
+    expect(within(halo).getByText("HA")).toBeInTheDocument();
   });
 
   it("marks the selected game and reports selections", async () => {

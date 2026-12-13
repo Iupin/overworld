@@ -1,12 +1,13 @@
 // Per-game filter tiles with clip counts, shown in the sidebar while the Library is open:
-// "All clips" first, then a monogram tile per game. Each tile's accessible name is its
+// "All clips" first, then a tile per game with its artwork (or its monogram). Each tile's accessible name is its
 // label and count ("Ember Run 12"); the tooltip spells it out.
 
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { listGames, onClipSaved, onLibraryChanged } from "../api";
 import { keepListening } from "../lib/listeners";
-import { hueFor, initials } from "../lib/monogram";
+import { requestGameArt } from "../lib/gameArt";
 import type { GameCount } from "../types";
+import GameIcon from "./GameIcon";
 import { GridIcon } from "./Icons";
 
 interface Props {
@@ -26,7 +27,12 @@ export default function GameRail({ selected, onSelect, reloadKey }: Props) {
   const reload = useCallback(() => {
     const seq = ++loadSeq.current;
     listGames()
-      .then((g) => seq === loadSeq.current && setGames(g))
+      .then((g) => {
+        if (seq !== loadSeq.current) return;
+        setGames(g);
+        // Artwork that was missing may have been fetched meanwhile (a game seen since).
+        for (const game of g) requestGameArt(game.gameId, true);
+      })
       // The counts are a convenience; on failure the last list stays.
       .catch(() => {});
   }, []);
@@ -72,18 +78,10 @@ export default function GameRail({ selected, onSelect, reloadKey }: Props) {
           onClick={() => onSelect(g.gameId)}
           className="ow-game"
         >
-          <Monogram id={g.gameId} name={g.gameName} />
+          <GameIcon id={g.gameId} name={g.gameName} />
         </RailButton>
       ))}
     </div>
-  );
-}
-
-export function Monogram({ id, name, className = "" }: { id: string; name: string; className?: string }) {
-  return (
-    <span className={`ow-monogram ${className}`} style={{ "--hue": hueFor(id) } as CSSProperties} aria-hidden="true">
-      {initials(name)}
-    </span>
   );
 }
 
