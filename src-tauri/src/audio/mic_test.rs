@@ -218,8 +218,6 @@ pub(crate) fn run(
     on_level: &mut dyn FnMut(LevelReport),
     ready: impl FnOnce(Result<(), String>),
 ) -> MicTestEnd {
-    let _monitoring = board.monitor();
-    let mut seen_epoch = board.state().1;
     let mut device_gen = control.device_gen.load(Ordering::SeqCst);
     let mut device = control.device();
     if let Err(message) = io.open_output().and_then(|()| io.open_mic(&device)) {
@@ -227,6 +225,11 @@ pub(crate) fn run(
         return MicTestEnd::Failed(message);
     }
     ready(Ok(()));
+    // Registered only now: nothing has been written yet, and a device open that hangs must
+    // not make every guarded capture wait the full acknowledgement timeout. A capture that
+    // opened meanwhile is seen as open by the first `state` below, so the test stays silent.
+    let _monitoring = board.monitor();
+    let mut seen_epoch = board.state().1;
     let started = Instant::now();
     let mut monitor = Monitor::default();
     let mut captured = Vec::with_capacity(BLOCK_FRAMES * 8);
@@ -694,6 +697,8 @@ pub(crate) mod tests {
         fail_write_from: Option<usize>,
         /// Whether the output can be opened again after `fail_write_from`.
         reopen_fails: bool,
+        /// How long opening the output takes (a device that is slow to answer).
+        open_delay: Duration,
     }
 
     /// Delivers 10 ms of a 0.25 tone per read; the output always holds 15 ms.
@@ -701,6 +706,8 @@ pub(crate) mod tests {
 
     impl Endpoints for Fake {
         fn open_output(&mut self) -> Result<(), String> {
+            let delay = self.0.lock().unwrap().open_delay;
+            std::thread::sleep(delay);
             let mut script = self.0.lock().unwrap();
             let reopening = script.events.contains(&Event::OpenOutput);
             script.events.push(Event::OpenOutput);
@@ -936,6 +943,32 @@ pub(crate) mod tests {
         drop(guard);
         wait_until(|| script.lock().unwrap().events.last() == Some(&Event::Write { silent: false }));
         test.stop();
+    }
+
+    #[test]
+    fn a_test_whose_devices_are_still_opening_never_holds_up_a_capture() {
+        let script = Arc::new(Mutex::new(Script { open_delay: Duration::from_millis(600), ..Script::default() }));
+        let board = board();
+        let starting = {
+            let (script, board) = (script.clone(), board.clone());
+            std::thread::spawn(move || {
+                let (test, _, levels) = start_fake(&script, &audio(Some("{mic}")), MAX_DURATION, board);
+                (test, levels)
+            })
+        };
+        // The output is still opening: nothing plays yet, so a capture need not wait.
+        std::thread::sleep(Duration::from_millis(150));
+        let asked = Instant::now();
+        let guard = board.capture();
+        let waited = asked.elapsed();
+        assert!(waited < Duration::from_millis(100), "a capture waited {waited:?} for a test still opening");
+        let (test, levels) = starting.join().unwrap();
+        let test = test.unwrap();
+        // Opened while the capture was open: the test plays nothing.
+        wait_until(|| levels.lock().unwrap().len() >= 3);
+        assert!(levels.lock().unwrap().iter().all(|l| !l.playback));
+        test.stop();
+        drop(guard);
     }
 
     /// Opens the real default microphone and output and checks that the test runs and

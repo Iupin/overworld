@@ -1520,7 +1520,9 @@ Every capture source that could record Overworld's sound takes a guard
 (`audio/monitor_mute.rs`) before its loopback opens and holds it until the loopback has closed.
 Taking the guard waits until a running test has seen it, emptied its output device's buffer
 (stop, reset, start) and switched to silence; only then does the loopback open. A stuck test
-delays the capture by at most 250 ms. While any guard is held the test plays silence, keeps
+delays the capture by at most 250 ms. A test registers with the board only after its devices
+have opened (before that it has written nothing), so a device open that hangs never makes a
+capture wait. While any guard is held the test plays silence, keeps
 metering, and says so ("Playback is muted while a recording could capture it …"). The decision
 comes from the sources actually opened, not from the settings, so it always matches the mode the
 recorder was built with.
@@ -1528,7 +1530,10 @@ recorder was built with.
 - **Game track (Process mode):** the process-loopback capture of the game's process tree. It
   takes the guard only if that tree contains Overworld, which does not normally happen.
 - **System-sound track (System mode, Windows 10 or `forceLegacyCapture`):** the default output's
-  loopback always takes the guard, so the test's sound never reaches it.
+  loopback always takes the guard, so the test's sound normally does not reach it. The guard
+  waits at most 250 ms for the test to acknowledge: if the test's thread stalls for longer than
+  that, the loopback opens anyway and up to about 25 ms of the test's sound (what was already
+  queued in the output buffer) can reach the System track before the test mutes.
 - **Allowed-app tracks:** a process tree contains Overworld when its root is Overworld itself or
   one of its ancestors: the shell that started it from the Start menu or autostart, or a
   launcher it was started from. Such an app (if switched on) takes the guard while it is
