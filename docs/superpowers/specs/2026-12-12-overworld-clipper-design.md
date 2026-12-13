@@ -194,7 +194,7 @@ Rust modules, each with one job and a narrow interface:
   version, and a link to the matching source. Which build is used, and why, is recorded
   in `docs/decisions.md`.
 - **Encoder choice (`encoder`):** at startup, run a one-second test encode with each
-  candidate in order — `h264_nvenc`, `h264_amf`, `h264_qsv`, then `libx264` (CPU) — and
+  candidate in order — `h264_nvenc`, `h264_amf`, `h264_qsv`, then `h264_mf` in software mode (CPU; Windows' own encoder, because the bundled LGPL ffmpeg has no `libx264`) — and
   use the first that succeeds. The result is cached and re-tested when the graphics
   driver version changes. The choice is by what works, never by the card's name.
 - **Video capture:** ffmpeg captures the game's window itself using its Windows
