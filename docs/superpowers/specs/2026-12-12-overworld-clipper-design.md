@@ -71,7 +71,7 @@ NVIDIA and AMD cards.
 
 1. **ffmpeg as the recording engine — chosen by the owner.** One code path for both
    vendors; the vendor difference is one encoder name. Intel and CPU fallbacks come
-   free. Costs: installer grows by roughly 100 MB; game audio is captured by the app and
+   free. Costs: installer grows by roughly 140 MB; game audio is captured by the app and
    fed to ffmpeg, which needs care to stay in sync.
 2. **Windows' built-in encoder (Media Foundation).** Small installer, but fewer quality
    controls, behaviour varies by driver, and the rolling buffer and file writing would be
@@ -234,7 +234,7 @@ Rust modules, each with one job and a narrow interface:
   save.
 - **Windows 10 path (call):** the app checks the Windows build at startup. Where
   Windows cannot hide its yellow capture border or capture one process's audio (builds
-  before 20348, i.e. Windows 10), monitor capture (`ddagrab`) is the primary video
+  before 22000, i.e. Windows 10), monitor capture (`ddagrab`) is the primary video
   method, with the foreground pause described below, and audio is whole-system
   loopback plus the selected microphone. Choosing individual applications is not
   possible there; Settings shows a plain note on those machines that clips include all
@@ -248,7 +248,7 @@ Rust modules, each with one job and a narrow interface:
   ffmpeg can convert an HDR game's picture to SDR on the card cheaply, do that;
   otherwise HDR games are recorded as-is and the README says colours may look washed
   out. HDR output is not in the first version.
-- **Defaults (call):** H.264, game's native resolution capped at 1440p, 60 fps, about
+- **Defaults (call):** H.264, game's native resolution capped at 1440p (window capture; monitor capture records at native size), 60 fps, about
   20 Mbit/s at 1080p60; 30-second clip.
 - **Failure handling:** if ffmpeg exits unexpectedly, restart it up to 3 times with
   backoff, then stop and tell the user. If the disk is full or the clips folder is
