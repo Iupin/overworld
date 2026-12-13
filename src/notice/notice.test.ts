@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { InGameNotice, Theme } from "../types";
-import { EXIT_MS, createNoticeController, renderNotice } from "./notice";
+import { EXIT_MS, createNoticeController, renderNotice, startNoticePage } from "./notice";
 
 const theme: Theme = {
   gameId: "steam:1",
@@ -93,5 +93,33 @@ describe("createNoticeController", () => {
     // Gone: nothing is left on the page and no timer is pending.
     expect(root.children.length).toBe(0);
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe("startNoticePage", () => {
+  it("says it is ready only once it listens, and confirms each card it shows", async () => {
+    const calls: string[] = [];
+    let handler: ((n: InGameNotice) => void) | undefined;
+    let resolveListen: () => void = () => {};
+    const listen = (h: (n: InGameNotice) => void) =>
+      new Promise<void>((resolve) => {
+        handler = h;
+        resolveListen = () => {
+          calls.push("listening");
+          resolve();
+        };
+      });
+    const emit = (event: string, payload?: unknown) => {
+      calls.push(payload === undefined ? event : `${event}:${String(payload)}`);
+    };
+    const root = document.createElement("div");
+    const started = startNoticePage(root, src, listen, emit);
+    expect(calls).toEqual([]); // not ready before the listener is in place
+    resolveListen();
+    await started;
+    expect(calls).toEqual(["listening", "notice-ready"]);
+    handler?.(saved({ id: 7 }));
+    expect(root.querySelector(".ow-notice")).not.toBeNull();
+    expect(calls).toEqual(["listening", "notice-ready", "notice-shown:7"]);
   });
 });

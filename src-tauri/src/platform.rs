@@ -561,15 +561,14 @@ mod monitor_size_tests {
 /// Plays a WAV file held in memory without waiting: the call returns at once and the sound
 /// plays on a winmm thread (a sound already playing from this process stops). Uses the
 /// system-sounds volume (`SND_SYSTEM`). Toasts are muted by Windows during full-screen
-/// games; this sound is not. Best effort.
-pub fn play_wav(wav: &'static [u8]) {
+/// games; this sound is not. Best effort: false if winmm refused to start it.
+pub fn play_wav(wav: &'static [u8]) -> bool {
     use windows::core::PCWSTR;
     use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT, SND_SYSTEM};
     // SAFETY: with SND_MEMORY the pointer is the WAV image itself (not a string); it is
     // 'static, so it stays valid for the whole asynchronous playback.
-    let _ = unsafe {
-        PlaySoundW(PCWSTR(wav.as_ptr().cast()), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT | SND_SYSTEM)
-    };
+    unsafe { PlaySoundW(PCWSTR(wav.as_ptr().cast()), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT | SND_SYSTEM) }
+        .as_bool()
 }
 
 // ---- end feedback sounds (saves) ----

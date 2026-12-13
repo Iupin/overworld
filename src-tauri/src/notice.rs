@@ -10,17 +10,30 @@
 //!   every click through (`WS_EX_TRANSPARENT`), and is a tool window (not in Alt-Tab or the
 //!   taskbar);
 //! - is excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`), so it never appears in
-//!   clips, also with monitor capture;
-//! - shows over windowed and borderless games, not over exclusive full screen (a limit of
-//!   Windows for any window that is not part of the game).
+//!   clips, also with monitor capture. Where Windows cannot exclude it (Windows 10 before
+//!   version 2004) the card is never shown;
+//! - is used for windowed and borderless games only: over exclusive full screen
+//!   (`SHQueryUserNotificationState` reports a Direct3D full-screen app) the save gets the
+//!   Windows notification instead, which Windows queues until the game leaves full screen.
+//!
+//! The Windows notification is only left out when the card really shows: the page reports
+//! once that it listens (`notice-ready`, reset whenever the page loads again), and each card
+//! is acknowledged by the page (`notice-shown`) before the window appears. Without the
+//! acknowledgement in time (page not loaded, crashed, busy) the save gets the Windows
+//! notification.
 //!
 //! A second notice while one shows replaces the card and restarts its timer.
+//!
+//! After `create`, no tao/Tauri setter that changes window styles may be called on this
+//! window (tao would recompute the extended styles and drop the tool-window style); the
+//! styles are re-applied before each show in any case.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::webview::PageLoadEvent;
+use tauri::{AppHandle, Emitter, Listener, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::applog;
 use crate::types::{events, InGameNotice, Theme};
@@ -39,6 +52,13 @@ pub const SHOW_MS: u64 = 3600;
 /// The window is hidden this long after the last notice: the card's exit animation (about
 /// 300 ms) has ended by then.
 const HIDE_AFTER: Duration = Duration::from_millis(SHOW_MS + 700);
+/// How long a save waits for the page to confirm a card before it uses a Windows
+/// notification instead.
+const ACK_TIMEOUT: Duration = Duration::from_millis(700);
+/// Sent by the page once it listens for notices (no payload).
+pub const READY_EVENT: &str = "notice-ready";
+/// Sent by the page when a card is in place (payload: the notice id).
+pub const SHOWN_EVENT: &str = "notice-shown";
 
 /// Where feedback for one save goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,10 +69,11 @@ pub enum Route {
     Toast,
 }
 
-/// The card is used when the setting is on, a game is running and the window exists;
-/// otherwise a Windows notification.
-pub fn route(setting_on: bool, game_running: bool, window_ready: bool) -> Route {
-    if setting_on && game_running && window_ready {
+/// The card is used when the setting is on, a game is running, the card can be shown (see
+/// [`NoticeState::usable`]) and no game runs in exclusive full screen; otherwise a Windows
+/// notification.
+pub fn route(setting_on: bool, game_running: bool, window_ready: bool, exclusive_fullscreen: bool) -> Route {
+    if setting_on && game_running && window_ready && !exclusive_fullscreen {
         Route::InGame
     } else {
         Route::Toast
@@ -86,16 +107,92 @@ pub fn popup_rect(work: Rect, dpi: u32) -> (i32, i32, i32, i32) {
 #[derive(Default)]
 pub struct LiveTheme(pub Mutex<Option<Theme>>);
 
-/// Counts notices, so a hide scheduled for an earlier one does not hide a newer card.
+/// The notification window's state.
 #[derive(Default)]
 pub struct NoticeState {
+    /// Counts notices, so a hide scheduled for an earlier one does not hide a newer card.
     generation: AtomicU64,
+    /// The window exists and Windows excludes it from capture.
+    window_ok: AtomicBool,
+    /// The page has loaded and listens for notices.
+    page_ready: AtomicBool,
+    /// The notice waiting for the page's acknowledgement.
+    pending: Mutex<Option<(u64, mpsc::Sender<()>)>>,
+}
+
+impl NoticeState {
+    /// Whether a card can be shown: the window exists, is excluded from capture, and its page
+    /// listens.
+    pub fn usable(&self) -> bool {
+        self.window_ok.load(Ordering::SeqCst) && self.page_ready.load(Ordering::SeqCst)
+    }
+
+    fn set_window_ok(&self, ok: bool) {
+        self.window_ok.store(ok, Ordering::SeqCst);
+    }
+
+    /// The page reports it listens (`true`), or has started loading again (`false`).
+    fn set_page_ready(&self, ready: bool) {
+        self.page_ready.store(ready, Ordering::SeqCst);
+    }
+
+    /// Starts a new notice: its id, and the receiver its acknowledgement arrives on.
+    fn begin(&self) -> (u64, mpsc::Receiver<()>) {
+        let id = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let (tx, rx) = mpsc::channel();
+        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, tx));
+        (id, rx)
+    }
+
+    /// The page confirms the card for notice `id`; an older id is ignored.
+    fn acknowledge(&self, id: u64) {
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((waiting, tx)) = pending.as_ref() {
+            if *waiting == id {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    /// Whether notice `id` is still the latest one (it owns the window).
+    fn is_latest(&self, id: u64) -> bool {
+        self.generation.load(Ordering::SeqCst) == id
+    }
+}
+
+/// Waits up to `timeout` for a card's acknowledgement.
+fn acknowledged(rx: &mpsc::Receiver<()>, timeout: Duration) -> bool {
+    rx.recv_timeout(timeout).is_ok()
+}
+
+/// Whether a window display affinity means "excluded from capture" (`WDA_EXCLUDEFROMCAPTURE`).
+fn excluded_from_capture(affinity: u32) -> bool {
+    affinity == 0x11
+}
+
+/// Whether a game runs in exclusive full screen now, where a window of ours must not be put
+/// over it (see `SHQueryUserNotificationState`).
+pub fn exclusive_fullscreen() -> bool {
+    win32::exclusive_fullscreen()
 }
 
 /// Creates the hidden notification window. Logged and skipped on failure (saves then fall
 /// back to Windows notifications).
 pub fn create(app: &AppHandle) {
     app.manage(NoticeState::default());
+    let listener = app.clone();
+    app.listen_any(READY_EVENT, move |_| {
+        if let Some(state) = listener.try_state::<NoticeState>() {
+            state.set_page_ready(true);
+        }
+    });
+    let listener = app.clone();
+    app.listen_any(SHOWN_EVENT, move |event| {
+        let (Some(state), Ok(id)) = (listener.try_state::<NoticeState>(), event.payload().trim().parse::<u64>()) else {
+            return;
+        };
+        state.acknowledge(id);
+    });
     let built = WebviewWindowBuilder::new(app, WINDOW_LABEL, WebviewUrl::App(PAGE.into()))
         .title("Overworld notification")
         .inner_size(f64::from(LOGICAL_WIDTH), f64::from(LOGICAL_HEIGHT))
@@ -111,6 +208,14 @@ pub fn create(app: &AppHandle) {
         .focused(false)
         .focusable(false)
         .content_protected(true)
+        .on_page_load(|window, payload| {
+            // A (re)load, e.g. after the page crashed: not ready until it listens again.
+            if payload.event() == PageLoadEvent::Started {
+                if let Some(state) = window.app_handle().try_state::<NoticeState>() {
+                    state.set_page_ready(false);
+                }
+            }
+        })
         .build();
     let window = match built {
         Ok(window) => window,
@@ -122,28 +227,49 @@ pub fn create(app: &AppHandle) {
     if let Err(e) = window.set_ignore_cursor_events(true) {
         applog::warn(&format!("in-game notification window is not click-through: {e}"));
     }
-    if let Ok(hwnd) = window.hwnd() {
-        win32::make_tool_window(hwnd.0 as isize);
+    let Ok(hwnd) = window.hwnd() else { return };
+    let raw = hwnd.0 as isize;
+    win32::make_tool_window(raw);
+    win32::make_layered_opaque(raw);
+    let affinity = win32::display_affinity(raw);
+    if !excluded_from_capture(affinity) {
+        // Windows 10 before 2004: the card would be recorded into clips, so it is not used.
+        applog::warn(&format!(
+            "in-game notification not used: Windows cannot exclude it from capture (affinity {affinity:#x})"
+        ));
+        return;
+    }
+    if let Some(state) = app.try_state::<NoticeState>() {
+        state.set_window_ok(true);
     }
 }
 
-/// Whether the notification window exists.
+/// Whether a card can be shown now (see [`NoticeState::usable`]).
 pub fn ready(app: &AppHandle) -> bool {
-    app.get_webview_window(WINDOW_LABEL).is_some()
+    app.get_webview_window(WINDOW_LABEL).is_some() && app.try_state::<NoticeState>().is_some_and(|s| s.usable())
 }
 
 /// Shows `notice` on the monitor of `game_hwnd` (the primary monitor if there is none),
 /// without activating anything, and hides it after [`SHOW_MS`] plus the exit animation.
-/// False if the window does not exist or the notice could not be sent to it.
+/// False (the caller then uses a Windows notification) if the card cannot be shown or the
+/// page did not confirm it in time. Waits up to [`ACK_TIMEOUT`]: never call it on the main
+/// thread (the confirmation arrives through it).
 pub fn show(app: &AppHandle, mut notice: InGameNotice, game_hwnd: Option<isize>) -> bool {
     let (Some(window), Some(state)) = (app.get_webview_window(WINDOW_LABEL), app.try_state::<NoticeState>()) else {
         return false;
     };
-    let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    if !state.usable() {
+        return false;
+    }
+    let (generation, confirmed) = state.begin();
     notice.id = generation;
     notice.show_ms = SHOW_MS;
-    // The card is rendered before the window appears.
+    // The card is rendered (and confirmed) before the window appears.
     if app.emit_to(WINDOW_LABEL, events::INGAME_NOTICE, &notice).is_err() {
+        return false;
+    }
+    if !acknowledged(&confirmed, ACK_TIMEOUT) {
+        applog::warn("in-game notification page did not confirm the card; using a Windows notification");
         return false;
     }
     let target = window.clone();
@@ -161,25 +287,34 @@ pub fn show(app: &AppHandle, mut notice: InGameNotice, game_hwnd: Option<isize>)
         .spawn(move || {
             std::thread::sleep(HIDE_AFTER);
             let Some(state) = app.try_state::<NoticeState>() else { return };
-            if state.generation.load(Ordering::SeqCst) != generation {
+            if !state.is_latest(generation) {
                 return; // a newer notice owns the window now
             }
             if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
                 let target = window.clone();
+                let app = app.clone();
                 let _ = window.run_on_main_thread(move || {
+                    // Again here: a newer notice may have been shown since the check above
+                    // (its show runs on this thread before this closure).
+                    if !app.try_state::<NoticeState>().is_some_and(|s| s.is_latest(generation)) {
+                        return;
+                    }
                     if let Ok(hwnd) = target.hwnd() {
                         win32::hide(hwnd.0 as isize);
                     }
                 });
             }
-        });
+        })
+        .map_err(|e| applog::warn(&format!("in-game notification hide timer not started: {e}")));
     true
 }
 
 /// Debug builds only: with this variable set (and detection switched off, see
 /// `app::NO_DETECTION_ENV`), the app shows a sample saved card and then a sample failure on
 /// the primary monitor shortly after it starts, to check the window by eye. The value
-/// `visible` also lifts the capture exclusion, so a screenshot can show the card.
+/// `visible` also lifts the capture exclusion, so a screenshot can show the card. With
+/// `OVERWORLD_DEBUG_NOTICE_HWND` set to a window handle (decimal), a third card is placed on
+/// that window's monitor, as for a game there.
 #[cfg(debug_assertions)]
 pub const DEBUG_ENV: &str = "OVERWORLD_DEBUG_NOTICE";
 
@@ -207,10 +342,19 @@ pub fn debug_demo(app: &AppHandle) {
         };
         std::thread::sleep(Duration::from_secs(6));
         let shown = show(&app, sample(NoticeKind::Saved, "Clip saved", None), None);
-        applog::info(&format!("sample saved card shown: {shown}"));
-        std::thread::sleep(Duration::from_secs(6));
+        let played = crate::platform::play_wav(crate::chime::SAVED_WAV);
+        applog::info(&format!("sample saved card shown: {shown}; chime started: {played}"));
+        // A second notice while the first shows: replaces the card and restarts the timer.
+        std::thread::sleep(Duration::from_secs(2));
         let shown = show(&app, sample(NoticeKind::Failed, "Clip not saved", Some("Recording is off: sample")), None);
-        applog::info(&format!("sample failure card shown: {shown}"));
+        let played = crate::platform::play_wav(crate::chime::FAILED_WAV);
+        applog::info(&format!("sample failure card shown: {shown}; failure sound started: {played}"));
+        let other = std::env::var("OVERWORLD_DEBUG_NOTICE_HWND").ok().and_then(|v| v.trim().parse::<isize>().ok());
+        if let Some(hwnd) = other {
+            std::thread::sleep(Duration::from_secs(8));
+            let shown = show(&app, sample(NoticeKind::Saved, "Clip saved", None), Some(hwnd));
+            applog::info(&format!("sample card on the monitor of window {hwnd} shown: {shown}"));
+        }
     });
 }
 
@@ -220,11 +364,14 @@ mod win32 {
         GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO,
         MONITOR_DEFAULTTOPRIMARY,
     };
+    use windows::Win32::Foundation::COLORREF;
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, IsWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
-        HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WS_EX_APPWINDOW,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        GetWindowDisplayAffinity, GetWindowLongPtrW, IsWindow, SetLayeredWindowAttributes,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_TOPMOST, LWA_ALPHA,
+        SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WS_EX_APPWINDOW, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
 
     use super::{popup_rect, Rect};
@@ -234,19 +381,46 @@ mod win32 {
     }
 
     /// Adds the tool-window and no-activate styles (no Alt-Tab, no taskbar button, never
-    /// activated). Kept on every show, in case the window manager's own style updates
-    /// dropped them.
+    /// activated). Re-applied on every show, in case a style update dropped them. (Topmost
+    /// is set by `SetWindowPos(HWND_TOPMOST)` at each show, not here.)
     pub fn make_tool_window(raw: isize) {
         let window = hwnd(raw);
         // SAFETY: style queries and updates on our own window handle.
         unsafe {
             let style = GetWindowLongPtrW(window, GWL_EXSTYLE);
-            let wanted = (style | (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOPMOST.0) as isize)
+            let wanted = (style | (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize)
                 & !(WS_EX_APPWINDOW.0 as isize);
             if wanted != style {
                 SetWindowLongPtrW(window, GWL_EXSTYLE, wanted);
             }
         }
+    }
+
+    /// Click-through makes the window layered; a layered window is documented to stay
+    /// unseen until its layered attributes are set. Fully opaque constant alpha: the page's
+    /// own transparency (DirectComposition) is kept.
+    pub fn make_layered_opaque(raw: isize) {
+        let window = hwnd(raw);
+        // SAFETY: style query and layered attributes on our own window handle.
+        unsafe {
+            if GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_LAYERED.0 as isize != 0 {
+                let _ = SetLayeredWindowAttributes(window, COLORREF(0), 255, LWA_ALPHA);
+            }
+        }
+    }
+
+    /// The window's display affinity (0 if it cannot be read).
+    pub fn display_affinity(raw: isize) -> u32 {
+        let mut affinity = 0u32;
+        // SAFETY: read-only query on our own window handle into a local.
+        let _ = unsafe { GetWindowDisplayAffinity(hwnd(raw), &mut affinity) };
+        affinity
+    }
+
+    /// Whether Windows reports a Direct3D exclusive full-screen app.
+    pub fn exclusive_fullscreen() -> bool {
+        // SAFETY: a read-only shell query.
+        unsafe { SHQueryUserNotificationState() }.is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN)
     }
 
     /// The monitor `game` is on, else the primary monitor.
@@ -321,10 +495,58 @@ mod tests {
 
     #[test]
     fn the_card_is_used_only_with_the_setting_a_game_and_the_window() {
-        assert_eq!(route(true, true, true), Route::InGame);
-        assert_eq!(route(false, true, true), Route::Toast);
-        assert_eq!(route(true, false, true), Route::Toast);
-        assert_eq!(route(true, true, false), Route::Toast);
+        assert_eq!(route(true, true, true, false), Route::InGame);
+        assert_eq!(route(false, true, true, false), Route::Toast);
+        assert_eq!(route(true, false, true, false), Route::Toast);
+        assert_eq!(route(true, true, false, false), Route::Toast);
+    }
+
+    #[test]
+    fn exclusive_full_screen_gets_the_windows_notification() {
+        assert_eq!(route(true, true, true, true), Route::Toast);
+    }
+
+    #[test]
+    fn usable_only_with_the_window_excluded_from_capture_and_the_page_listening() {
+        let state = NoticeState::default();
+        assert!(!state.usable());
+        state.set_window_ok(true);
+        assert!(!state.usable(), "the page has not said it listens yet");
+        state.set_page_ready(true);
+        assert!(state.usable());
+        state.set_page_ready(false); // the page loads again (e.g. after a crash)
+        assert!(!state.usable());
+        state.set_page_ready(true);
+        state.set_window_ok(false); // not excluded from capture
+        assert!(!state.usable());
+    }
+
+    #[test]
+    fn only_the_current_notice_is_acknowledged() {
+        let state = NoticeState::default();
+        let (first, first_rx) = state.begin();
+        let (second, second_rx) = state.begin();
+        state.acknowledge(first); // late, for a replaced notice
+        assert!(!acknowledged(&second_rx, Duration::from_millis(20)));
+        assert!(!acknowledged(&first_rx, Duration::from_millis(20)));
+        state.acknowledge(second);
+        assert!(acknowledged(&second_rx, Duration::from_millis(20)));
+        assert!(!state.is_latest(first));
+        assert!(state.is_latest(second));
+    }
+
+    #[test]
+    fn no_acknowledgement_in_time_means_not_shown() {
+        let state = NoticeState::default();
+        let (_, rx) = state.begin();
+        assert!(!acknowledged(&rx, Duration::from_millis(30)));
+    }
+
+    #[test]
+    fn only_wda_excludefromcapture_counts_as_excluded() {
+        assert!(excluded_from_capture(0x11));
+        assert!(!excluded_from_capture(0x00)); // none
+        assert!(!excluded_from_capture(0x01)); // WDA_MONITOR: shows black, not hidden
     }
 
     #[test]

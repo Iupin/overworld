@@ -524,7 +524,7 @@ export default function Settings({ settings, onChange, initialSection = "recordi
               <SwitchSetting
                 id="settings-ingame-notification"
                 label="Show a notification over the game when a clip is saved"
-                description="A small card at the top left of the game's screen. Shows over windowed and borderless games, not exclusive full screen."
+                description="A small card at the top left of the game's screen. Shows over windowed and borderless games; in exclusive full screen you get a Windows notification instead."
                 checked={settings.ingameNotification ?? true}
                 onChange={(on) => void setField("ingameNotification", on)}
               />

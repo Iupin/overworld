@@ -2,12 +2,16 @@
 // A separate, small entry (no React, no app shell); see src-tauri/src/notice.rs.
 
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import type { InGameNotice } from "../types";
-import { createNoticeController } from "./notice";
+import { startNoticePage } from "./notice";
 import "../styles/tokens.css";
 import "./notice.css";
 
 const root = document.getElementById("notice-root") as HTMLElement;
-const controller = createNoticeController(root, convertFileSrc);
-void listen<InGameNotice>("ingame-notice", (e) => controller.show(e.payload));
+void startNoticePage(
+  root,
+  convertFileSrc,
+  (handler) => listen<InGameNotice>("ingame-notice", (e) => handler(e.payload)),
+  emit,
+);

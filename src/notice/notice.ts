@@ -125,3 +125,22 @@ export function createNoticeController(root: HTMLElement, src: (path: string) =>
     },
   };
 }
+
+/**
+ * Starts the notification page: listens for notices, then tells the app it is ready
+ * (`notice-ready`); each card shown is confirmed with `notice-shown` and its id. The app
+ * uses a Windows notification instead whenever a confirmation does not arrive in time.
+ */
+export async function startNoticePage(
+  root: HTMLElement,
+  src: (path: string) => string,
+  listen: (handler: (notice: InGameNotice) => void) => Promise<unknown>,
+  emit: (event: string, payload?: unknown) => unknown,
+): Promise<void> {
+  const controller = createNoticeController(root, src);
+  await listen((notice) => {
+    controller.show(notice);
+    void emit("notice-shown", notice.id);
+  });
+  void emit("notice-ready");
+}

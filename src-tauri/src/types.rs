@@ -323,7 +323,7 @@ mod tests {
             id: 3,
             kind: NoticeKind::Saved,
             title: "Clip saved".into(),
-            game_name: Some("Hades".into()),
+            game_name: Some("Ember Run".into()),
             duration_ms: Some(30_000),
             message: None,
             theme: crate::theme::default_theme(),
@@ -331,7 +331,7 @@ mod tests {
         };
         let value = serde_json::to_value(notice).unwrap();
         assert_eq!(value["kind"], json!("saved"));
-        assert_eq!(value["gameName"], json!("Hades"));
+        assert_eq!(value["gameName"], json!("Ember Run"));
         assert_eq!(value["durationMs"], json!(30_000));
         assert_eq!(value["showMs"], json!(3600));
         assert_eq!(value["theme"]["gameId"], json!(null));

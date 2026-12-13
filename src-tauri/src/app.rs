@@ -403,7 +403,11 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
             // Clips left in an earlier clips folder stay playable.
             allow_library_dirs(&handle, &state);
             if no_detection {
-                applog::info("game detection and recording are off for this run");
+                applog::warn(&format!(
+                    "game detection and recording are OFF for this run ({NO_DETECTION_ENV} is set); \
+                     unset it to record games"
+                ));
+                state.engine.set_detection_off();
                 if setup_complete {
                     rescan_in_background(&handle);
                 }
@@ -669,7 +673,9 @@ pub fn save_clip_flow(app: &AppHandle) -> Result<Clip> {
         .map_err(SaveFailure::NotSaved)
         .and_then(|state| save_and_add(&state));
     if let Some(wav) = save_sound(sound_on, &result) {
-        platform::play_wav(wav);
+        if !platform::play_wav(wav) {
+            applog::warn("the save sound could not be played");
+        }
     }
     let shown_in_game = in_game.is_some_and(|context| {
         let (kind, title, message) = notice_content(&result);
@@ -727,7 +733,12 @@ struct InGameContext {
 /// card (see [`notice::route`]); `None` for a Windows notification.
 fn in_game_context(app: &AppHandle, state: &AppState) -> Option<InGameContext> {
     let game = state.engine.current_game();
-    let route = notice::route(state.settings().ingame_notification, game.is_some(), notice::ready(app));
+    let route = notice::route(
+        state.settings().ingame_notification,
+        game.is_some(),
+        notice::ready(app),
+        notice::exclusive_fullscreen(),
+    );
     let game = game.filter(|_| route == Route::InGame)?;
     let live = app.try_state::<LiveTheme>().and_then(|live| lock(&live.0).clone());
     Some(InGameContext {
@@ -754,9 +765,17 @@ fn notice_content<T>(result: &std::result::Result<T, SaveFailure>) -> (NoticeKin
             "Clip saved",
             Some("Not in the library yet; it appears after the next rescan.".into()),
         ),
+        // The card is only used while a game is detected, so "no game" would read oddly:
+        // the game is there, but its recording had not started (yet).
+        Err(SaveFailure::NotSaved(AppError::NotRecording)) => {
+            (NoticeKind::Failed, "Clip not saved", Some(GAME_NOT_RECORDED_MESSAGE.into()))
+        }
         Err(failure) => (NoticeKind::Failed, "Clip not saved", Some(short_failure_message(failure))),
     }
 }
+
+/// The card's message when the detected game was not being recorded.
+const GAME_NOT_RECORDED_MESSAGE: &str = "This game is not being recorded yet.";
 
 /// The failure message without the "Clip not saved: " prefix the card's title already says.
 fn short_failure_message(failure: &SaveFailure) -> String {
@@ -1854,8 +1873,13 @@ mod tests {
         let no_folder: std::result::Result<(), SaveFailure> =
             Err(SaveFailure::NotSaved(AppError::ClipsDirUnavailable(PathBuf::new())));
         assert_eq!(notice_content(&no_folder).2.as_deref(), Some("no clips folder is set"));
+        let not_recorded: std::result::Result<(), SaveFailure> = Err(SaveFailure::NotSaved(AppError::NotRecording));
+        assert_eq!(
+            notice_content(&not_recorded),
+            (NoticeKind::Failed, "Clip not saved", Some("This game is not being recorded yet.".into()))
+        );
         let not_added: std::result::Result<(), SaveFailure> = Err(SaveFailure::NotAdded {
-            path: PathBuf::from(r"E:\Clips\Hades\Hades 1.mp4"),
+            path: PathBuf::from(r"E:\Clips\Ember Run\Ember Run 1.mp4"),
             error: AppError::InvalidInput("database is locked".into()),
         });
         let (kind, title, message) = notice_content(&not_added);
