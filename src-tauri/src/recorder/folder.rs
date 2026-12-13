@@ -118,6 +118,36 @@ pub(crate) fn next_number(dir: &Path, prefix: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// How long [`remove_dir_patiently`] keeps retrying (a file may be briefly held open).
+const DELETE_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Deletes `dir` and its contents, retrying for up to [`DELETE_RETRY`].
+pub(crate) fn remove_dir_patiently(dir: &Path) {
+    let deadline = std::time::Instant::now() + DELETE_RETRY;
+    while dir.exists()
+        && std::fs::remove_dir_all(dir).is_err()
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Deletes the folders on a short-lived thread (inline if it cannot be started), so no
+/// caller, and never the session thread, spends long in `remove_dir_all`. Whatever
+/// survives is removed with its session folder, or by the startup cleanup.
+pub(crate) fn delete_in_background(dirs: Vec<PathBuf>) {
+    if dirs.is_empty() {
+        return;
+    }
+    let work = dirs.clone();
+    let spawned = std::thread::Builder::new()
+        .name("overworld-buffer-delete".into())
+        .spawn(move || work.iter().for_each(|dir| remove_dir_patiently(dir)));
+    if spawned.is_err() {
+        dirs.iter().for_each(|dir| remove_dir_patiently(dir));
+    }
+}
+
 pub(crate) fn video_list_name(start_number: u64) -> String {
     format!("{VIDEO_LIST_PREFIX}{start_number:06}.csv")
 }

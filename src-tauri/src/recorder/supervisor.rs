@@ -18,8 +18,8 @@ use super::audio_source::{AudioBackend, AudioHandle};
 use super::child::FfmpegChild;
 use super::command::{audio_args, video_args, AudioSpec, VideoSpec};
 use super::folder::{
-    audio_segments, next_number, read_list, trim_victims, video_list_name, video_lists,
-    video_segments, AUDIO_LIST,
+    audio_segments, delete_in_background, next_number, read_list, trim_victims, video_list_name,
+    video_lists, video_segments, AUDIO_LIST,
 };
 use super::save::next_backoff;
 use super::RecordSource;
@@ -638,7 +638,7 @@ impl Session {
     /// Deletes segments older than the clip length (plus a margin) and old epoch folders,
     /// unless a save is reading them.
     /// Current-epoch segments go through [`delete_round`] (a capped batch under the `View`
-    /// lock); old epoch folders are deleted outside it.
+    /// lock); old epoch folders are deleted on a background thread.
     fn housekeeping(&mut self) {
         let keep_seconds = {
             let view = lock(&self.view);
@@ -647,10 +647,9 @@ impl Session {
             }
             view.keep_seconds
         };
-        // Old epoch folders, outside the lock: no save held one at the check above, and a
-        // save that begins later reads only the current epoch.
-        self.graveyard
-            .retain(|dir| std::fs::remove_dir_all(dir).is_err() && dir.exists());
+        // Old epoch folders, on a background thread: no save held one at the check above,
+        // and a save that begins later reads only the current epoch.
+        delete_in_background(std::mem::take(&mut self.graveyard));
         // A finished run's list goes once all its segments have.
         let lists = video_lists(&self.dir);
         let current = self.video.as_ref().and(lists.last()).map(|(n, _)| *n);

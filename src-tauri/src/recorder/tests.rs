@@ -705,6 +705,9 @@ fn overlapping_saves_both_succeed() {
     let s = settings(5, &root.path().join("clips"), true);
     recorder.start(game("Hades"), target(), &s).unwrap();
     record_for(&recorder, &mut pids, 4.0);
+    // Both saves must be inside the save path at the same moment to get through.
+    let gate = Arc::new(save::SaveGate::rendezvous(2));
+    recorder.gate_next_saves(gate.clone(), 2);
     let saves: Vec<_> = (0..2)
         .map(|_| {
             let (recorder, s, thumbs) = (recorder.clone(), s.clone(), root.path().join("thumbs"));
@@ -715,6 +718,8 @@ fn overlapping_saves_both_succeed() {
         .into_iter()
         .map(|t| t.join().unwrap().unwrap())
         .collect();
+    recorder.disarm_save_gate();
+    assert!(!gate.timed_out(), "the saves did not overlap");
     assert_ne!(saved[0].path, saved[1].path);
     for clip in &saved {
         assert_eq!(probe(&clip.path).audio, 3, "{}", clip.path.display());
@@ -1053,16 +1058,27 @@ fn save_held_open_across(
     interrupt: impl FnOnce(),
 ) -> SavedClip {
     let dir = session_dir(recorder);
-    let gate = Arc::new(save::SaveGate::new());
-    recorder.hold_next_save(gate.clone());
+    let gate = Arc::new(save::SaveGate::hold());
+    recorder.gate_next_saves(gate.clone(), 1);
     let save = {
         let (recorder, s) = (recorder.clone(), s.clone());
         std::thread::spawn(move || recorder.save_clip(&s, &thumbs))
     };
-    gate.entered.wait();
+    // Fail, not hang, if the save never reaches the gate.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !gate.wait_arrived(1, Duration::from_millis(100)) {
+        if save.is_finished() || Instant::now() > deadline {
+            recorder.disarm_save_gate();
+            gate.release();
+            panic!(
+                "the save did not reach the gate: {:?}",
+                save.join().map(|r| r.err())
+            );
+        }
+    }
     interrupt();
     assert!(dir.exists(), "the buffer was deleted under a running save");
-    gate.release.wait();
+    gate.release();
     let saved = save
         .join()
         .unwrap()

@@ -21,7 +21,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
 
 pub use save::{next_backoff, remix_clip};
 
@@ -31,10 +30,8 @@ use crate::types::{
     Settings, VideoEncoder,
 };
 use audio_source::{AudioBackend, WasapiAudio};
+use folder::{delete_in_background, remove_dir_patiently};
 use supervisor::{lock, Command, Session, SessionConfig, View};
-
-/// How long `stop` keeps trying to delete the buffer folder (a save may still be reading it).
-const DELETE_RETRY: Duration = Duration::from_secs(2);
 
 pub struct RecorderDeps {
     pub ffmpeg: PathBuf,
@@ -85,7 +82,7 @@ struct Inner {
     sessions: AtomicU64,
     /// One-shot hook that holds the next save open after it selected its segments.
     #[cfg(test)]
-    save_gate: Mutex<Option<Arc<save::SaveGate>>>,
+    save_gate: Mutex<Option<(Arc<save::SaveGate>, u32)>>,
 }
 
 struct State {
@@ -263,6 +260,8 @@ impl Recorder {
         };
         let (buffer, labels, game_name) = register_save(&view)?;
         let _guard = SaveGuard(&view);
+        #[cfg(test)]
+        let gate = self.take_save_gate();
         save::save(&save::SaveRequest {
             ffmpeg: &self.inner.deps.ffmpeg,
             buffer: &buffer,
@@ -272,14 +271,34 @@ impl Recorder {
             clip_seconds: settings.clip_seconds,
             thumbs_dir,
             #[cfg(test)]
-            gate: lock(&self.inner.save_gate).take(),
+            gate,
         })
     }
 
-    /// Holds the next save open once it has chosen its segments, until the gate releases.
+    /// The test gate for this save, if armed (its own statement: the slot's lock must not
+    /// live on through the save).
     #[cfg(test)]
-    pub(crate) fn hold_next_save(&self, gate: Arc<save::SaveGate>) {
-        *lock(&self.inner.save_gate) = Some(gate);
+    fn take_save_gate(&self) -> Option<Arc<save::SaveGate>> {
+        let mut slot = lock(&self.inner.save_gate);
+        let (gate, uses) = slot.as_mut()?;
+        let gate = gate.clone();
+        *uses -= 1;
+        if *uses == 0 {
+            *slot = None;
+        }
+        Some(gate)
+    }
+
+    /// Passes the next `saves` saves through `gate` once each has chosen its segments.
+    #[cfg(test)]
+    pub(crate) fn gate_next_saves(&self, gate: Arc<save::SaveGate>, saves: u32) {
+        *lock(&self.inner.save_gate) = (saves > 0).then_some((gate, saves));
+    }
+
+    /// Removes an armed test gate that no save took.
+    #[cfg(test)]
+    pub(crate) fn disarm_save_gate(&self) {
+        *lock(&self.inner.save_gate) = None;
     }
 
     /// Sets the clip length the rolling buffer keeps (it keeps `seconds + 5`), from now on:
@@ -428,13 +447,6 @@ fn release_buffer(view: &Mutex<View>, dir: PathBuf) {
     remove_dir_patiently(&dir);
 }
 
-fn remove_dir_patiently(dir: &Path) {
-    let deadline = Instant::now() + DELETE_RETRY;
-    while dir.exists() && std::fs::remove_dir_all(dir).is_err() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
 /// Deletes session folders left behind by an earlier run of the app (e.g. after a crash).
 fn remove_stale_sessions(buffer_root: &Path) {
     for entry in std::fs::read_dir(buffer_root)
@@ -464,14 +476,6 @@ impl Drop for SaveGuard<'_> {
         };
         // On a short-lived thread, so the save returns as soon as its clip is written
         // (startup cleanup of stale session folders is the backstop).
-        if let Some(dir) = orphaned {
-            let deleting = dir.clone();
-            let spawned = std::thread::Builder::new()
-                .name("overworld-buffer-delete".into())
-                .spawn(move || remove_dir_patiently(&deleting));
-            if spawned.is_err() {
-                remove_dir_patiently(&dir);
-            }
-        }
+        delete_in_background(orphaned.into_iter().collect());
     }
 }

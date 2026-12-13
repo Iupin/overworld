@@ -72,21 +72,87 @@ pub(crate) struct SaveRequest<'a> {
     pub gate: Option<std::sync::Arc<SaveGate>>,
 }
 
-/// Test hook: a save waits at `entered` once it has chosen its segments, then at
-/// `release` before joining them.
+/// Test hook passed by every gated save once it has chosen its segments (before joining):
+/// it waits until `parties` saves have arrived and, for a holding gate, until the test
+/// releases it. Every wait gives up after [`GATE_TIMEOUT`] (recorded, so a test can fail
+/// instead of hanging).
 #[cfg(test)]
 pub(crate) struct SaveGate {
-    pub entered: std::sync::Barrier,
-    pub release: std::sync::Barrier,
+    parties: u32,
+    needs_release: bool,
+    state: Mutex<GateState>,
+    changed: std::sync::Condvar,
 }
 
 #[cfg(test)]
+#[derive(Default)]
+struct GateState {
+    arrived: u32,
+    released: bool,
+    timed_out: bool,
+}
+
+#[cfg(test)]
+pub(crate) const GATE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[cfg(test)]
 impl SaveGate {
-    pub(crate) fn new() -> SaveGate {
+    /// Holds one save until [`SaveGate::release`].
+    pub(crate) fn hold() -> SaveGate {
+        SaveGate::with(1, true)
+    }
+
+    /// Lets saves through only once `parties` of them are in progress at the same moment.
+    pub(crate) fn rendezvous(parties: u32) -> SaveGate {
+        SaveGate::with(parties, false)
+    }
+
+    fn with(parties: u32, needs_release: bool) -> SaveGate {
         SaveGate {
-            entered: std::sync::Barrier::new(2),
-            release: std::sync::Barrier::new(2),
+            parties,
+            needs_release,
+            state: Mutex::new(GateState::default()),
+            changed: std::sync::Condvar::new(),
         }
+    }
+
+    fn pass(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.arrived += 1;
+        self.changed.notify_all();
+        let (mut state, wait) = self
+            .changed
+            .wait_timeout_while(state, GATE_TIMEOUT, |s| {
+                s.arrived < self.parties || (self.needs_release && !s.released)
+            })
+            .unwrap_or_else(|p| p.into_inner());
+        if wait.timed_out() {
+            state.timed_out = true;
+        }
+    }
+
+    /// Waits up to `timeout` for `n` saves to have arrived.
+    pub(crate) fn wait_arrived(&self, n: u32, timeout: Duration) -> bool {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, timeout, |s| s.arrived < n)
+            .unwrap_or_else(|p| p.into_inner());
+        state.arrived >= n
+    }
+
+    pub(crate) fn release(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.released = true;
+        self.changed.notify_all();
+    }
+
+    /// Whether a save gave up waiting (the rendezvous or release never happened).
+    pub(crate) fn timed_out(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .timed_out
     }
 }
 
@@ -126,8 +192,7 @@ pub(crate) fn save(req: &SaveRequest) -> Result<SavedClip> {
     );
     #[cfg(test)]
     if let Some(gate) = &req.gate {
-        gate.entered.wait();
-        gate.release.wait();
+        gate.pass();
     }
     let plan = plan?;
 
