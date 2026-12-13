@@ -31,6 +31,8 @@ mod tests;
 
 /// Status message when no encoder passed its probe.
 pub const NO_ENCODER_MESSAGE: &str = "No working video encoder";
+/// The header's status while the developer switch `OVERWORLD_NO_DETECTION` is set.
+pub const DETECTION_OFF_MESSAGE: &str = "Detection off (developer switch)";
 
 /// What the engine tells the user interface. Implementations must return quickly and must
 /// not call back into the engine or the recorder.
@@ -94,6 +96,8 @@ pub struct Engine<R: Recording> {
     /// Set once the encoder is known; not set while no encoder works.
     recorder: OnceLock<R>,
     no_encoder: AtomicBool,
+    /// Detection and recording are switched off for this run (developer switch).
+    detection_off: AtomicBool,
     /// Probes the encoders again after none worked (see [`Engine::set_reprobe`]).
     reprobe: Mutex<Option<Reprobe<R>>>,
     /// A re-probe is running; another is not started.
@@ -159,6 +163,7 @@ impl<R: Recording> Engine<R> {
             fetch_theme,
             recorder: OnceLock::new(),
             no_encoder: AtomicBool::new(false),
+            detection_off: AtomicBool::new(false),
             reprobe: Mutex::new(None),
             probing: AtomicBool::new(false),
             lifecycle: Mutex::new(()),
@@ -219,6 +224,13 @@ impl<R: Recording> Engine<R> {
         self.publish(self.status());
     }
 
+    /// Records that detection and recording are off for this run (the developer switch
+    /// `OVERWORLD_NO_DETECTION`): the status says so instead of a plain `Idle`.
+    pub fn set_detection_off(&self) {
+        self.detection_off.store(true, Ordering::SeqCst);
+        self.publish(self.status());
+    }
+
     /// Sets how the encoders are probed again while none works: at each game start, on a
     /// thread of its own and never two at once (so a first-launch antivirus scan of ffmpeg
     /// or a driver installed meanwhile does not need an app restart). When it finds one,
@@ -257,6 +269,11 @@ impl<R: Recording> Engine<R> {
     /// What the header shows: no encoder, a failed start, else the recorder's own status
     /// (`Idle` while the encoder is still being chosen).
     pub fn status(&self) -> RecorderStatus {
+        if self.detection_off.load(Ordering::SeqCst) {
+            return RecorderStatus::Failed {
+                message: DETECTION_OFF_MESSAGE.into(),
+            };
+        }
         if self.no_encoder.load(Ordering::SeqCst) {
             return RecorderStatus::Failed {
                 message: NO_ENCODER_MESSAGE.into(),

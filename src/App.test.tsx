@@ -556,6 +556,20 @@ describe("App", () => {
         act(() => statusHandler(buffering()));
         await vi.waitFor(() => expect(applyTheme).toHaveBeenLastCalledWith(liveTheme));
       });
+
+      it("does not keep the previous game's theme when one game hands over to another", async () => {
+        vi.mocked(getTheme).mockImplementation((id) =>
+          id === "steam:1240440" ? new Promise<Theme>(() => {}) : themes(id),
+        );
+        vi.mocked(getStatus).mockResolvedValue(buffering());
+        render(<App />);
+        act(() => themeHandler(theme)); // the first game's live theme
+        await vi.waitFor(() => expect(applyTheme).toHaveBeenLastCalledWith(theme));
+
+        // Straight to another game, whose theme takes a while: the default stands in.
+        act(() => statusHandler(buffering({ game: { ...hades, id: "steam:1240440", name: "Halo" } })));
+        await vi.waitFor(() => expect(applyTheme).toHaveBeenLastCalledWith(liveTheme), { timeout: 2000 });
+      });
     });
   });
 

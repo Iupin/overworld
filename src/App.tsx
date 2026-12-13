@@ -95,10 +95,19 @@ export default function App() {
     // engine's theme event. If that takes a while (a first fetch), the default theme stands
     // in, so another game's theme does not stay meanwhile. A failed theme keeps the current
     // colours.
+    // Also when one game hands straight over to another (the live theme is then still the
+    // previous game's).
     const standIn =
       runningGame !== null
         ? window.setTimeout(() => {
-            if (request === themeRequest.current && liveTheme?.gameId === null) showTheme(liveTheme);
+            if (request !== themeRequest.current) return;
+            if (liveTheme?.gameId === null) {
+              showTheme(liveTheme);
+            } else {
+              getTheme(null)
+                .then((t) => request === themeRequest.current && showTheme(t))
+                .catch(() => {});
+            }
           }, THEME_STAND_IN_MS)
         : undefined;
     getTheme(wanted)

@@ -428,6 +428,17 @@ fn no_encoder() -> RecorderStatus {
 }
 
 #[test]
+fn the_developer_switch_shows_in_the_status() {
+    let f = Fixture::new();
+    assert_eq!(f.engine.status(), RecorderStatus::Idle);
+    f.engine.set_detection_off();
+    assert_eq!(
+        f.engine.status(),
+        RecorderStatus::Failed { message: DETECTION_OFF_MESSAGE.into() }
+    );
+}
+
+#[test]
 fn without_an_encoder_the_next_game_start_probes_again_in_the_background() {
     let f = Fixture::new();
     let probes = Reprobes::new(&[false, true], None);
