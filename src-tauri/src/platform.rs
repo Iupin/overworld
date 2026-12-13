@@ -384,12 +384,34 @@ pub fn modes_for_build(build: u32, force_legacy: bool) -> (CaptureMode, AudioMod
 /// `root` and every process descended from it, from one Toolhelp snapshot of
 /// `(pid, parent pid)` pairs (no process is opened). Just `[root]` if the snapshot fails.
 pub fn process_tree(root: u32) -> Vec<u32> {
+    let links: Vec<(u32, u32)> =
+        toolhelp_processes().into_iter().map(|(pid, parent, _)| (pid, parent)).collect();
+    descendants(root, &links)
+}
+
+/// Every running process from one Toolhelp snapshot: pid, parent pid, exe file name, and
+/// its creation time where the process can be opened with query-only rights (0 if not).
+/// Empty if the snapshot fails.
+pub fn process_entries() -> Vec<crate::audio::ProcEntry> {
+    toolhelp_processes()
+        .into_iter()
+        .map(|(pid, parent, exe)| crate::audio::ProcEntry {
+            pid,
+            parent,
+            exe,
+            started: process_start_time(pid).unwrap_or(0),
+        })
+        .collect()
+}
+
+/// `(pid, parent pid, exe file name)` of every process in one Toolhelp snapshot.
+fn toolhelp_processes() -> Vec<(u32, u32, String)> {
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
 
-    let mut links: Vec<(u32, u32)> = Vec::new();
+    let mut found = Vec::new();
     // SAFETY: the snapshot handle is closed before returning; `entry` is properly sized.
     unsafe {
         if let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
@@ -399,13 +421,37 @@ pub fn process_tree(root: u32) -> Vec<u32> {
             };
             let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
             while more {
-                links.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                let len = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());
+                let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                found.push((entry.th32ProcessID, entry.th32ParentProcessID, exe));
                 more = Process32NextW(snapshot, &mut entry).is_ok();
             }
             let _ = windows::Win32::Foundation::CloseHandle(snapshot);
         }
     }
-    descendants(root, &links)
+    found
+}
+
+/// Creation time of a process (FILETIME as one number), opened with query-only rights.
+fn process_start_time(pid: u32) -> Option<u64> {
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: the handle is closed before returning; the FILETIMEs outlive the call.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let (mut created, mut exited, mut kernel, mut user) =
+            (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let queried = GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user);
+        let _ = CloseHandle(process);
+        queried.ok()?;
+        Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+    }
 }
 
 /// `root` followed by every pid whose parent chain in `links` (`(pid, parent)`) reaches

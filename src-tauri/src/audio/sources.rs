@@ -1,10 +1,35 @@
 //! Capture sources: one thread per source, each capturing 48 kHz stereo f32 into its own
-//! ring buffer. Also the pure matching of allowed apps to running processes.
+//! ring buffer. Also the pure choice of which processes of the allowed apps to capture.
 //!
 //! Process audio is captured only through WASAPI process loopback: no process is opened,
 //! attached to or injected into here.
+//!
+//! # Which processes are captured
+//!
+//! Windows process loopback has exactly two modes: a process *with its whole tree*
+//! (include mode) or *all system audio except* that tree (exclude mode). There is no "this
+//! process without its children". Overworld uses only the include mode, for the game and
+//! for the allowed apps alike. (An earlier version used the exclude mode to capture "one
+//! process without its children"; that captured every other program's sound instead.)
+//!
+//! - The game: its capture-target process with its tree.
+//! - An allowed app: each of its *root* processes with its tree ([`app_roots`]). Among the
+//!   running processes whose exe file name matches the app, a root is one with no
+//!   ancestor (followed through processes of any name) that is itself a capturable process
+//!   of the same app. A multi-process app (one parent, many children) is one capture; two
+//!   independently started instances are two captures, mixed into the app's one slot.
+//!   Children of a root are captured whatever their exe name.
+//!
+//! No sound is captured twice:
+//! - a process inside the game's tree is never an app root (the game's capture has it);
+//! - a process that is an ancestor of the game (an allowed launcher that started the game)
+//!   is never an app root, since its tree contains the game; its other same-named
+//!   processes outside the game's ancestry can still be roots, but sound played by the
+//!   launcher process itself is not recorded;
+//! - a root of one allowed app that lies inside the tree of another allowed app's root is
+//!   dropped: its sound lands in the outer app's slot only.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -12,26 +37,94 @@ use std::time::{Duration, Instant};
 
 use super::mixer::{RATE, TICK_FRAMES};
 
-/// `(allowed exe, pid)` for every process in `procs` whose exe file name matches an
-/// allowed app (case-insensitive), in `allowed` order, leaving out pids in `game_pids` so
-/// that the game (whose process tree is already captured) is never captured twice.
-pub fn pids_for_apps(
-    allowed: &[String],
-    procs: &[(u32, String /*exe file name*/)],
-    game_pids: &[u32],
-) -> Vec<(String, u32)> {
-    allowed
-        .iter()
-        .flat_map(|app| {
-            let app_lower = app.to_lowercase();
-            procs
-                .iter()
-                .filter(move |(pid, exe)| {
-                    exe.to_lowercase() == app_lower && !game_pids.contains(pid)
-                })
-                .map(move |(pid, _)| (app.clone(), *pid))
-        })
-        .collect()
+/// One running process as the process list reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcEntry {
+    pub pid: u32,
+    /// The parent pid Windows recorded at creation. The parent may have exited since and
+    /// its pid may have been reused by an unrelated, younger process.
+    pub parent: u32,
+    /// Exe file name (any case).
+    pub exe: String,
+    /// Creation time (FILETIME, 100 ns units); 0 if unknown.
+    pub started: u64,
+}
+
+/// Parent links of a process list, guarding against stale parent pids and cycles.
+struct ProcTree<'a> {
+    by_pid: HashMap<u32, &'a ProcEntry>,
+}
+
+impl<'a> ProcTree<'a> {
+    fn new(procs: &'a [ProcEntry]) -> Self {
+        ProcTree { by_pid: procs.iter().map(|p| (p.pid, p)).collect() }
+    }
+
+    /// The live parent of `entry`, if its recorded parent still runs and is not a younger
+    /// process that reused the parent's pid.
+    fn parent(&self, entry: &ProcEntry) -> Option<&'a ProcEntry> {
+        if entry.parent == 0 || entry.parent == entry.pid {
+            return None;
+        }
+        let parent = *self.by_pid.get(&entry.parent)?;
+        let reused = parent.started != 0 && entry.started != 0 && parent.started > entry.started;
+        (!reused).then_some(parent)
+    }
+
+    /// Strict ancestors of `pid`, nearest first; stops at a cycle.
+    fn ancestors(&self, pid: u32) -> Vec<u32> {
+        let mut seen = HashSet::from([pid]);
+        let mut chain = Vec::new();
+        let mut current = self.by_pid.get(&pid).copied();
+        while let Some(entry) = current {
+            let Some(parent) = self.parent(entry) else { break };
+            if !seen.insert(parent.pid) {
+                break;
+            }
+            chain.push(parent.pid);
+            current = Some(parent);
+        }
+        chain
+    }
+}
+
+/// `(allowed app, root pid)` for every process to capture with its tree for the allowed
+/// apps, by the rules in the module documentation, in `allowed` order (duplicate spellings
+/// after the first ignored) and by pid within an app. `game_pid` is the game's capture
+/// target, whose tree is captured on its own.
+pub fn app_roots(allowed: &[String], procs: &[ProcEntry], game_pid: u32) -> Vec<(String, u32)> {
+    let tree = ProcTree::new(procs);
+    let game_ancestors: HashSet<u32> = tree.ancestors(game_pid).into_iter().collect();
+    let in_game_tree = |pid: u32| pid == game_pid || tree.ancestors(pid).contains(&game_pid);
+
+    let mut apps: Vec<(&String, String)> = Vec::new();
+    for app in allowed {
+        let lower = app.to_lowercase();
+        if !apps.iter().any(|(_, l)| *l == lower) {
+            apps.push((app, lower));
+        }
+    }
+
+    let mut roots: Vec<(String, u32)> = Vec::new();
+    for (app, lower) in &apps {
+        let capturable: HashSet<u32> = procs
+            .iter()
+            .filter(|p| p.exe.to_lowercase() == *lower)
+            .map(|p| p.pid)
+            .filter(|pid| !game_ancestors.contains(pid) && !in_game_tree(*pid))
+            .collect();
+        let mut own: Vec<u32> = capturable
+            .iter()
+            .copied()
+            .filter(|pid| !tree.ancestors(*pid).iter().any(|a| capturable.contains(a)))
+            .collect();
+        own.sort_unstable();
+        roots.extend(own.into_iter().map(|pid| ((*app).clone(), pid)));
+    }
+
+    let root_pids: HashSet<u32> = roots.iter().map(|(_, pid)| *pid).collect();
+    roots.retain(|(_, pid)| !tree.ancestors(*pid).iter().any(|a| root_pids.contains(a)));
+    roots
 }
 
 /// Frames a ring must hold before the writer starts taking from it (30 ms). Absorbs the
@@ -117,13 +210,9 @@ pub fn lock_ring(ring: &SharedRing) -> MutexGuard<'_, Ring> {
 pub enum SourceKind {
     /// Loopback of the default render endpoint (follows the default device).
     SystemLoopback,
-    /// Process loopback of a process and all its descendants: the game.
+    /// Process loopback of a process and all its descendants (include mode): the game, or
+    /// one root process of an allowed app (see [`app_roots`]).
     ProcessTree(u32),
-    /// Process loopback of one process only, without its children: one process of an
-    /// allowed app. Every process of an app is captured on its own, so including the tree
-    /// would capture a child twice, and an allowed launcher that started the game would
-    /// capture the game's audio into its own slot.
-    AppProcess(u32),
     /// A capture endpoint by WASAPI device id.
     Microphone(String),
 }
@@ -317,8 +406,8 @@ fn capture(kind: &SourceKind, context: &SourceContext) -> Result<(), wasapi::Was
 
     let mut client = match kind {
         SourceKind::SystemLoopback => AudioClient::new_default_device_client(Direction::Render)?,
+        // Include mode only: `false` would capture everything *except* this tree.
         SourceKind::ProcessTree(pid) => AudioClient::new_application_loopback_client(*pid, true)?,
-        SourceKind::AppProcess(pid) => AudioClient::new_application_loopback_client(*pid, false)?,
         SourceKind::Microphone(id) => {
             DeviceEnumerator::new()?.get_device(id)?.get_iaudioclient()?
         }
@@ -376,25 +465,153 @@ fn drain_packets(
 mod tests {
     use super::*;
 
-    fn procs() -> Vec<(u32, String)> {
-        vec![(1, "Discord.exe".into()), (2, "Discord.exe".into()), (3, "game.exe".into())]
+    // ---- app_roots (pure) ----
+
+    /// `(pid, parent, exe)`; creation times unknown.
+    fn plist(entries: &[(u32, u32, &str)]) -> Vec<ProcEntry> {
+        entries
+            .iter()
+            .map(|&(pid, parent, exe)| ProcEntry { pid, parent, exe: exe.into(), started: 0 })
+            .collect()
+    }
+
+    fn roots(allowed: &[&str], procs: &[ProcEntry], game: u32) -> Vec<(String, u32)> {
+        let allowed: Vec<String> = allowed.iter().map(|a| a.to_string()).collect();
+        app_roots(&allowed, procs, game)
+    }
+
+    fn r(app: &str, pid: u32) -> (String, u32) {
+        (app.to_string(), pid)
+    }
+
+    /// 4 is explorer, 100 the game.
+    const GAME: u32 = 100;
+
+    #[test]
+    fn a_single_process_is_its_own_root_case_insensitively() {
+        let procs = plist(&[(4, 0, "explorer.exe"), (10, 4, "Player.EXE"), (GAME, 4, "game.exe")]);
+        assert_eq!(roots(&["player.exe"], &procs, GAME), [r("player.exe", 10)]);
     }
 
     #[test]
-    fn pids_for_apps_matches_every_process_of_an_app_case_insensitively() {
-        let found = pids_for_apps(&["discord.exe".into()], &procs(), &[3]);
-        assert_eq!(found, vec![("discord.exe".into(), 1), ("discord.exe".into(), 2)]);
+    fn a_parent_with_children_is_one_root() {
+        let procs = plist(&[
+            (4, 0, "explorer.exe"),
+            (10, 4, "chat.exe"),
+            (11, 10, "chat.exe"),
+            (12, 10, "chat.exe"),
+            (13, 11, "chat.exe"),
+        ]);
+        assert_eq!(roots(&["chat.exe"], &procs, GAME), [r("chat.exe", 10)]);
     }
 
     #[test]
-    fn pids_for_apps_excludes_the_games_pids() {
-        let found = pids_for_apps(&["game.exe".into(), "discord.exe".into()], &procs(), &[3, 2]);
-        assert_eq!(found, vec![("discord.exe".into(), 1)]);
+    fn grandchildren_through_a_differently_named_helper_are_not_roots() {
+        let procs = plist(&[
+            (4, 0, "explorer.exe"),
+            (10, 4, "chat.exe"),
+            (11, 10, "helper.exe"),
+            (12, 11, "chat.exe"),
+        ]);
+        assert_eq!(roots(&["chat.exe"], &procs, GAME), [r("chat.exe", 10)]);
     }
 
     #[test]
-    fn pids_for_apps_ignores_apps_that_are_not_running() {
-        assert!(pids_for_apps(&["obs64.exe".into()], &procs(), &[]).is_empty());
+    fn two_separately_started_instances_are_two_roots() {
+        let procs = plist(&[
+            (4, 0, "explorer.exe"),
+            (20, 4, "player.exe"),
+            (10, 4, "player.exe"),
+            (11, 10, "player.exe"),
+        ]);
+        assert_eq!(roots(&["player.exe"], &procs, GAME), [r("player.exe", 10), r("player.exe", 20)]);
+    }
+
+    #[test]
+    fn an_app_inside_the_games_tree_is_not_captured_again() {
+        let procs = plist(&[
+            (4, 0, "explorer.exe"),
+            (GAME, 4, "game.exe"),
+            (101, GAME, "helper.exe"),
+            (102, 101, "chat.exe"),
+            (10, 4, "chat.exe"),
+        ]);
+        assert_eq!(roots(&["chat.exe"], &procs, GAME), [r("chat.exe", 10)]);
+        // The game's own exe allowed as an app is never captured twice either.
+        assert!(roots(&["game.exe"], &procs, GAME).is_empty());
+    }
+
+    #[test]
+    fn a_launcher_that_started_the_game_is_not_captured() {
+        // launcher 10 -> launcher 11 -> game; launcher 12 is another child of 10, outside
+        // the game's ancestry, and is the launcher's only capturable root.
+        let procs = plist(&[
+            (4, 0, "explorer.exe"),
+            (10, 4, "launcher.exe"),
+            (11, 10, "launcher.exe"),
+            (GAME, 11, "game.exe"),
+            (12, 10, "launcher.exe"),
+            (13, 12, "launcher.exe"),
+        ]);
+        assert_eq!(roots(&["launcher.exe"], &procs, GAME), [r("launcher.exe", 12)]);
+    }
+
+    #[test]
+    fn an_allowed_app_started_by_another_allowed_app_lands_in_the_outer_slot_only() {
+        let procs = plist(&[
+            (4, 0, "explorer.exe"),
+            (10, 4, "chat.exe"),
+            (11, 10, "helper.exe"),
+            (12, 11, "player.exe"),
+            (13, 12, "player.exe"),
+            (20, 4, "player.exe"),
+        ]);
+        // Whatever the order of the allowed list, 12 (inside chat's tree) is dropped and 20
+        // stays; the sound of 12 is in chat's capture.
+        assert_eq!(
+            roots(&["player.exe", "chat.exe"], &procs, GAME),
+            [r("player.exe", 20), r("chat.exe", 10)]
+        );
+        assert_eq!(
+            roots(&["chat.exe", "player.exe"], &procs, GAME),
+            [r("chat.exe", 10), r("player.exe", 20)]
+        );
+    }
+
+    #[test]
+    fn a_process_whose_parent_has_exited_is_a_root() {
+        // 11's parent 10 is gone: 11 is a root again; 12 is still its child.
+        let procs = plist(&[(11, 10, "chat.exe"), (12, 11, "chat.exe")]);
+        assert_eq!(roots(&["chat.exe"], &procs, GAME), [r("chat.exe", 11)]);
+    }
+
+    #[test]
+    fn a_reused_parent_pid_is_not_a_parent() {
+        // 11 was started by a process with pid 10 that exited; a younger chat.exe now has
+        // pid 10. 11 is not its child, so both are roots.
+        let procs = vec![
+            ProcEntry { pid: 11, parent: 10, exe: "chat.exe".into(), started: 1_000 },
+            ProcEntry { pid: 10, parent: 4, exe: "chat.exe".into(), started: 2_000 },
+            ProcEntry { pid: 4, parent: 0, exe: "explorer.exe".into(), started: 1 },
+        ];
+        assert_eq!(roots(&["chat.exe"], &procs, GAME), [r("chat.exe", 10), r("chat.exe", 11)]);
+    }
+
+    #[test]
+    fn a_pid_cycle_does_not_loop_and_yields_no_double_capture() {
+        let procs = plist(&[(10, 11, "chat.exe"), (11, 10, "chat.exe"), (12, 12, "chat.exe")]);
+        let found = roots(&["chat.exe"], &procs, GAME);
+        // 12 is its own parent: a root. 10 and 11 are each other's ancestor: neither is a
+        // root by the ancestor rule, and they are never both captured.
+        assert!(found.contains(&r("chat.exe", 12)), "{found:?}");
+        assert!(found.iter().filter(|(_, p)| *p == 10 || *p == 11).count() <= 1, "{found:?}");
+    }
+
+    #[test]
+    fn apps_that_are_not_running_and_duplicate_spellings_yield_nothing_extra() {
+        let procs = plist(&[(4, 0, "explorer.exe"), (10, 4, "chat.exe")]);
+        assert!(roots(&["obs64.exe"], &procs, GAME).is_empty());
+        assert_eq!(roots(&["Chat.exe", "chat.EXE"], &procs, GAME), [r("Chat.exe", 10)]);
     }
 
     /// How long a fake stuck activation ignores the stop flag; longer than any hang
@@ -406,7 +623,7 @@ mod tests {
 
     /// A source whose "activation" ignores the stop flag for [`STUCK_FOR`].
     fn stuck_source() -> Source {
-        Source::spawn_with(SourceKind::AppProcess(1), |_, _| {
+        Source::spawn_with(SourceKind::ProcessTree(1), |_, _| {
             std::thread::sleep(STUCK_FOR);
             Ok(())
         })

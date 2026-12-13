@@ -12,6 +12,8 @@
 pub mod devices;
 pub mod mixer;
 mod pipe;
+#[cfg(test)]
+mod isolation_tests;
 pub mod sources;
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -20,12 +22,15 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub use devices::{list_audio_apps, list_microphones};
+pub use sources::ProcEntry;
 
 use crate::error::{AppError, Result};
 use crate::types::{AudioMode, AudioSettings};
 use mixer::{frames_due, gain, interleave_slots, mix, TICK_FRAMES};
 use pipe::{Event, Pipe};
-use sources::{lock_ring, pids_for_apps, stop_all, SharedRing, Source, SourceKind, SourceState};
+use sources::{
+    app_roots, lock_ring, stop_all, SharedRing, Source, SourceKind, SourceState,
+};
 
 /// Most allowed applications that get a slot.
 pub const MAX_APPS: usize = 6;
@@ -267,17 +272,16 @@ impl Layout {
 
 // ---- supervisor ----
 
-/// Running processes as `(pid, lowercase exe file name)`, and the game's process tree.
+/// Running processes with their parent links, from one snapshot.
 #[derive(Debug, Clone, Default)]
 struct ProcessSnapshot {
-    procs: Vec<(u32, String)>,
-    game_tree: Vec<u32>,
+    procs: Vec<ProcEntry>,
 }
 
 /// How the supervisor creates sources and lists processes (a seam for tests).
 struct Environment {
     spawn: Box<dyn Fn(SourceKind) -> Source + Send>,
-    processes: Box<dyn Fn(u32) -> ProcessSnapshot + Send>,
+    processes: Box<dyn Fn() -> ProcessSnapshot + Send>,
 }
 
 impl Environment {
@@ -285,22 +289,16 @@ impl Environment {
     fn real() -> Environment {
         Environment {
             spawn: Box::new(Source::spawn),
-            processes: Box::new(|game_pid| ProcessSnapshot {
-                procs: crate::platform::list_processes_with_windows()
-                    .into_iter()
-                    .filter_map(|p| devices::exe_file_name(&p.exe).map(|exe| (p.pid, exe)))
-                    .collect(),
-                game_tree: crate::platform::process_tree(game_pid),
-            }),
+            processes: Box::new(|| ProcessSnapshot { procs: crate::platform::process_entries() }),
         }
     }
 }
 
 /// `(slot, source)` for everything that should be captured: the game (its whole process
 /// tree in `Process` mode, the default render endpoint in `System` mode), the microphone
-/// if the layout has its slot, and each process of each allowed app on its own (without
-/// its children) except those in the game's tree. `snapshot` is only needed when the
-/// layout has apps.
+/// if the layout has its slot, and each root process of each allowed app with its tree
+/// (see [`sources::app_roots`]: never inside the game's tree, never captured twice).
+/// `snapshot` is only needed when the layout has apps.
 fn desired_sources(
     mode: &AudioMode,
     game_pid: u32,
@@ -317,9 +315,9 @@ fn desired_sources(
         desired.push((slot, SourceKind::Microphone(id)));
     }
     if let Some(snapshot) = snapshot {
-        for (app, pid) in pids_for_apps(&layout.apps, &snapshot.procs, &snapshot.game_tree) {
+        for (app, pid) in app_roots(&layout.apps, &snapshot.procs, game_pid) {
             if let Some(slot) = layout.app_slot(&app) {
-                desired.push((slot, SourceKind::AppProcess(pid)));
+                desired.push((slot, SourceKind::ProcessTree(pid)));
             }
         }
     }
@@ -420,7 +418,7 @@ impl Supervisor {
     /// missing (which retries failed ones). Returns whether anything changed.
     fn scan(&mut self) -> bool {
         let microphone = lock(&self.shared.microphone).clone();
-        let snapshot = (!self.layout.apps.is_empty()).then(|| (self.env.processes)(self.game_pid));
+        let snapshot = (!self.layout.apps.is_empty()).then(|| (self.env.processes)());
         let desired =
             desired_sources(&self.mode, self.game_pid, &self.layout, microphone, snapshot.as_ref());
         let wanted = |a: &Attached| {
@@ -680,30 +678,32 @@ mod tests {
         Layout::new(&slot_labels(mode.clone(), s), s, mode)
     }
 
-    fn snapshot(procs: &[(u32, &str)], game_tree: &[u32]) -> ProcessSnapshot {
+    /// `(pid, parent, exe)` with unknown creation times.
+    fn snapshot(procs: &[(u32, u32, &str)]) -> ProcessSnapshot {
         ProcessSnapshot {
-            procs: procs.iter().map(|(pid, exe)| (*pid, exe.to_string())).collect(),
-            game_tree: game_tree.to_vec(),
+            procs: procs
+                .iter()
+                .map(|&(pid, parent, exe)| ProcEntry { pid, parent, exe: exe.into(), started: 0 })
+                .collect(),
         }
     }
 
     #[test]
-    fn game_is_captured_with_its_tree_and_each_app_process_on_its_own() {
-        let s = settings(Some("{mic}"), &["discord.exe", "steam.exe"]);
+    fn game_and_each_app_root_are_captured_with_their_trees() {
+        let s = settings(Some("{mic}"), &["discord.exe", "steam.exe", "player.exe"]);
         let layout = layout(AudioMode::Process, &s);
-        // Discord: parent 11 and its child 12 play through the same app; steam.exe (20) is
-        // the game's launcher (an ancestor, so not in the game's tree); 13 is a Discord
-        // process the game itself started.
-        let procs = snapshot(
-            &[
-                (10, "game.exe"),
-                (11, "discord.exe"),
-                (12, "discord.exe"),
-                (13, "discord.exe"),
-                (20, "steam.exe"),
-            ],
-            &[10, 13],
-        );
+        // Discord: root 11 and its child 12. steam.exe 20 started the game 10, so capturing
+        // it would capture the game twice; 13 is a Discord process the game itself started.
+        // The player 30 runs on its own.
+        let procs = snapshot(&[
+            (4, 0, "explorer.exe"),
+            (20, 4, "steam.exe"),
+            (10, 20, "game.exe"),
+            (11, 4, "discord.exe"),
+            (12, 11, "discord.exe"),
+            (13, 10, "discord.exe"),
+            (30, 4, "player.exe"),
+        ]);
         let desired =
             desired_sources(&AudioMode::Process, 10, &layout, Some("{mic}".into()), Some(&procs));
         assert_eq!(
@@ -711,9 +711,8 @@ mod tests {
             vec![
                 (0, SourceKind::ProcessTree(10)),
                 (1, SourceKind::Microphone("{mic}".into())),
-                (2, SourceKind::AppProcess(11)),
-                (2, SourceKind::AppProcess(12)),
-                (3, SourceKind::AppProcess(20)),
+                (2, SourceKind::ProcessTree(11)),
+                (4, SourceKind::ProcessTree(30)),
             ]
         );
     }
@@ -722,7 +721,7 @@ mod tests {
     fn system_mode_captures_the_endpoint_and_no_apps() {
         let s = settings(None, &["discord.exe"]);
         let layout = layout(AudioMode::System, &s);
-        let procs = snapshot(&[(11, "discord.exe")], &[]);
+        let procs = snapshot(&[(11, 4, "discord.exe")]);
         let desired = desired_sources(&AudioMode::System, 0, &layout, None, Some(&procs));
         assert_eq!(desired, vec![(0, SourceKind::SystemLoopback)]);
     }
@@ -747,7 +746,7 @@ mod tests {
                     lock(&spawned).push((kind, state));
                     source
                 }),
-                processes: Box::new(move |_| lock(&processes).clone()),
+                processes: Box::new(move || lock(&processes).clone()),
             }
         };
         let labels = slot_labels(mode.clone(), s);
@@ -807,12 +806,12 @@ mod tests {
     fn allowed_app_not_running_is_absent_not_missing() {
         let s = settings(None, &["discord.exe"]);
         let (mut sup, spawned, processes) = fake_supervisor(AudioMode::Process, &s);
-        let app = SourceKind::AppProcess(50);
+        let app = SourceKind::ProcessTree(50);
 
         assert_eq!(sup.step(true), Some(report(false, false, &[])));
         assert_eq!(spawn_count(&spawned, &app), 0);
 
-        *lock(&processes) = snapshot(&[(50, "discord.exe")], &[10]);
+        *lock(&processes) = snapshot(&[(50, 4, "discord.exe")]);
         assert_eq!(sup.step(true), None);
         assert_eq!(spawn_count(&spawned, &app), 1, "newcomer attached on the scan");
         set_latest(&spawned, &app, SourceState::Failed);
@@ -825,13 +824,13 @@ mod tests {
     }
 
     #[test]
-    fn detached_app_process_leaves_the_routes() {
+    fn detached_app_root_leaves_the_routes() {
         let s = settings(None, &["discord.exe"]);
         let (mut sup, _, processes) = fake_supervisor(AudioMode::Process, &s);
-        *lock(&processes) = snapshot(&[(50, "discord.exe"), (51, "discord.exe")], &[]);
+        *lock(&processes) = snapshot(&[(50, 4, "discord.exe"), (51, 4, "discord.exe")]);
         sup.step(true);
         assert_eq!(lock(&sup.shared.routes).iter().map(Vec::len).collect::<Vec<_>>(), [1, 2]);
-        *lock(&processes) = snapshot(&[(51, "discord.exe")], &[]);
+        *lock(&processes) = snapshot(&[(51, 4, "discord.exe")]);
         sup.step(true);
         assert_eq!(lock(&sup.shared.routes).iter().map(Vec::len).collect::<Vec<_>>(), [1, 1]);
     }
@@ -850,7 +849,7 @@ mod tests {
                     Ok(())
                 })
             }),
-            processes: Box::new(move |_| procs()),
+            processes: Box::new(procs),
         }
     }
 
@@ -872,7 +871,7 @@ mod tests {
     }
 
     fn two_discord_processes() -> ProcessSnapshot {
-        snapshot(&[(50, "discord.exe"), (51, "discord.exe")], &[])
+        snapshot(&[(50, 4, "discord.exe"), (51, 4, "discord.exe")])
     }
 
     /// Discord 50 runs at the first scan and has quit by the second (at 2 s).
@@ -880,7 +879,7 @@ mod tests {
         let scans = std::sync::atomic::AtomicUsize::new(0);
         move || {
             if scans.fetch_add(1, Ordering::SeqCst) == 0 {
-                snapshot(&[(50, "discord.exe")], &[])
+                snapshot(&[(50, 4, "discord.exe")])
             } else {
                 ProcessSnapshot::default()
             }
