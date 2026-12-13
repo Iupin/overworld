@@ -1,8 +1,8 @@
 //! Overworld: a Windows game clipping tool.
 
 pub mod app;
-pub mod clips_move;
 pub mod audio;
+pub mod clips_move;
 pub mod commands;
 pub mod detect;
 pub mod encoder;

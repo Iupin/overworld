@@ -22,7 +22,7 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
 
 use crate::audio;
-use crate::clips_move::{self, same_path, LibraryMoves, MoveError, MoveJournal};
+use crate::clips_move::{self, same_path, LibraryMoves, MoveJournal, PendingRepoints, SwitchDeps};
 use crate::encoder;
 use crate::error::{AppError, Result};
 use crate::hotkey;
@@ -64,6 +64,8 @@ pub struct AppPaths {
     pub theme_cache_dir: PathBuf,
     pub buffer_root: PathBuf,
     pub encoder_cache: PathBuf,
+    /// Clips whose library entry does not point at them yet (see `clips_move`).
+    pub pending_repoints: PathBuf,
 }
 
 impl AppPaths {
@@ -76,6 +78,7 @@ impl AppPaths {
             theme_cache_dir: data_dir.join("theme-cache"),
             buffer_root: temp_dir.join("overworld-buffer"),
             encoder_cache: data_dir.join("encoder.json"),
+            pending_repoints: data_dir.join("pending-repoints.json"),
         }
     }
 }
@@ -101,6 +104,8 @@ pub struct AppState {
     scan_or_move: Mutex<()>,
     /// Where moved clips went, for a save that finishes during a move.
     journal: MoveJournal,
+    /// Stuck files of failed moves, repaired before every rescan and at startup.
+    pending: PendingRepoints,
 }
 
 impl AppState {
@@ -110,6 +115,7 @@ impl AppState {
             library,
             recorder: OnceLock::new(),
             current_game: Mutex::new(None),
+            pending: PendingRepoints::new(paths.pending_repoints.clone()),
             paths,
             settings_write: Mutex::new(()),
             saving: AtomicBool::new(false),
@@ -217,6 +223,15 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
     std::thread::Builder::new()
         .name("overworld-startup".into())
         .spawn(move || {
+            // Repairs left by a move that failed in an earlier run.
+            if let Ok(state) = state(&handle) {
+                let outstanding = state.pending.apply(&LibraryMoves(&state.library));
+                if outstanding > 0 {
+                    eprintln!(
+                        "{outstanding} clips still wait to be matched to their library entries"
+                    );
+                }
+            }
             init_recorder(&handle);
             if setup_complete {
                 rescan_in_background(&handle);
@@ -460,10 +475,15 @@ enum SaveFailure {
     NotAdded { path: PathBuf, error: AppError },
 }
 
-/// Saves a clip and adds it to the library. A clips-folder move may run meanwhile: the
-/// clip is added at the place its file is now (see [`MoveJournal`]), and no file moves
-/// while the row is added, so the row always points at the file.
+/// Saves a clip and adds it to the library. A clips-folder move may run meanwhile:
+/// - The save is tracked from before its file is written, so the journal keeps its
+///   entries until the save ends.
+/// - The clip is added at the place its file is now (see [`MoveJournal`]).
+/// - No repoint interleaves with the add.
+///
+/// So the row always ends up pointing at the file.
 fn save_and_add(state: &AppState) -> std::result::Result<Clip, SaveFailure> {
+    let _tracking = state.journal.track_save();
     let recorder = state
         .recorder()
         .ok_or(SaveFailure::NotSaved(AppError::NotRecording))?;
@@ -686,18 +706,15 @@ impl Drop for MoveInProgress<'_> {
 /// a time; a second one gets a busy error.
 ///
 /// With `move_files`, the game folders move there first, file by file, with the library
-/// following each file (see [`clips_move`]). `settings_write` is held only around the
+/// following each file. The outcomes (success, undone, split, settings save failing) are
+/// handled by [`clips_move::switch_clips_dir`]. `settings_write` is held only around the
 /// settings commit, not for the file move.
-/// - If the move fails, it is undone. If it cannot be fully undone, the clips folder still
-///   switches to `new_dir`, no rescan is run, and the error says that some clips remain
-///   in the old folder. Every row still points at its file, and no rescan treats either
-///   folder's clips as gone: rescans only drop rows under the current clips folder.
-/// - If the settings cannot be saved after a successful move, the move is undone.
 ///
-/// A save during the move: its row is added at the place the file is at that moment, and
-/// no file moves while the row is added (see [`save_and_add`]). Rescans are skipped while
-/// the move runs. So the clip ends up in the library pointing at an existing file, in the
-/// old or the new folder.
+/// A save during the move ends up in the library pointing at an existing file, in the old
+/// or the new folder:
+/// - its row is added at the place the journal says the file is at that moment;
+/// - repoints cannot interleave with that add (see [`save_and_add`]);
+/// - rescans are skipped while the move runs.
 pub fn move_clips_dir(app: &AppHandle, new_dir: PathBuf, move_files: bool) -> Result<Settings> {
     if !settings::is_writable_dir(&new_dir) {
         return Err(AppError::ClipsDirUnavailable(new_dir));
@@ -720,72 +737,33 @@ pub fn move_clips_dir(app: &AppHandle, new_dir: PathBuf, move_files: bool) -> Re
         return Ok(state.settings());
     }
     let ops = LibraryMoves(&state.library);
-    let mut moved = None;
-    let mut split = None;
-    if move_files {
-        if let Some(old) = old_dir.as_deref().filter(|old| old.is_dir()) {
-            state.journal.clear();
-            let result = clips_move::move_game_folders(&ops, &state.journal, old, &new_dir);
-            let _ = app.emit(events::LIBRARY_CHANGED, ());
-            match result {
-                Ok(done) => moved = Some(done),
-                Err(MoveError::Unchanged(e)) => return Err(e),
-                Err(MoveError::Split(e)) => split = Some((old.to_path_buf(), e)),
-            }
-        }
-    }
-
-    let committed = {
+    let ffmpeg = ffmpeg_path();
+    let mut commit = |dir: &Path| {
         let _write = lock(&state.settings_write);
         let previous = state.settings();
         let mut next = previous.clone();
-        next.clips_dir = Some(new_dir.clone());
+        next.clips_dir = Some(dir.to_path_buf());
         commit_settings(app, &state, &previous, next)
     };
-
-    if let Some((old, error)) = split {
-        let now = if committed.is_ok() { &new_dir } else { &old };
-        return Err(AppError::Io(io::Error::other(format!(
-            "Moving the clips failed ({error}) and could not be fully undone. Some clips \
-             remain in {} and others are in {}; the clips folder is now {}. Every clip is \
-             still in the library.",
-            old.display(),
-            new_dir.display(),
-            now.display()
-        ))));
-    }
-    let saved = match committed {
-        Ok(saved) => saved,
-        Err(e) => {
-            if let Some(done) = moved {
-                let left = done.undo(&ops, &state.journal);
-                let _ = app.emit(events::LIBRARY_CHANGED, ());
-                if left > 0 {
-                    return Err(AppError::Io(io::Error::other(format!(
-                        "The clips folder could not be switched ({e}), and {left} clips could \
-                         not be moved back; they remain in {} and are still in the library.",
-                        new_dir.display()
-                    ))));
-                }
-            }
-            return Err(e);
-        }
+    let mut rescan = |dir: &Path| {
+        clips_move::rescan_with_repairs(&state.library, &state.pending, &ops, dir, |p| {
+            probe_duration_ms(&ffmpeg, p)
+        })
     };
-    if let Some(done) = moved {
-        done.finish();
-    }
-    let ffmpeg = ffmpeg_path();
-    // The folder has switched either way; a failed rescan only delays the library.
-    let rescanned = state
-        .library
-        .rescan(&new_dir, |p| probe_duration_ms(&ffmpeg, p));
-    if let Err(e) = &rescanned {
-        eprintln!("rescan of {} failed: {e}", new_dir.display());
-    }
-    if rescanned.unwrap_or(false) || move_files {
-        let _ = app.emit(events::LIBRARY_CHANGED, ());
-    }
-    Ok(saved)
+    let result = clips_move::switch_clips_dir(
+        SwitchDeps {
+            ops: &ops,
+            journal: &state.journal,
+            pending: &state.pending,
+            commit: &mut commit,
+            rescan: &mut rescan,
+        },
+        old_dir.as_deref(),
+        &new_dir,
+        move_files,
+    );
+    let _ = app.emit(events::LIBRARY_CHANGED, ());
+    result
 }
 
 // ---- library ----
@@ -821,10 +799,10 @@ pub fn rescan_library(app: &AppHandle) -> Result<Vec<Clip>> {
     };
     if let (Some(_gate), Some(dir)) = (gate, state.settings().clips_dir) {
         let ffmpeg = ffmpeg_path();
-        if state
-            .library
-            .rescan(&dir, |p| probe_duration_ms(&ffmpeg, p))?
-        {
+        let ops = LibraryMoves(&state.library);
+        if clips_move::rescan_with_repairs(&state.library, &state.pending, &ops, &dir, |p| {
+            probe_duration_ms(&ffmpeg, p)
+        })? {
             let _ = app.emit(events::LIBRARY_CHANGED, ());
         }
     }
@@ -1030,6 +1008,10 @@ mod tests {
         assert_eq!(p.theme_cache_dir, PathBuf::from(r"C:\Data\theme-cache"));
         assert_eq!(p.encoder_cache, PathBuf::from(r"C:\Data\encoder.json"));
         assert_eq!(p.buffer_root, PathBuf::from(r"C:\Temp\overworld-buffer"));
+        assert_eq!(
+            p.pending_repoints,
+            PathBuf::from(r"C:\Data\pending-repoints.json")
+        );
     }
 
     #[test]

@@ -350,7 +350,9 @@ impl Library {
 fn clip_id_at(conn: &Connection, path: &Path) -> Result<Option<i64>> {
     let text = path_text(path);
     let exact = conn
-        .query_row("SELECT id FROM clips WHERE path = ?1", [&text], |r| r.get(0))
+        .query_row("SELECT id FROM clips WHERE path = ?1", [&text], |r| {
+            r.get(0)
+        })
         .optional()?;
     if exact.is_some() {
         return Ok(exact);

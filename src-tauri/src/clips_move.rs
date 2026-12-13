@@ -1,31 +1,62 @@
 //! Moving the game folders of the clips folder into a new clips folder, with the library
 //! following every file.
 //!
-//! Invariant: no failure deletes a library row or leaves it pointing away from its file,
-//! except when the database and the file system fail together (see [`Step::Stuck`]).
-//! - Files move one at a time. Each file's row is repointed right after its file has
-//!   moved. If the repoint fails, the file is moved back.
-//! - Any failure undoes the whole move, newest file first. A file that cannot be moved
-//!   back stays where it is, with its row pointing at it. The result is then
-//!   [`MoveError::Split`]: clips are in both folders, but every row is still correct.
-//! - Source folders are removed only once empty, bottom-up with `remove_dir`. So a clip
-//!   saved into a source folder during the move is never deleted.
-//! - [`MoveJournal`] records where moved files went. The save flow reads it (under the same
-//!   lock that each file's move-and-repoint holds) to add a clip at the place its file
-//!   is now.
+//! Invariant: no failure path deletes or orphans a library row whose file still exists.
+//! - **One file at a time.** Each file moves on its own, and its row is repointed right
+//!   after. A failed repoint is retried. If it still fails, the file is moved back
+//!   (also retried).
+//! - **Rollback.** Any failure undoes the whole move, newest file first. A file that cannot
+//!   be moved back stays where it is, with its row pointing at it. The result is then
+//!   [`MoveError::Split`].
+//! - **Stuck files.** If both the repoint and the move back keep failing, the file is
+//!   "stuck": it sits at one path while its row names another. Every such pair goes into
+//!   [`PendingRepoints`], a small file in the app data folder.
+//!   - [`rescan_with_repairs`] applies the pending repoints before any rescan, and the app
+//!     also applies them at startup.
+//!   - While any repair still fails, the rescan is skipped. So it neither deletes the
+//!     stuck row nor inserts the stuck file as a fresh row.
+//! - **Source folders.** They are removed only once empty, bottom-up with `remove_dir`. A
+//!   clip saved into a source folder during the move is never deleted.
+//! - **Saves during a move.** [`MoveJournal`] records where moved files went. The save flow
+//!   adds a clip under the journal lock, at the place the journal says its file is now. A
+//!   file's repoint and journal entry happen under that lock too, but the file copy itself
+//!   does not.
+//!   - Save adds first: the move's repoint, which works by path, then carries the new row
+//!     along.
+//!   - Repoint first: the save finds the journal entry and adds the row at the new path.
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, Result};
 use crate::library::Library;
+use crate::types::Settings;
+
+/// How many times a failing repoint or move back is tried before giving up.
+const TRIES: u32 = 3;
+/// Pause between those tries.
+const RETRY_PAUSE: Duration = Duration::from_millis(100);
+
+/// Why moving one file failed.
+#[derive(Debug)]
+pub enum MoveFileError {
+    /// The file is still at `from`, and only there.
+    Unchanged(AppError),
+    /// The file was copied to `to`, but neither the source nor the copy could be deleted.
+    /// The file now exists in both places. The one at `from` counts; the copy is a stray.
+    Duplicated(AppError),
+}
 
 /// The two effects of moving one clip, so tests can make either fail.
 pub trait MoveOps {
-    /// Moves one file. On error the file is still at `from`, and only there.
-    fn move_file(&self, from: &Path, to: &Path) -> Result<()>;
+    /// Moves one file. Never overwrites. On error, see [`MoveFileError`] for where the file is.
+    fn move_file(&self, from: &Path, to: &Path) -> std::result::Result<(), MoveFileError>;
     /// Points the library row of the file at `from` (if any) at `to`.
     fn repoint(&self, from: &Path, to: &Path) -> Result<()>;
 }
@@ -34,7 +65,7 @@ pub trait MoveOps {
 pub struct LibraryMoves<'a>(pub &'a Library);
 
 impl MoveOps for LibraryMoves<'_> {
-    fn move_file(&self, from: &Path, to: &Path) -> Result<()> {
+    fn move_file(&self, from: &Path, to: &Path) -> std::result::Result<(), MoveFileError> {
         move_file(from, to)
     }
 
@@ -43,32 +74,260 @@ impl MoveOps for LibraryMoves<'_> {
     }
 }
 
-/// Where files moved by the current (or last) move went, keyed by their lowercased
-/// former path. Its lock is held for each file's move-and-repoint.
+// ---- save redirection ----
+
+/// Where files moved by recent moves went, so a save that was running during a move can
+/// add its clip where the file is now.
+///
+/// Only saves already running when a move listed its files can need an entry: a file
+/// written after the listing is never moved. So [`MoveJournal::clear`] waits until no
+/// tracked save is running.
 #[derive(Default)]
-pub struct MoveJournal(Mutex<HashMap<String, PathBuf>>);
+pub struct MoveJournal(Mutex<Journal>);
+
+#[derive(Default)]
+struct Journal {
+    /// Lowercased former path -> new path.
+    moved: HashMap<String, PathBuf>,
+    /// Saves running now (see [`MoveJournal::track_save`]).
+    saves: usize,
+    /// A clear was asked for while saves were running.
+    clear_when_idle: bool,
+}
+
+/// Keeps a save counted as running until dropped.
+pub struct SaveTracking<'a>(&'a MoveJournal);
+
+impl Drop for SaveTracking<'_> {
+    fn drop(&mut self) {
+        let mut journal = self.0.lock();
+        journal.saves = journal.saves.saturating_sub(1);
+        if journal.saves == 0 && journal.clear_when_idle {
+            journal.moved.clear();
+            journal.clear_when_idle = false;
+        }
+    }
+}
 
 impl MoveJournal {
-    /// Forgets earlier moves; called when a new move starts.
+    /// Forgets moved files: at once if no save is running, else when the last one ends.
     pub fn clear(&self) {
-        self.lock().clear();
+        let mut journal = self.lock();
+        if journal.saves == 0 {
+            journal.moved.clear();
+            journal.clear_when_idle = false;
+        } else {
+            journal.clear_when_idle = true;
+        }
     }
 
-    /// Runs `f` with the place where the file saved at `path` is now. No file moves while
-    /// `f` runs, so a row added by `f` points at the file.
+    /// Counts a save as running until the returned guard is dropped. Take it before the
+    /// clip file is written.
+    pub fn track_save(&self) -> SaveTracking<'_> {
+        self.lock().saves += 1;
+        SaveTracking(self)
+    }
+
+    /// Runs `f` with the place where the file saved at `path` is now, following a file
+    /// moved more than once. No repoint runs while `f` runs. If `f` adds a row at the old
+    /// path, a later repoint of the file moves that row too, so the row always ends up
+    /// pointing at the file.
     pub fn with_current_path<T>(&self, path: &Path, f: impl FnOnce(&Path) -> T) -> T {
-        let map = self.lock();
-        let current = map
-            .get(&key(path))
-            .cloned()
-            .unwrap_or_else(|| path.to_path_buf());
+        let journal = self.lock();
+        let mut current = path.to_path_buf();
+        // Bounded, in case of a cycle (moves only go forward and back, so none is expected).
+        for _ in 0..16 {
+            match journal.moved.get(&key(&current)) {
+                Some(next) => current = next.clone(),
+                None => break,
+            }
+        }
         f(&current)
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, PathBuf>> {
+    fn lock(&self) -> MutexGuard<'_, Journal> {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
+
+// ---- pending repoints ----
+
+/// A file whose library row does not point at it yet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingRepoint {
+    /// Where the file is.
+    pub file: PathBuf,
+    /// The path its row names.
+    pub row: PathBuf,
+    /// `file` is a stray copy of the file at `row`, which counts: while `row` exists, the
+    /// repair deletes the copy instead of repointing.
+    #[serde(default)]
+    pub stray_copy: bool,
+}
+
+/// The stuck files of failed moves, kept in a file so they are repaired even after a
+/// restart.
+pub struct PendingRepoints {
+    file: PathBuf,
+    lock: Mutex<()>,
+}
+
+impl PendingRepoints {
+    pub fn new(file: PathBuf) -> Self {
+        PendingRepoints {
+            file,
+            lock: Mutex::new(()),
+        }
+    }
+
+    /// Adds an entry.
+    pub fn add(&self, entry: PendingRepoint) -> Result<()> {
+        let _guard = self.guard();
+        let mut entries = self.load();
+        entries.push(entry);
+        self.store(&entries)
+    }
+
+    /// The entries. A missing file means none. A file that cannot be read or parsed is
+    /// renamed aside (`<name>.bad-<unix seconds>`) and counts as none.
+    pub fn entries(&self) -> Vec<PendingRepoint> {
+        let _guard = self.guard();
+        self.load()
+    }
+
+    /// Tries every repair:
+    /// - a stray copy whose original still exists is deleted;
+    /// - otherwise, if the file exists, its row is repointed at it;
+    /// - entries whose file no longer exists are dropped.
+    ///
+    /// Returns how many entries still fail. Those stay in the file.
+    pub fn apply(&self, ops: &impl MoveOps) -> usize {
+        let _guard = self.guard();
+        let entries = self.load();
+        if entries.is_empty() {
+            return 0;
+        }
+        let keep: Vec<PendingRepoint> = entries
+            .iter()
+            .filter(|e| !repair(ops, e))
+            .cloned()
+            .collect();
+        if keep != entries {
+            if let Err(e) = self.store(&keep) {
+                eprintln!("cannot update {}: {e}", self.file.display());
+            }
+        }
+        keep.len()
+    }
+
+    fn guard(&self) -> MutexGuard<'_, ()> {
+        self.lock.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn load(&self) -> Vec<PendingRepoint> {
+        let bytes = match fs::read(&self.file) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(_) => {
+                self.set_aside();
+                return Vec::new();
+            }
+        };
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+            self.set_aside();
+            Vec::new()
+        })
+    }
+
+    fn set_aside(&self) {
+        let seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let mut name = self.file.as_os_str().to_os_string();
+        name.push(format!(".bad-{seconds}"));
+        let aside = PathBuf::from(name);
+        if fs::rename(&self.file, &aside).is_err() {
+            let _ = fs::copy(&self.file, &aside);
+        }
+    }
+
+    /// Writes atomically: a temporary file next to it, flushed, then renamed over it. No
+    /// entries left: the file is removed.
+    fn store(&self, entries: &[PendingRepoint]) -> Result<()> {
+        if entries.is_empty() {
+            return match fs::remove_file(&self.file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+                _ => Ok(()),
+            };
+        }
+        let json = serde_json::to_vec_pretty(entries)
+            .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
+        if let Some(parent) = self.file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut tmp = self.file.as_os_str().to_os_string();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        let written = (|| -> std::io::Result<()> {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(&json)?;
+            f.sync_all()?;
+            drop(f);
+            fs::rename(&tmp, &self.file)
+        })();
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        written.map_err(AppError::from)
+    }
+}
+
+/// Whether the entry is resolved (repaired, or nothing left to repair).
+fn repair(ops: &impl MoveOps, entry: &PendingRepoint) -> bool {
+    if entry.stray_copy && entry.row.is_file() {
+        return !entry.file.exists() || fs::remove_file(&entry.file).is_ok();
+    }
+    if !entry.file.is_file() {
+        return true;
+    }
+    ops.repoint(&entry.row, &entry.file).is_ok()
+}
+
+/// Records a pending repair; if even that fails, says so on stderr (the caller's error
+/// message already reports the unmatched clip).
+fn record(pending: &PendingRepoints, entry: PendingRepoint) {
+    if let Err(e) = pending.add(entry.clone()) {
+        eprintln!(
+            "cannot record that {} belongs to the library entry for {}: {e}",
+            entry.file.display(),
+            entry.row.display()
+        );
+    }
+}
+
+/// Applies pending repairs, then rescans `dir`. While a repair still fails, the rescan is
+/// skipped (returns `Ok(false)`), so it neither deletes a stuck row nor adds its file as a
+/// new clip.
+pub fn rescan_with_repairs(
+    library: &Library,
+    pending: &PendingRepoints,
+    ops: &impl MoveOps,
+    dir: &Path,
+    probe: impl Fn(&Path) -> Option<i64>,
+) -> Result<bool> {
+    let outstanding = pending.apply(ops);
+    if outstanding > 0 {
+        eprintln!(
+            "rescan of {} postponed: {outstanding} clips still wait to be matched to their library entries",
+            dir.display()
+        );
+        return Ok(false);
+    }
+    library.rescan(dir, probe)
+}
+
+// ---- moving ----
 
 /// A move that went through (every file moved and repointed). It can still be undone.
 #[derive(Debug)]
@@ -81,6 +340,21 @@ pub struct Moved {
     created: Vec<PathBuf>,
 }
 
+/// What [`Moved::undo`] could not put back.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct UndoReport {
+    /// Files left in the new folder (their rows point at them).
+    pub left: usize,
+    /// Stuck files, recorded in [`PendingRepoints`].
+    pub unmatched: usize,
+}
+
+impl UndoReport {
+    pub fn complete(&self) -> bool {
+        self.left == 0 && self.unmatched == 0
+    }
+}
+
 impl Moved {
     /// Removes the emptied source folders. A folder that is not empty stays: for example,
     /// one a clip was saved into during the move.
@@ -90,20 +364,25 @@ impl Moved {
         }
     }
 
-    /// Moves every file back, newest first, pointing its row back. Returns how many files
-    /// could not be put back (0 = fully undone). Those stay in the new folder, and their
-    /// rows point there.
-    pub fn undo(&self, ops: &impl MoveOps, journal: &MoveJournal) -> usize {
-        let mut left = 0;
+    /// Moves every file back, newest first, pointing its row back.
+    pub fn undo(
+        &self,
+        ops: &impl MoveOps,
+        journal: &MoveJournal,
+        pending: &PendingRepoints,
+    ) -> UndoReport {
+        let mut report = UndoReport::default();
         for (from, to) in self.done.iter().rev() {
-            if !matches!(transfer(ops, journal, to, from), Step::Done) {
-                left += 1;
+            match transfer(ops, journal, pending, to, from) {
+                Step::Done => {}
+                Step::Unchanged(_) => report.left += 1,
+                Step::Stuck(_) => report.unmatched += 1,
             }
         }
         for dir in &self.created {
             remove_empty_dirs(dir);
         }
-        left
+        report
     }
 }
 
@@ -111,9 +390,14 @@ impl Moved {
 pub enum MoveError {
     /// Nothing moved, or everything was moved back: all clips are still in the old folder.
     Unchanged(AppError),
-    /// The move failed and could not be fully undone. Clips are in both folders, and their
-    /// rows point at where each file is.
-    Split(AppError),
+    /// The move failed and could not be fully undone. Clips are in both folders.
+    /// - `left`: files left in the new folder, with rows pointing at them.
+    /// - `unmatched`: stuck files, recorded in [`PendingRepoints`].
+    Split {
+        error: AppError,
+        left: usize,
+        unmatched: usize,
+    },
 }
 
 /// Moves each game folder of `old_dir` (a first-level folder directly holding an `.mp4`)
@@ -123,6 +407,7 @@ pub enum MoveError {
 pub fn move_game_folders(
     ops: &impl MoveOps,
     journal: &MoveJournal,
+    pending: &PendingRepoints,
     old_dir: &Path,
     new_dir: &Path,
 ) -> std::result::Result<Moved, MoveError> {
@@ -161,23 +446,27 @@ pub fn move_game_folders(
     for (from, to) in plan {
         let step = match to.parent().map(fs::create_dir_all) {
             Some(Err(e)) => Step::Unchanged(e.into()),
-            _ => transfer(ops, journal, &from, &to),
+            _ => transfer(ops, journal, pending, &from, &to),
         };
-        match step {
-            Step::Done => moved.done.push((from, to)),
-            Step::Unchanged(e) => {
-                let left = moved.undo(ops, journal);
-                return Err(if left == 0 {
-                    MoveError::Unchanged(e)
-                } else {
-                    MoveError::Split(e)
-                });
+        let (error, stuck) = match step {
+            Step::Done => {
+                moved.done.push((from, to));
+                continue;
             }
-            Step::Stuck(e) => {
-                moved.undo(ops, journal);
-                return Err(MoveError::Split(e));
+            Step::Unchanged(e) => (e, 0),
+            Step::Stuck(e) => (e, 1),
+        };
+        let undo = moved.undo(ops, journal, pending);
+        let (left, unmatched) = (undo.left + stuck, undo.unmatched + stuck);
+        return Err(if left == 0 && unmatched == 0 {
+            MoveError::Unchanged(error)
+        } else {
+            MoveError::Split {
+                error,
+                left,
+                unmatched,
             }
-        }
+        });
     }
     Ok(moved)
 }
@@ -186,30 +475,225 @@ pub fn move_game_folders(
 enum Step {
     /// The file is at `to`, and its row points there.
     Done,
-    /// The file is still at `from`, and its row still points there.
+    /// The file is at `from`, and its row points there. A stray copy at `to` may be
+    /// recorded in [`PendingRepoints`] for removal.
     Unchanged(AppError),
-    /// The repoint failed and so did moving the file back: the file is at `to`, but its
-    /// row still points at `from`. Only reachable when the database and the file system
-    /// both fail.
+    /// Both the repoint and the move back failed after retries: the file is at `to`, but
+    /// its row still points at `from`. Recorded in [`PendingRepoints`].
     Stuck(AppError),
 }
 
-/// Moves one file and repoints its row, holding the journal lock throughout.
-fn transfer(ops: &impl MoveOps, journal: &MoveJournal, from: &Path, to: &Path) -> Step {
-    let mut map = journal.lock();
-    if let Err(e) = ops.move_file(from, to) {
-        return Step::Unchanged(e);
+/// Moves one file and repoints its row. The journal lock covers only the repoint and the
+/// journal entry, not the copy.
+fn transfer(
+    ops: &impl MoveOps,
+    journal: &MoveJournal,
+    pending: &PendingRepoints,
+    from: &Path,
+    to: &Path,
+) -> Step {
+    match ops.move_file(from, to) {
+        Ok(()) => {}
+        Err(MoveFileError::Unchanged(e)) => return Step::Unchanged(e),
+        Err(MoveFileError::Duplicated(e)) => {
+            record_stray(pending, to, from);
+            return Step::Unchanged(e);
+        }
     }
-    if let Err(e) = ops.repoint(from, to) {
-        return match ops.move_file(to, from) {
-            Ok(()) => Step::Unchanged(e),
-            Err(_) => Step::Stuck(e),
-        };
+    let repoint_error = {
+        let mut map = journal.lock();
+        match retry(|| ops.repoint(from, to)) {
+            Ok(()) => {
+                map.moved.remove(&key(to));
+                map.moved.insert(key(from), to.to_path_buf());
+                return Step::Done;
+            }
+            Err(e) => e,
+        }
+    };
+    // Put the file back where its row points.
+    let mut back = Err(MoveFileError::Unchanged(AppError::InvalidInput(
+        String::new(),
+    )));
+    for attempt in 0..TRIES {
+        if attempt > 0 {
+            std::thread::sleep(RETRY_PAUSE);
+        }
+        back = ops.move_file(to, from);
+        if !matches!(back, Err(MoveFileError::Unchanged(_))) {
+            break;
+        }
     }
-    map.remove(&key(to));
-    map.insert(key(from), to.to_path_buf());
-    Step::Done
+    match back {
+        Ok(()) => Step::Unchanged(repoint_error),
+        Err(MoveFileError::Duplicated(_)) => {
+            // Back at `from` (which counts), with a stray copy left at `to`.
+            record_stray(pending, to, from);
+            Step::Unchanged(repoint_error)
+        }
+        Err(MoveFileError::Unchanged(_)) => {
+            record(
+                pending,
+                PendingRepoint {
+                    file: to.to_path_buf(),
+                    row: from.to_path_buf(),
+                    stray_copy: false,
+                },
+            );
+            Step::Stuck(repoint_error)
+        }
+    }
 }
+
+fn record_stray(pending: &PendingRepoints, copy: &Path, original: &Path) {
+    record(
+        pending,
+        PendingRepoint {
+            file: copy.to_path_buf(),
+            row: original.to_path_buf(),
+            stray_copy: true,
+        },
+    );
+}
+
+fn retry(mut f: impl FnMut() -> Result<()>) -> Result<()> {
+    let mut result = f();
+    for _ in 1..TRIES {
+        if result.is_ok() {
+            break;
+        }
+        std::thread::sleep(RETRY_PAUSE);
+        result = f();
+    }
+    result
+}
+
+// ---- switching the clips folder ----
+
+/// What [`switch_clips_dir`] needs from the app, so tests can supply fakes.
+pub struct SwitchDeps<'a, O: MoveOps> {
+    pub ops: &'a O,
+    pub journal: &'a MoveJournal,
+    pub pending: &'a PendingRepoints,
+    /// Saves the settings with the clips folder set to the given folder.
+    pub commit: &'a mut dyn FnMut(&Path) -> Result<Settings>,
+    /// Rescans the given folder (with pending repairs applied first).
+    pub rescan: &'a mut dyn FnMut(&Path) -> Result<bool>,
+}
+
+/// Switches the clips folder from `old_dir` to `new_dir`, first moving the game folders when
+/// `move_files` is set. The outcomes:
+/// - **Success:** the folder switches, the emptied old folders are removed, and the new
+///   folder is rescanned.
+/// - **Move undone** (`MoveError::Unchanged`): the error is returned and nothing switches.
+/// - **Split:** the folder still switches to `new_dir`, no rescan runs, and the error says
+///   where the clips are and how many could not be matched yet.
+/// - **Settings save fails after a successful move:** the move is undone, the error is
+///   returned, and the folder stays as it was.
+///
+/// The save redirection journal is cleared when the switch ends, whatever the outcome.
+pub fn switch_clips_dir<O: MoveOps>(
+    deps: SwitchDeps<'_, O>,
+    old_dir: Option<&Path>,
+    new_dir: &Path,
+    move_files: bool,
+) -> Result<Settings> {
+    let result = switch(
+        deps.ops,
+        deps.journal,
+        deps.pending,
+        deps.commit,
+        deps.rescan,
+        old_dir,
+        new_dir,
+        move_files,
+    );
+    deps.journal.clear();
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn switch<O: MoveOps>(
+    ops: &O,
+    journal: &MoveJournal,
+    pending: &PendingRepoints,
+    commit: &mut dyn FnMut(&Path) -> Result<Settings>,
+    rescan: &mut dyn FnMut(&Path) -> Result<bool>,
+    old_dir: Option<&Path>,
+    new_dir: &Path,
+    move_files: bool,
+) -> Result<Settings> {
+    let mut moved = None;
+    let mut split = None;
+    if move_files {
+        if let Some(old) = old_dir.filter(|old| old.is_dir()) {
+            match move_game_folders(ops, journal, pending, old, new_dir) {
+                Ok(done) => moved = Some(done),
+                Err(MoveError::Unchanged(e)) => return Err(e),
+                Err(MoveError::Split {
+                    error, unmatched, ..
+                }) => split = Some((old.to_path_buf(), error, unmatched)),
+            }
+        }
+    }
+
+    let committed = commit(new_dir);
+
+    if let Some((old, error, unmatched)) = split {
+        let now = if committed.is_ok() {
+            new_dir
+        } else {
+            old.as_path()
+        };
+        return Err(AppError::Io(std::io::Error::other(format!(
+            "Moving the clips failed ({error}) and could not be fully undone: some clips \
+             remain in {} and others are in {}. The clips folder is now {}. {}",
+            old.display(),
+            new_dir.display(),
+            now.display(),
+            library_note(unmatched)
+        ))));
+    }
+    let saved = match committed {
+        Ok(saved) => saved,
+        Err(e) => {
+            if let Some(done) = moved {
+                let undo = done.undo(ops, journal, pending);
+                if !undo.complete() {
+                    return Err(AppError::Io(std::io::Error::other(format!(
+                        "The clips folder could not be switched ({e}), and {} clips could not \
+                         be moved back; they remain in {}. {}",
+                        undo.left + undo.unmatched,
+                        new_dir.display(),
+                        library_note(undo.unmatched)
+                    ))));
+                }
+            }
+            return Err(e);
+        }
+    };
+    if let Some(done) = moved {
+        done.finish();
+    }
+    // The folder has switched either way; a failed rescan only delays the library.
+    if let Err(e) = rescan(new_dir) {
+        eprintln!("rescan of {} failed: {e}", new_dir.display());
+    }
+    Ok(saved)
+}
+
+fn library_note(unmatched: usize) -> String {
+    if unmatched == 0 {
+        "Every clip is still in the library.".to_string()
+    } else {
+        format!(
+            "{unmatched} clips could not be matched to their library entries yet; Overworld \
+             will fix them at the next rescan or start."
+        )
+    }
+}
+
+// ---- file helpers ----
 
 /// First-level folders of `dir` that directly contain at least one `.mp4` file.
 fn game_folders(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -270,24 +754,29 @@ fn remove_empty_dirs(dir: &Path) {
 }
 
 /// Renames, or copies then deletes when the destination is on another drive. Never
-/// overwrites. On error the file is at `from` only: a partial or extra copy is removed.
-pub fn move_file(from: &Path, to: &Path) -> Result<()> {
+/// overwrites. A partial copy is removed. If the source cannot be deleted after copying,
+/// the copy is removed (`Unchanged`); if that fails too, the file is in both places
+/// (`Duplicated`).
+pub fn move_file(from: &Path, to: &Path) -> std::result::Result<(), MoveFileError> {
     if to.exists() {
-        return Err(AppError::InvalidInput(format!(
+        return Err(MoveFileError::Unchanged(AppError::InvalidInput(format!(
             "{} already exists",
             to.display()
-        )));
+        ))));
     }
     if fs::rename(from, to).is_ok() {
         return Ok(());
     }
     if let Err(e) = fs::copy(from, to) {
         let _ = fs::remove_file(to);
-        return Err(e.into());
+        return Err(MoveFileError::Unchanged(e.into()));
     }
     if let Err(e) = fs::remove_file(from) {
-        let _ = fs::remove_file(to);
-        return Err(e.into());
+        return Err(if fs::remove_file(to).is_ok() {
+            MoveFileError::Unchanged(e.into())
+        } else {
+            MoveFileError::Duplicated(e.into())
+        });
     }
     Ok(())
 }
@@ -312,321 +801,4 @@ fn key(path: &Path) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::Cell;
-
-    fn clip_file(dir: &Path, folder: &str, name: &str) -> PathBuf {
-        let folder = dir.join(folder);
-        fs::create_dir_all(&folder).unwrap();
-        let path = folder.join(name);
-        fs::write(&path, b"mp4").unwrap();
-        path
-    }
-
-    /// Two games with two clips each, all in the library.
-    fn library_with_clips(old: &Path) -> Library {
-        clip_file(old, "Hades", "Hades 1.mp4");
-        clip_file(old, "Hades", "Hades 2.mp4");
-        clip_file(old, "东方", "东方 1.mp4");
-        clip_file(old, "东方", "东方 2.mp4");
-        let library = Library::open_in_memory().unwrap();
-        library.rescan(old, |_| Some(1000)).unwrap();
-        library
-    }
-
-    /// The invariant: every row points at an existing file, and no row was lost.
-    fn assert_rows_match_files(library: &Library, expected_rows: usize) {
-        let clips = library.list_clips().unwrap();
-        assert_eq!(clips.len(), expected_rows, "rows lost or added");
-        for clip in clips {
-            assert!(
-                clip.path.is_file(),
-                "row points at a missing file: {:?}",
-                clip.path
-            );
-        }
-    }
-
-    fn files_under(dir: &Path) -> usize {
-        let mut plan = Vec::new();
-        if dir.exists() {
-            list_files(dir, dir, &mut plan).unwrap();
-        }
-        plan.len()
-    }
-
-    /// [`LibraryMoves`] with failures injected by call number (0-based, counted separately
-    /// for moves and repoints) and a hook run before each move.
-    struct Faulty<'a> {
-        real: LibraryMoves<'a>,
-        moves: Cell<usize>,
-        repoints: Cell<usize>,
-        fail_move: Box<dyn Fn(usize) -> bool + 'a>,
-        fail_repoint: Box<dyn Fn(usize) -> bool + 'a>,
-        before_move: Box<dyn Fn(usize) + 'a>,
-    }
-
-    impl<'a> Faulty<'a> {
-        fn new(library: &'a Library) -> Self {
-            Faulty {
-                real: LibraryMoves(library),
-                moves: Cell::new(0),
-                repoints: Cell::new(0),
-                fail_move: Box::new(|_| false),
-                fail_repoint: Box::new(|_| false),
-                before_move: Box::new(|_| {}),
-            }
-        }
-    }
-
-    impl MoveOps for Faulty<'_> {
-        fn move_file(&self, from: &Path, to: &Path) -> Result<()> {
-            let n = self.moves.get();
-            self.moves.set(n + 1);
-            (self.before_move)(n);
-            if (self.fail_move)(n) {
-                return Err(AppError::Io(std::io::Error::other(format!(
-                    "move {n} failed"
-                ))));
-            }
-            self.real.move_file(from, to)
-        }
-
-        fn repoint(&self, from: &Path, to: &Path) -> Result<()> {
-            let n = self.repoints.get();
-            self.repoints.set(n + 1);
-            if (self.fail_repoint)(n) {
-                return Err(AppError::Io(std::io::Error::other(format!(
-                    "repoint {n} failed"
-                ))));
-            }
-            self.real.repoint(from, to)
-        }
-    }
-
-    #[test]
-    fn game_folders_move_and_the_library_follows() {
-        let old = tempfile::tempdir().unwrap();
-        let new = tempfile::tempdir().unwrap();
-        let library = library_with_clips(old.path());
-        fs::create_dir_all(old.path().join("Unrelated")).unwrap();
-        fs::write(old.path().join("Unrelated").join("notes.txt"), b"x").unwrap();
-
-        let moved = move_game_folders(
-            &LibraryMoves(&library),
-            &MoveJournal::default(),
-            old.path(),
-            new.path(),
-        )
-        .unwrap();
-        moved.finish();
-
-        assert!(new.path().join("Hades").join("Hades 1.mp4").is_file());
-        assert!(new.path().join("东方").join("东方 2.mp4").is_file());
-        assert!(!old.path().join("Hades").exists(), "emptied folder removed");
-        assert!(!old.path().join("东方").exists());
-        assert!(old.path().join("Unrelated").join("notes.txt").is_file());
-        assert_rows_match_files(&library, 4);
-        for clip in library.list_clips().unwrap() {
-            assert!(clip.path.starts_with(new.path()), "{:?}", clip.path);
-        }
-    }
-
-    #[test]
-    fn merges_into_an_existing_game_folder_but_never_overwrites() {
-        let old = tempfile::tempdir().unwrap();
-        let new = tempfile::tempdir().unwrap();
-        clip_file(old.path(), "Hades", "Hades 1.mp4");
-        clip_file(new.path(), "Hades", "Hades 2.mp4");
-        let library = Library::open_in_memory().unwrap();
-        let journal = MoveJournal::default();
-        move_game_folders(&LibraryMoves(&library), &journal, old.path(), new.path())
-            .unwrap()
-            .finish();
-        assert!(new.path().join("Hades").join("Hades 1.mp4").is_file());
-        assert!(new.path().join("Hades").join("Hades 2.mp4").is_file());
-
-        let old = tempfile::tempdir().unwrap();
-        let original = clip_file(old.path(), "Hades", "Hades 2.mp4");
-        let err = move_game_folders(&LibraryMoves(&library), &journal, old.path(), new.path())
-            .unwrap_err();
-        assert!(
-            matches!(err, MoveError::Unchanged(AppError::InvalidInput(_))),
-            "{err:?}"
-        );
-        assert!(original.is_file(), "nothing moved on a collision");
-    }
-
-    #[test]
-    fn move_into_own_subfolder_is_rejected() {
-        let old = tempfile::tempdir().unwrap();
-        clip_file(old.path(), "Hades", "Hades 1.mp4");
-        let library = Library::open_in_memory().unwrap();
-        let inner = old.path().join("Sub");
-        assert!(matches!(
-            move_game_folders(
-                &LibraryMoves(&library),
-                &MoveJournal::default(),
-                old.path(),
-                &inner
-            ),
-            Err(MoveError::Unchanged(AppError::InvalidInput(_)))
-        ));
-    }
-
-    #[test]
-    fn a_move_failing_partway_is_rolled_back_completely() {
-        let old = tempfile::tempdir().unwrap();
-        let new = tempfile::tempdir().unwrap();
-        let library = library_with_clips(old.path());
-        let before = library.list_clips().unwrap();
-        let mut ops = Faulty::new(&library);
-        ops.fail_move = Box::new(|n| n == 2); // the third file (second game folder)
-
-        let err =
-            move_game_folders(&ops, &MoveJournal::default(), old.path(), new.path()).unwrap_err();
-
-        assert!(matches!(err, MoveError::Unchanged(_)), "{err:?}");
-        assert_eq!(
-            library.list_clips().unwrap(),
-            before,
-            "rows back where they were"
-        );
-        assert_rows_match_files(&library, 4);
-        assert_eq!(files_under(old.path()), 4);
-        assert_eq!(files_under(new.path()), 0);
-    }
-
-    #[test]
-    fn a_repoint_failing_partway_moves_that_file_back_and_rolls_back() {
-        let old = tempfile::tempdir().unwrap();
-        let new = tempfile::tempdir().unwrap();
-        let library = library_with_clips(old.path());
-        let before = library.list_clips().unwrap();
-        let mut ops = Faulty::new(&library);
-        ops.fail_repoint = Box::new(|n| n == 1);
-
-        let err =
-            move_game_folders(&ops, &MoveJournal::default(), old.path(), new.path()).unwrap_err();
-
-        assert!(matches!(err, MoveError::Unchanged(_)), "{err:?}");
-        assert_eq!(library.list_clips().unwrap(), before);
-        assert_eq!(files_under(old.path()), 4);
-        assert_eq!(files_under(new.path()), 0);
-    }
-
-    #[test]
-    fn a_failed_rollback_leaves_a_split_with_every_row_on_its_file() {
-        let old = tempfile::tempdir().unwrap();
-        let new = tempfile::tempdir().unwrap();
-        let library = library_with_clips(old.path());
-        let mut ops = Faulty::new(&library);
-        // Moves 0 and 1 succeed, move 2 fails; undo: move 3 (file 1 back) ok, move 4 (file 0
-        // back) fails.
-        ops.fail_move = Box::new(|n| n == 2 || n == 4);
-
-        let err =
-            move_game_folders(&ops, &MoveJournal::default(), old.path(), new.path()).unwrap_err();
-
-        assert!(matches!(err, MoveError::Split(_)), "{err:?}");
-        assert_rows_match_files(&library, 4);
-        assert_eq!(files_under(old.path()), 3);
-        assert_eq!(files_under(new.path()), 1);
-    }
-
-    #[test]
-    fn undo_after_success_puts_everything_back() {
-        let old = tempfile::tempdir().unwrap();
-        let new = tempfile::tempdir().unwrap();
-        let library = library_with_clips(old.path());
-        let before = library.list_clips().unwrap();
-        let ops = LibraryMoves(&library);
-        let journal = MoveJournal::default();
-        let moved = move_game_folders(&ops, &journal, old.path(), new.path()).unwrap();
-        assert_eq!(moved.undo(&ops, &journal), 0);
-        assert_eq!(library.list_clips().unwrap(), before);
-        assert_eq!(files_under(old.path()), 4);
-        assert!(
-            !new.path().join("Hades").exists(),
-            "created folders removed"
-        );
-    }
-
-    #[test]
-    fn a_clip_saved_into_the_source_during_the_move_survives() {
-        let old = tempfile::tempdir().unwrap();
-        let new = tempfile::tempdir().unwrap();
-        let library = library_with_clips(old.path());
-        let late = old.path().join("Hades").join("Hades 3.mp4");
-        let mut ops = Faulty::new(&library);
-        let late_clip = late.clone();
-        // A save finishing after the folder was listed, while files are moving.
-        ops.before_move = Box::new(move |n| {
-            if n == 1 {
-                fs::write(&late_clip, b"new clip").unwrap();
-            }
-        });
-
-        let moved =
-            move_game_folders(&ops, &MoveJournal::default(), old.path(), new.path()).unwrap();
-        moved.finish();
-
-        assert!(late.is_file(), "the clip saved during the move was deleted");
-        assert_eq!(fs::read(&late).unwrap(), b"new clip");
-        assert_rows_match_files(&library, 4);
-    }
-
-    #[test]
-    fn recorder_temp_files_are_not_moved() {
-        let old = tempfile::tempdir().unwrap();
-        let new = tempfile::tempdir().unwrap();
-        clip_file(old.path(), "Hades", "Hades 1.mp4");
-        let temp = clip_file(old.path(), "Hades", ".overworld-clip-1-0.tmp.mp4");
-        let library = Library::open_in_memory().unwrap();
-        move_game_folders(
-            &LibraryMoves(&library),
-            &MoveJournal::default(),
-            old.path(),
-            new.path(),
-        )
-        .unwrap()
-        .finish();
-        assert!(temp.is_file());
-        assert!(new.path().join("Hades").join("Hades 1.mp4").is_file());
-    }
-
-    #[test]
-    fn journal_resolves_moved_files_for_the_save_flow() {
-        let old = tempfile::tempdir().unwrap();
-        let new = tempfile::tempdir().unwrap();
-        // Saved to disk but not yet in the library when the move runs.
-        let saved = clip_file(old.path(), "Hades", "Hades 1.mp4");
-        let library = Library::open_in_memory().unwrap();
-        let journal = MoveJournal::default();
-        move_game_folders(&LibraryMoves(&library), &journal, old.path(), new.path())
-            .unwrap()
-            .finish();
-        let now = journal.with_current_path(&saved, Path::to_path_buf);
-        assert_eq!(now, new.path().join("Hades").join("Hades 1.mp4"));
-        assert!(now.is_file());
-        let untouched = old.path().join("Other").join("x.mp4");
-        assert_eq!(
-            journal.with_current_path(&untouched, Path::to_path_buf),
-            untouched
-        );
-    }
-
-    #[test]
-    fn path_comparison_ignores_case() {
-        assert!(same_path(Path::new(r"C:\Clips"), Path::new(r"c:\clips")));
-        assert!(is_within(
-            Path::new(r"C:\Clips\Hades"),
-            Path::new(r"C:\clips")
-        ));
-        assert!(!is_within(
-            Path::new(r"C:\ClipsOld"),
-            Path::new(r"C:\Clips")
-        ));
-    }
-}
+mod tests;
