@@ -64,6 +64,9 @@ pub const FFMPEG_PINNED_VERSION: &str = "n9.1-7-gb19b76de55-20261130";
 /// or target\<profile> in development). Bundled through `bundle.resources` in
 /// tauri.conf.json; written by scripts/fetch-ffmpeg.ps1 from the verified archive.
 pub const FFMPEG_LICENSE_RESOURCE: &str = "resources/FFMPEG-LICENSE.txt";
+/// Notices of the third-party code compiled into the app (noise suppression), installed
+/// beside the ffmpeg licence.
+pub const THIRD_PARTY_NOTICES_RESOURCE: &str = "resources/THIRD-PARTY-NOTICES.txt";
 const NO_GAME_MESSAGE: &str = "No game is being recorded";
 /// Title of the notification shown when the recorder fails.
 const RECORDING_STOPPED_TITLE: &str = "Recording stopped";
@@ -1980,13 +1983,28 @@ mod tests {
             serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
         let bundle = &conf["bundle"];
         assert_eq!(bundle["externalBin"], serde_json::json!(["binaries/ffmpeg"]));
-        assert_eq!(bundle["resources"], serde_json::json!([FFMPEG_LICENSE_RESOURCE]));
+        assert_eq!(
+            bundle["resources"],
+            serde_json::json!([FFMPEG_LICENSE_RESOURCE, THIRD_PARTY_NOTICES_RESOURCE])
+        );
         assert_eq!(bundle["targets"], serde_json::json!(["nsis"]));
         assert_eq!(bundle["windows"]["nsis"]["installMode"], "currentUser");
         // Tauri names the sidecar `<externalBin>-<target triple>.exe` in the source tree
         // and installs it as `ffmpeg.exe` beside the app.
         assert_eq!(FFMPEG_DEV, "binaries/ffmpeg-x86_64-pc-windows-msvc.exe");
         assert_eq!(FFMPEG_SIDECAR, "ffmpeg.exe");
+    }
+
+    #[test]
+    fn the_third_party_notices_name_the_noise_suppression_crate_and_its_licence() {
+        let notices = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(THIRD_PARTY_NOTICES_RESOURCE),
+        )
+        .unwrap();
+        assert!(notices.contains("nnnoiseless 0.5.2"));
+        assert!(notices.contains("BSD-3-Clause"));
+        assert!(notices.contains("Copyright (c) 2005-2017, Xiph.Org Foundation"));
+        assert!(notices.contains("Permission is hereby granted"));
     }
 
     #[test]
