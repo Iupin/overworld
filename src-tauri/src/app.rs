@@ -234,7 +234,11 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
             // the first rescan.
             if let Ok(state) = state(&handle) {
                 let _no_moves = lock(&state.scan_or_move);
-                if let Err(e) = state.pending.repair(&LibraryMoves(&state.library)) {
+                let clips_dir = state.settings().clips_dir;
+                if let Err(e) = state
+                    .pending
+                    .repair(&LibraryMoves(&state.library), clips_dir.as_deref())
+                {
                     eprintln!("library repairs postponed: {e}");
                 }
             }
@@ -699,6 +703,13 @@ pub fn complete_setup(
 
 // ---- clips folder ----
 
+/// The error for an action refused while the clips folder is being moved.
+fn move_busy() -> AppError {
+    AppError::InvalidInput(
+        "the clips folder is already being moved; try again when that has finished".into(),
+    )
+}
+
 /// Marks a clips-folder move as running; dropping it clears the mark.
 struct MoveInProgress<'a>(&'a AtomicBool);
 
@@ -727,9 +738,7 @@ pub fn move_clips_dir(app: &AppHandle, new_dir: PathBuf, move_files: bool) -> Re
     }
     let state = state(app)?;
     if state.moving.swap(true, Ordering::SeqCst) {
-        return Err(AppError::InvalidInput(
-            "the clips folder is already being moved; try again when that has finished".into(),
-        ));
+        return Err(move_busy());
     }
     let _moving = MoveInProgress(&state.moving);
     // Waits for a rescan in progress; rescans started from now on are skipped.
@@ -784,9 +793,24 @@ pub fn change_library<T>(app: &AppHandle, f: impl FnOnce(&Library) -> Result<T>)
 
 /// Deletes a clip (its file goes to the Recycle Bin). For a clip still waiting to be
 /// matched to its file after a failed move, that file goes too (see
-/// [`clips_move::delete_clip`]).
+/// [`clips_move::delete_clip`]). Like every other user of the pending repairs, it holds
+/// `scan_or_move`: it waits for a rescan, but during a clips-folder move it is refused as
+/// busy rather than waiting for the copy.
 pub fn delete_clip(app: &AppHandle, id: i64) -> Result<()> {
     let state = state(app)?;
+    let _no_scans_or_moves = loop {
+        match state.scan_or_move.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) if state.moving.load(Ordering::SeqCst) => {
+                return Err(move_busy());
+            }
+            // A rescan; they are short.
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    };
     clips_move::delete_clip(&state.library, &state.pending, id, |path| {
         trash::delete(path).map_err(|e| AppError::Io(io::Error::other(e.to_string())))
     })?;

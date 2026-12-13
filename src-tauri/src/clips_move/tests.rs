@@ -105,6 +105,8 @@ struct Faulty<'a> {
     /// Copies the file and reports it as in both places.
     duplicate: Rule<'a>,
     before_move: Box<dyn Fn(&Path) + 'a>,
+    /// Moves as across drives: copy, then delete (never a rename).
+    copy_only: bool,
 }
 
 impl<'a> Faulty<'a> {
@@ -118,6 +120,7 @@ impl<'a> Faulty<'a> {
             fail_repoint: Box::new(|_, _, _| false),
             duplicate: Box::new(|_, _, _| false),
             before_move: Box::new(|_| {}),
+            copy_only: false,
         }
     }
 
@@ -152,6 +155,9 @@ impl MoveOps for Faulty<'_> {
             return Err(MoveFileError::Unchanged(AppError::Io(
                 std::io::Error::other(format!("injected: cannot move {}", from.display())),
             )));
+        }
+        if self.copy_only {
+            return copy_then_delete(from, to);
         }
         self.real.move_file(from, to)
     }
@@ -977,6 +983,13 @@ fn switching_again_while_a_clip_is_stuck_is_refused() {
             .to_string();
         assert!(err.contains("cannot be changed yet"), "{err}");
         assert!(err.contains("Try again after a rescan"), "{err}");
+        let stuck_row = ops.log.borrow().forward[1].clone();
+        let stuck_file = new.path().join(stuck_row.strip_prefix(old.path()).unwrap());
+        assert!(err.contains(&stuck_file.display().to_string()), "{err}");
+        assert!(
+            err.contains("waiting to be matched to its library entry"),
+            "{err}"
+        );
         assert!(h.commits.borrow().is_empty(), "nothing committed");
         assert!(h.rescans.borrow().is_empty());
     }
@@ -1048,7 +1061,9 @@ fn a_crash_mid_move_is_reconciled_by_the_startup_repair() {
     fs::rename(&row, &moved_to).unwrap();
 
     // The startup step.
-    pending.repair(&LibraryMoves(&library)).unwrap();
+    pending
+        .repair(&LibraryMoves(&library), Some(old.path()))
+        .unwrap();
 
     let after = row_at(&library, &moved_to).expect("row follows the moved file");
     assert_eq!(after.id, before.id);
@@ -1087,7 +1102,7 @@ fn a_crash_mid_undo_is_reconciled_back() {
     fs::create_dir_all(back.parent().unwrap()).unwrap();
     fs::rename(&at_new, &back).unwrap();
 
-    pending.repair(&ops).unwrap();
+    pending.repair(&ops, Some(old.path())).unwrap();
     assert!(row_at(&library, &back).is_some());
     assert_rows_match_files(&library, 4);
 }
@@ -1194,7 +1209,15 @@ fn files_left_in_both_places_are_reported_recorded_and_cleaned_up() {
         .open(&copy)
         .unwrap();
     for dir in [old.path(), new.path()] {
-        assert!(rescan_with_repairs(&library, &pending, &ops, dir, no_probe).is_err());
+        let err = rescan_with_repairs(&library, &pending, &ops, dir, no_probe)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&copy.display().to_string()), "{err}");
+        assert!(
+            err.contains("an extra copy that could not be removed"),
+            "{err}"
+        );
+        assert!(!err.contains("waiting to be matched"), "{err}");
         assert_eq!(library.list_clips().unwrap().len(), 4);
         assert!(row_at(&library, &copy).is_none());
     }
@@ -1292,24 +1315,29 @@ fn an_unrecordable_stuck_clip_is_named_and_not_promised_a_fix() {
 }
 
 #[test]
-fn a_repair_blocked_by_an_existing_row_gives_way_only_if_the_stale_file_is_gone() {
+fn a_repair_blocked_by_an_existing_row_gives_way_to_that_row() {
+    // Both files exist: both rows are healthy, so the entry is dropped.
     let data = tempfile::tempdir().unwrap();
     let library = library_with_clips(data.path());
     let ops = LibraryMoves(&library);
     let pending = pending_in(data.path());
     let stale = data.path().join("Hades").join("Hades 1.mp4");
     let holder = data.path().join("Hades").join("Hades 2.mp4");
-    pending
-        .add(PendingRepoint {
-            file: holder.clone(),
-            row: stale.clone(),
-            stray_copy: false,
-        })
-        .unwrap();
+    let entry = PendingRepoint {
+        file: holder.clone(),
+        row: stale.clone(),
+        stray_copy: false,
+    };
+    pending.add(entry.clone()).unwrap();
+    assert_eq!(pending.apply(&ops).unwrap(), 0);
+    assert!(pending.entries().unwrap().is_empty());
+    assert!(row_at(&library, &holder).is_some());
+    assert!(row_at(&library, &stale).is_some());
+    assert_rows_match_files(&library, 4);
 
-    // Both files exist: the entry stays.
-    assert_eq!(pending.apply(&ops).unwrap(), 1);
-    // The stale row's file is gone: the row already at the file wins.
+    // The stale row's file is gone: the entry is dropped too; the stale row is then an
+    // ordinary row with a missing file.
+    pending.add(entry).unwrap();
     fs::remove_file(&stale).unwrap();
     assert_eq!(pending.apply(&ops).unwrap(), 0);
     assert!(pending.entries().unwrap().is_empty());
@@ -1354,4 +1382,214 @@ fn deleting_a_stuck_clip_deletes_its_real_file_and_entry() {
         3,
         "the clip does not come back"
     );
+}
+
+// ---- round 4 ----
+
+fn set_read_only(path: &Path, read_only: bool) {
+    let mut permissions = fs::metadata(path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(read_only);
+    fs::set_permissions(path, permissions).unwrap();
+}
+
+fn is_read_only(path: &Path) -> bool {
+    fs::metadata(path).unwrap().permissions().readonly()
+}
+
+#[test]
+fn a_read_only_clip_moved_to_another_drive_ends_only_at_the_destination() {
+    let old = tempfile::tempdir().unwrap();
+    let new = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let library = library_with_clips(old.path());
+    let source = old.path().join("Hades").join("Hades 1.mp4");
+    let id = row_at(&library, &source).unwrap().id;
+    set_read_only(&source, true);
+    let pending = pending_in(data.path());
+    let mut ops = Faulty::new(&library, old.path());
+    ops.copy_only = true;
+
+    let moved = move_game_folders(
+        &ops,
+        &MoveJournal::default(),
+        &pending,
+        old.path(),
+        new.path(),
+    );
+
+    let destination = new.path().join("Hades").join("Hades 1.mp4");
+    let ok = moved.is_ok();
+    let at_destination = destination.is_file();
+    let read_only_kept = at_destination && is_read_only(&destination);
+    for p in [&source, &destination] {
+        if p.exists() {
+            set_read_only(p, false);
+        }
+    }
+    assert!(ok, "{moved:?}");
+    assert!(!source.exists(), "the source is gone");
+    assert!(at_destination);
+    assert!(
+        read_only_kept,
+        "the moved clip keeps its read-only attribute"
+    );
+    assert_eq!(row_at(&library, &destination).map(|c| c.id), Some(id));
+    assert!(pending.entries().unwrap().is_empty());
+    assert_rows_match_files(&library, 4);
+}
+
+#[test]
+fn a_read_only_stray_copy_is_removed_by_the_repair() {
+    let data = tempfile::tempdir().unwrap();
+    let original = clip_file(data.path(), "Old", "x.mp4");
+    let copy = clip_file(data.path(), "New", "x.mp4");
+    set_read_only(&copy, true);
+    let library = Library::open_in_memory().unwrap();
+    let pending = pending_in(data.path());
+    pending.add(stray(&copy, &original)).unwrap();
+
+    let left = pending.apply(&LibraryMoves(&library)).unwrap();
+    if copy.exists() {
+        set_read_only(&copy, false);
+    }
+    assert_eq!(left, 0);
+    assert!(!copy.exists());
+    assert!(original.is_file());
+    assert!(pending.entries().unwrap().is_empty());
+}
+
+#[test]
+fn the_repair_error_names_the_files_and_says_what_is_wrong_with_each() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let old = tempfile::tempdir().unwrap();
+    let new = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let library = Library::open_in_memory().unwrap();
+    let pending = pending_in(data.path());
+    let mut ops = Faulty::new(&library, old.path());
+    ops.fail_repoint = Box::new(|_, _, _| true);
+
+    // A stray copy that cannot be deleted while it is held open.
+    let original = clip_file(old.path(), "G", "original.mp4");
+    let copy = clip_file(new.path(), "G", "original.mp4");
+    pending.add(stray(&copy, &original)).unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&copy)
+        .unwrap();
+
+    // Only the stray copy: never described as waiting to be matched.
+    let err = rescan_with_repairs(&library, &pending, &ops, old.path(), no_probe)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(&copy.display().to_string()), "{err}");
+    assert!(
+        err.contains("an extra copy that could not be removed"),
+        "{err}"
+    );
+    assert!(err.contains("delete"), "{err}");
+    assert!(!err.contains("waiting to be matched"), "{err}");
+
+    // Six stuck clips more: five files are named, then "and 2 more".
+    let stuck: Vec<PathBuf> = (1..=6)
+        .map(|i| clip_file(new.path(), "G", &format!("stuck {i}.mp4")))
+        .collect();
+    for file in &stuck {
+        pending
+            .add(PendingRepoint {
+                file: file.clone(),
+                row: old.path().join("G").join(file.file_name().unwrap()),
+                stray_copy: false,
+            })
+            .unwrap();
+    }
+    let h = Harness::new(false);
+    let err = h
+        .run(
+            &ops,
+            &MoveJournal::default(),
+            &pending,
+            old.path(),
+            new.path(),
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+    drop(lock);
+    assert!(err.contains("cannot be changed yet"), "{err}");
+    assert!(err.contains(&copy.display().to_string()), "{err}");
+    assert!(
+        err.contains("an extra copy that could not be removed"),
+        "{err}"
+    );
+    for file in &stuck[..4] {
+        assert!(err.contains(&file.display().to_string()), "{err}");
+    }
+    for file in &stuck[4..] {
+        assert!(!err.contains(&file.display().to_string()), "{err}");
+    }
+    assert!(
+        err.contains("waiting to be matched to its library entry"),
+        "{err}"
+    );
+    assert!(err.contains("and 2 more"), "{err}");
+    assert!(h.commits.borrow().is_empty());
+}
+
+#[test]
+fn deleting_a_stale_clip_never_recycles_a_file_another_clip_holds() {
+    let data = tempfile::tempdir().unwrap();
+    let library = library_with_clips(data.path());
+    let pending = pending_in(data.path());
+    let stale = data.path().join("Hades").join("Hades 1.mp4");
+    let holder = data.path().join("Hades").join("Hades 2.mp4");
+    // The stale row's file is missing, so deleting it touches no real Recycle Bin.
+    fs::remove_file(&stale).unwrap();
+    pending
+        .add(PendingRepoint {
+            file: holder.clone(),
+            row: stale.clone(),
+            stray_copy: false,
+        })
+        .unwrap();
+    let id = row_at(&library, &stale).unwrap().id;
+
+    let recycled = RefCell::new(Vec::new());
+    delete_clip(&library, &pending, id, |p| {
+        recycled.borrow_mut().push(p.to_path_buf());
+        fs::remove_file(p).map_err(AppError::from)
+    })
+    .unwrap();
+
+    assert!(recycled.borrow().is_empty(), "{:?}", recycled.borrow());
+    assert!(holder.is_file(), "the other clip's file is kept");
+    assert!(row_at(&library, &holder).is_some());
+    assert!(row_at(&library, &stale).is_none());
+    assert!(pending.entries().unwrap().is_empty());
+}
+
+#[test]
+fn a_marker_that_does_not_mention_the_clips_folder_is_ignored_and_removed() {
+    let old = tempfile::tempdir().unwrap();
+    let new = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let library = library_with_clips(old.path());
+    let pending = pending_in(data.path());
+    let row = old.path().join("Hades").join("Hades 1.mp4");
+    pending.begin_move(old.path(), new.path()).unwrap();
+    let moved_to = new.path().join("Hades").join("Hades 1.mp4");
+    fs::create_dir_all(moved_to.parent().unwrap()).unwrap();
+    fs::rename(&row, &moved_to).unwrap();
+
+    // The clips folder is neither of the marker's folders: the marker is stale.
+    pending
+        .repair(&LibraryMoves(&library), Some(elsewhere.path()))
+        .unwrap();
+
+    assert!(!pending.move_marked(), "marker removed");
+    assert!(row_at(&library, &row).is_some(), "not reconciled");
+    assert!(row_at(&library, &moved_to).is_none());
 }

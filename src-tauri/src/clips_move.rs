@@ -252,13 +252,19 @@ impl PendingRepoints {
         write_atomic(&self.marker, &to_json(&marker)?)
     }
 
-    /// Removes the marker; call when the switch has ended.
-    pub fn end_move(&self) {
+    /// Removes the marker, trying twice; call when the switch has ended. A failure is
+    /// logged and returned. A marker left behind is removed by the next repair, which
+    /// reconciles only if it still names the current clips folder.
+    pub fn end_move(&self) -> Result<()> {
         let _guard = self.guard();
-        if let Err(e) = remove_if_exists(&self.marker) {
-            // Harmless: the next repair reconciles (nothing to do) and removes it.
-            eprintln!("cannot remove {}: {e}", self.marker.display());
+        let removed = remove_if_exists(&self.marker).or_else(|_| {
+            std::thread::sleep(RETRY_PAUSE);
+            remove_if_exists(&self.marker)
+        });
+        if let Err(e) = &removed {
+            eprintln!("cannot remove {} (tried twice): {e}", self.marker.display());
         }
+        removed
     }
 
     /// Whether a move is marked as in progress.
@@ -267,37 +273,54 @@ impl PendingRepoints {
     }
 
     /// Reconciles after a crashed move (if the marker is there), then applies the pending
-    /// entries. An error means something is left to repair (or a file could not be read).
-    pub fn repair(&self, ops: &impl MoveOps) -> Result<()> {
+    /// entries. An error means something is left to repair (it names the files) or a file
+    /// could not be read.
+    ///
+    /// A marker whose two folders do not include `clips_dir`, the current clips folder, is
+    /// stale (left by a switch that ended but could not remove it): it is removed without
+    /// reconciling.
+    pub fn repair(&self, ops: &impl MoveOps, clips_dir: Option<&Path>) -> Result<()> {
         let _guard = self.guard();
         if let Some(marker) = read_json::<MoveMarker>(&self.marker)? {
-            reconcile(ops, &marker.old_dir, &marker.new_dir)?;
+            let current = clips_dir.is_some_and(|dir| {
+                same_path(dir, &marker.old_dir) || same_path(dir, &marker.new_dir)
+            });
+            if current {
+                reconcile(ops, &marker.old_dir, &marker.new_dir)?;
+            } else {
+                eprintln!(
+                    "ignoring a stale move marker ({} -> {}): the clips folder is {}",
+                    marker.old_dir.display(),
+                    marker.new_dir.display(),
+                    clips_dir.map_or("not set".into(), |d| d.display().to_string())
+                );
+            }
             remove_if_exists(&self.marker)?;
         }
         let outstanding = self.apply_locked(ops)?;
-        if outstanding > 0 {
-            return Err(AppError::Io(std::io::Error::other(format!(
-                "{outstanding} clips are still waiting to be matched to their library entries"
+        if !outstanding.is_empty() {
+            return Err(AppError::Io(std::io::Error::other(outstanding_message(
+                &outstanding,
             ))));
         }
         Ok(())
     }
 
     /// Tries every pending entry; returns how many still fail. Those stay in the file.
-    /// - A stray copy whose original still exists is deleted.
+    /// - A stray copy whose original still exists is deleted (read-only or not).
     /// - Otherwise, if the file exists, its row is repointed at it. If another row already
-    ///   holds the file's path, that row wins and the entry is dropped, provided the stale
-    ///   row's file is missing.
+    ///   holds the file's path, that row wins and the entry is dropped.
     /// - Entries whose file no longer exists are dropped.
     pub fn apply(&self, ops: &impl MoveOps) -> Result<usize> {
         let _guard = self.guard();
-        self.apply_locked(ops)
+        Ok(self.apply_locked(ops)?.len())
     }
 
-    fn apply_locked(&self, ops: &impl MoveOps) -> Result<usize> {
+    /// The entries that still fail.
+    fn apply_locked(&self, ops: &impl MoveOps) -> Result<Vec<PendingRepoint>> {
         let entries = self.load()?;
         if entries.is_empty() {
-            return Ok(0);
+            return Ok(entries);
         }
         let keep: Vec<PendingRepoint> = entries
             .iter()
@@ -307,7 +330,7 @@ impl PendingRepoints {
         if keep != entries {
             self.store(&keep)?;
         }
-        Ok(keep.len())
+        Ok(keep)
     }
 
     fn guard(&self) -> MutexGuard<'_, ()> {
@@ -330,7 +353,7 @@ impl PendingRepoints {
 /// Whether the entry is resolved (repaired, or nothing left to repair).
 fn repair_entry(ops: &impl MoveOps, entry: &PendingRepoint) -> Result<bool> {
     if entry.stray_copy && entry.row.try_exists()? {
-        return Ok(!entry.file.try_exists()? || fs::remove_file(&entry.file).is_ok());
+        return Ok(!entry.file.try_exists()? || remove_file_even_if_read_only(&entry.file).is_ok());
     }
     if !entry.file.try_exists()? {
         return Ok(true);
@@ -338,9 +361,44 @@ fn repair_entry(ops: &impl MoveOps, entry: &PendingRepoint) -> Result<bool> {
     if ops.repoint(&entry.row, &entry.file).is_ok() {
         return Ok(true);
     }
-    // Typically a row already at the file's path (the path is unique).
-    let taken = ops.rows()?.iter().any(|r| same_path(r, &entry.file));
-    Ok(taken && !entry.row.try_exists()?)
+    // Typically a row already at the file's path (the path is unique). That row is
+    // healthy; so is the stale row if its own file exists, and if not it is an ordinary
+    // row with a missing file. Either way there is nothing left to repair.
+    Ok(ops.rows()?.iter().any(|r| same_path(r, &entry.file)))
+}
+
+/// How many outstanding entries an error message names.
+const NAMED: usize = 5;
+
+/// What is left to repair, for the error a refused rescan or switch shows.
+fn outstanding_message(entries: &[PendingRepoint]) -> String {
+    let mut lines: Vec<String> = entries
+        .iter()
+        .take(NAMED)
+        .map(|e| {
+            if e.stray_copy {
+                format!(
+                    "{} is an extra copy that could not be removed (the clip itself is {}); \
+                     you can delete this copy yourself",
+                    e.file.display(),
+                    e.row.display()
+                )
+            } else {
+                format!(
+                    "{} is waiting to be matched to its library entry",
+                    e.file.display()
+                )
+            }
+        })
+        .collect();
+    if entries.len() > NAMED {
+        lines.push(format!("and {} more", entries.len() - NAMED));
+    }
+    format!(
+        "{} files left by an earlier move of the clips folder still need attention: {}",
+        entries.len(),
+        lines.join("; ")
+    )
 }
 
 /// After a crashed move: points each row whose file is missing at the same relative path
@@ -394,7 +452,7 @@ pub fn rescan_with_repairs(
     dir: &Path,
     probe: impl Fn(&Path) -> Option<i64>,
 ) -> Result<bool> {
-    pending.repair(ops).map_err(|e| {
+    pending.repair(ops, Some(dir)).map_err(|e| {
         AppError::Io(std::io::Error::other(format!(
             "The library cannot be rescanned yet: {e}. Overworld will try again at the next \
              rescan or start."
@@ -406,7 +464,9 @@ pub fn rescan_with_repairs(
 /// Deletes a clip like [`Library::delete_clip`]. If the clip is waiting for a repair (its
 /// row names a path where the file is not), the real file at the pending entry's path is
 /// sent through `recycle` too and the entry is dropped, so the file does not come back as a
-/// new clip.
+/// new clip. A file that another library row holds belongs to that clip and is kept.
+///
+/// The caller must keep rescans and moves out while this runs.
 pub fn delete_clip(
     library: &Library,
     pending: &PendingRepoints,
@@ -419,9 +479,15 @@ pub fn delete_clip(
         .into_iter()
         .filter(|e| same_path(&e.row, &clip.path))
         .collect();
-    for entry in &waiting {
-        if entry.file.try_exists()? {
-            recycle(&entry.file)?;
+    if !waiting.is_empty() {
+        let rows = LibraryMoves(library).rows()?;
+        for entry in &waiting {
+            let held = rows
+                .iter()
+                .any(|r| !same_path(r, &clip.path) && same_path(r, &entry.file));
+            if !held && entry.file.try_exists()? {
+                recycle(&entry.file)?;
+            }
         }
     }
     library.delete_clip(id)?;
@@ -831,9 +897,15 @@ pub fn switch_clips_dir<O: MoveOps>(
         new_dir,
         move_files,
     );
-    deps.pending.end_move();
+    let unmarked = deps.pending.end_move();
     deps.journal.clear();
-    result
+    match (result, unmarked) {
+        (Err(e), Err(marker_error)) => Err(message(format!(
+            "{e} The move-in-progress note could not be removed ({marker_error}); Overworld \
+             will remove it at the next rescan or start."
+        ))),
+        (result, _) => result,
+    }
 }
 
 fn message(text: String) -> AppError {
@@ -853,7 +925,7 @@ fn switch<O: MoveOps>(
 ) -> Result<Settings> {
     // A stuck file must not be moved again before its row is repaired: its row would then
     // be lost.
-    pending.repair(ops).map_err(|e| {
+    pending.repair(ops, old_dir).map_err(|e| {
         message(format!(
             "The clips folder cannot be changed yet: {e}. Try again after a rescan."
         ))
@@ -923,7 +995,8 @@ fn switch<O: MoveOps>(
     if let Some((done, _)) = moved {
         done.finish();
     }
-    pending.end_move();
+    // Logged on failure; `switch_clips_dir` tries again when the switch ends.
+    let _ = pending.end_move();
     // The folder has switched either way; a failed rescan only delays the library.
     if let Err(e) = rescan(new_dir) {
         eprintln!("rescan of {} failed: {e}", new_dir.display());
@@ -1005,18 +1078,48 @@ pub fn move_file(from: &Path, to: &Path) -> std::result::Result<(), MoveFileErro
     if fs::rename(from, to).is_ok() {
         return Ok(());
     }
+    copy_then_delete(from, to)
+}
+
+/// The cross-drive half of [`move_file`]: copies, then deletes the source.
+fn copy_then_delete(from: &Path, to: &Path) -> std::result::Result<(), MoveFileError> {
     if let Err(e) = fs::copy(from, to) {
-        let _ = fs::remove_file(to);
+        let _ = remove_file_even_if_read_only(to);
         return Err(MoveFileError::Unchanged(e.into()));
     }
-    if let Err(e) = fs::remove_file(from) {
-        return Err(if fs::remove_file(to).is_ok() {
+    // The copy keeps the attributes `fs::copy` gave it, read-only included.
+    if let Err(e) = remove_file_even_if_read_only(from) {
+        return Err(if remove_file_even_if_read_only(to).is_ok() {
             MoveFileError::Unchanged(e.into())
         } else {
             MoveFileError::Duplicated(e.into())
         });
     }
     Ok(())
+}
+
+/// Deletes a file. If that is refused and the file is read-only, clears the attribute and
+/// tries once more; if that fails too, the attribute is put back.
+fn remove_file_even_if_read_only(path: &Path) -> std::io::Result<()> {
+    let error = match fs::remove_file(path) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => e,
+        Err(e) => return Err(e),
+    };
+    let Ok(read_only) = fs::metadata(path).map(|m| m.permissions()) else {
+        return Err(error);
+    };
+    if !read_only.readonly() {
+        return Err(error);
+    }
+    let mut writable = read_only.clone();
+    // Windows only: this clears the read-only attribute (no Unix mode bits involved).
+    #[allow(clippy::permissions_set_readonly_false)]
+    writable.set_readonly(false);
+    fs::set_permissions(path, writable)?;
+    fs::remove_file(path).inspect_err(|_| {
+        let _ = fs::set_permissions(path, read_only);
+    })
 }
 
 /// Whether `inner` is `outer` or below it, comparing case-insensitively as Windows does.
