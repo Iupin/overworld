@@ -81,6 +81,8 @@ export const getAbout = () => invoke<About>("get_about");
 export const startMicTest = () => invoke<number>("start_mic_test");
 
 export const stopMicTest = () => invoke<void>("stop_mic_test");
+/** Tries a gate threshold in the running microphone test without saving it (while the slider is dragged). */
+export const previewMicThreshold = (thresholdDb: number) => invoke<void>("preview_mic_threshold", { thresholdDb });
 
 // ---- Events ----
 

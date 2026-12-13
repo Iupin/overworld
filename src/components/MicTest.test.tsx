@@ -8,6 +8,7 @@ const handlers: { level?: (l: MicLevel) => void; ended?: (e: MicTestEnded) => vo
 vi.mock("../api", () => ({
   startMicTest: vi.fn(),
   stopMicTest: vi.fn(),
+  previewMicThreshold: vi.fn(),
   onMicLevel: vi.fn(async (h: (l: MicLevel) => void) => {
     handlers.level = h;
     return () => {
@@ -22,7 +23,7 @@ vi.mock("../api", () => ({
   }),
 }));
 
-import { startMicTest, stopMicTest } from "../api";
+import { previewMicThreshold, startMicTest, stopMicTest } from "../api";
 import { resetWindowShown, setWindowShown } from "../lib/visibility";
 import MicTest, { METER_MIN_DB } from "./MicTest";
 
@@ -49,6 +50,7 @@ describe("MicTest", () => {
   beforeEach(() => {
     vi.mocked(startMicTest).mockReset().mockResolvedValue(4);
     vi.mocked(stopMicTest).mockReset().mockResolvedValue(undefined);
+    vi.mocked(previewMicThreshold).mockReset().mockResolvedValue(undefined);
   });
   afterEach(() => resetWindowShown());
 
@@ -168,10 +170,22 @@ describe("MicTest", () => {
     expect(stopMicTest).toHaveBeenCalled();
   });
 
-  it("says so when playback is muted during a recording", async () => {
+  it("says so when playback is muted because a recording could capture it", async () => {
     render(<MicTest disabled={false} gateEnabled={false} thresholdDb={-45} />);
     await startTest();
     await emitLevel(level({ playback: false }));
-    expect(screen.getByText(/Playback is muted while a game is recorded with all system sound/)).toBeInTheDocument();
+    expect(screen.getByText(/Playback is muted while a recording could capture it/)).toBeInTheDocument();
+    expect(screen.getByText(/an application that started Overworld/)).toBeInTheDocument();
+  });
+
+  it("tries a dragged threshold in the running test, and nothing while idle or with the gate off", async () => {
+    const { rerender } = render(<MicTest disabled={false} gateEnabled thresholdDb={-45} />);
+    rerender(<MicTest disabled={false} gateEnabled thresholdDb={-40} />);
+    expect(previewMicThreshold).not.toHaveBeenCalled();
+    await startTest();
+    rerender(<MicTest disabled={false} gateEnabled thresholdDb={-30} />);
+    expect(previewMicThreshold).toHaveBeenLastCalledWith(-30);
+    rerender(<MicTest disabled={false} gateEnabled={false} thresholdDb={-20} />);
+    expect(previewMicThreshold).not.toHaveBeenCalledWith(-20);
   });
 });

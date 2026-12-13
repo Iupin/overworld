@@ -42,6 +42,7 @@ const COMMANDS: Record<string, (args: Record<string, unknown>) => unknown> = {
     return 1;
   },
   stop_mic_test: () => undefined,
+  preview_mic_threshold: () => undefined,
 };
 
 export async function invoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {

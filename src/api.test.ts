@@ -6,7 +6,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(
 const listen = vi.fn();
 vi.mock("@tauri-apps/api/event", () => ({ listen: (...args: unknown[]) => listen(...args) }));
 
-import { completeSetup, EVENTS, getSettings, moveClipsDir, onMicLevel, onMicTestEnded, setClipMix, startMicTest, stopMicTest } from "./api";
+import { completeSetup, EVENTS, getSettings, moveClipsDir, onMicLevel, onMicTestEnded, previewMicThreshold, setClipMix, startMicTest, stopMicTest } from "./api";
 
 describe("api command wrappers", () => {
   beforeEach(() => {
@@ -43,6 +43,8 @@ describe("api command wrappers", () => {
     expect(invoke).toHaveBeenCalledWith("start_mic_test");
     await stopMicTest();
     expect(invoke).toHaveBeenLastCalledWith("stop_mic_test");
+    await previewMicThreshold(-33);
+    expect(invoke).toHaveBeenLastCalledWith("preview_mic_threshold", { thresholdDb: -33 });
   });
 });
 

@@ -5,7 +5,7 @@
 // a device that fails), which arrive as `mic-test-ended`.
 
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
-import { onMicLevel, onMicTestEnded, startMicTest, stopMicTest } from "../api";
+import { onMicLevel, onMicTestEnded, previewMicThreshold, startMicTest, stopMicTest } from "../api";
 import { errorMessage } from "../lib/errors";
 import { onVisibilityChange } from "../lib/visibility";
 import type { MicLevel } from "../types";
@@ -111,6 +111,12 @@ export default function MicTest({ disabled, gateEnabled, thresholdDb }: Props) {
     };
   }, []);
 
+  // While the threshold slider is dragged, the running test's gate follows it (not saved
+  // until the slider is released).
+  useEffect(() => {
+    if (phase === "testing" && gateEnabled) void previewMicThreshold(thresholdDb).catch(() => {});
+  }, [phase, gateEnabled, thresholdDb]);
+
   // Never left running unseen: stop on hide and on unmount.
   useEffect(
     () =>
@@ -187,8 +193,8 @@ export default function MicTest({ disabled, gateEnabled, thresholdDb }: Props) {
       )}
       {running && level && !level.playback && (
         <p className="ow-note">
-          Playback is muted while a game is recorded with all system sound, so your voice does not land in the clip
-          twice. The meter still works.
+          Playback is muted while a recording could capture it (a game recorded with all system sound, or an application
+          that started Overworld is recorded), so your voice does not land in the clip twice. The meter still works.
         </p>
       )}
       {note && <p className="ow-note">{note}</p>}

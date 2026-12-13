@@ -13,6 +13,7 @@ vi.mock("../api", () => ({
   getAbout: vi.fn(),
   startMicTest: vi.fn(),
   stopMicTest: vi.fn(),
+  previewMicThreshold: vi.fn(async () => {}),
   onMicLevel: vi.fn(async () => () => {}),
   onMicTestEnded: vi.fn(async () => () => {}),
 }));
