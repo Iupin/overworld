@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import type { Clip } from "../types";
@@ -7,9 +7,9 @@ import type { Clip } from "../types";
 vi.mock("@tauri-apps/api/core", () => ({
   convertFileSrc: (path: string) => `http://asset.localhost/${encodeURIComponent(path)}`,
 }));
-vi.mock("../api", () => ({ setClipMix: vi.fn() }));
+vi.mock("../api", () => ({ setClipMix: vi.fn(), deleteClip: vi.fn(), revealClip: vi.fn() }));
 
-import { setClipMix } from "../api";
+import { deleteClip, revealClip, setClipMix } from "../api";
 import Player from "./Player";
 
 const clip: Clip = {
@@ -124,10 +124,10 @@ describe("Player", () => {
     expect(screen.getByRole("checkbox", { name: "Game" })).toBeDisabled();
     expect(screen.getByRole("checkbox", { name: "Microphone" })).toBeDisabled();
     expect(screen.getByRole("checkbox", { name: "Microphone" })).not.toBeChecked();
-    expect(screen.getByText("Updating audio…")).toBeInTheDocument();
+    expect(screen.getByText("Updating mix…")).toBeInTheDocument();
 
     await act(async () => pending.resolve({ ...clip, tracks: [clip.tracks[0], { ...clip.tracks[1], inMix: false }] }));
-    expect(screen.queryByText("Updating audio…")).not.toBeInTheDocument();
+    expect(screen.queryByText("Updating mix…")).not.toBeInTheDocument();
     expect(screen.getByRole("checkbox", { name: "Game" })).toBeEnabled();
   });
 
@@ -235,6 +235,76 @@ describe("Player", () => {
     expect(pause).toHaveBeenCalled();
     expect(play).not.toHaveBeenCalled();
     expect(video().currentTime).toBe(3);
+  });
+
+  it("keeps the video's box mounted and the same size through a mix change, with a pending note", async () => {
+    const pending = deferred<Clip>();
+    vi.mocked(setClipMix).mockReturnValue(pending.promise);
+    const user = userEvent.setup();
+    render(<Harness />);
+    const frame = screen.getByTestId("video-frame");
+    const before = { className: frame.className, style: frame.getAttribute("style") };
+    const videoBefore = video();
+
+    await user.click(screen.getByRole("checkbox", { name: "Microphone" }));
+    expect(screen.getByTestId("video-frame")).toBe(frame);
+    expect(frame.className).toBe(before.className);
+    expect(frame.getAttribute("style")).toBe(before.style);
+    expect(frame).toBeVisible();
+    expect(video()).toBe(videoBefore);
+    expect(within(frame).getByRole("status")).toHaveTextContent("Updating mix…");
+    // The toggled switch shows it is waiting; every switch stays where it was.
+    expect(screen.getByRole("checkbox", { name: "Microphone" })).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByRole("checkbox", { name: "Game" })).toHaveAttribute("aria-busy", "false");
+
+    await act(async () => pending.resolve({ ...clip, tracks: [clip.tracks[0], { ...clip.tracks[1], inMix: false }] }));
+    expect(screen.getByTestId("video-frame")).toBe(frame);
+    expect(frame.getAttribute("style")).toBe(before.style);
+    expect(screen.queryByText("Updating mix…")).not.toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Microphone" })).toHaveAttribute("aria-busy", "false");
+  });
+
+  it("keeps the box at the clip's own shape once the video reported it", async () => {
+    vi.mocked(setClipMix).mockResolvedValue(clip);
+    const user = userEvent.setup();
+    render(<Harness />);
+    Object.defineProperty(video(), "videoWidth", { configurable: true, get: () => 2560 });
+    Object.defineProperty(video(), "videoHeight", { configurable: true, get: () => 1080 });
+    fireEvent.loadedMetadata(video());
+    const frame = screen.getByTestId("video-frame");
+    expect(frame.style.getPropertyValue("--ratio")).toBe(String(2560 / 1080));
+    // The source goes away for the remix; the shape stays.
+    Object.defineProperty(video(), "videoWidth", { configurable: true, get: () => 0 });
+    Object.defineProperty(video(), "videoHeight", { configurable: true, get: () => 0 });
+    await user.click(screen.getByRole("checkbox", { name: "Microphone" }));
+    expect(frame.style.getPropertyValue("--ratio")).toBe(String(2560 / 1080));
+  });
+
+  it("labels a failed mix change as such even while the delete confirmation is open", async () => {
+    vi.mocked(setClipMix).mockRejectedValue({ kind: "ffmpeg", message: "remix failed" });
+    const user = userEvent.setup();
+    render(<Harness />);
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    expect(screen.getByRole("group", { name: "Confirm delete" })).toBeInTheDocument();
+    await user.click(screen.getByRole("checkbox", { name: "Microphone" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not change the audio: remix failed");
+  });
+
+  it("labels a failed delete as a delete error", async () => {
+    vi.mocked(deleteClip).mockReset().mockRejectedValue({ kind: "io", message: "file is in use" });
+    const user = userEvent.setup();
+    render(<Harness />);
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    await user.click(within(screen.getByRole("group", { name: "Confirm delete" })).getByRole("button", { name: "Delete" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not delete the clip: file is in use");
+  });
+
+  it("shows the clip in its folder", async () => {
+    vi.mocked(revealClip).mockReset().mockResolvedValue(undefined);
+    const user = userEvent.setup();
+    render(<Harness />);
+    await user.click(screen.getByRole("button", { name: "Show in folder" }));
+    expect(revealClip).toHaveBeenCalledWith(7);
   });
 
   it("closes on Escape and on the close button", async () => {

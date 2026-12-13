@@ -1,0 +1,269 @@
+/* ---- Player: a full view over the stage (right of the sidebar, under the title bar) ---- */
+
+.ow-player {
+  position: fixed;
+  top: var(--ow-titlebar-h);
+  left: var(--ow-sidebar-w);
+  right: 0;
+  bottom: 0;
+  z-index: 20;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: var(--ow-space-4);
+  padding: var(--ow-space-2) var(--ow-space-5) var(--ow-space-5) var(--ow-space-2);
+  /* The themed backdrop shows through; what the player covers is hidden (below). */
+  background: transparent;
+  animation: ow-player-in var(--ow-dur-slow) var(--ow-ease);
+}
+.ow-stage:has(.ow-player) > .ow-hero,
+.ow-library:has(> .ow-player) > :not(.ow-player) {
+  visibility: hidden;
+}
+@keyframes ow-player-in {
+  from {
+    opacity: 0;
+    transform: scale(0.985);
+  }
+}
+
+.ow-player-head {
+  display: flex;
+  align-items: center;
+  gap: var(--ow-space-3);
+  min-width: 0;
+}
+.ow-player-back {
+  width: 36px;
+  height: 36px;
+  border-radius: var(--ow-radius-md);
+  border: 1px solid var(--ow-hairline);
+  background: var(--ow-glass-strong);
+  color: var(--ow-text);
+}
+.ow-player-heading {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.ow-player-title {
+  margin: 0;
+  font-size: var(--ow-fs-lg);
+  font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ow-player-sub {
+  font-size: var(--ow-fs-xs);
+  color: var(--ow-text-muted);
+}
+
+.ow-player-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  gap: var(--ow-space-5);
+  min-height: 0;
+}
+
+/* The stage keeps its box whatever the <video> does: its size comes from the clip's aspect
+   ratio and the room available, never from the element's intrinsic size (which drops to
+   zero while the source is swapped for a remix). */
+.ow-player-stage {
+  container-type: size;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  align-content: start;
+  justify-items: center;
+  gap: var(--ow-space-3);
+}
+.ow-video-frame {
+  position: relative;
+  width: min(100cqw, calc(100cqh * var(--ratio, 1.7778)));
+  aspect-ratio: var(--ratio, 16 / 9);
+  border-radius: var(--ow-radius-lg);
+  overflow: hidden;
+  background: #000;
+  box-shadow: var(--ow-shadow-3);
+}
+.ow-player-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #000;
+}
+.ow-player-video[hidden] {
+  display: none;
+}
+/* The last frame, held over the video while the mix is rewritten and the new file loads. */
+.ow-video-hold {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+}
+.ow-video-busy {
+  position: absolute;
+  top: var(--ow-space-3);
+  right: var(--ow-space-3);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ow-space-2);
+  height: 30px;
+  padding: 0 var(--ow-space-3);
+  border-radius: var(--ow-radius-pill);
+  background: rgb(0 0 0 / 0.66);
+  color: #fff;
+  font-size: var(--ow-fs-xs);
+  font-weight: 600;
+  pointer-events: none;
+  animation: ow-fade-in var(--ow-dur) linear;
+}
+.ow-spinner {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid rgb(255 255 255 / 0.3);
+  border-top-color: #fff;
+  animation: ow-spin 0.8s linear infinite;
+}
+@keyframes ow-spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+.ow-player-stage .ow-error {
+  max-width: 560px;
+}
+.ow-path {
+  word-break: break-all;
+}
+
+.ow-player-side {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ow-space-3);
+  min-height: 0;
+  overflow-y: auto;
+  padding: 2px;
+}
+
+.ow-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ow-space-3);
+  margin: 0;
+  padding: var(--ow-space-4);
+  border-radius: var(--ow-radius-lg);
+  border: 1px solid var(--ow-hairline);
+  background: var(--ow-glass-strong);
+  box-shadow: var(--ow-glass-sheen);
+  min-width: 0;
+}
+.ow-panel-title {
+  margin: 0;
+  padding: 0;
+  font-family: var(--ow-font);
+  font-size: var(--ow-fs-2xs);
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--ow-text-muted);
+}
+
+/* Track mixer: one labelled switch per source track. Rows never change size. */
+.ow-tracks {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ow-track {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--ow-space-3);
+  min-height: 44px;
+  padding: 0 var(--ow-space-2);
+  border-radius: var(--ow-radius-md);
+  cursor: pointer;
+  transition: background-color var(--ow-dur-fast) linear;
+}
+.ow-track:hover {
+  background: var(--ow-hover);
+}
+.ow-track-icon {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--ow-radius-sm);
+  background: color-mix(in srgb, var(--ow-text) 7%, transparent);
+  color: var(--ow-text-muted);
+  transition:
+    background-color var(--ow-dur) linear,
+    color var(--ow-dur) linear;
+}
+.ow-track.is-on .ow-track-icon {
+  background: var(--ow-accent-soft);
+  color: var(--ow-accent);
+}
+.ow-track-label {
+  font-size: var(--ow-fs-sm);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ow-track:not(.is-on) .ow-track-label {
+  color: var(--ow-text-muted);
+}
+.ow-tracks .ow-switch:disabled {
+  opacity: 0.7;
+}
+.ow-panel-note {
+  margin: 0;
+  font-size: var(--ow-fs-xs);
+  color: var(--ow-text-faint);
+}
+
+.ow-facts-compact {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 6px var(--ow-space-4);
+  margin: 0;
+  font-size: var(--ow-fs-sm);
+}
+.ow-facts-compact dt {
+  color: var(--ow-text-muted);
+}
+.ow-facts-compact dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ow-player-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ow-space-2);
+}
+.ow-player-actions .ow-button {
+  flex: 1;
+}
+
+@media (max-width: 1100px) {
+  .ow-player-body {
+    grid-template-columns: minmax(0, 1fr) 280px;
+  }
+}
+@media (max-width: 900px) {
+  .ow-player-body {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(220px, 1fr) auto;
+    overflow-y: auto;
+  }
+}

@@ -1,11 +1,19 @@
-// Clip playback in a modal, with the choice of which audio tracks are in the clip's mix, and
-// Delete (with the same confirmation as the card).
+// Clip playback as a full view over the stage: the video large at the left; at the right the
+// track mixer (which audio tracks are in the clip's mix), the clip's details and actions,
+// with Delete behind the same confirmation as the card.
+//
+// A mix change rewrites the file, so the video lets go of it meanwhile (Windows refuses to
+// rewrite a file that is open elsewhere). The frame keeps its size throughout: its box comes
+// from the clip's aspect ratio, and the last frame is held over it until the new file has
+// loaded at the old position.
 
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { useEffect, useRef, useState } from "react";
-import { deleteClip, setClipMix } from "../api";
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { deleteClip, revealClip, setClipMix } from "../api";
 import { errorMessage } from "../lib/errors";
+import { formatDuration } from "../lib/filter";
 import type { Clip } from "../types";
+import { AppIcon, BackIcon, FolderIcon, GamepadIcon, MicIcon, SpeakerIcon, TrashIcon } from "./Icons";
 
 interface Props {
   clip: Clip;
@@ -16,21 +24,51 @@ interface Props {
   onDeleted?: (id: number) => void;
 }
 
+/** Longest the last frame is held if the reloaded video never reports back. */
+const HOLD_LIMIT_MS = 6000;
+
+const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+
+function formatSize(bytes: number): string {
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+function trackIcon(label: string): ReactNode {
+  const l = label.toLowerCase();
+  if (l === "game") return <GamepadIcon size={18} />;
+  if (l.includes("microphone")) return <MicIcon size={18} />;
+  if (l.includes("system")) return <SpeakerIcon size={18} />;
+  return <AppIcon size={18} />;
+}
+
 export default function Player({ clip, onClose, onChanged, onDeleted }: Props) {
+  const dialogRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const holdRef = useRef<HTMLCanvasElement>(null);
   // Bumped after each remix: the file on disk was rewritten, so the source must not be cached.
   const [version, setVersion] = useState(0);
-  // While the mix is rebuilt the video lets go of the file: Windows refuses to rewrite a file
-  // that is open elsewhere. Where to pick up again once the source is back.
+  // While the mix is rebuilt the video lets go of the file. Where to pick up again once the
+  // source is back.
   const [released, setReleased] = useState(false);
   const resume = useRef<{ time: number; paused: boolean } | null>(null);
+  // Set once the reloaded video was moved to the resume position; the held frame goes when
+  // that seek lands.
+  const awaitingSeek = useRef(false);
+  // The last frame is shown over the video until the reloaded file is at the old position.
+  const [holding, setHolding] = useState(false);
+  // The clip's shape, from the video once known; keeps the frame's box while there is no source.
+  const [ratio, setRatio] = useState(16 / 9);
   // The ticks being saved; null when the clip's own `inMix` values are shown.
   const [pending, setPending] = useState<number[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [toggling, setToggling] = useState<number | null>(null);
+  const [error, setError] = useState<{ kind: "mix" | "delete"; message: string } | null>(null);
   // The video failed to load (file gone, unreadable, or outside what the app may read).
   const [unplayable, setUnplayable] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [revealError, setRevealError] = useState<string | null>(null);
 
   async function confirmDelete() {
     setDeleting(true);
@@ -40,7 +78,7 @@ export default function Player({ clip, onClose, onChanged, onDeleted }: Props) {
       await deleteClip(clip.id);
       onDeleted?.(clip.id);
     } catch (e) {
-      setError(errorMessage(e));
+      setError({ kind: "delete", message: errorMessage(e) });
       setReleased(false);
     } finally {
       setDeleting(false);
@@ -48,6 +86,7 @@ export default function Player({ clip, onClose, onChanged, onDeleted }: Props) {
   }
 
   useEffect(() => {
+    dialogRef.current?.focus();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
@@ -55,11 +94,22 @@ export default function Player({ clip, onClose, onChanged, onDeleted }: Props) {
     return () => document.removeEventListener("keydown", onKey);
   }, [onClose]);
 
+  // Never hold the last frame forever.
+  useEffect(() => {
+    if (!holding) return;
+    const timer = window.setTimeout(() => setHolding(false), HOLD_LIMIT_MS);
+    return () => window.clearTimeout(timer);
+  }, [holding]);
+
   const ticked = pending ?? clip.tracks.filter((t) => t.inMix).map((t) => t.index);
 
   async function toggle(index: number, on: boolean) {
+    // The switches are disabled while a change runs, so changes never overlap and the
+    // result is always the last choice.
+    if (pending !== null) return;
     const next = on ? [...ticked, index].sort((a, b) => a - b) : ticked.filter((i) => i !== index);
     setPending(next);
+    setToggling(index);
     setError(null);
     releaseFile();
     try {
@@ -68,10 +118,27 @@ export default function Player({ clip, onClose, onChanged, onDeleted }: Props) {
       setUnplayable(false);
       setVersion((v) => v + 1);
     } catch (e) {
-      setError(errorMessage(e));
+      setError({ kind: "mix", message: errorMessage(e) });
     } finally {
       setPending(null);
+      setToggling(null);
       setReleased(false); // the source comes back: the new version on success, else the old one
+    }
+  }
+
+  /** Draws the current frame onto the hold canvas; false when there is no frame to draw. */
+  function holdFrame(video: HTMLVideoElement): boolean {
+    const canvas = holdRef.current;
+    if (!canvas || !video.videoWidth || !video.videoHeight) return false;
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    try {
+      const context = canvas.getContext("2d");
+      if (!context) return false;
+      context.drawImage(video, 0, 0);
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -79,6 +146,8 @@ export default function Player({ clip, onClose, onChanged, onDeleted }: Props) {
     const video = videoRef.current;
     if (!video) return;
     resume.current = { time: video.currentTime, paused: video.paused };
+    awaitingSeek.current = false;
+    setHolding(holdFrame(video));
     video.pause();
     video.removeAttribute("src");
     video.load();
@@ -87,101 +156,208 @@ export default function Player({ clip, onClose, onChanged, onDeleted }: Props) {
 
   function onLoadedMetadata() {
     const video = videoRef.current;
+    if (!video) return;
+    setUnplayable(false);
+    if (video.videoWidth > 0 && video.videoHeight > 0) setRatio(video.videoWidth / video.videoHeight);
     const at = resume.current;
-    if (!video || !at) return;
+    if (!at) return;
     resume.current = null;
+    awaitingSeek.current = at.time > 0;
     video.currentTime = at.time;
     // Pausing now also stops autoplay from starting it again.
     if (at.paused) video.pause();
     else video.play().catch(() => {});
   }
 
+  function onLoadedData() {
+    if (!awaitingSeek.current) setHolding(false);
+  }
+
+  function onSeeked() {
+    if (!awaitingSeek.current) return;
+    awaitingSeek.current = false;
+    setHolding(false);
+  }
+
+  function showInFolder() {
+    setRevealError(null);
+    revealClip(clip.id).catch((e) => setRevealError(errorMessage(e)));
+  }
+
+  const date = new Date(clip.createdAt * 1000);
+  const mixBusy = pending !== null;
+
   return (
-    <div className="ow-modal-backdrop" onClick={onClose}>
-      <div
-        className="ow-player"
-        role="dialog"
-        aria-modal="true"
-        aria-label={clip.name}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="ow-player-head">
+    <div
+      ref={dialogRef}
+      className="ow-player"
+      role="dialog"
+      aria-modal="true"
+      aria-label={clip.name}
+      tabIndex={-1}
+    >
+      <div className="ow-player-head">
+        <button
+          type="button"
+          className="ow-icon-button ow-player-back"
+          aria-label="Close"
+          data-tip="Back to the library (Esc)"
+          onClick={onClose}
+        >
+          <BackIcon size={18} />
+        </button>
+        <div className="ow-player-heading">
           <h2 className="ow-player-title">{clip.name}</h2>
-          <div className="ow-row">
-            <button
-              type="button"
-              className="ow-button ow-button-danger"
-              disabled={confirmingDelete}
-              onClick={() => setConfirmingDelete(true)}
-            >
-              Delete
-            </button>
-            <button type="button" className="ow-button" onClick={onClose}>
-              Close
-            </button>
-          </div>
+          <span className="ow-player-sub">
+            {clip.gameName} · {dateFormat.format(date)}
+          </span>
         </div>
-        {confirmingDelete && (
-          <div className="ow-card-actions" role="group" aria-label="Confirm delete">
-            <span>Delete this clip? It goes to the Recycle Bin if the drive has one.</span>
-            <button
-              type="button"
-              className="ow-button ow-button-primary"
-              disabled={deleting}
-              onClick={() => void confirmDelete()}
-            >
-              Delete
-            </button>
-            <button type="button" className="ow-button" disabled={deleting} onClick={() => setConfirmingDelete(false)}>
-              Cancel
-            </button>
-          </div>
-        )}
-        {unplayable && (
-          <p className="ow-error" role="alert">
-            This clip could not be played: <span className="ow-path">{clip.path}</span>
-          </p>
-        )}
-        <video
-          ref={videoRef}
-          className="ow-player-video"
-          src={released ? undefined : `${convertFileSrc(clip.path)}?v=${version}`}
-          controls
-          autoPlay
-          hidden={unplayable}
-          onLoadedMetadata={() => {
-            setUnplayable(false);
-            onLoadedMetadata();
-          }}
-          // While the file is let go for a remix there is no source; that is not a failure.
-          onError={() => !released && setUnplayable(true)}
-        />
-        {clip.tracks.length > 0 && (
-          <fieldset className="ow-tracks">
-            <legend className="ow-label">Audio in this clip</legend>
-            {clip.tracks.map((t) => (
-              <label key={t.index} className="ow-track">
-                <input
-                  type="checkbox"
-                  checked={ticked.includes(t.index)}
-                  disabled={pending !== null}
-                  onChange={(e) => void toggle(t.index, e.target.checked)}
-                />
-                {t.label}
-              </label>
-            ))}
-            {pending !== null && (
-              <span className="ow-muted" role="status">
-                Updating audio…
+      </div>
+
+      <div className="ow-player-body">
+        <div className="ow-player-stage">
+          {unplayable ? (
+            <p className="ow-error" role="alert">
+              This clip could not be played: <span className="ow-path">{clip.path}</span>
+            </p>
+          ) : null}
+          <div
+            className="ow-video-frame"
+            data-testid="video-frame"
+            hidden={unplayable}
+            style={{ "--ratio": ratio } as CSSProperties}
+          >
+            <video
+              ref={videoRef}
+              className="ow-player-video"
+              src={released ? undefined : `${convertFileSrc(clip.path)}?v=${version}`}
+              poster={clip.thumbnailPath ? convertFileSrc(clip.thumbnailPath) : undefined}
+              controls
+              autoPlay
+              hidden={unplayable}
+              onLoadedMetadata={onLoadedMetadata}
+              onLoadedData={onLoadedData}
+              onSeeked={onSeeked}
+              // While the file is let go for a remix there is no source; that is not a failure.
+              onError={() => {
+                if (released) return;
+                setUnplayable(true);
+                setHolding(false);
+              }}
+            />
+            <canvas ref={holdRef} className="ow-video-hold" hidden={!holding} aria-hidden="true" />
+            {mixBusy && (
+              <span className="ow-video-busy" role="status">
+                <span className="ow-spinner" aria-hidden="true" />
+                Updating mix…
               </span>
             )}
-          </fieldset>
-        )}
-        {error && (
-          <p className="ow-error" role="alert">
-            {confirmingDelete ? "Could not delete the clip" : "Could not change the audio"}: {error}
-          </p>
-        )}
+          </div>
+        </div>
+
+        <aside className="ow-player-side" aria-label="Clip details">
+          {clip.tracks.length > 0 && (
+            <fieldset className="ow-panel" aria-busy={mixBusy}>
+              <legend className="ow-panel-title ow-sr-only">Audio in this clip</legend>
+              <span className="ow-panel-title" aria-hidden="true">
+                Audio tracks
+              </span>
+              <div className="ow-tracks">
+                {clip.tracks.map((t) => {
+                  const on = ticked.includes(t.index);
+                  return (
+                    <label key={t.index} className={on ? "ow-track is-on" : "ow-track"}>
+                      <span className="ow-track-icon" aria-hidden="true">
+                        {trackIcon(t.label)}
+                      </span>
+                      <span className="ow-track-label">{t.label}</span>
+                      <input
+                        type="checkbox"
+                        className="ow-switch"
+                        checked={on}
+                        disabled={mixBusy}
+                        aria-busy={toggling === t.index}
+                        onChange={(e) => void toggle(t.index, e.target.checked)}
+                      />
+                    </label>
+                  );
+                })}
+              </div>
+              <p className="ow-panel-note">Changes rewrite the clip's sound; the video is kept.</p>
+            </fieldset>
+          )}
+
+          <section className="ow-panel" aria-label="Details">
+            <span className="ow-panel-title" aria-hidden="true">
+              Details
+            </span>
+            <dl className="ow-facts-compact">
+              <dt>Length</dt>
+              <dd>{formatDuration(clip.durationMs)}</dd>
+              <dt>Size</dt>
+              <dd>{formatSize(clip.sizeBytes)}</dd>
+              <dt>Saved</dt>
+              <dd>{dateFormat.format(date)}</dd>
+              {clip.tags.length > 0 && (
+                <>
+                  <dt>Tags</dt>
+                  <dd className="ow-tags">
+                    {clip.tags.map((tag) => (
+                      <span key={tag} className="ow-tag ow-tag-static">
+                        {tag}
+                      </span>
+                    ))}
+                  </dd>
+                </>
+              )}
+            </dl>
+            {confirmingDelete ? (
+              <div className="ow-confirm ow-confirm-danger" role="group" aria-label="Confirm delete">
+                <span>Delete this clip? It goes to the Recycle Bin if the drive has one.</span>
+                <div className="ow-row">
+                  <button
+                    type="button"
+                    className="ow-button ow-button-small"
+                    disabled={deleting}
+                    onClick={() => setConfirmingDelete(false)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="ow-button ow-button-small ow-button-danger-fill"
+                    disabled={deleting}
+                    onClick={() => void confirmDelete()}
+                  >
+                    Delete
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="ow-player-actions">
+                <button type="button" className="ow-button" onClick={showInFolder}>
+                  <FolderIcon size={16} />
+                  Show in folder
+                </button>
+                <button type="button" className="ow-button ow-button-danger" onClick={() => setConfirmingDelete(true)}>
+                  <TrashIcon size={16} />
+                  Delete
+                </button>
+              </div>
+            )}
+            {revealError && (
+              <p className="ow-error" role="alert">
+                {revealError}
+              </p>
+            )}
+          </section>
+
+          {error && (
+            <p className="ow-error" role="alert">
+              {error.kind === "delete" ? "Could not delete the clip" : "Could not change the audio"}: {error.message}
+            </p>
+          )}
+        </aside>
       </div>
     </div>
   );
