@@ -621,6 +621,16 @@ describe("Settings", () => {
     await vi.waitFor(() => expect(lastUpdate()?.saveSound).toBe(false));
   });
 
+  it("turns the in-game notification off and on", async () => {
+    const user = userEvent.setup();
+    renderSettings();
+    const popup = screen.getByLabelText("Show a notification over the game when a clip is saved");
+    // Absent in settings from older versions: on.
+    expect(popup).toBeChecked();
+    await user.click(popup);
+    await vi.waitFor(() => expect(lastUpdate()?.ingameNotification).toBe(false));
+  });
+
   it("adds and removes ignored executables", async () => {
     const user = userEvent.setup();
     renderSettings();

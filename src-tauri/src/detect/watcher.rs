@@ -296,6 +296,7 @@ mod tests {
                 allowed_apps: Vec::new(),
             },
             save_sound: true,
+            ingame_notification: true,
         }
     }
 

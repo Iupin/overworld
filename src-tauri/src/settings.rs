@@ -35,6 +35,7 @@ impl Default for Settings {
             force_legacy_capture: false,
             audio: AudioSettings::default(),
             save_sound: true,
+            ingame_notification: true,
         }
     }
 }
@@ -233,6 +234,7 @@ mod tests {
         assert!(s.ignored_exes.is_empty());
         assert!(!s.force_legacy_capture);
         assert!(s.save_sound);
+        assert!(s.ingame_notification);
         assert_eq!(
             s.audio,
             AudioSettings {
@@ -299,6 +301,20 @@ mod tests {
         assert_eq!(s.clip_seconds, 90);
         assert_eq!(s.audio, AudioSettings::default());
         assert!(!dir.path().join("settings.json.bad").exists());
+    }
+
+    #[test]
+    fn file_without_the_ingame_notification_field_turns_it_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = settings_file(&dir);
+        let mut value = serde_json::to_value(Settings { ingame_notification: false, ..Settings::default() }).unwrap();
+        assert_eq!(value["ingameNotification"], serde_json::json!(false));
+        value.as_object_mut().unwrap().remove("ingameNotification");
+        value["saveSound"] = serde_json::json!(false);
+        fs::write(&file, value.to_string()).unwrap();
+        let s = load(&file);
+        assert!(s.ingame_notification);
+        assert!(!s.save_sound);
     }
 
     #[test]

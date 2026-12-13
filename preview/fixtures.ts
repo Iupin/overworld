@@ -99,6 +99,7 @@ export const settings: Settings = {
   forceLegacyCapture: false,
   audio: { microphone: "{mic-usb}", micVolume: 80, allowedApps: ["voicechat.exe"] },
   saveSound: true,
+  ingameNotification: true,
 };
 
 export const microphones: AudioDevice[] = [

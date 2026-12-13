@@ -521,6 +521,13 @@ export default function Settings({ settings, onChange, initialSection = "recordi
                 checked={settings.saveSound ?? true}
                 onChange={(on) => void setField("saveSound", on)}
               />
+              <SwitchSetting
+                id="settings-ingame-notification"
+                label="Show a notification over the game when a clip is saved"
+                description="A small card at the top left of the game's screen. Shows over windowed and borderless games, not exclusive full screen."
+                checked={settings.ingameNotification ?? true}
+                onChange={(on) => void setField("ingameNotification", on)}
+              />
             </div>
           </>
         )}

@@ -23,6 +23,7 @@ use tauri_plugin_notification::NotificationExt;
 
 use crate::applog;
 use crate::audio;
+use crate::chime;
 use crate::clips_move::{self, same_path, LibraryMoves, MoveJournal, PendingRepoints, SwitchDeps};
 use crate::detect::watcher;
 use crate::engine::{self, Engine, RecorderInit, Shell};
@@ -30,6 +31,7 @@ use crate::error::{AppError, Result};
 use crate::hotkey;
 use crate::library::names::remove_stale_recorder_temps;
 use crate::library::{Library, NewClip};
+use crate::notice::{self, LiveTheme, Route};
 use crate::platform;
 use crate::library::FileProbe;
 use crate::recorder::command::{clip_track_titles, probe_titles_args};
@@ -37,7 +39,8 @@ use crate::recorder::{self, Recorder, SavedClip};
 use crate::settings;
 use crate::theme;
 use crate::types::{
-    events, About, CaptureMode, Clip, ClipSaveFailed, Game, RecorderStatus, Settings, Theme,
+    events, About, CaptureMode, Clip, ClipSaveFailed, Game, InGameNotice, NoticeKind, RecorderStatus,
+    Settings, Theme,
 };
 use crate::updater;
 
@@ -237,6 +240,9 @@ impl Shell for TauriShell {
     }
 
     fn theme_changed(&self, theme: &Theme) {
+        if let Some(live) = self.app.try_state::<LiveTheme>() {
+            *lock(&live.0) = Some(theme.clone());
+        }
         let _ = self.app.emit(events::THEME_CHANGED, theme);
     }
 
@@ -313,6 +319,7 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
         allow_asset_dir(&handle, dir);
     }
     app.manage(hotkey::CurrentHotkey::default());
+    app.manage(LiveTheme::default());
     let hotkey_text = startup_hotkey(&settings).map(str::to_string);
     let setup_complete = settings.setup_complete;
     let autostart = settings.autostart;
@@ -326,6 +333,7 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
     app.manage(AppState::new(shared, library, engine, paths));
 
     build_tray(&handle)?;
+    notice::create(&handle);
     if !std::env::args().any(|a| a == MINIMIZED_ARG) {
         show_main_window(&handle);
     }
@@ -560,7 +568,7 @@ pub fn tooltip_for(status: &RecorderStatus) -> String {
 }
 
 /// Shows a Windows notification titled "Overworld". Notifications are silent: the save
-/// result has its own sound (see [`save_sound_alias`]), which Windows does not suppress
+/// result has its own sound (see [`save_sound`]), which Windows does not suppress
 /// during full-screen games the way it suppresses toasts.
 pub(crate) fn notify(app: &AppHandle, body: &str) {
     notify_titled(app, APP_NAME, body);
@@ -626,17 +634,38 @@ pub fn run_exclusive<T>(flag: &AtomicBool, f: impl FnOnce() -> Result<T>) -> Res
 pub fn save_clip_flow(app: &AppHandle) -> Result<Clip> {
     let state = state(app);
     let sound_on = state.as_ref().map_or(true, |s| s.settings().save_sound);
+    // The running game (before the save: a game that stops meanwhile still gets its card).
+    let in_game = state.as_ref().ok().and_then(|s| in_game_context(app, s));
     let result = state
         .map_err(SaveFailure::NotSaved)
         .and_then(|state| save_and_add(&state));
-    if let Some(alias) = save_sound_alias(sound_on, &result) {
-        platform::play_sound_alias(alias);
+    if let Some(wav) = save_sound(sound_on, &result) {
+        platform::play_wav(wav);
     }
+    let shown_in_game = in_game.is_some_and(|context| {
+        let (kind, title, message) = notice_content(&result);
+        let notice = InGameNotice {
+            id: 0,
+            kind,
+            title: title.to_string(),
+            game_name: Some(match &result {
+                Ok(clip) => clip.game_name.clone(),
+                Err(_) => context.game.name.clone(),
+            }),
+            duration_ms: result.as_ref().ok().map(|clip| clip.duration_ms),
+            message,
+            theme: context.theme,
+            show_ms: notice::SHOW_MS,
+        };
+        notice::show(app, notice, context.hwnd)
+    });
     match result {
         Ok(clip) => {
             let _ = app.emit(events::CLIP_SAVED, &clip);
             let _ = app.emit(events::LIBRARY_CHANGED, ());
-            notify(app, &format!("Clip saved — {}", clip.game_name));
+            if !shown_in_game {
+                notify(app, &format!("Clip saved — {}", clip.game_name));
+            }
             Ok(clip)
         }
         Err(failure) => {
@@ -647,13 +676,63 @@ pub fn save_clip_flow(app: &AppHandle) -> Result<Clip> {
                     message: message.clone(),
                 },
             );
-            notify(app, &message);
+            if !shown_in_game {
+                notify(app, &message);
+            }
             Err(match failure {
                 SaveFailure::NotSaved(e) => e,
                 SaveFailure::NotAdded { .. } => AppError::Io(io::Error::other(message)),
             })
         }
     }
+}
+
+/// What the in-game card needs about the running game.
+struct InGameContext {
+    game: Game,
+    hwnd: Option<isize>,
+    theme: Theme,
+}
+
+/// The running game, its window and its theme, when the save's feedback goes to the in-game
+/// card (see [`notice::route`]); `None` for a Windows notification.
+fn in_game_context(app: &AppHandle, state: &AppState) -> Option<InGameContext> {
+    let game = state.engine.current_game();
+    let route = notice::route(state.settings().ingame_notification, game.is_some(), notice::ready(app));
+    let game = game.filter(|_| route == Route::InGame)?;
+    let live = app.try_state::<LiveTheme>().and_then(|live| lock(&live.0).clone());
+    Some(InGameContext {
+        hwnd: state.engine.current_target_hwnd(),
+        theme: notice_theme(&game.id, live, &state.paths.theme_cache_dir),
+        game,
+    })
+}
+
+/// The card's theme: the live theme when it is the game's (what the main window shows), else
+/// the game's cached theme, else the default theme. Never fetches.
+fn notice_theme(game_id: &str, live: Option<Theme>, cache_dir: &Path) -> Theme {
+    live.filter(|t| t.game_id.as_deref() == Some(game_id))
+        .or_else(|| theme::cached(game_id, cache_dir))
+        .unwrap_or_else(theme::default_theme)
+}
+
+/// Kind, title and short message of the in-game card for a save's outcome.
+fn notice_content<T>(result: &std::result::Result<T, SaveFailure>) -> (NoticeKind, &'static str, Option<String>) {
+    match result {
+        Ok(_) => (NoticeKind::Saved, "Clip saved", None),
+        Err(SaveFailure::NotAdded { .. }) => (
+            NoticeKind::Saved,
+            "Clip saved",
+            Some("Not in the library yet; it appears after the next rescan.".into()),
+        ),
+        Err(failure) => (NoticeKind::Failed, "Clip not saved", Some(short_failure_message(failure))),
+    }
+}
+
+/// The failure message without the "Clip not saved: " prefix the card's title already says.
+fn short_failure_message(failure: &SaveFailure) -> String {
+    let message = save_failure_message(failure);
+    message.strip_prefix("Clip not saved: ").map(str::to_string).unwrap_or(message)
 }
 
 /// Why a save did not produce a library clip.
@@ -717,22 +796,16 @@ pub fn add_saved_clip(library: &Library, game: &Game, saved: SavedClip) -> Resul
     }
 }
 
-/// Windows sound event played when a clip is saved (in the default scheme "Windows Notify
-/// System Generic").
-const SAVED_SOUND: &str = "SystemNotification";
-/// Played when a save fails: a distinct event ("Critical Stop", "Windows Foreground").
-const SAVE_FAILED_SOUND: &str = "SystemHand";
-
-/// The sound for a save's outcome, if sounds are on: the saved sound whenever the clip file
-/// exists (also when only adding it to the library failed: the footage is safe), the
-/// failure sound when no clip was written.
-fn save_sound_alias<T>(
+/// The sound for a save's outcome, if sounds are on: our own chime whenever the clip file
+/// exists (also when only adding it to the library failed: the footage is safe), our own
+/// lower failure sound when no clip was written (see `chime.rs`).
+fn save_sound<T>(
     sound_on: bool,
     result: &std::result::Result<T, SaveFailure>,
-) -> Option<&'static str> {
+) -> Option<&'static [u8]> {
     sound_on.then_some(match result {
-        Ok(_) | Err(SaveFailure::NotAdded { .. }) => SAVED_SOUND,
-        Err(SaveFailure::NotSaved(_)) => SAVE_FAILED_SOUND,
+        Ok(_) | Err(SaveFailure::NotAdded { .. }) => chime::SAVED_WAV,
+        Err(SaveFailure::NotSaved(_)) => chime::FAILED_WAV,
     })
 }
 
@@ -1732,6 +1805,40 @@ mod tests {
     }
 
     #[test]
+    fn in_game_card_content_follows_the_outcome() {
+        let saved: std::result::Result<(), SaveFailure> = Ok(());
+        assert_eq!(notice_content(&saved), (NoticeKind::Saved, "Clip saved", None));
+        let off: std::result::Result<(), SaveFailure> =
+            Err(SaveFailure::NotSaved(AppError::RecordingOff("Recording is off: no encoder".into())));
+        assert_eq!(
+            notice_content(&off),
+            (NoticeKind::Failed, "Clip not saved", Some("Recording is off: no encoder".into()))
+        );
+        let no_folder: std::result::Result<(), SaveFailure> =
+            Err(SaveFailure::NotSaved(AppError::ClipsDirUnavailable(PathBuf::new())));
+        assert_eq!(notice_content(&no_folder).2.as_deref(), Some("no clips folder is set"));
+        let not_added: std::result::Result<(), SaveFailure> = Err(SaveFailure::NotAdded {
+            path: PathBuf::from(r"E:\Clips\Hades\Hades 1.mp4"),
+            error: AppError::InvalidInput("database is locked".into()),
+        });
+        let (kind, title, message) = notice_content(&not_added);
+        assert_eq!((kind, title), (NoticeKind::Saved, "Clip saved"));
+        assert!(message.is_some_and(|m| m.contains("next rescan")));
+    }
+
+    #[test]
+    fn the_card_uses_the_live_theme_of_the_game_else_its_cache_else_the_default() {
+        let cache = tempfile::tempdir().unwrap();
+        let mut live = theme::default_theme();
+        live.game_id = Some("steam:1".into());
+        live.accent = "#ff0000".into();
+        assert_eq!(notice_theme("steam:1", Some(live.clone()), cache.path()), live);
+        // The live theme of another game (or the default) is not used.
+        assert_eq!(notice_theme("steam:2", Some(live), cache.path()), theme::default_theme());
+        assert_eq!(notice_theme("steam:2", None, cache.path()), theme::default_theme());
+    }
+
+    #[test]
     fn save_sounds_are_distinct_and_follow_the_setting() {
         let saved: std::result::Result<(), SaveFailure> = Ok(());
         let failed: std::result::Result<(), SaveFailure> =
@@ -1740,13 +1847,14 @@ mod tests {
             path: PathBuf::from(r"E:\Clips\Hades\Hades 1.mp4"),
             error: AppError::InvalidInput("database is locked".into()),
         });
-        assert_eq!(save_sound_alias(true, &saved), Some(SAVED_SOUND));
-        assert_eq!(save_sound_alias(true, &failed), Some(SAVE_FAILED_SOUND));
-        assert_ne!(SAVED_SOUND, SAVE_FAILED_SOUND);
+        // Our own sounds, not Windows sound events.
+        assert_eq!(save_sound(true, &saved), Some(chime::SAVED_WAV));
+        assert_eq!(save_sound(true, &failed), Some(chime::FAILED_WAV));
+        assert_ne!(chime::SAVED_WAV, chime::FAILED_WAV);
         // The file exists: the footage is safe.
-        assert_eq!(save_sound_alias(true, &not_added), Some(SAVED_SOUND));
-        assert_eq!(save_sound_alias(false, &saved), None);
-        assert_eq!(save_sound_alias(false, &failed), None);
+        assert_eq!(save_sound(true, &not_added), Some(chime::SAVED_WAV));
+        assert_eq!(save_sound(false, &saved), None);
+        assert_eq!(save_sound(false, &failed), None);
     }
 
     #[test]

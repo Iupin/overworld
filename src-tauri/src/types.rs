@@ -24,6 +24,8 @@ pub mod events {
     /// minimised). WebView2 keeps `document.visibilityState` at "visible" in both cases, so
     /// the interface pauses its timers and animations on this instead.
     pub const MAIN_WINDOW_SHOWN: &str = "main-window-shown";
+    /// Payload: `InGameNotice`. Sent only to the in-game notification window.
+    pub const INGAME_NOTICE: &str = "ingame-notice";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -105,6 +107,10 @@ pub struct Settings {
     /// Play a short sound when a clip is saved or a save fails (default true; absent in
     /// files from older versions).
     pub save_sound: bool,
+    /// Show the in-game "Clip saved" card (a separate topmost window over the game) instead
+    /// of a Windows notification while a game is running (default true; absent in files
+    /// from older versions).
+    pub ingame_notification: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -235,6 +241,33 @@ pub struct ClipSaveFailed {
     pub message: String,
 }
 
+/// Whether an in-game notice reports a saved clip or a failed save.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum NoticeKind {
+    Saved,
+    Failed,
+}
+
+/// Payload of the `ingame-notice` event: what the in-game card shows.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct InGameNotice {
+    /// Increases with every notice; a new id restarts the card's animation.
+    pub id: u64,
+    pub kind: NoticeKind,
+    /// e.g. "Clip saved", "Clip not saved".
+    pub title: String,
+    pub game_name: Option<String>,
+    pub duration_ms: Option<i64>,
+    /// A short explanation (failures, or a clip not yet in the library).
+    pub message: Option<String>,
+    /// The game's theme (the default theme when it has none).
+    pub theme: Theme,
+    /// How long the card stays before it animates out.
+    pub show_ms: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,6 +315,26 @@ mod tests {
     fn detect_event_is_tagged_by_kind() {
         let value = serde_json::to_value(DetectEvent::GameStopped).unwrap();
         assert_eq!(value, json!({ "kind": "gameStopped" }));
+    }
+
+    #[test]
+    fn ingame_notice_serializes_camel_case() {
+        let notice = InGameNotice {
+            id: 3,
+            kind: NoticeKind::Saved,
+            title: "Clip saved".into(),
+            game_name: Some("Hades".into()),
+            duration_ms: Some(30_000),
+            message: None,
+            theme: crate::theme::default_theme(),
+            show_ms: 3600,
+        };
+        let value = serde_json::to_value(notice).unwrap();
+        assert_eq!(value["kind"], json!("saved"));
+        assert_eq!(value["gameName"], json!("Hades"));
+        assert_eq!(value["durationMs"], json!(30_000));
+        assert_eq!(value["showMs"], json!(3600));
+        assert_eq!(value["theme"]["gameId"], json!(null));
     }
 
     #[test]

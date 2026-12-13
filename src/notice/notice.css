@@ -1,0 +1,192 @@
+/* The in-game card: a glass card like the app's toasts, in the game's colours, at the top
+   left of a transparent window (src-tauri/src/notice.rs). The card's own variables override
+   the theme tokens from tokens.css. */
+
+html.ow-notice-page,
+.ow-notice-page body {
+  margin: 0;
+  background: transparent;
+  overflow: hidden;
+  /* The window is shown with a new theme each time: no cross-fade from the last one. */
+  transition: none;
+}
+.ow-notice-page body {
+  padding: 10px 16px 22px 10px;
+  font-family: var(--ow-font);
+  color: var(--ow-text);
+  user-select: none;
+  cursor: default;
+}
+
+.ow-notice {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--ow-space-3);
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 76px;
+  padding: var(--ow-space-3) var(--ow-space-4) var(--ow-space-3) var(--ow-space-3);
+  overflow: hidden;
+  border-radius: var(--ow-radius-lg);
+  border: 1px solid var(--ow-hairline-strong);
+  background: color-mix(in srgb, var(--ow-surface) 90%, var(--ow-dominant));
+  box-shadow: var(--ow-glass-sheen), 0 10px 24px rgb(0 0 0 / 0.45), 0 2px 6px rgb(0 0 0 / 0.3);
+  color: var(--ow-text);
+  animation: ow-notice-in var(--ow-dur-slow) var(--ow-ease) both;
+}
+.ow-notice.is-leaving {
+  animation: ow-notice-out 320ms var(--ow-ease-in-out) both;
+}
+
+/* A faint, darkened wash of the game's hero art behind the text. */
+.ow-notice-wash {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  background-size: cover;
+  background-position: center 30%;
+  opacity: 0.22;
+  filter: saturate(1.1);
+}
+.ow-notice-wash::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--ow-surface) 70%, transparent), color-mix(in srgb, var(--ow-surface) 92%, transparent));
+}
+.ow-notice > :not(.ow-notice-wash) {
+  position: relative;
+  z-index: 1;
+}
+
+.ow-notice-art {
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  overflow: hidden;
+  border-radius: 12px;
+  box-shadow: 0 0 0 1px var(--ow-hairline-strong), 0 2px 8px rgb(0 0 0 / 0.35);
+}
+.ow-notice-art img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.ow-notice-art svg {
+  width: 100%;
+  height: 100%;
+}
+
+.ow-notice-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.ow-notice-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--ow-font-display);
+  font-size: var(--ow-fs-md);
+  font-weight: 650;
+  line-height: 1.25;
+}
+.ow-notice-icon {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--ow-ok) 22%, transparent);
+  color: var(--ow-ok);
+}
+.ow-notice-icon svg {
+  width: 13px;
+  height: 13px;
+}
+.ow-notice-detail,
+.ow-notice-message {
+  overflow: hidden;
+  color: var(--ow-text-muted);
+  font-size: var(--ow-fs-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ow-notice-message {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+}
+
+.ow-notice-brand {
+  align-self: start;
+  width: 18px;
+  height: 18px;
+  opacity: 0.9;
+}
+.ow-notice-brand svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* Time left, as a thin accent line along the bottom edge. */
+.ow-notice-progress {
+  position: absolute !important;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--ow-accent);
+  opacity: 0.8;
+  transform-origin: left;
+  animation: ow-notice-progress var(--ow-notice-show, 3600ms) linear both;
+}
+
+/* Failure: the danger style. */
+.ow-notice.is-failed {
+  border-color: var(--ow-warn-line);
+}
+.ow-notice.is-failed .ow-notice-icon {
+  background: var(--ow-warn-soft);
+  color: var(--ow-warn);
+}
+.ow-notice.is-failed .ow-notice-progress {
+  background: var(--ow-warn);
+}
+
+@keyframes ow-notice-in {
+  from {
+    opacity: 0;
+    transform: translateX(-16px) scale(0.97);
+  }
+}
+@keyframes ow-notice-out {
+  to {
+    opacity: 0;
+    transform: translateX(-12px) scale(0.98);
+  }
+}
+@keyframes ow-notice-progress {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ow-notice,
+  .ow-notice.is-leaving {
+    animation-duration: 1ms;
+  }
+  .ow-notice-progress {
+    animation: none;
+  }
+}

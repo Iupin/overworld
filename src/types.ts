@@ -55,6 +55,9 @@ export interface Settings {
   audio: AudioSettings;
   /** Play a short sound when a clip is saved or a save fails. Absent = true. */
   saveSound?: boolean;
+  /** Show the "Clip saved" card over the running game instead of a Windows notification.
+   *  Absent = true. */
+  ingameNotification?: boolean;
 }
 
 export interface AudioSettings {
@@ -137,6 +140,21 @@ export interface About {
   ffmpegSourceUrl: string;
   /** True when the modes are Monitor / System. */
   legacyCapture: boolean;
+}
+
+/** Payload of the `ingame-notice` event (sent only to the in-game notification window). */
+export interface InGameNotice {
+  /** Increases with every notice; a new id restarts the card's animation. */
+  id: number;
+  kind: "saved" | "failed";
+  title: string;
+  gameName: string | null;
+  durationMs: number | null;
+  message: string | null;
+  /** The game's theme (the default theme when it has none). */
+  theme: Theme;
+  /** How long the card stays before it animates out. */
+  showMs: number;
 }
 
 /** Payload of the `clip-save-failed` event. */

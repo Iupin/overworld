@@ -3,6 +3,7 @@
 pub mod app;
 pub mod applog;
 pub mod audio;
+pub mod chime;
 pub mod clips_move;
 pub mod commands;
 pub mod detect;
@@ -11,6 +12,7 @@ pub mod engine;
 pub mod error;
 pub mod hotkey;
 pub mod library;
+pub mod notice;
 pub mod platform;
 pub mod recorder;
 pub mod settings;

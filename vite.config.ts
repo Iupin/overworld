@@ -1,4 +1,5 @@
 /// <reference types="vitest/config" />
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
@@ -18,6 +19,13 @@ export default defineConfig({
   envPrefix: ["VITE_", "TAURI_ENV_*"],
   build: {
     target: "chrome105",
+    // Two pages: the app, and the in-game notification window's small page (no React).
+    rollupOptions: {
+      input: {
+        main: fileURLToPath(new URL("./index.html", import.meta.url)),
+        notice: fileURLToPath(new URL("./notice.html", import.meta.url)),
+      },
+    },
   },
   test: {
     environment: "jsdom",

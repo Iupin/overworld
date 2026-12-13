@@ -241,6 +241,13 @@ impl<R: Recording> Engine<R> {
         lock(&self.target).as_ref().map(|t| t.pid)
     }
 
+    /// The window handle of the current game's capture target, if a game is current (used
+    /// only to ask which monitor the game is on).
+    pub fn current_target_hwnd(&self) -> Option<isize> {
+        lock(&self.current).as_ref()?;
+        lock(&self.target).as_ref().map(|t| t.hwnd)
+    }
+
     /// The exe of the current game's capture target, if a game is current.
     pub fn current_target_exe(&self) -> Option<std::path::PathBuf> {
         lock(&self.current).as_ref()?;
