@@ -553,3 +553,20 @@ passed, 50 ignored; `cargo clippy --all-targets` no warnings; `npm run tauri bui
 signed-update installer. Not verified on screen: window drag, snap and edge resize of the
 undecorated window, the theme cross-fade with a real game, and the hover preview in WebView2
 (manual checklist U1–U8).
+
+### UI refresh: fix round 1 (review findings)
+
+- Starting hidden in the tray (`--minimized`, the autostart default) no longer leaves the page
+  believing it is shown: it asks the window once at start-up; window focus counts as shown.
+  Transitions are off while hidden.
+- The header's Save clip honours the hotkey and tray's save-in-progress flag (`SaveInProgress`
+  error; the flag is released after success, failure or a panic).
+- Player: track switches use `aria-disabled` during a remix, so keyboard focus stays; the last
+  frame is held until the remixed file has loaded or failed; a load error keeps the frame's box
+  with the message inside; the player takes focus only once when it opens.
+- Wording ("switched on"), a fictional name in a comment, a manual-checklist line for the
+  maximised frameless window, and the visibility state reset after every test.
+
+The app was not started in this round. Verification: `npm test` 211 passed (17 files); `npx tsc
+--noEmit` clean; `cargo test --lib` 470 passed, 50 ignored; `cargo clippy --all-targets` no
+warnings; `npm run tauri build` produced the installer.

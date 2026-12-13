@@ -1052,7 +1052,8 @@ installed app's profile or its autostart entry.
   before, so the window still hides to the tray. Only the four window permissions this needs
   were added to the capability.
 - **Header, sidebar, views.** A header shows the current game, its status and a **Save clip**
-  button that calls the existing `save_clip_now` command (the tray's flow); an icon sidebar
+  button that calls the existing `save_clip_now` command (the tray's flow, behind the same
+  save-in-progress guard as the hotkey and the tray, so two saves never run at once); an icon sidebar
   replaces the game list; Settings is split into sections with a keyboard-operable tab list; the
   player is a full view with a track mixer; save results appear as in-window toasts.
 - **Mix changes keep the player's shape.** The video frame takes its aspect ratio from the
@@ -1066,7 +1067,11 @@ installed app's profile or its autostart entry.
   refreshing while the window is hidden to the tray or minimised; reduced motion turns
   transitions off. WebView2 keeps `document.visibilityState` at "visible" in both cases (seen in
   a smoke run), so Rust emits `main-window-shown` (false on close-to-tray and minimise, true on
-  show and restore) and the interface treats it like a hidden document.
+  show and restore) and the interface treats it like a hidden document. No event says that the
+  app started hidden in the tray (autostart), so the page also asks the window once at start-up
+  (`isVisible`, `isMinimized`); a report arriving meanwhile wins, and window focus always counts
+  as shown, so a missed event cannot leave the page paused. Transitions, including the theme
+  cross-fade, are off while hidden.
 - **No dependencies.** No UI library, CSS framework, web font or icon font: system fonts
   (Segoe UI Variable) and inline SVG icons.
 
