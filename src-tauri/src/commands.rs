@@ -82,7 +82,7 @@ pub async fn get_theme(app: AppHandle, game_id: Option<String>) -> Result<Theme>
 
 #[tauri::command]
 pub async fn save_clip_now(app: AppHandle) -> Result<Clip> {
-    blocking(move || app::save_clip_flow(&app)).await
+    blocking(move || app::save_clip_exclusive(&app)).await
 }
 
 #[tauri::command]

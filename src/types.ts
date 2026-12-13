@@ -155,7 +155,9 @@ export type AppErrorKind =
   | "hotkeyTaken"
   | "notImplemented"
   /** Recording is off; the message says why (e.g. "Finish setup first"). */
-  | "recordingOff";
+  | "recordingOff"
+  /** Another save (hotkey, tray or the header button) is still running. */
+  | "saveInProgress";
 
 /** What a rejected command promise carries (Rust `AppError`). */
 export interface AppError {

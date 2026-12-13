@@ -29,6 +29,9 @@ pub enum AppError {
     /// to the user as it is (e.g. "Finish setup first").
     #[error("{0}")]
     RecordingOff(String),
+    /// A save was asked for while another one (hotkey, tray or header button) is running.
+    #[error("a clip is already being saved")]
+    SaveInProgress,
 }
 
 pub type Result<T> = std::result::Result<T, AppError>;
@@ -47,6 +50,7 @@ impl AppError {
             AppError::HotkeyTaken(_) => "hotkeyTaken",
             AppError::NotImplemented => "notImplemented",
             AppError::RecordingOff(_) => "recordingOff",
+            AppError::SaveInProgress => "saveInProgress",
         }
     }
 }
@@ -71,6 +75,15 @@ mod tests {
         assert_eq!(
             value,
             json!({ "kind": "hotkeyTaken", "message": "hotkey Alt+F10 is already in use" })
+        );
+    }
+
+    #[test]
+    fn save_in_progress_serializes() {
+        let value = serde_json::to_value(AppError::SaveInProgress).unwrap();
+        assert_eq!(
+            value,
+            json!({ "kind": "saveInProgress", "message": "a clip is already being saved" })
         );
     }
 

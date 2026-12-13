@@ -582,21 +582,41 @@ fn notify_titled(app: &AppHandle, title: &str, body: &str) {
 /// own. A press while a save is still running is ignored.
 pub fn trigger_save(app: &AppHandle) {
     let Ok(state) = state(app) else { return };
-    if state.saving.swap(true, Ordering::SeqCst) {
+    if state.saving.load(Ordering::SeqCst) {
         return;
     }
     let handle = app.clone();
-    let spawned = std::thread::Builder::new()
+    let _ = std::thread::Builder::new()
         .name("overworld-save".into())
         .spawn(move || {
-            let _ = save_clip_flow(&handle);
-            if let Ok(state) = self::state(&handle) {
-                state.saving.store(false, Ordering::SeqCst);
-            }
+            // A press that races another save is refused here, silently as before.
+            let _ = save_clip_exclusive(&handle);
         });
-    if spawned.is_err() {
-        state.saving.store(false, Ordering::SeqCst);
+}
+
+/// [`save_clip_flow`] unless another save is running, in which case
+/// [`AppError::SaveInProgress`] (and no sound or notification). The hotkey, the tray and the
+/// header's Save clip button all come through here, so they never save the same moment twice.
+pub fn save_clip_exclusive(app: &AppHandle) -> Result<Clip> {
+    let state = state(app)?;
+    run_exclusive(&state.saving, || save_clip_flow(app))
+}
+
+/// Runs `f` while holding `flag`, or returns [`AppError::SaveInProgress`] without running it
+/// if the flag is already held. The flag is released afterwards whatever happens, also when
+/// `f` fails or panics.
+pub fn run_exclusive<T>(flag: &AtomicBool, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    struct Release<'a>(&'a AtomicBool);
+    impl Drop for Release<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
     }
+    if flag.swap(true, Ordering::SeqCst) {
+        return Err(AppError::SaveInProgress);
+    }
+    let _release = Release(flag);
+    f()
 }
 
 /// Saves the last N seconds and adds the clip to the library, then emits `clip-saved` and
@@ -1251,6 +1271,55 @@ pub fn parse_duration_ms(stderr: &str) -> Option<i64> {
     let seconds =
         h.parse::<f64>().ok()? * 3600.0 + m.parse::<f64>().ok()? * 60.0 + s.parse::<f64>().ok()?;
     Some((seconds * 1000.0).round() as i64)
+}
+
+#[cfg(test)]
+mod save_guard_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn a_second_save_while_one_runs_is_refused_without_running() {
+        let flag = AtomicBool::new(true);
+        let mut ran = false;
+        let result: Result<()> = run_exclusive(&flag, || {
+            ran = true;
+            Ok(())
+        });
+        assert!(matches!(result, Err(AppError::SaveInProgress)));
+        assert!(!ran);
+        assert!(flag.load(Ordering::SeqCst), "the running save still owns the flag");
+    }
+
+    #[test]
+    fn the_flag_is_held_during_the_save_and_released_after_success() {
+        let flag = AtomicBool::new(false);
+        let result = run_exclusive(&flag, || {
+            assert!(flag.load(Ordering::SeqCst));
+            Ok(7)
+        });
+        assert_eq!(result.unwrap(), 7);
+        assert!(!flag.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn the_flag_is_released_after_a_failed_save() {
+        let flag = AtomicBool::new(false);
+        let result: Result<()> = run_exclusive(&flag, || Err(AppError::NotRecording));
+        assert!(matches!(result, Err(AppError::NotRecording)));
+        assert!(!flag.load(Ordering::SeqCst));
+        assert!(run_exclusive(&flag, || Ok(())).is_ok(), "the next save may run");
+    }
+
+    #[test]
+    fn the_flag_is_released_if_the_save_panics() {
+        let flag = AtomicBool::new(false);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: Result<()> = run_exclusive(&flag, || panic!("save blew up (expected by this test)"));
+        }));
+        assert!(outcome.is_err());
+        assert!(!flag.load(Ordering::SeqCst));
+    }
 }
 
 #[cfg(test)]
