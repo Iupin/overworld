@@ -1,12 +1,15 @@
 // A clip tile in the library grid: thumbnail (opens the player), click-to-rename name,
-// duration, date, tags, "Show in folder" and delete with confirmation.
+// duration, date, tags, "Show in folder" and delete with confirmation. Right-click, the
+// Menu key, Shift+F10 or the "More" button open a menu with the same actions; Delete on the
+// focused card asks to delete it.
 
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { useState, type KeyboardEvent } from "react";
+import { useCallback, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 import { deleteClip, renameClip, revealClip, setClipTags } from "../api";
 import { errorMessage } from "../lib/errors";
 import { formatDuration } from "../lib/filter";
 import type { Clip } from "../types";
+import ContextMenu, { type MenuItem } from "./ContextMenu";
 import TagEditor from "./TagEditor";
 
 interface Props {
@@ -25,6 +28,8 @@ export default function ClipCard({ clip, allTags, onOpen, onChanged, onDeleted }
   const [saving, setSaving] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null);
+  const card = useRef<HTMLElement>(null);
 
   async function run<T>(action: () => Promise<T>): Promise<T | undefined> {
     setError(null);
@@ -77,8 +82,68 @@ export default function ClipCard({ clip, allTags, onOpen, onChanged, onDeleted }
     if (done) onDeleted(clip.id);
   }
 
+  // Focus goes back to the card; a chosen item may then move it on (Rename, Edit tags).
+  const closeMenu = useCallback(() => {
+    setMenuAt(null);
+    card.current?.focus();
+  }, []);
+
+  function showInFolder() {
+    void run(() => revealClip(clip.id));
+  }
+
+  function editTags() {
+    card.current?.querySelector<HTMLInputElement>(".ow-tag-input")?.focus();
+  }
+
+  const menuItems: MenuItem[] = [
+    { label: "Play", onSelect: onOpen },
+    { label: "Rename", onSelect: () => setEditing(clip.name) },
+    { label: "Edit tags", onSelect: editTags },
+    { label: "Show in folder", onSelect: showInFolder },
+    { label: "Delete", onSelect: () => setConfirmingDelete(true), danger: true },
+  ];
+
+  /** Opens the menu at the card's top-left corner (keyboard), or at `at` (pointer). */
+  function openMenu(at?: { x: number; y: number }) {
+    if (at) {
+      setMenuAt(at);
+      return;
+    }
+    const box = card.current?.getBoundingClientRect();
+    setMenuAt({ x: (box?.left ?? 0) + 12, y: (box?.top ?? 0) + 12 });
+  }
+
+  function onContextMenu(e: MouseEvent<HTMLElement>) {
+    // Text fields keep the system's edit menu (copy, paste).
+    if ((e.target as HTMLElement).closest("input, textarea")) return;
+    e.preventDefault();
+    openMenu({ x: e.clientX, y: e.clientY });
+  }
+
+  function onCardKey(e: KeyboardEvent<HTMLElement>) {
+    if (e.target !== e.currentTarget) return;
+    if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) {
+      e.preventDefault();
+      openMenu();
+    } else if (e.key === "Delete") {
+      e.preventDefault();
+      setConfirmingDelete(true);
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      onOpen();
+    }
+  }
+
   return (
-    <article className="ow-card" aria-label={clip.name}>
+    <article
+      ref={card}
+      className="ow-card"
+      aria-label={clip.name}
+      tabIndex={0}
+      onContextMenu={onContextMenu}
+      onKeyDown={onCardKey}
+    >
       <button type="button" className="ow-thumb" aria-label={`Play ${clip.name}`} onClick={onOpen}>
         {clip.thumbnailPath && <img src={convertFileSrc(clip.thumbnailPath)} alt="" loading="lazy" />}
         <span className="ow-duration">{formatDuration(clip.durationMs)}</span>
@@ -134,13 +199,35 @@ export default function ClipCard({ clip, allTags, onOpen, onChanged, onDeleted }
           </div>
         ) : (
           <div className="ow-card-actions">
-            <button type="button" className="ow-button" onClick={() => void run(() => revealClip(clip.id))}>
+            <button type="button" className="ow-button" onClick={showInFolder}>
               Show in folder
             </button>
-            <button type="button" className="ow-button" onClick={() => setConfirmingDelete(true)}>
+            <button type="button" className="ow-button ow-button-danger" onClick={() => setConfirmingDelete(true)}>
               Delete
             </button>
+            <button
+              type="button"
+              className="ow-button ow-card-more"
+              aria-label={`More actions for ${clip.name}`}
+              aria-haspopup="menu"
+              title="More actions"
+              onClick={(e) => {
+                const box = e.currentTarget.getBoundingClientRect();
+                openMenu({ x: box.left, y: box.bottom + 4 });
+              }}
+            >
+              ⋯
+            </button>
           </div>
+        )}
+        {menuAt && (
+          <ContextMenu
+            label={`Actions for ${clip.name}`}
+            items={menuItems}
+            x={menuAt.x}
+            y={menuAt.y}
+            onClose={closeMenu}
+          />
         )}
         {error && (
           <p className="ow-error" role="alert">

@@ -64,6 +64,8 @@ profile then live there, and autostart is left alone). The log is
 |---|------|----------|--------|
 | 22 | Rename a clip, tag it, filter by the tag, sort by each key | All work; the file is renamed on disk | NOT RUN — for the owner (needs clicks; covered by UI and library unit tests) |
 | 23 | Delete a clip | The confirmation says it goes to the Recycle Bin if the drive has one; it does | NOT RUN — for the owner |
+| 23a | Right-click a clip card; also select a card with Tab and press the Menu key (or Shift+F10); also click its ⋯ button | Overworld's own menu (Play, Rename, Edit tags, Show in folder, Delete) opens inside the window; arrows and Enter choose; Escape or a click elsewhere closes it; "Show in folder" opens Explorer with the file selected. Right-click anywhere else shows no Back/Reload/Inspect menu; right-click in a text field still offers copy and paste | NOT RUN — for the owner (covered by UI tests) |
+| 23b | Delete a clip from the card's Delete button, from the player's Delete button, and with the Delete key on a selected card | Each asks for confirmation first; the clip goes to the Recycle Bin | NOT RUN — for the owner (covered by UI tests) |
 | 24 | Clips folder on a drive that is unplugged or full at save time (Review Focus 2) | Failure notification; recording continues; the next save works once fixed | NOT RUN — for the owner |
 | 25 | Move the clips folder (with and without moving files) | Clips follow; the library points at the new files |
 | 25a | Change the clips folder with **Don't move**, restart Overworld, play an old clip | It plays (it does not show a blank player) | NOT RUN — for the owner. The folder list is unit-tested (`playable_folders_are_the_existing_parents_of_the_clips_game_folders`) | NOT RUN — for the owner |

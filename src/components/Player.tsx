@@ -1,8 +1,9 @@
-// Clip playback in a modal, with the choice of which audio tracks are in the clip's mix.
+// Clip playback in a modal, with the choice of which audio tracks are in the clip's mix, and
+// Delete (with the same confirmation as the card).
 
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
-import { setClipMix } from "../api";
+import { deleteClip, setClipMix } from "../api";
 import { errorMessage } from "../lib/errors";
 import type { Clip } from "../types";
 
@@ -11,9 +12,11 @@ interface Props {
   onClose: () => void;
   /** Receives the clip returned by setClipMix. */
   onChanged: (clip: Clip) => void;
+  /** Called after the clip was deleted (the player is then closed by its owner). */
+  onDeleted?: (id: number) => void;
 }
 
-export default function Player({ clip, onClose, onChanged }: Props) {
+export default function Player({ clip, onClose, onChanged, onDeleted }: Props) {
   const videoRef = useRef<HTMLVideoElement>(null);
   // Bumped after each remix: the file on disk was rewritten, so the source must not be cached.
   const [version, setVersion] = useState(0);
@@ -26,6 +29,23 @@ export default function Player({ clip, onClose, onChanged }: Props) {
   const [error, setError] = useState<string | null>(null);
   // The video failed to load (file gone, unreadable, or outside what the app may read).
   const [unplayable, setUnplayable] = useState(false);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+
+  async function confirmDelete() {
+    setDeleting(true);
+    setError(null);
+    try {
+      releaseFile();
+      await deleteClip(clip.id);
+      onDeleted?.(clip.id);
+    } catch (e) {
+      setError(errorMessage(e));
+      setReleased(false);
+    } finally {
+      setDeleting(false);
+    }
+  }
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -87,10 +107,36 @@ export default function Player({ clip, onClose, onChanged }: Props) {
       >
         <div className="ow-player-head">
           <h2 className="ow-player-title">{clip.name}</h2>
-          <button type="button" className="ow-button" onClick={onClose}>
-            Close
-          </button>
+          <div className="ow-row">
+            <button
+              type="button"
+              className="ow-button ow-button-danger"
+              disabled={confirmingDelete}
+              onClick={() => setConfirmingDelete(true)}
+            >
+              Delete
+            </button>
+            <button type="button" className="ow-button" onClick={onClose}>
+              Close
+            </button>
+          </div>
         </div>
+        {confirmingDelete && (
+          <div className="ow-card-actions" role="group" aria-label="Confirm delete">
+            <span>Delete this clip? It goes to the Recycle Bin if the drive has one.</span>
+            <button
+              type="button"
+              className="ow-button ow-button-primary"
+              disabled={deleting}
+              onClick={() => void confirmDelete()}
+            >
+              Delete
+            </button>
+            <button type="button" className="ow-button" disabled={deleting} onClick={() => setConfirmingDelete(false)}>
+              Cancel
+            </button>
+          </div>
+        )}
         {unplayable && (
           <p className="ow-error" role="alert">
             This clip could not be played: <span className="ow-path">{clip.path}</span>
@@ -133,7 +179,7 @@ export default function Player({ clip, onClose, onChanged }: Props) {
         )}
         {error && (
           <p className="ow-error" role="alert">
-            Could not change the audio: {error}
+            {confirmingDelete ? "Could not delete the clip" : "Could not change the audio"}: {error}
           </p>
         )}
       </div>

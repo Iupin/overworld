@@ -300,6 +300,138 @@ describe("Library", () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
+  // ---- the clip menu ----
+
+  const menuItems = () => within(screen.getByRole("menu")).getAllByRole("menuitem").map((i) => i.textContent);
+
+  it("opens the clip menu on right-click with every action, and Escape closes it", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    const card = screen.getByRole("article", { name: "Chase" });
+    const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 40, clientY: 50 });
+    act(() => {
+      card.dispatchEvent(event);
+    });
+    expect(event.defaultPrevented).toBe(true);
+    expect(screen.getByRole("menu", { name: "Actions for Chase" })).toBeInTheDocument();
+    expect(menuItems()).toEqual(["Play", "Rename", "Edit tags", "Show in folder", "Delete"]);
+    expect(screen.getByRole("menuitem", { name: "Play" })).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(card).toHaveFocus();
+  });
+
+  it("opens the clip menu from the keyboard and moves through it with the arrow keys", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    const card = screen.getByRole("article", { name: "Chase" });
+    card.focus();
+    await user.keyboard("{Shift>}{F10}{/Shift}");
+    expect(screen.getByRole("menuitem", { name: "Play" })).toHaveFocus();
+    await user.keyboard("{ArrowDown}{ArrowDown}");
+    expect(screen.getByRole("menuitem", { name: "Edit tags" })).toHaveFocus();
+    await user.keyboard("{ArrowUp}{ArrowUp}{ArrowUp}");
+    expect(screen.getByRole("menuitem", { name: "Delete" })).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(within(card).getByRole("group", { name: "Confirm delete" })).toBeInTheDocument();
+    expect(deleteClip).not.toHaveBeenCalled();
+
+    await user.click(within(card).getByRole("button", { name: "Cancel" }));
+    card.focus();
+    await user.keyboard("{ContextMenu}");
+    expect(screen.getByRole("menu", { name: "Actions for Chase" })).toBeInTheDocument();
+  });
+
+  it("closes the clip menu on a click outside it", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.click(screen.getByRole("button", { name: "More actions for Chase" }));
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    await user.click(screen.getByRole("heading", { name: "Library" }));
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+  });
+
+  it("runs each menu action through the card's own code path", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    const card = screen.getByRole("article", { name: "Chase" });
+    const choose = async (label: string) => {
+      await user.click(within(card).getByRole("button", { name: "More actions for Chase" }));
+      await user.click(screen.getByRole("menuitem", { name: label }));
+    };
+
+    await choose("Show in folder");
+    expect(revealClip).toHaveBeenCalledWith(2);
+
+    await choose("Rename");
+    expect(within(card).getByLabelText("Clip name")).toHaveFocus();
+    await user.keyboard("{Escape}");
+
+    await choose("Edit tags");
+    expect(within(card).getByLabelText("Add tag")).toHaveFocus();
+
+    await choose("Delete");
+    await user.click(within(within(card).getByRole("group", { name: "Confirm delete" })).getByRole("button", { name: "Delete" }));
+    expect(deleteClip).toHaveBeenCalledWith(2);
+    await vi.waitFor(() => expect(cardNames()).toEqual(["Boss run", "Warthog"]));
+
+    const boss = screen.getByRole("article", { name: "Boss run" });
+    await user.click(within(boss).getByRole("button", { name: "More actions for Boss run" }));
+    await user.click(screen.getByRole("menuitem", { name: "Play" }));
+    expect(screen.getByRole("dialog", { name: "Boss run" })).toBeInTheDocument();
+  });
+
+  it("keeps the system menu inside a card's text fields", async () => {
+    await renderLibrary();
+    const card = screen.getByRole("article", { name: "Chase" });
+    const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+    act(() => {
+      within(card).getByLabelText("Add tag").dispatchEvent(event);
+    });
+    expect(event.defaultPrevented).toBe(false);
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+  });
+
+  it("shows Delete on every card without hovering, and the Delete key asks to delete", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    for (const card of screen.getAllByRole("article")) {
+      expect(within(card).getByRole("button", { name: "Delete" })).toBeVisible();
+    }
+    const card = screen.getByRole("article", { name: "Warthog" });
+    card.focus();
+    await user.keyboard("{Delete}");
+    const confirm = within(card).getByRole("group", { name: "Confirm delete" });
+    await user.click(within(confirm).getByRole("button", { name: "Delete" }));
+    expect(deleteClip).toHaveBeenCalledWith(3);
+  });
+
+  it("the Delete key in a card's text field does not ask to delete", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    const card = screen.getByRole("article", { name: "Chase" });
+    await user.type(within(card).getByLabelText("Add tag"), "ab{ArrowLeft}{Delete}");
+    expect(within(card).queryByRole("group", { name: "Confirm delete" })).not.toBeInTheDocument();
+  });
+
+  it("deletes from the player after confirmation and closes it", async () => {
+    const onLibraryMutated = vi.fn();
+    const user = userEvent.setup();
+    await renderLibrary(null, onLibraryMutated);
+    await user.click(screen.getByRole("button", { name: "Play Chase" }));
+    const dialog = screen.getByRole("dialog", { name: "Chase" });
+    await user.click(within(dialog).getByRole("button", { name: "Delete" }));
+    expect(deleteClip).not.toHaveBeenCalled();
+    const confirm = within(dialog).getByRole("group", { name: "Confirm delete" });
+    expect(confirm).toHaveTextContent("Delete this clip? It goes to the Recycle Bin if the drive has one.");
+    await user.click(within(confirm).getByRole("button", { name: "Delete" }));
+    expect(deleteClip).toHaveBeenCalledWith(2);
+    await vi.waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(cardNames()).toEqual(["Boss run", "Warthog"]);
+    expect(onLibraryMutated).toHaveBeenCalled();
+  });
+
   it("shows the empty state with the hotkey from settings", async () => {
     vi.mocked(listClips).mockResolvedValue([]);
     render(<Library gameId={null} />);

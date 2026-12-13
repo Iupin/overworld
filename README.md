@@ -177,8 +177,13 @@ tags. The list on the left shows your games; choose one to see only its clips.
   tags. A clip must have all the selected tags.
 - **Sort:** Newest, Oldest, Name (A–Z), Name (Z–A), Longest, Shortest.
 - **Show in folder:** opens File Explorer with the clip selected.
-- **Delete:** asks for confirmation, then deletes the clip. The file goes to the Recycle Bin
-  if its drive has one.
+- **Delete:** the **Delete** button on every clip, the **Delete** button in the player, or the
+  Delete key on a selected clip. It asks for confirmation, then deletes the clip. The file goes
+  to the Recycle Bin if its drive has one.
+- **Clip menu:** right-click a clip, or press the Menu key or Shift+F10 on a selected clip, or
+  click its **⋯** button, for Play, Rename, Edit tags, Show in folder and Delete. Use the arrow
+  keys and Enter to choose; Escape or a click elsewhere closes it. Text fields keep Windows'
+  own copy-and-paste menu; elsewhere the browser's right-click menu does not appear.
 
 The library rescans the clips folder when the app starts and when its window gets focus.
 Clips you delete by hand disappear from it. MP4 files you put into a game's folder are added

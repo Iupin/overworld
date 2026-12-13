@@ -198,7 +198,18 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
         </div>
       )}
 
-      {playing && <Player key={playing.id} clip={playing} onClose={closePlayer} onChanged={onChanged} />}
+      {playing && (
+        <Player
+          key={playing.id}
+          clip={playing}
+          onClose={closePlayer}
+          onChanged={onChanged}
+          onDeleted={(id) => {
+            closePlayer();
+            onDeleted(id);
+          }}
+        />
+      )}
     </section>
   );
 }
