@@ -163,8 +163,10 @@ length). If the recording holds less than N seconds, what exists is saved.
 - **A card over the game.** While a game runs, a small "Clip saved" card with the game's name,
   artwork and clip length appears at the top left of the screen the game is on, in the game's
   colours, for about four seconds (a failed save shows "Clip not saved" and why). It never
-  takes the focus from the game, lets clicks through, and is never recorded in clips. It
-  shows over windowed and borderless games, not over exclusive full screen. Turn it off in
+  takes the focus from the game, lets clicks through, and is not recorded in clips (Windows
+  excludes it from capture; where Windows cannot, on Windows 10 before version 2004, the card
+  is not used and you get the notification instead). It shows over windowed and borderless
+  games; over exclusive full screen you get the notification instead. Turn it off in
   Settings, **Recording**, "Show a notification over the game when a clip is saved".
 - **A notification** ("Clip saved — <game>", or why it failed), without a sound of its own,
   appears instead when no game is running or the card is turned off. Windows may hold it back
@@ -389,8 +391,12 @@ to.
 - **The save sounds follow the system-sounds volume.** If system sounds are muted in the
   Windows volume mixer, the save is silent.
 - **The in-game card does not show over exclusive full screen.** It is a separate window of
-  Overworld's own (nothing is added to the game), so Windows can only show it over windowed
-  and borderless games. In exclusive full screen you still hear the sound.
+  Overworld's own (nothing is added to the game), so it is only used over windowed and
+  borderless games. In exclusive full screen you hear the sound and get a Windows
+  notification, which Windows shows once the game leaves full screen.
+- **The in-game card costs some memory.** Its window is created at startup and kept hidden;
+  it uses no processor time while hidden, but its page keeps a second WebView2 process
+  (tens of MB) resident.
 - **Some application sound is not captured.** A chosen application is recorded together with
   every process it started, whatever their names. Sound played by a program it did not start
   (for example a separate background service) is not recorded. A chosen launcher that started
@@ -516,11 +522,13 @@ npm run tauri dev
 
 ### Switching game detection off for a test run
 
-Set `OVERWORLD_NO_DETECTION=1` as well (developer and testing switch, logged): the app then
-chooses no encoder and starts no game watcher, so nothing is detected or recorded in that run.
+Set `OVERWORLD_NO_DETECTION=1` as well (developer and testing switch, logged as a warning, and
+the header shows "Detection off (developer switch)"): the app then chooses no encoder and
+starts no game watcher, so nothing is detected or recorded in that run.
 In a debug build, `OVERWORLD_DEBUG_NOTICE=1` together with it shows a sample in-game card and a
 sample failure card on the main monitor a few seconds after start (`OVERWORLD_DEBUG_NOTICE=visible`
-also lets screenshots see the card, which is otherwise excluded from capture).
+also lets screenshots see the card, which is otherwise excluded from capture; with
+`OVERWORLD_DEBUG_NOTICE_HWND=<window handle>` a third sample goes to that window's monitor).
 
 ### The save sounds
 

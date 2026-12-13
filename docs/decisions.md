@@ -1297,12 +1297,47 @@ round (tag filter, player background click).
   notice re-times it (generation counter). While hidden the page has no card, no animation and
   no timer. Theme: the live theme when it is the clipped game's (what the main window shows),
   else its cached theme, else the default; never a fetch on the save path. The window's
-  capability (`capabilities/notice.json`) grants only `core:event:allow-listen`/`unlisten`.
+  capability (`capabilities/notice.json`) grants only `core:event:allow-listen`/`unlisten`/
+  `allow-emit` (for its two confirmations below).
   New setting `ingameNotification` (default on; absent in older files = on). Route: card when
-  the setting is on, a game is current and the window exists; then no Windows toast for that
-  save. Otherwise the toast as before. A save whose file was written but not added to the
-  library shows "Clip saved" with a short note on the card.
-  Known limit: shown over windowed and borderless games, not over exclusive full screen.
+  the setting is on, a game is current, the card is usable and no exclusive full-screen app
+  runs; then no Windows toast for that save. Otherwise the toast as before. A save whose file
+  was written but not added to the library shows "Clip saved" with a short note on the card.
+- **In-game card, fix round 1 (after review).**
+  - *The toast is left out only when the card really shows.* The page emits `notice-ready`
+    once its listener is registered (reset on every page load, e.g. after a renderer crash),
+    and `notice-shown` with the notice id once the card is in place. `notice::show` waits up
+    to 700 ms for that confirmation (on the save thread; never on the main thread, where the
+    confirmation arrives) and only then shows the window; otherwise the save gets the toast.
+  - *Exclusive full screen:* `SHQueryUserNotificationState() == QUNS_RUNNING_D3D_FULL_SCREEN`
+    routes to the toast (Windows queues it), so no window of ours is put over such a game.
+  - *Capture exclusion is required:* after creation the window's display affinity is read
+    back; unless it is `WDA_EXCLUDEFROMCAPTURE` (Windows 10 before 2004) the card is never
+    used, so it cannot end up in a clip.
+  - *Layered window:* click-through makes tao add `WS_EX_LAYERED` without layered attributes.
+    On the real desktop (Windows 11 build 26300) the card rendered with transparent corners
+    even so; we now also call `SetLayeredWindowAttributes(255, LWA_ALPHA)` as the Win32 docs
+    require, and re-checked: still rendered, corners still transparent, clicks still pass.
+  - The hide timer checks "still the latest notice" again inside the main-thread closure; a
+    failed timer thread is logged. `WS_EX_TOPMOST` is no longer set through
+    `SetWindowLongPtrW` (no effect there; `SetWindowPos(HWND_TOPMOST)` does it). The tool-window
+    styles are re-applied before each show, and the module documents that no tao setter that
+    changes styles may be called on the window after creation.
+  - A save that fails because the detected game was not being recorded says "This game is not
+    being recorded yet." on the card (not "No game is being recorded").
+  - Memory: the hidden window costs no processor time, but its WebView2 process stays
+    resident (tens of MB) from startup.
+- **Theme hand-over between games.** When one game hands straight over to another, the
+  default theme stands in after 400 ms if the new game's theme has not arrived (previously the
+  first game's theme could stay until it did).
+- **`OVERWORLD_NO_DETECTION` in release builds.** Kept (it is how a test run is made safe),
+  but no longer quiet: logged as a warning, and the header shows "Detection off (developer
+  switch)" instead of "Idle".
+- **Left as is, for the owner to know (review M6).** In the Library's tag filter a comma is
+  now typed like any other character (it used to add a tag; tags are picked or entered with
+  Enter there). Users with the Windows "No Sounds" scheme used to get a silent save (the old
+  sounds were Windows sound events); our own chime is not a sound event, so they now hear it,
+  at the system-sounds volume (the setting "Play a sound…" turns it off).
 - **Artwork icons.** The sidebar tiles and the clip card badge show the game's cover from its
   cached theme (else its hero), `object-fit: cover`; the monogram stays as fallback (no
   artwork, or the image fails to load). Read through the existing `getTheme(gameId)`, which for
