@@ -606,9 +606,9 @@ impl TickMixer {
                     self.mic_rings = rings.iter().map(ring_id).collect();
                     self.mic_chain.reset();
                 }
-                if mic_fx.any() || !self.mic_chain.is_idle() {
-                    self.mic_chain.process(&mut self.mixed[slot], mic_fx, |_| {});
-                }
+                // Always called: with both effects off it leaves the samples as they are and
+                // only remembers the block's end, for a click-free switch to suppression.
+                self.mic_chain.process(&mut self.mixed[slot], mic_fx, |_| {});
             }
         }
         let slots: Vec<&[f32]> = self.mixed.iter().map(Vec::as_slice).collect();

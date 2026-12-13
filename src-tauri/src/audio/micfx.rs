@@ -115,15 +115,54 @@ impl Suppressor {
     }
 }
 
-/// Suppression then gate, switched on and off between blocks without clicks: suppression
-/// cross-fades over one block when it is switched, the gate ramps its gain back to 1 before
-/// it is dropped.
-#[derive(Default)]
+/// Frames of the short cross-fade that hides a 10 ms splice (2 ms).
+pub const SPLICE_FRAMES: usize = 96;
+
+/// Where suppression stands. Switching it changes the microphone's delay by RNNoise's one
+/// block (10 ms), so each switch takes two blocks:
+///
+/// - On: a splice repeats the last 8 ms with a 2 ms cross-fade back to where the previous
+///   block ended, so the dry signal continues one block late; the next block cross-fades
+///   from that delayed dry signal to the denoised one, which lines up with it.
+/// - Off: a block cross-fades from the denoised signal to the dry signal one block late
+///   (lined up); the next block skips 10 ms with a 2 ms cross-fade into the current dry
+///   signal.
+///
+/// Neither changes the number of samples, and nothing jumps.
+enum Suppression {
+    Off,
+    /// The splice is done; the next block fades to denoised.
+    Starting(Suppressor),
+    On(Suppressor),
+    /// The fade to dry is done; the next block skips back to the current signal.
+    Stopping,
+}
+
+/// Suppression then gate, switched on and off between blocks without clicks (see
+/// [`Suppression`]; the gate ramps its gain back to 1 before it is dropped). Input that is
+/// not a finite number is treated as silence while an effect is active, so it can never
+/// poison the gate's detector or RNNoise's state.
 pub struct MicChain {
-    suppressor: Option<Suppressor>,
+    suppression: Suppression,
     gate: Option<Gate>,
-    /// The block as it came in, for cross-fades.
+    /// The previous dry block (while suppression is not off).
+    previous: Vec<f32>,
+    /// The last [`SPLICE_FRAMES`] frames of the previous block as played (while off).
+    tail: Vec<f32>,
+    /// Scratch for the current dry block.
     dry: Vec<f32>,
+}
+
+impl Default for MicChain {
+    fn default() -> Self {
+        MicChain {
+            suppression: Suppression::Off,
+            gate: None,
+            previous: vec![0.0; BLOCK_FRAMES * 2],
+            tail: vec![0.0; SPLICE_FRAMES * 2],
+            dry: Vec::with_capacity(BLOCK_FRAMES * 2),
+        }
+    }
 }
 
 impl MicChain {
@@ -134,18 +173,20 @@ impl MicChain {
     /// Forgets all state (a new device or a restarted stream): the next block starts a
     /// fresh denoiser and a fresh (open) gate, without cross-fades.
     pub fn reset(&mut self) {
-        if self.suppressor.is_some() {
-            self.suppressor = Some(Suppressor::new());
-        }
+        self.suppression = match self.suppression {
+            Suppression::Off | Suppression::Stopping => Suppression::Off,
+            Suppression::Starting(_) | Suppression::On(_) => Suppression::On(Suppressor::new()),
+        };
         if self.gate.is_some() {
             self.gate = Some(Gate::new());
         }
+        self.previous.fill(0.0);
+        self.tail.fill(0.0);
     }
 
-    /// No effect is active or fading out: [`MicChain::process`] would leave samples as
-    /// they are.
+    /// No effect is active or fading out: [`MicChain::process`] leaves samples as they are.
     pub fn is_idle(&self) -> bool {
-        self.suppressor.is_none() && self.gate.is_none()
+        matches!(self.suppression, Suppression::Off) && self.gate.is_none()
     }
 
     /// Whether the gate lets sound through (`true` when there is no gate).
@@ -157,31 +198,80 @@ impl MicChain {
     /// before the gate (the level the gate compares with its threshold). With both effects
     /// off and nothing fading out, `block` is not touched.
     pub fn process(&mut self, block: &mut [f32], fx: FxSettings, tap: impl FnOnce(&[f32])) {
+        if block.len() != BLOCK_FRAMES * 2 {
+            tap(block);
+            return;
+        }
+        if !(self.is_idle() && !fx.any()) {
+            for s in block.iter_mut() {
+                if !s.is_finite() {
+                    *s = 0.0;
+                }
+            }
+        }
         self.suppress(block, fx.suppression);
         tap(block);
         self.apply_gate(block, fx);
     }
 
     fn suppress(&mut self, block: &mut [f32], on: bool) {
-        match (&mut self.suppressor, on) {
-            (None, false) => {}
-            (Some(suppressor), true) => suppressor.process(block),
-            (None, true) => {
+        let state = std::mem::replace(&mut self.suppression, Suppression::Off);
+        self.suppression = match (state, on) {
+            (Suppression::Off, false) => {
+                self.tail.copy_from_slice(&block[block.len() - SPLICE_FRAMES * 2..]);
+                Suppression::Off
+            }
+            (Suppression::Off, true) => {
                 let mut suppressor = Suppressor::new();
+                self.previous.copy_from_slice(block);
+                // Warms the network with this block; its output (the block before, which
+                // it never saw) is not used.
+                self.dry.clear();
+                self.dry.extend_from_slice(block);
+                suppressor.process(&mut self.dry);
+                // Repeat: the block's end fades back into the previous block's end, which
+                // the next block (this one again, delayed) continues from.
+                let start = block.len() - SPLICE_FRAMES * 2;
+                crossfade(&self.tail, &mut block[start..], false);
+                Suppression::Starting(suppressor)
+            }
+            (Suppression::Starting(mut suppressor), _) => {
                 self.dry.clear();
                 self.dry.extend_from_slice(block);
                 suppressor.process(block);
-                crossfade(&self.dry, block, true);
-                self.suppressor = Some(suppressor);
+                crossfade(&self.previous, block, true);
+                std::mem::swap(&mut self.previous, &mut self.dry);
+                Suppression::On(suppressor)
             }
-            (Some(suppressor), false) => {
+            (Suppression::On(mut suppressor), true) => {
                 self.dry.clear();
                 self.dry.extend_from_slice(block);
                 suppressor.process(block);
-                crossfade(&self.dry, block, false);
-                self.suppressor = None;
+                std::mem::swap(&mut self.previous, &mut self.dry);
+                Suppression::On(suppressor)
             }
-        }
+            (Suppression::On(mut suppressor), false) => {
+                self.dry.clear();
+                self.dry.extend_from_slice(block);
+                suppressor.process(block);
+                crossfade(&self.previous, block, false);
+                std::mem::swap(&mut self.previous, &mut self.dry);
+                Suppression::Stopping
+            }
+            (Suppression::Stopping, _) => {
+                // Skip: the previous dry block's start fades into this block's start.
+                let n = SPLICE_FRAMES * 2;
+                let head = &mut block[..n];
+                let skipped = &self.previous[..n];
+                for (i, (out, from)) in head.as_chunks_mut::<2>().0.iter_mut().zip(skipped.as_chunks::<2>().0).enumerate() {
+                    let t = (i + 1) as f32 / SPLICE_FRAMES as f32;
+                    out[0] = from[0] + (out[0] - from[0]) * t;
+                    out[1] = from[1] + (out[1] - from[1]) * t;
+                }
+                self.tail.copy_from_slice(&block[block.len() - n..]);
+                Suppression::Off
+            }
+        };
     }
 
     fn apply_gate(&mut self, block: &mut [f32], fx: FxSettings) {
@@ -198,7 +288,7 @@ impl MicChain {
 }
 
 /// Mixes `dry` and the processed `wet` (in place in `wet`) with a linear ramp over the
-/// block: from dry to wet when `to_wet`, else from wet to dry.
+/// slice: from dry to wet when `to_wet`, else from wet to dry.
 fn crossfade(dry: &[f32], wet: &mut [f32], to_wet: bool) {
     let frames = wet.len() / 2;
     for (i, (w, d)) in wet.as_chunks_mut::<2>().0.iter_mut().zip(dry.as_chunks::<2>().0).enumerate() {
@@ -355,13 +445,90 @@ mod tests {
             let fx = if (5..12).contains(&i) { NS } else { OFF };
             chain.process(block, fx, |_| {});
         }
-        assert!(chain.is_idle(), "suppression must be dropped after its fade-out block");
+        assert!(chain.is_idle(), "suppression must be dropped after its fade-out blocks");
         // The first block of suppression starts at the dry signal (no jump).
         let first = 5 * BLOCK_FRAMES * 2;
         assert!((out[first] - input[first]).abs() < 0.01);
-        // After switching off, blocks are untouched again.
-        let later = 13 * BLOCK_FRAMES * 2;
+        // Two blocks after switching off, blocks are untouched again.
+        let later = 14 * BLOCK_FRAMES * 2;
         assert!(out[later..].iter().zip(&input[later..]).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+
+    /// A voiced sound with a gliding pitch (150 Hz +- 30 Hz, 12 harmonics) and no pauses:
+    /// RNNoise keeps its level, and it is not periodic over 10 ms, so a signal and its copy
+    /// 10 ms later partly cancel when mixed.
+    fn glide(frames: usize) -> Vec<f32> {
+        let mut phase = 0.0f32;
+        (0..frames)
+            .flat_map(|i| {
+                let t = i as f32 / RATE as f32;
+                phase += 2.0 * PI * (150.0 + 30.0 * (2.0 * PI * 3.0 * t).sin()) / RATE as f32;
+                let s: f32 = (1..=12).map(|h| (phase * h as f32).sin() / h as f32).sum::<f32>() * 0.1;
+                [s, s]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn suppression_delays_by_one_block() {
+        let input = glide(ms(2000));
+        let out = suppress_all(&input);
+        let skip = ms(1000) * 2;
+        let lag = (0..1200usize)
+            .max_by_key(|lag| {
+                let acc: f64 = (skip..out.len()).step_by(2).map(|i| out[i] as f64 * input[i - lag * 2] as f64).sum();
+                (acc * 1e6) as i64
+            })
+            .unwrap();
+        assert!(lag.abs_diff(BLOCK_FRAMES) <= 2, "RNNoise delay {lag} frames");
+    }
+
+    #[test]
+    fn toggling_suppression_keeps_the_level_and_makes_no_jumps() {
+        let input = glide(ms(1200));
+        let mut out = input.clone();
+        let mut chain = MicChain::new();
+        for (i, block) in out.as_chunks_mut::<{ BLOCK_FRAMES * 2 }>().0.iter_mut().enumerate() {
+            let fx = if (40..80).contains(&i) { NS } else { OFF };
+            chain.process(block, fx, |_| {});
+        }
+        assert!(chain.is_idle());
+        // Largest sample step of the input itself, and of the output.
+        let step = |s: &[f32]| s.chunks(2).zip(s.chunks(2).skip(1)).map(|(a, b)| (b[0] - a[0]).abs()).fold(0.0, f32::max);
+        let (natural, got) = (step(&input), step(&out[ms(20) * 2..]));
+        println!("largest step: input {natural:.4}, output {got:.4}");
+        assert!(got <= natural * 1.5 + 0.005, "a jump of {got} (input {natural})");
+        // Level in 5 ms windows around both switches stays near the steady level: no dip
+        // to silence, no 10 ms comb cancellation.
+        let reference = rms_db(&input);
+        for (from, to) in [(38, 45), (78, 85)] {
+            for w in (from * 2..to * 2).map(|half| &out[half * BLOCK_FRAMES..(half + 1) * BLOCK_FRAMES]) {
+                let level = rms_db(w);
+                assert!(level > reference - 4.0, "level {level:.1} dB near a switch (steady {reference:.1} dB)");
+            }
+        }
+    }
+
+    #[test]
+    fn non_finite_input_is_treated_as_silence_and_does_not_poison_the_effects() {
+        for fx in [
+            FxSettings { suppression: false, gate: true, threshold_db: -40.0 },
+            FxSettings { suppression: true, gate: true, threshold_db: -40.0 },
+        ] {
+            let mut chain = MicChain::new();
+            let mut bad = vec![f32::NAN; BLOCK_FRAMES * 2];
+            bad[10] = f32::INFINITY;
+            bad[11] = f32::NEG_INFINITY;
+            chain.process(&mut bad, fx, |_| {});
+            assert!(bad.iter().all(|s| s.is_finite()), "{fx:?}");
+            let mut tone = glide(ms(1000));
+            for block in tone.as_chunks_mut::<{ BLOCK_FRAMES * 2 }>().0 {
+                chain.process(block, fx, |_| {});
+            }
+            assert!(chain.gate_open(), "{fx:?}: the gate opens for a loud signal afterwards");
+            let tail = &tone[tone.len() - ms(200) * 2..];
+            assert!(tail.iter().all(|s| s.is_finite()) && rms_db(tail) > -40.0, "{fx:?}: {}", rms_db(tail));
+        }
     }
 
     #[test]
@@ -410,23 +577,31 @@ mod tests {
         assert_eq!(control.get(), fx);
     }
 
-    /// Measures what suppression costs. Run with
-    /// `cargo test --release --lib suppression_cpu_cost -- --ignored --nocapture`.
+    /// Measures what suppression costs, on noise and on exact digital silence (a muted
+    /// microphone: subnormal numbers inside the network could make it much slower). Run
+    /// with `cargo test --release --lib suppression_cpu_cost -- --ignored --nocapture`.
     #[test]
     #[ignore = "timing measurement; run in release with --ignored --nocapture"]
     fn suppression_cpu_cost() {
         let seconds = 20;
-        let input = noise(0.05, ms(1000 * seconds), 13);
-        let begun = std::time::Instant::now();
-        let out = suppress_all(&input);
-        let took = begun.elapsed();
-        std::hint::black_box(out);
-        let per_second = took / seconds as u32;
-        println!(
-            "suppression: {took:?} for {seconds} s of audio = {per_second:?} per second of audio \
-             ({:.2} % of one core)",
-            per_second.as_secs_f64() * 100.0
-        );
-        assert!(per_second < std::time::Duration::from_millis(200));
+        let cost = |input: &[f32]| {
+            let begun = std::time::Instant::now();
+            std::hint::black_box(suppress_all(input));
+            begun.elapsed() / seconds as u32
+        };
+        let noisy = cost(&noise(0.05, ms(1000 * seconds), 13));
+        let silent = cost(&vec![0.0; ms(1000 * seconds) * 2]);
+        // Silence after sound: the network's state decays towards zero.
+        let mut fading = noise(0.05, ms(1000), 14);
+        fading.resize(ms(1000 * seconds) * 2, 0.0);
+        let after_sound = cost(&fading);
+        for (what, per_second) in [("noise", noisy), ("digital silence", silent), ("silence after sound", after_sound)] {
+            println!(
+                "suppression on {what}: {per_second:?} per second of audio ({:.2} % of one core)",
+                per_second.as_secs_f64() * 100.0
+            );
+        }
+        assert!(noisy < std::time::Duration::from_millis(200));
+        assert!(silent < noisy * 2 && after_sound < noisy * 2, "silence is much slower: subnormals");
     }
 }
