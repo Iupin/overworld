@@ -122,6 +122,56 @@ pub struct AudioSettings {
     pub mic_volume: u8,
     /// Exe file names, lowercase, e.g. `"discord.exe"`.
     pub allowed_apps: Vec<String>,
+    /// RNNoise noise suppression on the microphone (default off).
+    pub mic_noise_suppression: MicNoiseSuppression,
+    /// Noise gate on the microphone (default off, -45 dB).
+    pub mic_noise_gate: MicNoiseGate,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum MicNoiseSuppression {
+    #[default]
+    Off,
+    On,
+}
+
+/// Missing fields take their defaults; an out-of-range threshold is clamped on reading.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MicNoiseGate {
+    pub enabled: bool,
+    /// dBFS RMS at which the gate opens, [`MicNoiseGate::MIN_DB`]..=[`MicNoiseGate::MAX_DB`]
+    /// (default -45). It closes 6 dB lower.
+    #[serde(deserialize_with = "clamped_threshold")]
+    pub threshold_db: f32,
+}
+
+impl MicNoiseGate {
+    pub const MIN_DB: f32 = -70.0;
+    pub const MAX_DB: f32 = -10.0;
+    pub const DEFAULT_DB: f32 = -45.0;
+
+    /// This gate with its threshold inside the allowed range.
+    pub fn clamped(self) -> MicNoiseGate {
+        let threshold_db = if self.threshold_db.is_nan() {
+            Self::DEFAULT_DB
+        } else {
+            self.threshold_db.clamp(Self::MIN_DB, Self::MAX_DB)
+        };
+        MicNoiseGate { threshold_db, ..self }
+    }
+}
+
+impl Default for MicNoiseGate {
+    fn default() -> Self {
+        MicNoiseGate { enabled: false, threshold_db: Self::DEFAULT_DB }
+    }
+}
+
+fn clamped_threshold<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    let value = f32::deserialize(d)?;
+    Ok(MicNoiseGate { enabled: false, threshold_db: value }.clamped().threshold_db)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

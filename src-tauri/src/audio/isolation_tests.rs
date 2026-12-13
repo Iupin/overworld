@@ -170,7 +170,7 @@ fn capture_of_one_process_hears_it_and_not_another() {
 
     // Allowed-app path: the root of the allowed app A, as the supervisor chooses it, while
     // the "game" is B.
-    let s = AudioSettings { microphone: None, mic_volume: 100, allowed_apps: vec![name_a] };
+    let s = AudioSettings { allowed_apps: vec![name_a], ..AudioSettings::default() };
     let layout = Layout::new(&slot_labels(AudioMode::Process, &s), &s, AudioMode::Process);
     let snapshot = ProcessSnapshot { procs: crate::platform::process_entries() };
     let desired = desired_sources(&AudioMode::Process, b.pid(), &layout, None, Some(&snapshot));

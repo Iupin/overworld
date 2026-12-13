@@ -10,6 +10,8 @@
 //! while it waits on WASAPI or the pipe.
 
 pub mod devices;
+pub mod dsp;
+pub mod micfx;
 pub mod mixer;
 mod pipe;
 #[cfg(test)]
@@ -26,6 +28,7 @@ pub use sources::ProcEntry;
 
 use crate::error::{AppError, Result};
 use crate::types::{AudioMode, AudioSettings};
+use micfx::{FxControl, FxSettings, MicChain};
 use mixer::{frames_due, gain, interleave_slots, mix, TICK_FRAMES};
 use pipe::{Event, Pipe};
 use sources::{
@@ -139,6 +142,7 @@ fn start_with(
         stop: AtomicBool::new(false),
         stop_event: Event::new()?,
         mic_volume: AtomicU8::new(settings.mic_volume.min(100)),
+        mic_fx: FxControl::new(FxSettings::from_audio(&settings)),
         microphone: Mutex::new(settings.microphone.clone()),
         routes: Mutex::new(vec![Vec::new(); labels.len()]),
         failure: Mutex::new(None),
@@ -172,7 +176,8 @@ fn start_with(
 
 impl AudioCapture {
     /// Applies `settings` in place and returns `true` when the slot layout is unchanged
-    /// (microphone volume, or another microphone device in the same slot); returns
+    /// (microphone volume, noise suppression and gate, or another microphone device in the
+    /// same slot); returns
     /// `false`, changing nothing, when `slot_labels` would change: the caller must
     /// restart recording.
     pub fn update(&self, settings: AudioSettings) -> bool {
@@ -180,6 +185,7 @@ impl AudioCapture {
             return false;
         }
         self.shared.mic_volume.store(settings.mic_volume.min(100), Ordering::SeqCst);
+        self.shared.mic_fx.set(FxSettings::from_audio(&settings));
         *lock(&self.shared.microphone) = settings.microphone;
         true
     }
@@ -223,6 +229,8 @@ struct Shared {
     /// Set together with `stop`, to wake waits on the pipe and the poll sleeps.
     stop_event: Event,
     mic_volume: AtomicU8,
+    /// Noise suppression and gate of the microphone slot; changed in place by `update`.
+    mic_fx: FxControl,
     /// Device id of the microphone; changed in place by `update`.
     microphone: Mutex<Option<String>>,
     /// Per slot, the rings of the sources currently attached to it.
@@ -515,9 +523,10 @@ fn stream(
             let owed = usize::try_from(due_ticks).unwrap_or(usize::MAX).saturating_mul(TICK_FRAMES);
             ticker.trim(&routes, owed);
             let mic_gain = gain(shared.mic_volume.load(Ordering::SeqCst));
+            let mic_fx = shared.mic_fx.get();
             frames.clear();
             for _ in 0..ticks {
-                ticker.tick(&routes, mic_gain, &mut frames);
+                ticker.tick(&routes, mic_gain, mic_fx, &mut frames);
             }
             bytes.clear();
             bytes.extend(frames.iter().flat_map(|sample| sample.to_le_bytes()));
@@ -545,6 +554,11 @@ struct TickMixer {
     taken: Vec<Vec<f32>>,
     /// One mixed stereo tick per slot.
     mixed: Vec<Vec<f32>>,
+    /// Noise suppression and gate of the microphone slot, after its volume.
+    mic_chain: MicChain,
+    /// Identities of the rings the microphone slot was mixed from last; when they change
+    /// (another device, a restarted source) the effects start afresh.
+    mic_rings: Vec<usize>,
 }
 
 impl TickMixer {
@@ -554,6 +568,8 @@ impl TickMixer {
             mic_slot,
             taken: Vec::new(),
             mixed: vec![vec![0.0; TICK_FRAMES * 2]; slots],
+            mic_chain: MicChain::new(),
+            mic_rings: Vec::new(),
         }
     }
 
@@ -566,8 +582,10 @@ impl TickMixer {
     }
 
     /// Appends one tick (`TICK_FRAMES` frames of `2 * slots` channels) to `out`. A slot
-    /// without sources, or whose rings are short, is silent where data is missing.
-    fn tick(&mut self, routes: &[Vec<SharedRing>], mic_gain: f32, out: &mut Vec<f32>) {
+    /// without sources, or whose rings are short, is silent where data is missing. The
+    /// microphone slot gets `mic_gain`, then `mic_fx`; with both effects off (and none
+    /// fading out) its samples are exactly the plain mix.
+    fn tick(&mut self, routes: &[Vec<SharedRing>], mic_gain: f32, mic_fx: FxSettings, out: &mut Vec<f32>) {
         for slot in 0..self.slots {
             let rings = routes.get(slot).map_or(&[][..], Vec::as_slice);
             if self.taken.len() < rings.len() {
@@ -576,10 +594,21 @@ impl TickMixer {
             for (ring, taken) in rings.iter().zip(self.taken.iter_mut()) {
                 lock_ring(ring).take(TICK_FRAMES, taken);
             }
-            let slot_gain = if Some(slot) == self.mic_slot { mic_gain } else { 1.0 };
+            let is_mic = Some(slot) == self.mic_slot;
+            let slot_gain = if is_mic { mic_gain } else { 1.0 };
             let inputs: Vec<(&[f32], f32)> =
                 self.taken[..rings.len()].iter().map(|t| (t.as_slice(), slot_gain)).collect();
             mix(&inputs, &mut self.mixed[slot]);
+            if is_mic {
+                let ring_id = |ring: &SharedRing| Arc::as_ptr(ring) as usize;
+                if !rings.iter().map(ring_id).eq(self.mic_rings.iter().copied()) {
+                    self.mic_rings = rings.iter().map(ring_id).collect();
+                    self.mic_chain.reset();
+                }
+                if mic_fx.any() || !self.mic_chain.is_idle() {
+                    self.mic_chain.process(&mut self.mixed[slot], mic_fx, |_| {});
+                }
+            }
         }
         let slots: Vec<&[f32]> = self.mixed.iter().map(Vec::as_slice).collect();
         interleave_slots(&slots, out);
@@ -598,6 +627,7 @@ mod tests {
             microphone: mic.map(str::to_string),
             mic_volume: 100,
             allowed_apps: apps.iter().map(|a| a.to_string()).collect(),
+            ..AudioSettings::default()
         }
     }
 
@@ -667,9 +697,148 @@ mod tests {
         let mut ticker = TickMixer::new(2, Some(1));
         let mut out = Vec::new();
         ticker.trim(&routes, TICK_FRAMES);
-        ticker.tick(&routes, 0.5, &mut out);
+        ticker.tick(&routes, 0.5, FX_OFF, &mut out);
         assert_eq!(out.len(), TICK_FRAMES * 4);
         assert_eq!(&out[..4], &[0.0, 0.0, 0.25, 0.25]);
+    }
+
+    const FX_OFF: FxSettings = FxSettings { suppression: false, gate: false, threshold_db: -45.0 };
+
+    /// Interleaved stereo test signal: a different deterministic value in every sample.
+    fn signal(frames: usize, seed: u32) -> Vec<f32> {
+        (0..frames * 2).map(|i| (((i as u32).wrapping_mul(2_654_435_761) ^ seed) % 2000) as f32 / 1000.0 - 1.0).collect()
+    }
+
+    /// What the writer produced before the microphone effects existed: every slot mixed
+    /// with `mix` (the microphone slot at its gain), then interleaved.
+    fn plain_mix(slots: &[Vec<f32>], mic_slot: usize, mic_gain: f32) -> Vec<f32> {
+        let mixed: Vec<Vec<f32>> = slots
+            .iter()
+            .enumerate()
+            .map(|(slot, input)| {
+                let mut out = vec![0.0; TICK_FRAMES * 2];
+                let gain = if slot == mic_slot { mic_gain } else { 1.0 };
+                mix(&[(input.as_slice(), gain)], &mut out);
+                out
+            })
+            .collect();
+        let refs: Vec<&[f32]> = mixed.iter().map(Vec::as_slice).collect();
+        let mut out = Vec::new();
+        interleave_slots(&refs, &mut out);
+        out
+    }
+
+    /// Routes with one primed ring per slot, each holding `ticks` ticks of `signal`.
+    fn primed_routes(slots: usize, ticks: usize) -> (Vec<Vec<SharedRing>>, Vec<Vec<f32>>) {
+        let mut routes = Vec::new();
+        let mut data = Vec::new();
+        for slot in 0..slots {
+            let samples = signal(TICK_FRAMES * ticks, slot as u32 * 77 + 1);
+            let ring = SharedRing::default();
+            lock_ring(&ring).push(&samples);
+            routes.push(vec![ring]);
+            data.push(samples);
+        }
+        (routes, data)
+    }
+
+    #[test]
+    fn tick_mixer_with_effects_off_is_bit_identical_to_the_plain_mix() {
+        let ticks = 4;
+        let (routes, data) = primed_routes(3, ticks);
+        let mut ticker = TickMixer::new(3, Some(1));
+        ticker.trim(&routes, TICK_FRAMES * ticks);
+        for t in 0..ticks {
+            let mut out = Vec::new();
+            ticker.tick(&routes, 0.37, FX_OFF, &mut out);
+            let slice = |d: &Vec<f32>| d[t * TICK_FRAMES * 2..(t + 1) * TICK_FRAMES * 2].to_vec();
+            let expected = plain_mix(&data.iter().map(slice).collect::<Vec<_>>(), 1, 0.37);
+            assert_eq!(out.len(), expected.len());
+            assert!(
+                out.iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "tick {t} differs from the plain mix"
+            );
+        }
+    }
+
+    /// Runs a two-slot ticker (game, microphone) for `ticks` ticks, feeding both rings the
+    /// same quiet signal one tick at a time as the sources would. Returns every tick's
+    /// output.
+    fn run_two_slots(ticks: usize, fx: FxSettings) -> Vec<Vec<f32>> {
+        let quiet: Vec<f32> = signal(TICK_FRAMES * (ticks + 3), 9).iter().map(|s| s * 0.001).collect();
+        let (game, mic) = (SharedRing::default(), SharedRing::default());
+        let routes = vec![vec![game.clone()], vec![mic.clone()]];
+        let mut ticker = TickMixer::new(2, Some(1));
+        let mut outputs = Vec::new();
+        for t in 0..ticks + 3 {
+            let piece = &quiet[t * TICK_FRAMES * 2..(t + 1) * TICK_FRAMES * 2];
+            lock_ring(&game).push(piece);
+            lock_ring(&mic).push(piece);
+            if t < 3 {
+                continue; // priming
+            }
+            ticker.trim(&routes, TICK_FRAMES);
+            let mut out = Vec::new();
+            ticker.tick(&routes, 1.0, fx, &mut out);
+            outputs.push(out);
+        }
+        outputs
+    }
+
+    #[test]
+    fn tick_mixer_gates_the_microphone_slot_only() {
+        let gate = FxSettings { suppression: false, gate: true, threshold_db: -30.0 };
+        let plain = run_two_slots(60, FX_OFF);
+        let gated = run_two_slots(60, gate);
+        let slot = |tick: &[f32], first: usize| -> Vec<f32> {
+            tick.chunks(4).flat_map(|f| [f[first], f[first + 1]]).collect()
+        };
+        let last = gated.len() - 1;
+        assert!(slot(&plain[last], 2).iter().any(|s| *s != 0.0), "the test signal reaches the mic slot");
+        assert!(slot(&gated[last], 2).iter().all(|s| *s == 0.0), "the gate closed the microphone");
+        for (p, g) in plain.iter().zip(&gated) {
+            let (p, g) = (slot(p, 0), slot(g, 0));
+            assert!(p.iter().zip(&g).all(|(a, b)| a.to_bits() == b.to_bits()), "game slot changed");
+        }
+    }
+
+    #[test]
+    fn tick_mixer_resets_the_effects_when_the_microphone_source_changes() {
+        let quiet: Vec<f32> = signal(TICK_FRAMES * 60, 9).iter().map(|s| s * 0.001).collect();
+        let mic = SharedRing::default();
+        lock_ring(&mic).push(&quiet);
+        let mut routes = vec![Vec::new(), vec![mic]];
+        let mut ticker = TickMixer::new(2, Some(1));
+        let gate = FxSettings { suppression: false, gate: true, threshold_db: -30.0 };
+        ticker.trim(&routes, TICK_FRAMES * 60);
+        let mut out = Vec::new();
+        for _ in 0..50 {
+            ticker.tick(&routes, 1.0, gate, &mut out);
+        }
+        assert!(!ticker.mic_chain.gate_open());
+        // A new microphone source (another device, or a restarted one).
+        let replacement = SharedRing::default();
+        lock_ring(&replacement).push(&quiet);
+        routes[1] = vec![replacement];
+        ticker.trim(&routes, TICK_FRAMES);
+        ticker.tick(&routes, 1.0, gate, &mut out);
+        assert!(ticker.mic_chain.gate_open(), "a fresh gate starts open");
+    }
+
+    #[test]
+    fn update_applies_the_microphone_effects_in_place() {
+        let capture =
+            start(AudioMode::System, 0, settings(Some("{mic}"), &[]), &test_pipe(9), |_| {}).unwrap();
+        assert_eq!(capture.shared.mic_fx.get(), FX_OFF);
+        let mut changed = settings(Some("{mic}"), &[]);
+        changed.mic_noise_suppression = crate::types::MicNoiseSuppression::On;
+        changed.mic_noise_gate = crate::types::MicNoiseGate { enabled: true, threshold_db: -50.0 };
+        assert!(capture.update(changed), "effects never change the slot layout");
+        assert_eq!(
+            capture.shared.mic_fx.get(),
+            FxSettings { suppression: true, gate: true, threshold_db: -50.0 }
+        );
+        capture.stop();
     }
 
     // ---- source selection (pure) ----
@@ -754,6 +923,7 @@ mod tests {
             stop: AtomicBool::new(false),
             stop_event: Event::new().unwrap(),
             mic_volume: AtomicU8::new(100),
+            mic_fx: FxControl::default(),
             microphone: Mutex::new(s.microphone.clone()),
             routes: Mutex::new(vec![Vec::new(); labels.len()]),
             failure: Mutex::new(None),

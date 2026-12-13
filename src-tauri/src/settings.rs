@@ -46,6 +46,8 @@ impl Default for AudioSettings {
             microphone: None,
             mic_volume: MAX_MIC_VOLUME,
             allowed_apps: Vec::new(),
+            mic_noise_suppression: Default::default(),
+            mic_noise_gate: Default::default(),
         }
     }
 }
@@ -212,6 +214,7 @@ fn with_suffix(file: &Path, suffix: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{MicNoiseGate, MicNoiseSuppression};
     use std::fs;
 
     fn settings_file(dir: &tempfile::TempDir) -> PathBuf {
@@ -240,7 +243,9 @@ mod tests {
             AudioSettings {
                 microphone: None,
                 mic_volume: 100,
-                allowed_apps: Vec::new()
+                allowed_apps: Vec::new(),
+                mic_noise_suppression: MicNoiseSuppression::Off,
+                mic_noise_gate: MicNoiseGate { enabled: false, threshold_db: -45.0 },
             }
         );
         assert!(validate(&s).is_ok());
@@ -277,6 +282,7 @@ mod tests {
                 microphone: Some("{0.0.1.00000000}.{abc}".into()),
                 mic_volume: 40,
                 allowed_apps: vec!["discord.exe".into()],
+                ..AudioSettings::default()
             },
             ..Settings::default()
         };
@@ -341,6 +347,47 @@ mod tests {
         assert_eq!(s.audio.allowed_apps, vec!["discord.exe".to_string()]);
         assert_eq!(s.audio.mic_volume, 100);
         assert_eq!(s.audio.microphone, None);
+    }
+
+    #[test]
+    fn microphone_effects_default_off_when_missing_from_an_older_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = settings_file(&dir);
+        fs::write(&file, r#"{"audio": {"microphone": "{mic}", "micVolume": 70, "allowedApps": []}}"#).unwrap();
+        let s = load(&file);
+        assert_eq!(s.audio.mic_volume, 70);
+        assert_eq!(s.audio.mic_noise_suppression, MicNoiseSuppression::Off);
+        assert_eq!(s.audio.mic_noise_gate, MicNoiseGate { enabled: false, threshold_db: -45.0 });
+        assert!(!dir.path().join("settings.json.bad").exists());
+        // A gate object missing a field fills it in.
+        fs::write(&file, r#"{"audio": {"micNoiseGate": {"enabled": true}}}"#).unwrap();
+        assert_eq!(load(&file).audio.mic_noise_gate, MicNoiseGate { enabled: true, threshold_db: -45.0 });
+    }
+
+    #[test]
+    fn microphone_effects_serialize_as_the_ui_expects() {
+        let audio = AudioSettings {
+            mic_noise_suppression: MicNoiseSuppression::On,
+            mic_noise_gate: MicNoiseGate { enabled: true, threshold_db: -38.0 },
+            ..AudioSettings::default()
+        };
+        let value = serde_json::to_value(&audio).unwrap();
+        assert_eq!(value["micNoiseSuppression"], serde_json::json!("on"));
+        assert_eq!(value["micNoiseGate"], serde_json::json!({ "enabled": true, "thresholdDb": -38.0 }));
+        let back: AudioSettings = serde_json::from_value(value).unwrap();
+        assert_eq!(back, audio);
+    }
+
+    #[test]
+    fn an_out_of_range_gate_threshold_is_clamped() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = settings_file(&dir);
+        fs::write(&file, r#"{"audio": {"micNoiseGate": {"enabled": true, "thresholdDb": -200}}}"#).unwrap();
+        assert_eq!(load(&file).audio.mic_noise_gate.threshold_db, -70.0);
+        fs::write(&file, r#"{"audio": {"micNoiseGate": {"enabled": true, "thresholdDb": 5.5}}}"#).unwrap();
+        assert_eq!(load(&file).audio.mic_noise_gate.threshold_db, -10.0);
+        assert_eq!(MicNoiseGate { enabled: false, threshold_db: -3.0 }.clamped().threshold_db, -10.0);
+        assert_eq!(MicNoiseGate { enabled: false, threshold_db: -45.5 }.clamped().threshold_db, -45.5);
     }
 
     #[test]

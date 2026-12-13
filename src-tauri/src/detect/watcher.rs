@@ -294,6 +294,7 @@ mod tests {
                 microphone: None,
                 mic_volume: 100,
                 allowed_apps: Vec::new(),
+                ..Default::default()
             },
             save_sound: true,
             ingame_notification: true,
