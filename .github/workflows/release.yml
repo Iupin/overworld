@@ -1,6 +1,12 @@
-# Builds the Windows installer for a version tag and attaches it, its updater signature and
+# Builds the Windows installer for a version and attaches it, its updater signature and
 # the updater manifest (latest.json) to a DRAFT GitHub Release, to be checked and published
 # by hand.
+#
+# MANUAL ONLY (workflow_dispatch). Releases are created by hand in the GitHub web UI, which
+# creates the tag; a tag trigger would start a second, duplicate build for that release. Run
+# it from the Actions tab only when you want CI to build a release instead of building it
+# locally, and only once the TAURI_SIGNING_PRIVATE_KEY secret exists (without it the build
+# step fails).
 #
 # Unsigned build: there is no code-signing certificate, so Windows SmartScreen shows an
 # "unknown publisher" warning on install. The updater artifacts are signed with the
@@ -16,14 +22,18 @@
 name: release
 
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build, v<version> (must match src-tauri/tauri.conf.json), e.g. v1.0.1"
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag }}
   cancel-in-progress: false
 
 jobs:
@@ -53,10 +63,12 @@ jobs:
 
       - name: Check the tag matches the app version
         shell: pwsh
+        env:
+          TAG: ${{ inputs.tag }}
         run: |
           $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
-          if ("v$version" -ne $env:GITHUB_REF_NAME) {
-            throw "Tag $env:GITHUB_REF_NAME does not match the version $version in src-tauri/tauri.conf.json."
+          if ("v$version" -ne $env:TAG) {
+            throw "Tag $env:TAG does not match the version $version in src-tauri/tauri.conf.json."
           }
 
       - name: Fetch the pinned ffmpeg
@@ -81,28 +93,10 @@ jobs:
       - name: Write latest.json and collect the release files
         shell: pwsh
         run: |
+          ./scripts/make-release.ps1
           $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
-          $dir = 'src-tauri/target/release/bundle/nsis'
-          $installer = Get-ChildItem $dir -Filter "*_${version}_x64-setup.exe" | Select-Object -First 1
-          if ($null -eq $installer) { throw "No installer for version $version in $dir." }
-          $sig = "$($installer.FullName).sig"
-          if (-not (Test-Path $sig)) { throw "No updater signature $sig." }
-          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:GITHUB_REF_NAME/$($installer.Name)"
-          $manifest = [ordered]@{
-            version   = $version
-            notes     = "Overworld $version"
-            pub_date  = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-            platforms = [ordered]@{
-              'windows-x86_64' = [ordered]@{
-                signature = (Get-Content $sig -Raw).Trim()
-                url       = $url
-              }
-            }
-          }
-          $out = 'release-files'
-          New-Item -ItemType Directory -Force $out | Out-Null
-          Copy-Item $installer.FullName, $sig -Destination $out
-          $manifest | ConvertTo-Json -Depth 5 | Set-Content -Path "$out/latest.json" -Encoding utf8NoBOM
+          New-Item -ItemType Directory -Force release-files | Out-Null
+          Copy-Item "release/v$version/*" -Destination release-files
 
       - name: Upload the release files
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -127,10 +121,12 @@ jobs:
       - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
+          gh release create "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
             --draft \
-            --title "Overworld $GITHUB_REF_NAME" \
-            --notes "Unsigned Windows build: SmartScreen warns about an unknown publisher on install." \
+            --title "Overworld $TAG" \
+            --notes-file <(jq -r .notes release-files/latest.json) \
             release-files/*

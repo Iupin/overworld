@@ -8,3 +8,5 @@ preview/public/
 preview/shots/
 __pycache__/
 release/
+# Release files collected by scripts/make-release.ps1
+release/
