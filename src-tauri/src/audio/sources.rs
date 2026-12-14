@@ -1,6 +1,11 @@
 //! Capture sources: one thread per source, each capturing 48 kHz stereo f32 into its own
 //! ring buffer. Also the pure choice of which processes of the allowed apps to capture.
 //!
+//! A loopback source records at full level (`level.rs`, `volumes.rs`): it undoes the
+//! volume mixer slider of what it captures (and, for the endpoint, the master volume) with
+//! a ramped gain, and on a surround output device it captures the device's channels and
+//! mixes them down itself. The microphone is captured as before.
+//!
 //! Process audio is captured only through WASAPI process loopback: no process is opened,
 //! attached to or injected into here.
 //!
@@ -35,7 +40,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use super::level::{self, LevelInfo, Ramp};
 use super::mixer::{RATE, TICK_FRAMES};
+use super::volumes::{self, Target, Tracker};
 
 /// One running process as the process list reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,8 +215,9 @@ pub fn lock_ring(ring: &SharedRing) -> MutexGuard<'_, Ring> {
 /// What a source captures.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceKind {
-    /// Loopback of the default render endpoint (follows the default device).
-    SystemLoopback,
+    /// Loopback of the default render endpoint (follows the default device). The pid is
+    /// the game's (0 when none is known): its volume mixer slider is undone too.
+    SystemLoopback(u32),
     /// Process loopback of a process and all its descendants (include mode): the game, or
     /// one root process of an allowed app (see [`app_roots`]).
     ProcessTree(u32),
@@ -243,6 +251,7 @@ pub struct SourceContext {
     pub ring: SharedRing,
     stop: Arc<AtomicBool>,
     state: Arc<AtomicU8>,
+    levels: SharedLevels,
 }
 
 impl SourceContext {
@@ -254,7 +263,19 @@ impl SourceContext {
     pub fn set_running(&self) {
         self.state.store(RUNNING, Ordering::SeqCst);
     }
+
+    /// Publishes the source's levels when they differ from the last ones published.
+    pub fn set_levels(&self, info: &LevelInfo) {
+        let mut levels = self.levels.lock().unwrap_or_else(|p| p.into_inner());
+        if levels.as_ref() != Some(info) {
+            *levels = Some(info.clone());
+        }
+    }
 }
+
+/// A loopback source's latest levels, read by the supervisor (`None` for the microphone
+/// and until the source has read them).
+type SharedLevels = Arc<Mutex<Option<LevelInfo>>>;
 
 /// A capture thread and its ring.
 pub struct Source {
@@ -262,6 +283,7 @@ pub struct Source {
     pub ring: SharedRing,
     stop: Arc<AtomicBool>,
     state: Arc<AtomicU8>,
+    levels: SharedLevels,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -291,8 +313,13 @@ impl Source {
         let ring = SharedRing::default();
         let stop = Arc::new(AtomicBool::new(false));
         let state = Arc::new(AtomicU8::new(STARTING));
-        let context =
-            SourceContext { ring: ring.clone(), stop: stop.clone(), state: state.clone() };
+        let levels = SharedLevels::default();
+        let context = SourceContext {
+            ring: ring.clone(),
+            stop: stop.clone(),
+            state: state.clone(),
+            levels: levels.clone(),
+        };
         let thread_kind = kind.clone();
         let thread =
             std::thread::Builder::new().name("overworld-audio-source".into()).spawn(move || {
@@ -309,21 +336,28 @@ impl Source {
                 None
             }
         };
-        Source { kind, ring, stop, state, thread }
+        Source { kind, ring, stop, state, levels, thread }
     }
 
     /// A source without a thread whose state the test sets through the returned cell.
     #[cfg(test)]
     pub fn fake(kind: SourceKind) -> (Source, FakeState) {
         let state = Arc::new(AtomicU8::new(STARTING));
+        let levels = SharedLevels::default();
         let source = Source {
             kind,
             ring: SharedRing::default(),
             stop: Arc::new(AtomicBool::new(false)),
             state: state.clone(),
+            levels: levels.clone(),
             thread: None,
         };
-        (source, FakeState(state))
+        (source, FakeState(state, levels))
+    }
+
+    /// The source's latest levels (see [`SourceContext::set_levels`]).
+    pub fn levels(&self) -> Option<LevelInfo> {
+        self.levels.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     pub fn state(&self) -> SourceState {
@@ -376,7 +410,7 @@ pub fn stop_all(sources: impl IntoIterator<Item = Source>, abort: &dyn Fn() -> b
 
 /// Sets a fake source's state.
 #[cfg(test)]
-pub struct FakeState(Arc<AtomicU8>);
+pub struct FakeState(Arc<AtomicU8>, SharedLevels);
 
 #[cfg(test)]
 impl FakeState {
@@ -388,6 +422,10 @@ impl FakeState {
             SourceState::Stopped => STOPPED,
         };
         self.0.store(value, Ordering::SeqCst);
+    }
+
+    pub fn set_levels(&self, info: Option<LevelInfo>) {
+        *self.1.lock().unwrap() = info;
     }
 }
 
@@ -410,32 +448,88 @@ const WAIT_MS: u32 = 50;
 /// WASAPI buffer length requested, in 100 ns units (100 ms).
 const BUFFER_HNS: i64 = 1_000_000;
 
-fn capture(kind: &SourceKind, context: &SourceContext) -> Result<(), wasapi::WasapiError> {
-    use wasapi::{AudioClient, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
-
-    let mut client = match kind {
-        SourceKind::SystemLoopback => AudioClient::new_default_device_client(Direction::Render)?,
+/// Creates the WASAPI client for `kind` (activation can take long: it has no timeout).
+fn open_client(kind: &SourceKind) -> Result<wasapi::AudioClient, wasapi::WasapiError> {
+    use wasapi::{AudioClient, DeviceEnumerator, Direction};
+    match kind {
+        SourceKind::SystemLoopback(_) => AudioClient::new_default_device_client(Direction::Render),
         // Include mode only: `false` would capture everything *except* this tree.
-        SourceKind::ProcessTree(pid) => AudioClient::new_application_loopback_client(*pid, true)?,
-        SourceKind::Microphone(id) => {
-            DeviceEnumerator::new()?.get_device(id)?.get_iaudioclient()?
-        }
+        SourceKind::ProcessTree(pid) => AudioClient::new_application_loopback_client(*pid, true),
+        SourceKind::Microphone(id) => DeviceEnumerator::new()?.get_device(id)?.get_iaudioclient(),
+    }
+}
+
+/// Initialises `client` for event-driven shared capture of 48 kHz f32 in `channels`
+/// channels (`mask` for more than two), Windows converting whatever it has to that.
+fn initialize(
+    client: &mut wasapi::AudioClient,
+    channels: usize,
+    mask: u32,
+) -> Result<(), wasapi::WasapiError> {
+    use wasapi::{Direction, SampleType, StreamMode, WaveFormat};
+    let mask = (channels > 2).then_some(mask);
+    let format = WaveFormat::new(32, 32, SampleType::Float, RATE as usize, channels, mask);
+    let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: BUFFER_HNS };
+    client.initialize_client(&format, Direction::Capture, mode, None)
+}
+
+fn capture(kind: &SourceKind, context: &SourceContext) -> Result<(), wasapi::WasapiError> {
+    let target = match kind {
+        SourceKind::SystemLoopback(game) => Some(Target::Endpoint { game: *game }),
+        SourceKind::ProcessTree(pid) => Some(Target::Tree(*pid)),
+        SourceKind::Microphone(_) => None,
     };
-    // Activation can take long (it has no timeout); a source stopped meanwhile was
-    // detached and should not start streaming.
+    // A loopback taps the output in the device's own format (research §2): on a surround
+    // device it is captured in that layout and mixed down here, not by Windows.
+    let device = target.and(volumes::default_render()).and_then(|d| volumes::device_info(&d));
+    let surround = device
+        .as_ref()
+        .filter(|d| d.channels > 2)
+        .map(|d| (usize::from(d.channels), level::channel_mask(usize::from(d.channels), d.mask)));
+
+    let mut client = open_client(kind)?;
+    // A source stopped during activation was detached and should not start streaming.
     if context.stop_requested() {
         return Ok(());
     }
-    let format = WaveFormat::new(32, 32, SampleType::Float, RATE as usize, 2, None);
-    let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: BUFFER_HNS };
-    client.initialize_client(&format, Direction::Capture, mode, None)?;
+    let mut channels = 2;
+    let mut mask = 0;
+    match surround {
+        Some((n, m)) => match initialize(&mut client, n, m) {
+            Ok(()) => (channels, mask) = (n, m),
+            Err(err) => {
+                crate::applog::warn(&format!(
+                    "audio: capturing {n} channels failed ({err}); capturing stereo (Windows mixes down)"
+                ));
+                client = open_client(kind)?;
+                if context.stop_requested() {
+                    return Ok(());
+                }
+                initialize(&mut client, 2, 0)?;
+            }
+        },
+        None => initialize(&mut client, 2, 0)?,
+    }
     let event = client.set_get_eventhandle()?;
     let capture = client.get_audiocaptureclient()?;
+
+    let downmix = (channels > 2).then(|| level::downmix_gains(channels, mask));
+    let mut tracker = target.map(|t| Tracker::new(t, device, channels as u16));
+    // The first gain applies from the first sample; later ones are ramped.
+    let mut ramp = Ramp::default();
+    if let Some(tracker) = tracker.as_mut() {
+        if let Some(gain) = tracker.poll(Instant::now()) {
+            ramp = Ramp::new(gain);
+        }
+        context.set_levels(tracker.info());
+    }
+
     client.start_stream()?;
     context.set_running();
 
     let mut bytes: VecDeque<u8> = VecDeque::new();
     let mut samples: Vec<f32> = Vec::new();
+    let mut stereo: Vec<f32> = Vec::new();
     let result = loop {
         if context.stop_requested() {
             break Ok(());
@@ -446,6 +540,12 @@ fn capture(kind: &SourceKind, context: &SourceContext) -> Result<(), wasapi::Was
         if let Err(err) = drained {
             break Err(err);
         }
+        if let Some(tracker) = tracker.as_mut() {
+            if let Some(gain) = tracker.poll(Instant::now()) {
+                ramp.set_target(gain);
+                context.set_levels(tracker.info());
+            }
+        }
         if bytes.is_empty() {
             continue;
         }
@@ -453,7 +553,18 @@ fn capture(kind: &SourceKind, context: &SourceContext) -> Result<(), wasapi::Was
         let (whole_samples, _) = bytes.make_contiguous().as_chunks::<4>();
         samples.extend(whole_samples.iter().map(|b| f32::from_le_bytes(*b)));
         bytes.clear();
-        lock_ring(&context.ring).push(&samples);
+        let out = match &downmix {
+            Some(gains) => {
+                stereo.clear();
+                level::downmix(&samples, gains, &mut stereo);
+                &mut stereo
+            }
+            None => &mut samples,
+        };
+        if tracker.is_some() {
+            ramp.apply(out);
+        }
+        lock_ring(&context.ring).push(out);
     };
     let _ = client.stop_stream();
     result
@@ -713,7 +824,7 @@ mod tests {
 
     #[test]
     fn a_failing_body_ends_failed() {
-        let source = Source::spawn_with(SourceKind::SystemLoopback, |_, _| Err("no".into()));
+        let source = Source::spawn_with(SourceKind::SystemLoopback(0), |_, _| Err("no".into()));
         let deadline = Instant::now() + Duration::from_secs(2);
         while source.state() != SourceState::Failed && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));

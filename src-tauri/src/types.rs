@@ -437,6 +437,10 @@ pub enum RecorderStatus {
         mic_live: bool,
         /// Display names of sources that failed.
         missing_audio: Vec<String>,
+        /// Slot labels whose sound is muted in the Windows volume mixer (it records as
+        /// silence); see `audio::SourceReport::muted`.
+        #[serde(default)]
+        muted_audio: Vec<String>,
         /// Set while a whole screen is recorded (desktop capture), `None` for a game's
         /// window. `game` is then the detected game, or the "Desktop" entry when none is.
         #[serde(default)]
@@ -570,6 +574,7 @@ mod tests {
             audio: true,
             mic_live: false,
             missing_audio: vec!["Microphone".into()],
+            muted_audio: vec!["Game".into()],
             desktop: None,
         };
         let value = serde_json::to_value(&status).unwrap();
@@ -577,6 +582,7 @@ mod tests {
         assert_eq!(value["encoder"], json!("nvenc"));
         assert_eq!(value["micLive"], json!(false));
         assert_eq!(value["missingAudio"], json!(["Microphone"]));
+        assert_eq!(value["mutedAudio"], json!(["Game"]));
         let back: RecorderStatus = serde_json::from_value(value).unwrap();
         assert_eq!(back, status);
         assert_eq!(serde_json::to_value(RecorderStatus::Idle).unwrap(), json!({ "state": "idle" }));

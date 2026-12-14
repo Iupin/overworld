@@ -21,6 +21,15 @@ pub fn frames_due(elapsed: Duration, frames_written: u64) -> u64 {
 /// `[-1.0, 1.0]`. An input shorter than `out` counts as silence for its missing tail; a
 /// longer one is cut to `out`'s length. A NaN result becomes silence.
 pub fn mix(inputs: &[(&[f32], f32)], out: &mut [f32]) {
+    sum(inputs, out);
+    for o in out.iter_mut() {
+        *o = o.clamp(-1.0, 1.0);
+    }
+}
+
+/// [`mix`] without the clamp: sums above full scale are kept for a limiter to bring down.
+/// A NaN or infinite result becomes silence.
+pub fn sum(inputs: &[(&[f32], f32)], out: &mut [f32]) {
     out.fill(0.0);
     for (input, gain) in inputs {
         for (o, sample) in out.iter_mut().zip(input.iter()) {
@@ -28,7 +37,9 @@ pub fn mix(inputs: &[(&[f32], f32)], out: &mut [f32]) {
         }
     }
     for o in out.iter_mut() {
-        *o = if o.is_nan() { 0.0 } else { o.clamp(-1.0, 1.0) };
+        if !o.is_finite() {
+            *o = 0.0;
+        }
     }
 }
 
@@ -82,6 +93,14 @@ mod tests {
         let mut out = [0.0; 2];
         mix(&[(&a, 1.0), (&a, 1.0)], &mut out);
         assert_eq!(out, [1.0, -1.0]);
+    }
+
+    #[test]
+    fn sum_keeps_overs_and_silences_nan() {
+        let a = [0.8, -0.8, f32::NAN];
+        let mut out = [0.0; 3];
+        sum(&[(&a, 1.0), (&a, 1.0)], &mut out);
+        assert_eq!(out, [1.6, -1.6, 0.0]);
     }
 
     #[test]

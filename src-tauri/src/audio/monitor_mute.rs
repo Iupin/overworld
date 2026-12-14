@@ -111,7 +111,7 @@ pub fn trees_containing(own: u32, procs: &[ProcEntry]) -> Vec<u32> {
 pub fn could_capture_overworld(kind: &SourceKind) -> bool {
     static OWN_TREES: OnceLock<Vec<u32>> = OnceLock::new();
     match kind {
-        SourceKind::SystemLoopback => true,
+        SourceKind::SystemLoopback(_) => true,
         SourceKind::ProcessTree(pid) => OWN_TREES
             .get_or_init(|| trees_containing(std::process::id(), &crate::platform::process_entries()))
             .contains(pid),
@@ -134,7 +134,7 @@ mod tests {
         let mut roots = trees_containing(9, &procs);
         roots.sort_unstable();
         assert_eq!(roots, [1, 5, 9], "not a sibling's (7) tree");
-        assert!(could_capture_overworld(&SourceKind::SystemLoopback));
+        assert!(could_capture_overworld(&SourceKind::SystemLoopback(0)));
         assert!(could_capture_overworld(&SourceKind::ProcessTree(std::process::id())));
         assert!(!could_capture_overworld(&SourceKind::Microphone("{mic}".into())));
         assert!(!could_capture_overworld(&SourceKind::ProcessTree(u32::MAX - 3)));

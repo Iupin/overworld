@@ -165,3 +165,27 @@ describe("Hero desktop capture", () => {
     expect(screen.getByText("No separate app tracks")).toBeInTheDocument();
   });
 });
+
+describe("Hero muted-in-the-mixer chip", () => {
+  beforeEach(() => {
+    vi.mocked(listMonitors).mockReset().mockResolvedValue(monitors);
+  });
+
+  it("names the game when its sound is muted in the Windows volume mixer", () => {
+    renderHero(base, buffering(ember, { mutedAudio: ["Game"] }));
+    expect(screen.getByText("Ember Run is muted in the Windows volume mixer")).toBeInTheDocument();
+  });
+
+  it("names an allowed app by its program and the game in whole-desktop mode", () => {
+    renderHero(base, buffering(ember, { mutedAudio: ["discord.exe"] }));
+    expect(screen.getByText("discord.exe is muted in the Windows volume mixer")).toBeInTheDocument();
+    renderHero(desktopOn, buffering(ember, { mutedAudio: ["System sound"], desktop: { monitorMissing: false } }));
+    expect(screen.getAllByText("Ember Run is muted in the Windows volume mixer")).toHaveLength(1);
+  });
+
+  it("shows nothing while nothing is muted, and for statuses without the field", () => {
+    renderHero(base, buffering(ember, { mutedAudio: [] }));
+    renderHero(base, buffering(ember));
+    expect(screen.queryByText(/muted in the Windows volume mixer/)).not.toBeInTheDocument();
+  });
+});

@@ -1217,6 +1217,7 @@ fn attributed_status(status: RecorderStatus, current: Option<Game>) -> RecorderS
             audio,
             mic_live,
             missing_audio,
+            muted_audio,
             desktop: Some(desktop),
             ..
         } => RecorderStatus::Buffering {
@@ -1225,6 +1226,7 @@ fn attributed_status(status: RecorderStatus, current: Option<Game>) -> RecorderS
             audio,
             mic_live,
             missing_audio,
+            muted_audio,
             desktop: Some(desktop),
         },
         other => other,

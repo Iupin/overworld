@@ -46,6 +46,12 @@ function overline(s: RecorderStatus | null): string {
   }
 }
 
+/** The name the muted chip uses for a slot label: the game for its own slot (and for the
+ *  whole desktop's, where the muted sound is the game's), an allowed app by its program. */
+function mutedName(label: string, gameName: string): string {
+  return label === "Game" || label === "System sound" ? gameName : label;
+}
+
 interface Props {
   status: RecorderStatus | null;
   statusError: string | null;
@@ -205,6 +211,16 @@ export default function Hero({
                 Missing: {buffering.missingAudio.join(", ")}
               </span>
             )}
+            {buffering?.mutedAudio?.map((label) => (
+              <span
+                key={label}
+                className="ow-chip ow-chip-warn"
+                data-tip="Muted sound cannot be recorded. Unmute it in Windows: Settings → System → Sound → Volume mixer"
+              >
+                {mutedName(label, buffering.game.name)} is muted in the Windows
+                volume mixer
+              </span>
+            ))}
             {buffering?.micLive && (
               <span
                 className="ow-mic"

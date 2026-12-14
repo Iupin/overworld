@@ -263,6 +263,9 @@ export type RecorderStatus =
       micLive: boolean;
       /** Display names of sources that failed. */
       missingAudio: string[];
+      /** Slot labels ("Game", "System sound", an allowed app's exe) whose sound is muted
+       *  in the Windows volume mixer: it records as silence. Absent from older builds. */
+      mutedAudio?: string[];
       /** Set while a whole screen is recorded; `game` is then the detected game, or the
        *  "Desktop" entry (id "desktop") when none is. */
       desktop?: DesktopStatus | null;

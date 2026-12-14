@@ -345,6 +345,11 @@ impl Session {
                 } else {
                     Vec::new()
                 },
+                muted_audio: if self.audio.is_some() {
+                    self.report.muted.clone()
+                } else {
+                    Vec::new()
+                },
                 desktop: self.cfg.desktop.clone(),
             }
         }

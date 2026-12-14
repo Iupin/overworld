@@ -12,6 +12,7 @@ fn desktop_status(game: Game, monitor_missing: bool) -> RecorderStatus {
         audio: true,
         mic_live: false,
         missing_audio: vec![],
+        muted_audio: vec![],
         desktop: Some(DesktopStatus { monitor_missing }),
     }
 }

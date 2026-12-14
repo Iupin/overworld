@@ -46,6 +46,7 @@ fn buffering(id: &str) -> RecorderStatus {
         audio: true,
         mic_live: false,
         missing_audio: vec![],
+        muted_audio: vec![],
         desktop: None,
     }
 }
@@ -188,6 +189,7 @@ impl Recording for FakeRecorder {
             audio: true,
             mic_live: false,
             missing_audio: vec![],
+            muted_audio: vec![],
             desktop: Some(desktop),
         });
         Ok(())

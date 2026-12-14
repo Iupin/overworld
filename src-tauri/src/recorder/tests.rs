@@ -217,6 +217,7 @@ impl AudioBackend for ToneAudio {
             any_audio: true,
             mic_live: labels.iter().any(|l| l == "Microphone"),
             missing: Vec::new(),
+            muted: Vec::new(),
         });
         Ok(Box::new(server))
     }

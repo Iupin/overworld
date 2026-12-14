@@ -11,6 +11,7 @@
 
 pub mod devices;
 pub mod dsp;
+pub mod level;
 pub mod mic_test;
 pub mod micfx;
 pub mod mixer;
@@ -20,6 +21,7 @@ mod pipe;
 #[cfg(test)]
 mod isolation_tests;
 pub mod sources;
+mod volumes;
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -32,7 +34,8 @@ pub use sources::ProcEntry;
 use crate::error::{AppError, Result};
 use crate::types::{AudioMode, AudioSettings};
 use micfx::{FxControl, FxSettings, MicChain};
-use mixer::{frames_due, gain, interleave_slots, mix, TICK_FRAMES};
+use level::Limiter;
+use mixer::{frames_due, gain, interleave_slots, mix, sum, TICK_FRAMES};
 use pipe::{Event, Pipe};
 use sources::{
     app_roots, lock_ring, stop_all, SharedRing, Source, SourceKind, SourceState,
@@ -61,6 +64,29 @@ pub struct SourceReport {
     /// Labels (from [`slot_labels`]) of sources that failed to start or died; each is
     /// retried on the next 2 s scan.
     pub missing: Vec<String>,
+    /// Labels of slots whose sound is (partly) muted in the Windows volume mixer: that
+    /// sound records as silence and cannot be brought back.
+    pub muted: Vec<String>,
+}
+
+/// Least time between two level lines of one source when its levels keep changing.
+const LEVEL_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Whether a source's level `line` is logged now: always the first one; after that, a
+/// changed line once [`LEVEL_LOG_INTERVAL`] has passed since the last one logged.
+fn level_log_due(last: Option<&(Instant, String)>, line: &str, now: Instant) -> bool {
+    match last {
+        None => true,
+        Some((at, previous)) => previous != line && now.duration_since(*at) >= LEVEL_LOG_INTERVAL,
+    }
+}
+
+/// A source's name in its level lines: the slot label, with the pid of a process tree.
+fn level_label(slot: &str, kind: &SourceKind) -> String {
+    match kind {
+        SourceKind::ProcessTree(pid) => format!("{slot} (pid {pid})"),
+        _ => slot.to_string(),
+    }
 }
 
 /// A running capture: writer thread, supervisor (which owns the source threads) and the
@@ -319,7 +345,7 @@ fn desired_sources(
 ) -> Vec<(usize, SourceKind)> {
     let game = match mode {
         AudioMode::Process => SourceKind::ProcessTree(game_pid),
-        AudioMode::System => SourceKind::SystemLoopback,
+        AudioMode::System => SourceKind::SystemLoopback(game_pid),
     };
     let mut desired = vec![(0, game)];
     if let (Some(slot), Some(id)) = (layout.mic_slot, microphone) {
@@ -338,6 +364,8 @@ fn desired_sources(
 struct Attached {
     slot: usize,
     source: Source,
+    /// When the source's last level line was logged, and that line.
+    logged: Option<(Instant, String)>,
 }
 
 struct Supervisor {
@@ -392,6 +420,7 @@ impl Supervisor {
         if changed {
             self.publish_routes();
         }
+        self.log_levels(Instant::now());
         let report = self.report();
         if self.last.as_ref() == Some(&report) {
             return None;
@@ -444,7 +473,7 @@ impl Supervisor {
         for (slot, kind) in &desired {
             if !self.attached.iter().any(|a| a.slot == *slot && a.source.kind == *kind) {
                 let source = (self.env.spawn)(kind.clone());
-                self.attached.push(Attached { slot: *slot, source });
+                self.attached.push(Attached { slot: *slot, source, logged: None });
                 changed = true;
             }
         }
@@ -456,6 +485,22 @@ impl Supervisor {
             }
         }
         changed
+    }
+
+    /// Logs each source's levels when it has read them first, and their changes (see
+    /// [`level_log_due`]).
+    fn log_levels(&mut self, now: Instant) {
+        for attached in &mut self.attached {
+            let Some(info) = attached.source.levels() else { continue };
+            let slot = self.layout.labels.get(attached.slot).map_or("?", String::as_str);
+            let endpoint = matches!(attached.source.kind, SourceKind::SystemLoopback(_));
+            let line =
+                level::describe(&level_label(slot, &attached.source.kind), endpoint, &info);
+            if level_log_due(attached.logged.as_ref(), &line, now) {
+                crate::applog::info(&line);
+                attached.logged = Some((now, line));
+            }
+        }
     }
 
     fn publish_routes(&self) {
@@ -484,6 +529,20 @@ impl Supervisor {
                 .zip(&self.failed)
                 .filter(|(_, failed)| **failed)
                 .map(|(label, _)| label.clone())
+                .collect(),
+            muted: self
+                .layout
+                .labels
+                .iter()
+                .enumerate()
+                .filter(|(slot, _)| {
+                    self.attached.iter().any(|a| {
+                        a.slot == *slot
+                            && a.source.state() == SourceState::Running
+                            && a.source.levels().is_some_and(|l| l.muted)
+                    })
+                })
+                .map(|(_, label)| label.clone())
                 .collect(),
         }
     }
@@ -559,6 +618,8 @@ struct TickMixer {
     mixed: Vec<Vec<f32>>,
     /// Noise suppression and gate of the microphone slot, after its volume.
     mic_chain: MicChain,
+    /// Per slot, the safety limiter of a loopback slot (unused for the microphone's).
+    limiters: Vec<Limiter>,
     /// Identities of the rings the microphone slot was mixed from last; when they change
     /// (another device, a restarted source) the effects start afresh.
     mic_rings: Vec<usize>,
@@ -573,6 +634,7 @@ impl TickMixer {
             mixed: vec![vec![0.0; TICK_FRAMES * 2]; slots],
             mic_chain: MicChain::new(),
             mic_rings: Vec::new(),
+            limiters: vec![Limiter::default(); slots],
         }
     }
 
@@ -587,7 +649,9 @@ impl TickMixer {
     /// Appends one tick (`TICK_FRAMES` frames of `2 * slots` channels) to `out`. A slot
     /// without sources, or whose rings are short, is silent where data is missing. The
     /// microphone slot gets `mic_gain`, then `mic_fx`; with both effects off (and none
-    /// fading out) its samples are exactly the plain mix.
+    /// fading out) its samples are exactly the plain mix. Every other slot is summed and
+    /// goes through its safety limiter (transparent below [`level::LIMIT`]): the sources
+    /// record at full level, so a slot can exceed full scale.
     fn tick(&mut self, routes: &[Vec<SharedRing>], mic_gain: f32, mic_fx: FxSettings, out: &mut Vec<f32>) {
         for slot in 0..self.slots {
             let rings = routes.get(slot).map_or(&[][..], Vec::as_slice);
@@ -601,7 +665,12 @@ impl TickMixer {
             let slot_gain = if is_mic { mic_gain } else { 1.0 };
             let inputs: Vec<(&[f32], f32)> =
                 self.taken[..rings.len()].iter().map(|t| (t.as_slice(), slot_gain)).collect();
-            mix(&inputs, &mut self.mixed[slot]);
+            if is_mic {
+                mix(&inputs, &mut self.mixed[slot]);
+            } else {
+                sum(&inputs, &mut self.mixed[slot]);
+                self.limiters[slot].process(&mut self.mixed[slot]);
+            }
             if is_mic {
                 let ring_id = |ring: &SharedRing| Arc::as_ptr(ring) as usize;
                 if !rings.iter().map(ring_id).eq(self.mic_rings.iter().copied()) {
@@ -712,8 +781,9 @@ mod tests {
         (0..frames * 2).map(|i| (((i as u32).wrapping_mul(2_654_435_761) ^ seed) % 2000) as f32 / 1000.0 - 1.0).collect()
     }
 
-    /// What the writer produced before the microphone effects existed: every slot mixed
-    /// with `mix` (the microphone slot at its gain), then interleaved.
+    /// What the writer produced before the microphone effects and the loopback limiter
+    /// existed: every slot mixed with `mix` (the microphone slot at its gain), then
+    /// interleaved.
     fn plain_mix(slots: &[Vec<f32>], mic_slot: usize, mic_gain: f32) -> Vec<f32> {
         let mixed: Vec<Vec<f32>> = slots
             .iter()
@@ -731,12 +801,16 @@ mod tests {
         out
     }
 
-    /// Routes with one primed ring per slot, each holding `ticks` ticks of `signal`.
+    /// Routes with one primed ring per slot, each holding `ticks` ticks of `signal`
+    /// scaled to stay below the loopback slots' limiter ceiling (where it is transparent).
     fn primed_routes(slots: usize, ticks: usize) -> (Vec<Vec<SharedRing>>, Vec<Vec<f32>>) {
         let mut routes = Vec::new();
         let mut data = Vec::new();
         for slot in 0..slots {
-            let samples = signal(TICK_FRAMES * ticks, slot as u32 * 77 + 1);
+            let samples: Vec<f32> = signal(TICK_FRAMES * ticks, slot as u32 * 77 + 1)
+                .iter()
+                .map(|s| s * level::LIMIT)
+                .collect();
             let ring = SharedRing::default();
             lock_ring(&ring).push(&samples);
             routes.push(vec![ring]);
@@ -895,7 +969,7 @@ mod tests {
         let layout = layout(AudioMode::System, &s);
         let procs = snapshot(&[(11, 4, "discord.exe")]);
         let desired = desired_sources(&AudioMode::System, 0, &layout, None, Some(&procs));
-        assert_eq!(desired, vec![(0, SourceKind::SystemLoopback)]);
+        assert_eq!(desired, vec![(0, SourceKind::SystemLoopback(0))]);
     }
 
     // ---- supervisor with fake sources ----
@@ -941,6 +1015,12 @@ mod tests {
         fake.set(state);
     }
 
+    fn set_levels(spawned: &Spawned, kind: &SourceKind, info: Option<level::LevelInfo>) {
+        let spawned = lock(spawned);
+        let (_, fake) = spawned.iter().rev().find(|(k, _)| k == kind).expect("spawned");
+        fake.set_levels(info);
+    }
+
     fn spawn_count(spawned: &Spawned, kind: &SourceKind) -> usize {
         lock(spawned).iter().filter(|(k, _)| k == kind).count()
     }
@@ -950,6 +1030,7 @@ mod tests {
             any_audio,
             mic_live,
             missing: missing.iter().map(|m| m.to_string()).collect(),
+            muted: Vec::new(),
         }
     }
 
@@ -973,6 +1054,70 @@ mod tests {
         set_latest(&spawned, &mic, SourceState::Running);
         assert_eq!(sup.step(false), Some(report(true, true, &[])));
         assert_eq!(sup.step(true), None);
+    }
+
+    fn levels(muted: bool) -> level::LevelInfo {
+        level::LevelInfo {
+            device: None,
+            master: None,
+            sessions: vec![level::SessionVolume { volume: 1.0, muted, active: true }],
+            capture_channels: 2,
+            session_gain: 1.0,
+            master_gain: 1.0,
+            muted,
+        }
+    }
+
+    #[test]
+    fn a_source_muted_in_the_volume_mixer_is_reported_while_it_is() {
+        let s = settings(None, &["discord.exe"]);
+        let (mut sup, spawned, processes) = fake_supervisor(AudioMode::Process, &s);
+        *lock(&processes) = snapshot(&[(50, 4, "discord.exe")]);
+        let game = SourceKind::ProcessTree(10);
+        let app = SourceKind::ProcessTree(50);
+        sup.step(true);
+        set_latest(&spawned, &game, SourceState::Running);
+        set_latest(&spawned, &app, SourceState::Running);
+        assert_eq!(sup.step(false).map(|r| r.muted), Some(vec![]));
+
+        set_levels(&spawned, &game, Some(levels(true)));
+        set_levels(&spawned, &app, Some(levels(false)));
+        assert_eq!(sup.step(false).map(|r| r.muted), Some(vec!["Game".to_string()]));
+        assert_eq!(sup.step(false), None, "unchanged");
+
+        set_levels(&spawned, &game, Some(levels(false)));
+        assert_eq!(sup.step(false).map(|r| r.muted), Some(vec![]));
+    }
+
+    #[test]
+    fn level_lines_are_logged_at_start_and_changes_at_most_every_interval() {
+        let t0 = Instant::now();
+        assert!(level_log_due(None, "a", t0), "the first line is always logged");
+        let last = (t0, "a".to_string());
+        assert!(!level_log_due(Some(&last), "a", t0 + LEVEL_LOG_INTERVAL * 3), "unchanged");
+        assert!(!level_log_due(Some(&last), "b", t0 + LEVEL_LOG_INTERVAL / 2), "too soon");
+        assert!(level_log_due(Some(&last), "b", t0 + LEVEL_LOG_INTERVAL), "changed, interval over");
+    }
+
+    #[test]
+    fn level_log_labels_name_the_tree() {
+        assert_eq!(level_label("Game", &SourceKind::ProcessTree(10)), "Game (pid 10)");
+        assert_eq!(level_label("System sound", &SourceKind::SystemLoopback(0)), "System sound");
+    }
+
+    #[test]
+    fn tick_mixer_limits_loopback_slots_but_not_the_microphone() {
+        let (game, mic) = (SharedRing::default(), SharedRing::default());
+        lock_ring(&game).push(&vec![1.5; 2 * TICK_FRAMES * 4]);
+        lock_ring(&mic).push(&vec![1.5; 2 * TICK_FRAMES * 4]);
+        let routes = vec![vec![game], vec![mic]];
+        let mut ticker = TickMixer::new(2, Some(1));
+        ticker.trim(&routes, TICK_FRAMES * 4);
+        let mut out = Vec::new();
+        ticker.tick(&routes, 1.0, FX_OFF, &mut out);
+        let game_peak = out.chunks(4).fold(0.0f32, |m, f| m.max(f[0].abs()).max(f[1].abs()));
+        assert!(game_peak <= level::LIMIT && game_peak > 0.9, "game slot {game_peak}");
+        assert!(out.chunks(4).all(|f| f[2] == 1.0 && f[3] == 1.0), "microphone clamped as before");
     }
 
     #[test]
