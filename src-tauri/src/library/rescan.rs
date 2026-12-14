@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::db::{delete_unused_tags, insert_clip, path_text, Library, NewClip};
+use super::imports::adopt_import;
 use crate::types::ClipTrack;
 use super::names::{is_recorder_temp, sanitize_file_name};
 use crate::error::Result;
@@ -101,10 +102,10 @@ impl Library {
                 })
                 .optional()?
                 .unwrap_or_else(|| found.folder.clone());
-            insert_clip(
+            let id = insert_clip(
                 &tx,
                 &NewClip {
-                    path: found.path,
+                    path: found.path.clone(),
                     game_id,
                     game_name,
                     name: found.stem,
@@ -115,6 +116,8 @@ impl Library {
                     tracks: found.tracks,
                 },
             )?;
+            // An imported clip found again keeps its origin (see `imports`).
+            adopt_import(&tx, id, &found.path)?;
             changed = true;
         }
         delete_unused_tags(&tx)?;

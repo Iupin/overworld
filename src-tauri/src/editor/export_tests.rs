@@ -403,6 +403,7 @@ fn source_stub() -> Clip {
         thumbnail_path: None,
         tags: vec![],
         tracks: vec![],
+        origin: None,
     }
 }
 
@@ -556,6 +557,7 @@ fn a_slow_zoom_is_smooth() {
             thumbnail_path: None,
             tags: vec![],
             tracks: vec![],
+            origin: None,
         },
         dir,
     };

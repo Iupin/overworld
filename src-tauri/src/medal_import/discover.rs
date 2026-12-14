@@ -1,0 +1,458 @@
+//! Finding Medal's clips: its folder (from Medal's settings), the clip files under
+//! `Clips\<Game>\*.mp4`, and what Medal's own list (`store\clips.json`, `store\game.json`)
+//! says about them. Read-only throughout (see `copy::open_read_only`); only `settings.json`,
+//! `clips.json` and `game.json` of Medal's `store` folder are ever opened there.
+//!
+//! The list is read tolerantly: every field may be missing, unknown fields are ignored, and a
+//! list that cannot be read (Medal writing it) is tried again, then left out: the clips are
+//! then named after their folder and dated by their file.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::Value;
+
+use super::copy::{read_all, unix_seconds};
+use crate::error::{AppError, Result};
+
+/// Where Medal keeps its lists, under the user's roaming app-data folder.
+const STORE: [&str; 2] = ["Medal", "store"];
+/// How often an unreadable list is read again before it is left out.
+const INDEX_ATTEMPTS: usize = 3;
+
+/// A clip file found in Medal's folder, with what Medal's list says about it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Candidate {
+    pub path: PathBuf,
+    pub file_name: String,
+    pub size: u64,
+    /// Modified time, Unix seconds.
+    pub mtime: i64,
+    /// The game folder it lies in (Medal names it after the game).
+    pub folder: String,
+    /// Medal's id of the clip, if its list has it.
+    pub uuid: Option<String>,
+    /// Medal's title (may be "Untitled" or empty).
+    pub title: Option<String>,
+    /// When Medal recorded it, Unix seconds, if its list says.
+    pub created_at: Option<i64>,
+    /// The game's name in Medal (its list), else the folder name.
+    pub game: String,
+    /// The game's other name in Medal's list, if any (also tried when matching).
+    pub game_alt: Option<String>,
+    /// The size Medal's list gives, if any.
+    pub listed_size: Option<u64>,
+}
+
+/// What a look at Medal's folder found.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Discovery {
+    pub folder: PathBuf,
+    /// Whether Medal's clip list could be read.
+    pub index_found: bool,
+    pub candidates: Vec<Candidate>,
+    /// Clips in Medal's list whose file is only in Medal's cloud.
+    pub cloud_only: u32,
+    /// Clips Medal lists as on this PC whose file is gone (names only).
+    pub missing: Vec<String>,
+}
+
+/// Medal's clips folder as its settings name it (`<appdata>\Medal\store\settings.json` →
+/// `recorder.clipFolder`), if that folder exists.
+pub fn detect_folder(appdata: &Path) -> Option<PathBuf> {
+    let json: Value = serde_json::from_slice(&read_all(&store_dir(appdata).join("settings.json")).ok()?).ok()?;
+    let folder = PathBuf::from(json.get("recorder")?.get("clipFolder")?.as_str()?);
+    folder.is_dir().then_some(folder)
+}
+
+fn store_dir(appdata: &Path) -> PathBuf {
+    STORE.iter().fold(appdata.to_path_buf(), |p, part| p.join(part))
+}
+
+/// The folder holding the game folders: `<folder>\Clips` if there is one, else `folder` itself
+/// (the user chose the `Clips` folder).
+pub fn clips_root(folder: &Path) -> PathBuf {
+    let clips = folder.join("Clips");
+    if clips.is_dir() {
+        clips
+    } else {
+        folder.to_path_buf()
+    }
+}
+
+/// Looks at `folder` (Medal's capture folder or its `Clips` folder) and, when `appdata` is
+/// given, Medal's lists there. `retry_wait` is the pause before reading a list again.
+pub fn discover(folder: &Path, appdata: Option<&Path>, retry_wait: Duration) -> Result<Discovery> {
+    let root = clips_root(folder);
+    let files = clip_files(&root)?;
+    let index = appdata.and_then(|a| read_index(&store_dir(a), retry_wait));
+
+    let mut discovery = Discovery { folder: folder.to_path_buf(), index_found: index.is_some(), ..Default::default() };
+    let Some(index) = index else {
+        discovery.candidates = files.into_iter().map(|f| f.candidate(None)).collect();
+        return Ok(discovery);
+    };
+
+    // Entries are joined to files by full path, else by a file name only one entry has.
+    let mut by_path: HashMap<String, usize> = HashMap::new();
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, entry) in index.entries.iter().enumerate() {
+        if let Some(path) = &entry.path {
+            by_path.insert(key(path), i);
+            if let Some(name) = path.file_name() {
+                by_name.entry(name.to_string_lossy().to_lowercase()).or_default().push(i);
+            }
+        }
+    }
+    let mut used = vec![false; index.entries.len()];
+    for file in files {
+        let found = by_path.get(&key(&file.path)).copied().or_else(|| match by_name.get(&file.file_name.to_lowercase()) {
+            Some(list) if list.len() == 1 => Some(list[0]),
+            _ => None,
+        });
+        if let Some(i) = found {
+            used[i] = true;
+        }
+        discovery.candidates.push(file.candidate(found.map(|i| (&index.entries[i], &index.games))));
+    }
+
+    let configured = appdata.and_then(detect_folder);
+    let ours = |path: &Option<PathBuf>| match path {
+        Some(p) => starts_with_ci(p, folder) || configured.as_deref().is_some_and(|c| starts_with_ci(p, c) && same_ci(c, folder)),
+        None => configured.as_deref().is_some_and(|c| same_ci(c, folder)),
+    };
+    for (entry, _) in index.entries.iter().zip(&used).filter(|(_, used)| !**used) {
+        if !ours(&entry.path) || entry.path.as_deref().is_some_and(Path::is_file) {
+            continue;
+        }
+        if entry.local {
+            discovery.missing.push(entry.path.as_deref().and_then(Path::file_name).map_or_else(String::new, |n| n.to_string_lossy().into_owned()));
+        } else {
+            discovery.cloud_only += 1;
+        }
+    }
+    Ok(discovery)
+}
+
+/// A `.mp4` file directly in a game folder.
+struct ClipFile {
+    path: PathBuf,
+    file_name: String,
+    folder: String,
+    size: u64,
+    mtime: i64,
+}
+
+impl ClipFile {
+    fn candidate(self, listed: Option<(&Entry, &HashMap<String, MedalGame>)>) -> Candidate {
+        let (entry, game) = match listed {
+            Some((entry, games)) => (Some(entry), entry.category.as_ref().and_then(|c| games.get(c))),
+            None => (None, None),
+        };
+        Candidate {
+            uuid: entry.and_then(|e| e.uuid.clone()),
+            title: entry.and_then(|e| e.title.clone()),
+            created_at: entry.and_then(|e| e.created_at),
+            listed_size: entry.and_then(|e| e.size),
+            game: game.map_or_else(|| self.folder.clone(), |g| g.name.clone()),
+            game_alt: game.and_then(|g| g.alt.clone()),
+            path: self.path,
+            file_name: self.file_name,
+            size: self.size,
+            mtime: self.mtime,
+            folder: self.folder,
+        }
+    }
+}
+
+/// The `.mp4` files one level down in `root` (`<root>\<Game>\*.mp4`), from directory listings
+/// only (no file is opened). Hidden folders (`.Thumbnails`) are left out.
+fn clip_files(root: &Path) -> Result<Vec<ClipFile>> {
+    let entries = fs::read_dir(root).map_err(|e| AppError::InvalidInput(format!("Medal's folder {} cannot be read: {e}", root.display())))?;
+    let mut found = Vec::new();
+    for dir in entries.flatten() {
+        let folder = dir.file_name().to_string_lossy().into_owned();
+        if folder.starts_with('.') || !dir.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(dir.path()) else { continue };
+        for file in files.flatten() {
+            let path = file.path();
+            let is_mp4 = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+            let Ok(meta) = file.metadata() else { continue };
+            if !is_mp4 || !meta.is_file() {
+                continue;
+            }
+            found.push(ClipFile {
+                file_name: file.file_name().to_string_lossy().into_owned(),
+                folder: folder.clone(),
+                size: meta.len(),
+                mtime: unix_seconds(meta.modified().ok()),
+                path,
+            });
+        }
+    }
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(found)
+}
+
+/// One clip of Medal's list.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Entry {
+    uuid: Option<String>,
+    path: Option<PathBuf>,
+    size: Option<u64>,
+    created_at: Option<i64>,
+    category: Option<String>,
+    title: Option<String>,
+    /// Medal says the file is on this PC only (`Status: local`); otherwise it was uploaded.
+    local: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct MedalGame {
+    name: String,
+    alt: Option<String>,
+}
+
+struct Index {
+    entries: Vec<Entry>,
+    games: HashMap<String, MedalGame>,
+}
+
+/// Medal's lists, read whole and parsed; tried [`INDEX_ATTEMPTS`] times, `None` if the clip
+/// list cannot be read (a game list that cannot be read only loses the game names).
+fn read_index(store: &Path, retry_wait: Duration) -> Option<Index> {
+    let clips = (0..INDEX_ATTEMPTS).find_map(|attempt| {
+        if attempt > 0 {
+            std::thread::sleep(retry_wait);
+        }
+        read_all(&store.join("clips.json")).ok().and_then(|b| parse_clips(&b))
+    })?;
+    let games = read_all(&store.join("game.json")).ok().and_then(|b| parse_games(&b)).unwrap_or_default();
+    Some(Index { entries: clips, games })
+}
+
+/// The clips of `clips.json`: an object of clip objects keyed by id (other values are
+/// ignored). Deleted clips, projects, renders and screenshots are left out. `None` if it is
+/// not such an object.
+fn parse_clips(bytes: &[u8]) -> Option<Vec<Entry>> {
+    let json: Value = serde_json::from_slice(bytes).ok()?;
+    let object = json.as_object()?;
+    let mut entries = Vec::new();
+    for (id, value) in object {
+        let Some(clip) = value.as_object() else { continue };
+        let flag = |k: &str| clip.get(k).and_then(Value::as_bool).unwrap_or(false);
+        let text = |k: &str| clip.get(k).and_then(Value::as_str).map(str::to_string);
+        if flag("Deleted") || flag("isProject") || flag("isRender") {
+            continue;
+        }
+        let kind = text("clipType");
+        if kind.as_deref().is_some_and(|k| !matches!(k.to_ascii_lowercase().as_str(), "clip" | "session")) {
+            continue;
+        }
+        let content = clip.get("Content").and_then(Value::as_object);
+        let content_text = |k: &str| content.and_then(|c| c.get(k)).and_then(Value::as_str).map(str::to_string);
+        let created = clip.get("TimeCreated").and_then(Value::as_f64).filter(|t| *t > 0.0).map(|t| {
+            // Seconds; a value in milliseconds is recognised by its size.
+            if t > 1e11 { (t / 1000.0) as i64 } else { t as i64 }
+        });
+        entries.push(Entry {
+            uuid: text("uuid").or_else(|| Some(id.clone())),
+            path: text("FilePath").filter(|p| !p.is_empty()).map(PathBuf::from),
+            size: clip.get("Size").and_then(Value::as_u64),
+            created_at: created,
+            category: text("GameCategory").or_else(|| content_text("categoryId")),
+            title: content_text("contentTitle"),
+            local: text("Status").is_some_and(|s| s.eq_ignore_ascii_case("local")),
+        });
+    }
+    Some(entries)
+}
+
+/// Game names by Medal category id from `game.json` (`{ games: [{ categoryId,
+/// categoryName, alternativeName }] }`).
+fn parse_games(bytes: &[u8]) -> Option<HashMap<String, MedalGame>> {
+    let json: Value = serde_json::from_slice(bytes).ok()?;
+    let mut games = HashMap::new();
+    for game in json.get("games")?.as_array()? {
+        let text = |k: &str| game.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        if let (Some(id), Some(name)) = (text("categoryId"), text("categoryName")) {
+            games.insert(id, MedalGame { name, alt: text("alternativeName") });
+        }
+    }
+    Some(games)
+}
+
+/// When Medal recorded a clip by its file name `MedalTV<Game><yyyyMMddHHmmssfff>.mp4` (local
+/// time), Unix seconds.
+pub fn time_from_file_name(file_name: &str) -> Option<i64> {
+    use chrono::{Local, NaiveDateTime, TimeZone};
+    let stem = Path::new(file_name).file_stem()?.to_str()?;
+    if !stem.starts_with("MedalTV") || stem.len() < 7 + 17 {
+        return None;
+    }
+    let digits = &stem[stem.len() - 17..];
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let at = NaiveDateTime::parse_from_str(&digits[..14], "%Y%m%d%H%M%S").ok()?;
+    Some(Local.from_local_datetime(&at).earliest()?.timestamp())
+}
+
+fn key(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+
+fn same_ci(a: &Path, b: &Path) -> bool {
+    key(a).trim_end_matches('\\') == key(b).trim_end_matches('\\')
+}
+
+fn starts_with_ci(path: &Path, dir: &Path) -> bool {
+    let mut rest = path.components();
+    dir.components().all(|want| rest.next().is_some_and(|got| got.as_os_str().to_string_lossy().to_lowercase() == want.as_os_str().to_string_lossy().to_lowercase()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::medal_import::fixture::{FakeMedal, ListedClip};
+
+    #[test]
+    fn the_folder_is_found_from_medals_settings_only_when_it_exists() {
+        let medal = FakeMedal::new();
+        assert_eq!(detect_folder(medal.appdata()), Some(medal.folder().to_path_buf()));
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(detect_folder(empty.path()), None);
+        medal.write_settings(r#"{"recorder":{"clipFolder":"Z:\\nowhere\\Medal"}}"#);
+        assert_eq!(detect_folder(medal.appdata()), None);
+        medal.write_settings("{ not json");
+        assert_eq!(detect_folder(medal.appdata()), None);
+    }
+
+    #[test]
+    fn clips_get_title_game_and_time_from_medals_list() {
+        let medal = FakeMedal::new();
+        medal.add_game("cat-1", "Ember Run", Some("Ember Run: Remastered"));
+        let clip = medal.add_clip(ListedClip { title: "Big jump", ..ListedClip::local("Ember Run", "MedalTVEmberRun20261201120000123.mp4") });
+        medal.write_index();
+        let found = discover(medal.folder(), Some(medal.appdata()), Duration::ZERO).unwrap();
+        assert!(found.index_found);
+        assert_eq!(found.candidates.len(), 1);
+        let c = &found.candidates[0];
+        assert_eq!(c.uuid.as_deref(), Some(clip.uuid.as_str()));
+        assert_eq!(c.title.as_deref(), Some("Big jump"));
+        assert_eq!(c.game, "Ember Run");
+        assert_eq!(c.game_alt.as_deref(), Some("Ember Run: Remastered"));
+        assert_eq!(c.created_at, Some(crate::medal_import::fixture::CREATED));
+        assert_eq!(c.listed_size, Some(c.size));
+        assert_eq!(c.folder, "Ember Run");
+        assert_eq!((found.cloud_only, found.missing.len()), (0, 0));
+    }
+
+    #[test]
+    fn unknown_keys_missing_fields_and_odd_values_are_tolerated() {
+        let medal = FakeMedal::new();
+        medal.write_file("Clips/Ember Run/MedalTVEmberRun20261201120000000.mp4", b"video");
+        let path = medal.folder().join("Clips").join("Ember Run").join("MedalTVEmberRun20261201120000000.mp4");
+        medal.write_clips_json(&serde_json::json!({
+            "version": 7,
+            "a-uuid": { "FilePath": path, "someNewKey": { "x": [1, 2] }, "Content": { "contentTitle": 5 } },
+            "b-uuid": "not an object",
+            "c-uuid": { "Deleted": true, "FilePath": "C:\\gone.mp4", "Status": "published" },
+            "d-uuid": { "isProject": true },
+            "e-uuid": { "clipType": "screenshot", "Status": "published" }
+        }));
+        let found = discover(medal.folder(), Some(medal.appdata()), Duration::ZERO).unwrap();
+        assert!(found.index_found);
+        let c = &found.candidates[0];
+        assert_eq!(c.uuid.as_deref(), Some("a-uuid"), "the key stands in for a missing uuid");
+        assert_eq!((c.title.clone(), c.created_at), (None, None));
+        assert_eq!(c.game, "Ember Run", "no category: the folder name");
+        assert_eq!(found.cloud_only, 0, "deleted, projects and screenshots are not counted");
+    }
+
+    #[test]
+    fn cloud_only_clips_are_counted_and_lost_local_ones_listed() {
+        let medal = FakeMedal::new();
+        medal.add_clip(ListedClip::local("Ember Run", "MedalTVEmberRun20261201120000000.mp4"));
+        medal.add_clip(ListedClip::cloud_only("Ember Run", "MedalTVEmberRun20261201130000000.mp4"));
+        medal.add_clip(ListedClip::cloud_only("Ember Run", "MedalTVEmberRun20261201140000000.mp4"));
+        medal.add_clip(ListedClip { file: false, ..ListedClip::local("Ember Run", "MedalTVEmberRun20261201150000000.mp4") });
+        medal.add_unlisted_path_cloud_clip();
+        medal.write_index();
+        let found = discover(medal.folder(), Some(medal.appdata()), Duration::ZERO).unwrap();
+        assert_eq!(found.candidates.len(), 1);
+        assert_eq!(found.cloud_only, 3);
+        assert_eq!(found.missing, ["MedalTVEmberRun20261201150000000.mp4"]);
+    }
+
+    #[test]
+    fn an_unreadable_list_is_tried_again_then_the_folders_are_used() {
+        let medal = FakeMedal::new();
+        medal.add_clip(ListedClip::local("Ember Run", "MedalTVEmberRun20261201120000000.mp4"));
+        medal.add_clip(ListedClip::cloud_only("Ember Run", "MedalTVEmberRun20261201130000000.mp4"));
+        medal.write_index();
+        medal.write_clips_raw(b"{\"half\": ");
+        let found = discover(medal.folder(), Some(medal.appdata()), Duration::ZERO).unwrap();
+        assert!(!found.index_found);
+        assert_eq!(found.candidates.len(), 1);
+        let c = &found.candidates[0];
+        assert_eq!((c.uuid.clone(), c.title.clone(), c.created_at), (None, None, None));
+        assert_eq!(c.game, "Ember Run");
+        assert_eq!(found.cloud_only, 0, "unknown without the list");
+    }
+
+    #[test]
+    fn without_medals_app_data_the_folder_alone_is_scanned_and_odd_files_ignored() {
+        let medal = FakeMedal::new();
+        medal.write_file("Clips/Ember Run/a.mp4", b"a");
+        medal.write_file("Clips/Ember Run/b.MP4", b"bb");
+        medal.write_file("Clips/Ember Run/edit.mkv", b"x");
+        medal.write_file("Clips/Ember Run/deeper/c.mp4", b"x");
+        medal.write_file("Clips/top.mp4", b"x");
+        medal.write_file("Clips/.Thumbnails/a.mp4", b"x");
+        medal.write_file("Screenshots/Ember Run/s.mp4", b"x");
+        let found = discover(medal.folder(), None, Duration::ZERO).unwrap();
+        let names: Vec<&str> = found.candidates.iter().map(|c| c.file_name.as_str()).collect();
+        assert_eq!(names, ["a.mp4", "b.MP4"]);
+        assert_eq!(found.candidates[1].size, 2);
+        // The Clips folder itself may be chosen.
+        let direct = discover(&medal.folder().join("Clips"), None, Duration::ZERO).unwrap();
+        assert_eq!(direct.candidates.len(), 2);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_read_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(discover(&dir.path().join("missing"), None, Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn a_clip_in_another_folder_than_the_list_says_is_joined_by_its_name() {
+        let medal = FakeMedal::new();
+        medal.add_game("cat-1", "Ember Run", None);
+        medal.add_clip(ListedClip { title: "Moved", ..ListedClip::local("Ember Run", "MedalTVEmberRun20261201120000000.mp4") });
+        medal.write_index();
+        let copy = tempfile::tempdir().unwrap();
+        let dest = copy.path().join("Clips").join("Renamed folder");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("MedalTVEmberRun20261201120000000.mp4"), b"video").unwrap();
+        let found = discover(copy.path(), Some(medal.appdata()), Duration::ZERO).unwrap();
+        assert_eq!(found.candidates[0].title.as_deref(), Some("Moved"));
+        assert_eq!(found.candidates[0].game, "Ember Run");
+        assert_eq!(found.cloud_only, 0, "the list's clips belong to another folder");
+    }
+
+    #[test]
+    fn the_time_in_medals_file_names_is_read_as_local_time() {
+        use chrono::{Local, TimeZone};
+        let expected = Local.with_ymd_and_hms(2026, 12, 1, 12, 30, 5).unwrap().timestamp();
+        assert_eq!(time_from_file_name("MedalTVEmberRun20261201123005123.mp4"), Some(expected));
+        assert_eq!(time_from_file_name("EmberRun20261201123005123.mp4"), None);
+        assert_eq!(time_from_file_name("MedalTVEmberRun.mp4"), None);
+        assert_eq!(time_from_file_name("MedalTVEmberRun20261399123005123.mp4"), None);
+    }
+}

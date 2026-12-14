@@ -69,7 +69,7 @@ pub(crate) fn search_match(json: &str, name: &str) -> SearchMatch {
 
 /// Lowercases, turns every character that is not a letter or digit (punctuation, ™ ® ©)
 /// into a space, and collapses runs of whitespace: `"ELDEN RING™"` → `"elden ring"`.
-fn normalise_name(name: &str) -> String {
+pub(crate) fn normalise_name(name: &str) -> String {
     let spaced: String = name
         .chars()
         .flat_map(char::to_lowercase)
@@ -81,7 +81,7 @@ fn normalise_name(name: &str) -> String {
 /// Lowercases, removes every character that is neither a letter, a digit nor whitespace,
 /// and collapses runs of whitespace: `"Assassin's Creed"` → `"assassins creed"`,
 /// `"Half-Life"` → `"halflife"`.
-fn strip_punctuation(name: &str) -> String {
+pub(crate) fn strip_punctuation(name: &str) -> String {
     let stripped: String = name
         .chars()
         .flat_map(char::to_lowercase)

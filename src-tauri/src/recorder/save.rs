@@ -164,7 +164,7 @@ impl SaveGate {
 
 /// Serialises choosing a free clip name and renaming onto it, so two saves in the same
 /// second never pick the same name.
-static NAME_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static NAME_LOCK: Mutex<()> = Mutex::new(());
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// A unique temporary file name for this process (see [`recorder_temp_name`]).

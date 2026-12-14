@@ -35,6 +35,8 @@ pub mod events {
     /// Payload: `MicTestEnded`, once when a microphone test ends (also when stopped). Sent
     /// only to the main window.
     pub const MIC_TEST_ENDED: &str = "mic-test-ended";
+    /// Payload: `ImportProgress`, while a Medal import copies. Sent only to the main window.
+    pub const MEDAL_IMPORT_PROGRESS: &str = "medal-import-progress";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -263,6 +265,99 @@ pub struct Clip {
     pub thumbnail_path: Option<PathBuf>,
     pub tags: Vec<String>,
     pub tracks: Vec<ClipTrack>,
+    /// Where the clip came from when Overworld did not record it (`None`: recorded here, or a
+    /// file found by a rescan). Imported clips have no Overworld audio-track layout, so the
+    /// track switches and the Editor are not offered for them.
+    #[serde(default)]
+    pub origin: Option<ClipOrigin>,
+}
+
+/// Another program a clip was imported from.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ClipOrigin {
+    Medal,
+}
+
+impl ClipOrigin {
+    /// How it is stored in the library (`clips.origin`, `imports.source_kind`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ClipOrigin::Medal => "medal",
+        }
+    }
+
+    /// The origin stored as `text`; `None` for anything unknown.
+    pub fn parse(text: &str) -> Option<ClipOrigin> {
+        (text == "medal").then_some(ClipOrigin::Medal)
+    }
+}
+
+/// What the Medal import found, before anything is copied (`medal_import_preview`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportPreview {
+    /// The Medal folder that was read.
+    pub folder: PathBuf,
+    /// Titles, games and dates come from Medal's clip list; `false`: it could not be read, so
+    /// folder names and file times are used.
+    pub index_found: bool,
+    /// Clips with a local file (`M` of "Imported N of M clips").
+    pub clips: u32,
+    /// Of those, how many the import would copy now.
+    pub new_clips: u32,
+    /// Games among the clips to copy.
+    pub games: u32,
+    /// Size of the clips to copy, in bytes.
+    pub total_bytes: u64,
+    /// Free space on the clips folder's drive; `None` if it cannot be read.
+    pub free_bytes: Option<u64>,
+    /// What the import needs free: the clips plus a safety margin.
+    pub needed_bytes: u64,
+    /// Clips an earlier import copied already (also those deleted in Overworld since).
+    pub already_imported: u32,
+    /// Clips in Medal's list whose file is only in Medal's cloud (not on this PC).
+    pub cloud_only: u32,
+    /// Clips that will be skipped, with the reason.
+    pub skipped: Vec<ImportIssue>,
+}
+
+/// A clip the import skipped or could not import, and why (for the user).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportIssue {
+    /// The clip's file name in Medal's folder.
+    pub file: String,
+    pub reason: String,
+}
+
+/// Payload of the `medal-import-progress` event.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportProgress {
+    /// Clips handled so far (imported, skipped or failed) of `total`.
+    pub done: u32,
+    pub total: u32,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+}
+
+/// The end of a Medal import (`medal_import_start`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportSummary {
+    /// `N` of "Imported N of M clips".
+    pub imported: u32,
+    /// `M`: clips with a local file.
+    pub total: u32,
+    pub already_imported: u32,
+    pub skipped: Vec<ImportIssue>,
+    pub failed: Vec<ImportIssue>,
+    /// Clips only in Medal's cloud, not imported.
+    pub cloud_only: u32,
+    /// The user cancelled; `not_started` clips were not tried (a new import continues).
+    pub cancelled: bool,
+    pub not_started: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

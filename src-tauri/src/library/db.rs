@@ -9,13 +9,16 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use super::names::{sanitize_file_name, unique_path};
 use crate::error::{AppError, Result};
-use crate::types::{Clip, ClipTrack, GameCount};
+use crate::types::{Clip, ClipOrigin, ClipTrack, GameCount};
 
 /// Longest tag (in chars) `normalize_tag` produces.
 const MAX_TAG_CHARS: usize = 32;
 
 /// `PRAGMA user_version` once all migrations have run.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+
+#[cfg(test)]
+pub(super) const SCHEMA_V1_FOR_TESTS: &str = SCHEMA_V1;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE games (id TEXT PRIMARY KEY, name TEXT NOT NULL);
@@ -46,8 +49,36 @@ CREATE TABLE clip_tracks (
 );
 ";
 
+/// Version 2: where an imported clip came from (`clips.origin`), and a record of every
+/// imported source file (`imports`) so a new import skips it, also once the clip was deleted
+/// (its `clip_id` then becomes NULL; the record stays). `dest_path` follows the clip's path
+/// through renames and folder moves, so a rescan that finds the file again after its row was
+/// dropped recognises it (see `library::imports`).
+const SCHEMA_V2: &str = "
+ALTER TABLE clips ADD COLUMN origin TEXT;
+CREATE TABLE imports (
+    id INTEGER PRIMARY KEY,
+    source_kind TEXT NOT NULL,
+    source_key TEXT NOT NULL,
+    source_name TEXT NOT NULL,
+    source_path TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime INTEGER NOT NULL,
+    clip_id INTEGER REFERENCES clips(id) ON DELETE SET NULL,
+    dest_path TEXT NOT NULL,
+    imported_at INTEGER NOT NULL,
+    UNIQUE (source_kind, source_key)
+);
+CREATE INDEX imports_clip_id ON imports(clip_id);
+CREATE INDEX imports_source_name ON imports(source_name, size, mtime);
+CREATE TRIGGER imports_follow_clip_path AFTER UPDATE OF path ON clips
+BEGIN
+    UPDATE imports SET dest_path = NEW.path WHERE clip_id = NEW.id;
+END;
+";
+
 const SELECT_CLIP: &str = "SELECT c.id, c.path, c.game_id, g.name, c.name, c.created_at, \
-     c.duration_ms, c.size_bytes, c.thumbnail_path \
+     c.duration_ms, c.size_bytes, c.thumbnail_path, c.origin \
      FROM clips c JOIN games g ON g.id = c.game_id";
 
 /// A clip to be added to the library, as saved by the recorder.
@@ -364,7 +395,7 @@ impl Library {
     /// `delete_clip` with the file-removal step supplied, so tests need not use the
     /// real Recycle Bin. Nothing changes if the file's existence cannot be determined or
     /// `remove_file` fails; the thumbnail goes only once the row removal has committed.
-    fn delete_clip_with(
+    pub(crate) fn delete_clip_with(
         &self,
         id: i64,
         remove_file: impl FnOnce(&Path) -> Result<()>,
@@ -484,11 +515,15 @@ pub fn normalize_tag(raw: &str) -> Option<String> {
 
 fn migrate(conn: &mut Connection) -> Result<()> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version < 1 {
-        let tx = conn.transaction()?;
-        tx.execute_batch(SCHEMA_V1)?;
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        tx.commit()?;
+    // Each step in its own transaction: a failed step leaves the database at the version
+    // before it, still usable.
+    for (step, schema) in [(1, SCHEMA_V1), (SCHEMA_VERSION, SCHEMA_V2)] {
+        if version < step {
+            let tx = conn.transaction()?;
+            tx.execute_batch(schema)?;
+            tx.pragma_update(None, "user_version", step)?;
+            tx.commit()?;
+        }
     }
     Ok(())
 }
@@ -591,7 +626,7 @@ fn drop_old_thumbnail(old: &Clip, file: &ReplacedFile) {
     }
 }
 
-fn get_clip(conn: &Connection, id: i64) -> Result<Clip> {
+pub(super) fn get_clip(conn: &Connection, id: i64) -> Result<Clip> {
     let clip = conn
         .query_row(
             &format!("{SELECT_CLIP} WHERE c.id = ?1"),
@@ -617,6 +652,7 @@ fn clip_from_row(r: &Row) -> rusqlite::Result<Clip> {
         thumbnail_path: r.get::<_, Option<String>>(8)?.map(PathBuf::from),
         tags: Vec::new(),
         tracks: Vec::new(),
+        origin: r.get::<_, Option<String>>(9)?.as_deref().and_then(ClipOrigin::parse),
     })
 }
 
@@ -645,7 +681,7 @@ fn with_details(conn: &Connection, mut clip: Clip) -> Result<Clip> {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -689,7 +725,7 @@ pub(super) mod tests {
     }
 
     /// Creates `<dir>\Hades\<stem>.mp4` and a `NewClip` pointing at it.
-    pub(in crate::library) fn new_clip(dir: &Path, stem: &str, created_at: i64) -> NewClip {
+    pub(crate) fn new_clip(dir: &Path, stem: &str, created_at: i64) -> NewClip {
         let game_dir = dir.join("Hades");
         fs::create_dir_all(&game_dir).unwrap();
         let path = game_dir.join(format!("{stem}.mp4"));

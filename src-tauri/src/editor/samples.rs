@@ -171,6 +171,7 @@ pub(crate) fn source(spec: &SampleClip) -> Source {
                 .zip(1u32..)
                 .map(|(t, index)| ClipTrack { index, label: t.label.into(), in_mix: true })
                 .collect(),
+            origin: None,
         },
         dir,
     }

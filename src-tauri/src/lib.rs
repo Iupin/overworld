@@ -15,6 +15,7 @@ pub mod error;
 pub mod ffmpeg;
 pub mod hotkey;
 pub mod library;
+pub mod medal_import;
 pub mod mic_session;
 pub mod mouse_hotkey;
 pub mod notice;

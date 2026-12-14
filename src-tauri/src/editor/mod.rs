@@ -514,6 +514,7 @@ mod tests {
             thumbnail_path: None,
             tags: vec![],
             tracks: vec![],
+            origin: None,
         }
     }
 }

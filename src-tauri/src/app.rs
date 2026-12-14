@@ -2449,6 +2449,7 @@ mod tests {
             thumbnail_path: None,
             tags: Vec::new(),
             tracks: Vec::new(),
+            origin: None,
         }
     }
 
