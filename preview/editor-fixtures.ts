@@ -108,7 +108,13 @@ export const EDITOR_COMMANDS: Record<string, (args: Record<string, unknown>) => 
     const mode = params.get("export");
     if (mode === "error")
       throw { kind: "ffmpeg", message: "The video encoder stopped: the GPU encoder is busy and the CPU encoder failed (exit code 1)." };
-    if (mode === "busy") throw { kind: "invalidInput", message: "another export is still running" };
+    if (mode === "busy") throw { kind: "invalidInput", message: "[export-busy] Wait for another export to finish first." };
+    if (mode === "kept")
+      throw {
+        kind: "io",
+        message:
+          '[export-kept-as-new] [clip 503] The original could not be moved to the Recycle Bin. The edit was saved as a new clip, "Ember Run (2)".',
+      };
     if (mode === "progress") {
       setTimeout(() => emit("editor-export-progress", { clipId: editorClip.id, fraction: 0.37, etaS: 23 }), 60);
       return never();

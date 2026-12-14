@@ -197,6 +197,15 @@ p2("p2-tracks-five-bright-1280", "theme=bright&tracks=5", { actions: [videoReady
 p2("p2-tracks-five-dark-1920", "theme=dark&tracks=5&draft=1", { width: 1920, actions: [videoReady, wait(900)] });
 p2("p2-export-replace-dark-1280", "theme=dark&draft=1", { actions: [videoReady, exportOpen, wait(300), click(".ow-export .ow-switch"), wait(500)] });
 p2("p2-export-busy-bright-1280", "theme=bright&draft=1&export=busy", { actions: [videoReady, exportOpen, wait(300), exportGo, wait(600)] });
+p2("p2-export-kept-dark-1280", "theme=dark&draft=1&export=kept", {
+  actions: [videoReady, exportOpen, wait(300), click(".ow-export .ow-switch"), wait(200), exportGo, wait(600)],
+});
+p2("p2-export-name-hint-bright-1280", "theme=bright&draft=1", {
+  actions: [videoReady, exportOpen, wait(300), evaluate("(() => { const i = document.querySelector('.ow-export input.ow-input'); const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; set.call(i, 'Boss: round 2?'); i.dispatchEvent(new Event('input', { bubbles: true })); })()"), wait(400)],
+});
+p2("p2-split-blocked-bright-1280", "theme=bright&draft=1", {
+  actions: [videoReady, evaluate("document.querySelectorAll('[data-segment]')[0].setAttribute('data-shot', 'first')"), click("[data-shot=first]"), press("End"), wait(500)],
+});
 p2("p2-discard-confirm-dark-1280", "theme=dark&draft=1", { actions: [videoReady, click(".ow-editor-draft-discard"), wait(500)] });
 p2("p2-segment-menu-bright-1280", "theme=bright&draft=1", { actions: [videoReady, { do: "rightclick", selector: '[data-segment="s-c"]', fx: 0.4, fy: 0.5 }, wait(400)] });
 p2("p2-unchanged-default-960", "theme=default", { width: 960, actions: [videoReady, ...seconds(5), wait(900)] });
