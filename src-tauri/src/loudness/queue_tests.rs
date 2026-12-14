@@ -302,11 +302,19 @@ fn a_save_during_a_running_job_is_as_fast_as_without_one() {
     assert!(wait_for(LONG, || q.is_running()));
     let busy: Vec<Duration> = (0..5).map(|i| save(&q, &format!("busy {i}"))).collect();
     assert!(q.is_running(), "the slow job should still be running");
-    let worst_quiet = quiet.iter().max().unwrap();
-    let worst_busy = busy.iter().max().unwrap();
+    // A lock held across the job's FFmpeg run would make a save wait up to 1.5 s. The bounds
+    // leave room for a loaded test machine (the full suite runs in parallel).
+    let median = |d: &[Duration]| {
+        let mut d = d.to_vec();
+        d.sort();
+        d[d.len() / 2]
+    };
+    let (quiet_median, busy_median) = (median(&quiet), median(&busy));
+    let worst_busy = *busy.iter().max().unwrap();
+    println!("save + enqueue: median {quiet_median:?} idle, {busy_median:?} during a job (worst {worst_busy:?})");
     assert!(
-        *worst_busy < *worst_quiet + Duration::from_millis(50),
-        "saves took up to {worst_busy:?} while a job ran, {worst_quiet:?} without"
+        busy_median < quiet_median + Duration::from_millis(100) && worst_busy < Duration::from_millis(500),
+        "saves took {busy:?} while a job ran, {quiet:?} without"
     );
     q.shutdown();
 }
