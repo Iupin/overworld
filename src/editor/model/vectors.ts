@@ -14,6 +14,15 @@ export interface EditVectors {
   timelineToSource?: MappingVector[];
   zoom: { keyframes: KeyframeValues[]; t: number; scale: number; cx: number; cy: number }[];
   length: { segments: SegmentSpan[]; total: number }[];
+  /** The backend's "nothing to export" rule: backend file only. */
+  unchanged?: {
+    name: string;
+    segments: (SegmentSpan & { id: string })[];
+    zoom: (KeyframeValues & { id: string })[];
+    audio: { index: number; included: boolean; gainDb: number }[];
+    durationS: number;
+    unchanged: boolean;
+  }[];
 }
 
 const s = (start: number, end: number, speed = 1): SegmentSpan => ({ start, end, speed });

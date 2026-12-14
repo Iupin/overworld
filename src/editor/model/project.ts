@@ -24,8 +24,13 @@ export function newId(prefix: "s" | "k"): string {
   return `${prefix}${idCounter.toString(36)}${random}`;
 }
 
-/** Tolerance for "the segment ends at the clip's end" (durations come from containers). */
-const END_TOLERANCE_S = 1e-6;
+/**
+ * The backend's "nothing to export" rule (shared vectors, `unchanged`): one segment starting
+ * within 1 ms of 0 and ending within 1 ms of the clip's end (durations come from containers),
+ * speed 1, every keyframe at scale 1 (they zoom nothing), every track included at 0 dB.
+ */
+const END_TOLERANCE_S = 0.001;
+const VALUE_EPS = 1e-9;
 
 /** The unchanged project: the whole clip at 1x, no zoom, every track included at 0 dB. */
 export function createProject(media: ProjectMedia): EditProject {
@@ -42,12 +47,13 @@ export function createProject(media: ProjectMedia): EditProject {
  * One full-length segment at 1x, no zoom, all tracks included at 0 dB: Export stays disabled.
  */
 export function isUnchanged(project: EditProject, durationS: number): boolean {
-  if (project.segments.length !== 1 || project.zoom.length > 0) return false;
+  if (project.segments.length !== 1) return false;
+  if (project.zoom.some((k) => k.scale > 1 + VALUE_EPS)) return false;
   const s = project.segments[0];
-  if (s.speed !== 1 || Math.abs(s.start) > END_TOLERANCE_S || Math.abs(s.end - durationS) > END_TOLERANCE_S) {
+  if (Math.abs(s.speed - 1) > VALUE_EPS || Math.abs(s.start) > END_TOLERANCE_S || Math.abs(s.end - durationS) > END_TOLERANCE_S) {
     return false;
   }
-  return project.audio.every((a) => a.included && a.gainDb === 0);
+  return project.audio.every((a) => a.included && Math.abs(a.gainDb) <= VALUE_EPS);
 }
 
 /**

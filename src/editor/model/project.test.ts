@@ -28,11 +28,15 @@ describe("unchanged detection", () => {
     ["a later start", { ...base, segments: [{ ...base.segments[0], start: 1 }] }],
     ["two segments", { ...base, segments: [{ id: "a", start: 0, end: 10, speed: 1 }, { id: "b", start: 10, end: 30, speed: 1 }] }],
     ["a speed", { ...base, segments: [{ ...base.segments[0], speed: 2 }] }],
-    ["a zoom keyframe", { ...base, zoom: [{ id: "k", t: 1, scale: 1, cx: 0.5, cy: 0.5 }] }],
+    ["a zoom keyframe that zooms", { ...base, zoom: [{ id: "k", t: 1, scale: 1.5, cx: 0.5, cy: 0.5 }] }],
     ["an omitted track", { ...base, audio: [{ index: 1, included: false, gainDb: 0 }, base.audio[1]] }],
     ["a gain", { ...base, audio: [base.audio[0], { index: 2, included: true, gainDb: -3 }] }],
   ])("is changed with %s", (_label, p) => {
     expect(isUnchanged(p as EditProject, 30)).toBe(false);
+  });
+
+  it("a keyframe at scale 1 is not a change (it zooms nothing; the backend's rule)", () => {
+    expect(isUnchanged({ ...base, zoom: [{ id: "k", t: 1, scale: 1, cx: 0.3, cy: 0.5 }] }, 30)).toBe(true);
   });
 
   it("tolerates float noise at the clip's end", () => {

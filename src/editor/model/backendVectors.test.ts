@@ -5,6 +5,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { isUnchanged } from "./project";
 import { sourceToTimeline, timelineLength, timelineToSource } from "./timeMap";
 import type { EditVectors } from "./vectors";
 import { zoomAt } from "./zoom";
@@ -37,6 +38,10 @@ describe.skipIf(!present)("backend edit vectors", () => {
   });
   it.each(cases(vectors?.length))("length %i", (_i, v) => {
     near(timelineLength(v.segments), v.total);
+  });
+  it.each((vectors?.unchanged ?? []).map((v) => [v.name, v] as const))("unchanged: %s", (_name, v) => {
+    const project = { version: 1 as const, clipId: 1, segments: v.segments, zoom: v.zoom, audio: v.audio };
+    expect(isUnchanged(project, v.durationS)).toBe(v.unchanged);
   });
 });
 
