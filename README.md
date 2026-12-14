@@ -16,7 +16,7 @@ is not included in its installer.
 
 ## Status
 
-**Version 1.1.1**: whole desktop capture, quick trim, a screenshot hotkey and import from Medal. 1.0.0 was the first public release. See `CHANGELOG.md` and `docs/releases/`.
+**Version 1.1.2**: the Medal import also takes Medal's edits. 1.1.1 added whole desktop capture, quick trim, a screenshot hotkey and import from Medal; 1.0.0 was the first public release. See `CHANGELOG.md` and `docs/releases/`.
 
 What has been verified, all on one development machine (an NVIDIA RTX 3080 system on
 Windows 11):

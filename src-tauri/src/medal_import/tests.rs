@@ -732,7 +732,7 @@ fn a_crash_inside_the_import_ends_it_with_a_summary_and_normal_priority() {
 fn medal_file_names_with_other_alphabets_import() {
     let (medal, dest) = (FakeMedal::new(), Dest::new());
     // No list: the date comes from the file name, which here has none.
-    medal.write_file("Clips/Ember Run/MedalTV原神のクリップ.mp4", b"video");
+    medal.write_file("Clips/Ember Run/MedalTV星庭のクリップ.mp4", b"video");
     medal.write_file("Clips/Ember Run/MedalTVÉtéàÀ20261201120000000.mp4", b"video");
     let s = dest.import(&medal);
     assert_eq!(s.imported, 2, "{s:?}");

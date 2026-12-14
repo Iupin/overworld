@@ -3,6 +3,15 @@
 All notable changes to Overworld. The release notes shown in the app and on GitHub for each
 version are in `docs/releases/v<version>.md`.
 
+## 1.1.2 — 2026-12-14
+
+### Added
+
+- **Import from Medal: edits.** The import also copies the videos in Medal's `Edits` folder. The
+  game is taken from Medal's list, else from the file name (`MedalTV<Game><digits>`) compared
+  with the games already known, else from the name split into words; otherwise the edit goes
+  under "Medal edits". Choosing Medal's `Clips` folder includes the `Edits` folder beside it.
+
 ## 1.1.1 — 2026-12-14
 
 1.1.0 was built and tested locally but not published; 1.1.1 is the same with the Whole

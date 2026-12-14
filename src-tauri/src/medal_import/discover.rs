@@ -585,11 +585,11 @@ mod tests {
 
     #[test]
     fn file_names_in_other_alphabets_have_no_time_and_do_not_fail() {
-        for name in ["MedalTV原神のクリップ.mp4", "MedalTVÉtéàÀçéèêëîïôûùüÿ.mp4", "MedalTVクリップ12345678901234567.mp4", "MedalTV.mp4", "MedalTV"] {
+        for name in ["MedalTV星庭のクリップ.mp4", "MedalTVÉtéàÀçéèêëîïôûùüÿ.mp4", "MedalTVクリップ12345678901234567.mp4", "MedalTV.mp4", "MedalTV"] {
             let _ = time_from_file_name(name);
         }
-        assert_eq!(time_from_file_name("MedalTV原神のクリップ.mp4"), None);
-        assert!(time_from_file_name("MedalTV原神20261201123005123.mp4").is_some());
+        assert_eq!(time_from_file_name("MedalTV星庭のクリップ.mp4"), None);
+        assert!(time_from_file_name("MedalTV星庭20261201123005123.mp4").is_some());
     }
 
     #[test]
