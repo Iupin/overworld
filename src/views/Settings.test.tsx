@@ -52,7 +52,7 @@ const base: AppSettings = {
 };
 
 const about = (legacyCapture: boolean): About => ({
-  appVersion: "0.1.0",
+  appVersion: "1.0.0",
   ffmpegVersion: "9.0.1",
   ffmpegLicense: "LGPL v2.1",
   appLicense: "MIT License",

@@ -3301,13 +3301,16 @@ dependencies = [
 
 [[package]]
 name = "overworld"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
+ "base64 0.23.1",
  "chrono",
  "image",
+ "minisign-verify",
  "nnnoiseless",
  "reqwest",
  "rusqlite",
+ "semver",
  "serde",
  "serde_json",
  "sysinfo",

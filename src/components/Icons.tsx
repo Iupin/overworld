@@ -236,3 +236,11 @@ export const TextIcon = ({ size }: IconProps) => (
     <path d="M13.5 8.5l2.9 2.9" />
   </Svg>
 );
+
+/** A down arrow in a circle: the update button. */
+export const UpdateIcon = ({ size }: IconProps) => (
+  <Svg size={size}>
+    <circle cx="12" cy="12" r="8.5" />
+    <path d="M12 7.5v8M8.6 12.4 12 15.8l3.4-3.4" />
+  </Svg>
+);

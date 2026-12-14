@@ -1,6 +1,6 @@
 [package]
 name = "overworld"
-version = "0.1.0"
+version = "1.0.0"
 description = "Overworld - a game clipping tool for Windows"
 license = "MIT"
 edition = "2021"
@@ -32,6 +32,7 @@ wasapi = "0.28"
 image = "0.25"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 chrono = "0.4"
+semver = "1"
 trash = "5"
 nnnoiseless = { version = "0.5.2", default-features = false }
 
@@ -66,3 +67,6 @@ features = [
 
 [dev-dependencies]
 tempfile = "3"
+# Checks the signed release files in an ignored test (the updater plugin verifies the same way).
+minisign-verify = "0.3"
+base64 = "0.23"

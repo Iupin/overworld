@@ -5,12 +5,28 @@ import { useEffect, useState } from "react";
 import { open as openExternal } from "@tauri-apps/plugin-shell";
 import { getAbout } from "../api";
 import { AppMark } from "../components/Icons";
+import WhatsNew from "../components/WhatsNew";
 import { errorMessage } from "../lib/errors";
+import { whatsNewCurrent, type ReleaseNotes } from "../lib/updates";
 import type { About as AboutInfo } from "../types";
 
 export default function About({ embedded = false }: { embedded?: boolean }) {
   const [info, setInfo] = useState<AboutInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notes, setNotes] = useState<ReleaseNotes | null>(null);
+  const [notesState, setNotesState] = useState<"idle" | "loading" | string>("idle");
+
+  const showWhatsNew = () => {
+    setNotesState("loading");
+    whatsNewCurrent().then(
+      (n) => {
+        setNotesState("idle");
+        setNotes(n);
+      },
+      // The backend's error says the same, behind its "network error:" label.
+      () => setNotesState("The release notes could not be loaded. Check your internet connection and try again."),
+    );
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -63,6 +79,21 @@ export default function About({ embedded = false }: { embedded?: boolean }) {
               </a>
             </dd>
           </dl>
+          <div className="ow-about-whats-new">
+            <button
+              type="button"
+              className="ow-button"
+              onClick={showWhatsNew}
+              disabled={notesState === "loading"}
+            >
+              {notesState === "loading" ? "Loading release notes…" : "What's new in this version"}
+            </button>
+            {notesState !== "idle" && notesState !== "loading" && (
+              <p className="ow-error" role="alert">
+                {notesState}
+              </p>
+            )}
+          </div>
           </section>
           <section className="ow-section" aria-labelledby="about-app-license">
             <h2 className="ow-section-title" id="about-app-license">
@@ -82,13 +113,16 @@ export default function About({ embedded = false }: { embedded?: boolean }) {
           </section>
         </>
       )}
+      {notes && <WhatsNew notes={notes} onClose={() => setNotes(null)} />}
       <section className="ow-section" aria-labelledby="about-privacy">
         <h2 className="ow-section-title" id="about-privacy">
           Privacy
         </h2>
         <p>
-          The only network traffic is artwork lookups (game name or store id) and update checks.
-          No accounts, no telemetry.
+          The only network traffic is artwork lookups (game name or store id), update checks and
+          release notes. Update checks are plain downloads of the latest release's update file from
+          GitHub (every 6 hours while the app runs, and when you press the update button): they send
+          no account, settings or system details. No accounts, no telemetry.
         </p>
       </section>
     </div>

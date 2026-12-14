@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capabilities of the main window. Notifications, the global shortcut, autostart, the folder picker and the updater (with its install prompt) are used from Rust only and need no webview permission. The window permissions serve the app's own title bar (drag, minimise, maximise, close; close hides to the tray as before).",
+  "description": "Capabilities of the main window. Notifications, the global shortcut, autostart, the folder picker and the updater are used from Rust only and need no webview permission (the update button talks to the app's own update commands). The window permissions serve the app's own title bar (drag, minimise, maximise, close; close hides to the tray as before).",
   "windows": ["main"],
   "permissions": [
     "core:default",

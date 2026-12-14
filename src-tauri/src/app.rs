@@ -380,7 +380,12 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
     if no_detection {
         notice::debug_demo(&handle);
     }
-    if !std::env::args().any(|a| a == MINIMIZED_ARG) {
+    updater::init(&handle, &data_dir);
+    // Right after an update the installer restarts the app with the arguments it had (also
+    // `--minimized` from autostart): the window opens anyway, to say what is new.
+    let just_updated =
+        setup_complete && updater::just_updated(&data_dir, &handle.package_info().version.to_string());
+    if !std::env::args().any(|a| a == MINIMIZED_ARG) || just_updated {
         show_main_window(&handle);
     }
     if let Some(text) = hotkey_text {
@@ -470,7 +475,6 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
             state.engine.start_watcher(watcher::installed_games);
             applog::info("game watcher started");
         })?;
-    updater::check_in_background(app.handle());
     Ok(())
 }
 
@@ -603,6 +607,9 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
                     hotkey::resume_detached(window.app_handle());
                 }
                 let _ = window.emit(events::MAIN_WINDOW_SHOWN, visible && !minimized);
+                if visible && !minimized {
+                    updater::window_shown(window.app_handle());
+                }
             }
         }
         WindowEvent::Focused(false) => hotkey::resume_detached(window.app_handle()),
@@ -625,6 +632,35 @@ pub fn show_main_window(app: &AppHandle) {
         let _ = window.unminimize();
         let _ = window.set_focus();
         let _ = window.emit(events::MAIN_WINDOW_SHOWN, true);
+    }
+    updater::window_shown(app);
+}
+
+/// What keeps an update from installing now (the installer closes the app): a game being
+/// recorded, a clip being saved, an editor export or a clips-folder move. None while the app
+/// is still starting.
+pub fn update_busy(app: &AppHandle) -> Option<updater::machine::Busy> {
+    let state = state(app).ok()?;
+    let recording = matches!(
+        state.engine.status(),
+        RecorderStatus::Buffering { .. } | RecorderStatus::Paused { .. }
+    );
+    let exporting = app.try_state::<Editor>().is_some_and(|e| e.is_busy());
+    updater::machine::busy_reason(
+        recording,
+        state.saving.load(Ordering::SeqCst),
+        exporting,
+        state.moving.load(Ordering::SeqCst),
+    )
+}
+
+/// Right before the update's installer starts and the app exits: stops the microphone test,
+/// the watcher and any recording.
+pub fn before_update_exit(app: &AppHandle) {
+    applog::info("closing for the update installer");
+    if let Ok(state) = state(app) {
+        state.mic.stop();
+        state.engine.shutdown();
     }
 }
 

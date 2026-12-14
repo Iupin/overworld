@@ -16,6 +16,7 @@ use crate::editor::media::EditorMedia;
 use crate::editor::model::EditProject;
 use crate::error::Result;
 use crate::hotkey;
+use crate::updater::{self, machine::UpdateState, whats_new::Notes};
 use crate::types::{
     About, AudioApp, AudioDevice, Clip, GameCount, RecorderStatus, Settings, Theme,
 };
@@ -214,6 +215,43 @@ pub async fn start_mic_test(app: AppHandle) -> Result<u64> {
 pub fn preview_mic_threshold(app: AppHandle, threshold_db: f32) -> Result<()> {
     app::state(&app)?.mic.preview_threshold(threshold_db);
     Ok(())
+}
+
+/// The update button's state (later changes arrive as `update-state`).
+#[tauri::command]
+pub async fn update_state(app: AppHandle) -> Result<UpdateState> {
+    updater::state(&app)
+}
+
+/// Checks for an update now (the button was pressed); resolves with the state afterwards.
+#[tauri::command]
+pub async fn update_check(app: AppHandle) -> Result<UpdateState> {
+    updater::check_now(&app).await
+}
+
+/// "Update now": downloads, verifies and installs the found update in the background
+/// (progress as `update-state`); while the app is busy the install waits.
+#[tauri::command]
+pub async fn update_install(app: AppHandle) -> Result<()> {
+    updater::update_now(&app)
+}
+
+/// The notes to show once at this start ("What's new in X"), if any.
+#[tauri::command]
+pub async fn whats_new_startup(app: AppHandle) -> Result<Option<Notes>> {
+    updater::whats_new_at_startup(&app).await
+}
+
+/// The "What's new" of `version` was dismissed: it does not show again.
+#[tauri::command]
+pub async fn whats_new_seen(app: AppHandle, version: String) -> Result<()> {
+    blocking(move || updater::whats_new_seen(&app, &version)).await
+}
+
+/// The running version's notes, for About.
+#[tauri::command]
+pub async fn whats_new_current(app: AppHandle) -> Result<Notes> {
+    updater::whats_new_current(&app).await
 }
 
 /// Stops the microphone test; does nothing if none runs.

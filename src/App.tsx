@@ -20,10 +20,13 @@ import { InfoIcon, LibraryIcon, SettingsIcon } from "./components/Icons";
 import TitleBar from "./components/TitleBar";
 import Toasts, { type SavedToast } from "./components/Toasts";
 import TooltipLayer from "./components/TooltipLayer";
+import UpdateButton from "./components/UpdateButton";
+import WhatsNew from "./components/WhatsNew";
 import { errorMessage } from "./lib/errors";
 import { rememberThemeArt } from "./lib/gameArt";
 import { keepListening } from "./lib/listeners";
 import { isDocumentHidden, onVisibilityChange, setWindowShown, windowShownReports } from "./lib/visibility";
+import { whatsNewAtStartup, whatsNewSeen, type ReleaseNotes } from "./lib/updates";
 import { readWindowShown } from "./lib/window";
 import { applyTheme } from "./theme";
 import type { RecorderStatus, Settings as AppSettings, Theme } from "./types";
@@ -71,6 +74,9 @@ export default function App() {
   const themeRequest = useRef(0);
   const shownTheme = useRef<Theme | null>(null);
   const [railReload, setRailReload] = useState(0);
+  // "What's new in X", shown once after an update (never before setup is complete).
+  const [whatsNew, setWhatsNew] = useState<ReleaseNotes | null>(null);
+  const setupComplete = settings?.setupComplete === true;
 
   const showTheme = useCallback((t: Theme) => {
     shownTheme.current = t;
@@ -214,6 +220,24 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    if (!setupComplete) return;
+    let cancelled = false;
+    whatsNewAtStartup().then(
+      (notes) => !cancelled && notes && setWhatsNew(notes),
+      // Nothing to show is not an error worth a word: it is tried again at the next start.
+      () => {},
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [setupComplete]);
+
+  const closeWhatsNew = () => {
+    if (whatsNew) void whatsNewSeen(whatsNew.version).catch(() => {});
+    setWhatsNew(null);
+  };
+
   let content: ReactNode;
   if (loadError) {
     content = (
@@ -252,6 +276,9 @@ export default function App() {
               </button>
             ))}
           </div>
+          <div className="ow-sidebar-update">
+            <UpdateButton />
+          </div>
         </nav>
         <div className="ow-stage">
           <Hero
@@ -288,6 +315,7 @@ export default function App() {
         saveError={saveError}
         onDismissSaveError={() => setSaveError(null)}
       />
+      {whatsNew && <WhatsNew notes={whatsNew} onClose={closeWhatsNew} />}
       <TooltipLayer />
     </>
   );

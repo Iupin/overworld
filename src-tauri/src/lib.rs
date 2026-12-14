@@ -89,6 +89,12 @@ pub fn run() {
             commands::start_mic_test,
             commands::stop_mic_test,
             commands::preview_mic_threshold,
+            commands::update_state,
+            commands::update_check,
+            commands::update_install,
+            commands::whats_new_startup,
+            commands::whats_new_seen,
+            commands::whats_new_current,
         ])
         .build(tauri::generate_context!());
     match built {

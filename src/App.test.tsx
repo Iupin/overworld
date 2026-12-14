@@ -46,6 +46,16 @@ vi.mock("@tauri-apps/api/core", () => ({
   convertFileSrc: (path: string) => `http://asset.localhost/${encodeURIComponent(path)}`,
 }));
 vi.mock("./theme", () => ({ applyTheme: vi.fn() }));
+vi.mock("./lib/updates", () => ({
+  getUpdateState: vi.fn(async () => ({ state: "idle" })),
+  onUpdateState: vi.fn(async () => () => {}),
+  checkForUpdate: vi.fn(),
+  installUpdate: vi.fn(),
+  whatsNewAtStartup: vi.fn(),
+  whatsNewSeen: vi.fn(async () => {}),
+  whatsNewCurrent: vi.fn(),
+}));
+import { whatsNewAtStartup, whatsNewSeen } from "./lib/updates";
 
 import {
   getAbout,
@@ -154,11 +164,13 @@ describe("App", () => {
   beforeEach(() => {
     vi.mocked(getSettings).mockReset().mockResolvedValue(settings(true));
     vi.mocked(getStatus).mockReset().mockResolvedValue({ state: "idle" });
+    vi.mocked(whatsNewAtStartup).mockReset().mockResolvedValue(null);
+    vi.mocked(whatsNewSeen).mockClear();
     vi.mocked(getTheme).mockReset().mockResolvedValue(theme);
     vi.mocked(listMicrophones).mockReset().mockResolvedValue([]);
     vi.mocked(listAudioApps).mockReset().mockResolvedValue([]);
     vi.mocked(getAbout).mockReset().mockResolvedValue({
-      appVersion: "0.1.0",
+      appVersion: "1.0.0",
       ffmpegVersion: "9.0.1",
       ffmpegLicense: "LGPL v2.1",
       appLicense: "MIT License",
@@ -735,5 +747,34 @@ describe("App", () => {
     await screen.findByText("D:\\Clips");
     await user.click(screen.getByRole("button", { name: "Finish" }));
     expect(await screen.findByRole("heading", { name: "Library" })).toBeInTheDocument();
+  });
+
+  it("shows the update button at the bottom of the sidebar", async () => {
+    render(<App />);
+    const nav = await screen.findByRole("navigation", { name: "Main" });
+    const button = within(nav).getByRole("button", { name: "Check for updates" });
+    const buttons = within(nav).getAllByRole("button");
+    expect(buttons[buttons.length - 1]).toBe(button);
+  });
+
+  it("shows What's new once after an update and records it as seen", async () => {
+    vi.mocked(whatsNewAtStartup).mockResolvedValue({ version: "1.0.1", notes: "## Fixed\n- A crash" });
+    const user = userEvent.setup();
+    render(<App />);
+    const dialog = await screen.findByRole("dialog", { name: "What's new in 1.0.1" });
+    expect(within(dialog).getByRole("heading", { name: "Fixed" })).toBeInTheDocument();
+    expect(within(dialog).getByText("A crash")).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Got it" })).toHaveFocus();
+    await user.click(within(dialog).getByRole("button", { name: "Got it" }));
+    expect(screen.queryByRole("dialog", { name: "What's new in 1.0.1" })).not.toBeInTheDocument();
+    expect(whatsNewSeen).toHaveBeenCalledWith("1.0.1");
+    expect(whatsNewSeen).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not ask for What's new before setup is complete", async () => {
+    vi.mocked(getSettings).mockResolvedValue(settings(false));
+    render(<App />);
+    await screen.findByRole("button", { name: "Finish" });
+    expect(whatsNewAtStartup).not.toHaveBeenCalled();
   });
 });

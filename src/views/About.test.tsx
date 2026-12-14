@@ -4,13 +4,16 @@ import type { About as AboutInfo } from "../types";
 
 vi.mock("../api", () => ({ getAbout: vi.fn() }));
 vi.mock("@tauri-apps/plugin-shell", () => ({ open: vi.fn() }));
+vi.mock("../lib/updates", () => ({ whatsNewCurrent: vi.fn() }));
 
 import { getAbout } from "../api";
 import { open } from "@tauri-apps/plugin-shell";
 import About from "./About";
+import { whatsNewCurrent } from "../lib/updates";
+import userEvent from "@testing-library/user-event";
 
 const info: AboutInfo = {
-  appVersion: "0.1.0",
+  appVersion: "1.0.0",
   ffmpegVersion: "9.0.1",
   ffmpegLicense: "GNU LESSER GENERAL PUBLIC LICENSE\nVersion 2.1, February 1999",
   ffmpegSourceUrl: "https://ffmpeg.org/releases/ffmpeg-9.0.1.tar.xz",
@@ -26,7 +29,7 @@ describe("About", () => {
   it("shows the app and ffmpeg versions", async () => {
     render(<About />);
     expect(screen.getByRole("heading", { name: "About" })).toBeInTheDocument();
-    expect(await screen.findByText("0.1.0")).toBeInTheDocument();
+    expect(await screen.findByText("1.0.0")).toBeInTheDocument();
     expect(screen.getByText("9.0.1")).toBeInTheDocument();
   });
 
@@ -57,7 +60,7 @@ describe("About", () => {
 
   it("carries the privacy note", async () => {
     render(<About />);
-    await screen.findByText("0.1.0");
+    await screen.findByText("1.0.0");
     expect(screen.getByText(/only network traffic is artwork lookups/)).toHaveTextContent(
       /update checks/,
     );
@@ -68,5 +71,26 @@ describe("About", () => {
     vi.mocked(getAbout).mockRejectedValue({ kind: "io", message: "ffmpeg is missing" });
     render(<About />);
     expect(await screen.findByRole("alert")).toHaveTextContent("ffmpeg is missing");
+  });
+
+  it("shows What's new for this version on demand", async () => {
+    vi.mocked(whatsNewCurrent).mockReset().mockResolvedValue({ version: "1.0.0", notes: "## Recording\n- One key" });
+    const user = userEvent.setup();
+    render(<About />);
+    await user.click(await screen.findByRole("button", { name: "What's new in this version" }));
+    const dialog = await screen.findByRole("dialog", { name: "What's new in 1.0.0" });
+    expect(dialog).toHaveTextContent("One key");
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("says plainly when the release notes cannot be loaded", async () => {
+    vi.mocked(whatsNewCurrent)
+      .mockReset()
+      .mockRejectedValue({ kind: "network", message: "network error: The release notes could not be loaded." });
+    const user = userEvent.setup();
+    render(<About />);
+    await user.click(await screen.findByRole("button", { name: "What's new in this version" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("The release notes could not be loaded.");
   });
 });

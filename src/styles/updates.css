@@ -1,0 +1,326 @@
+/* The update button (bottom of the sidebar), its panel and "What's new". */
+
+.ow-sidebar-update {
+  display: flex;
+  justify-content: center;
+  width: 100%;
+  padding-top: var(--ow-space-1);
+}
+
+.ow-update {
+  position: relative;
+}
+
+/* A secondary tile: smaller than the nav tiles, muted until there is something to do. */
+.ow-update-button.ow-tile {
+  width: 40px;
+  height: 40px;
+  border-radius: var(--ow-radius-md);
+  color: var(--ow-text-faint);
+}
+.ow-update-button.ow-tile:hover {
+  color: var(--ow-text);
+}
+/* No active pill: it is not a page. */
+.ow-update-button.ow-tile::before {
+  display: none;
+}
+.ow-update-button[data-tone="ok"] {
+  color: var(--ow-ok);
+}
+.ow-update-button[data-tone="error"] {
+  color: var(--ow-warn);
+  background: var(--ow-warn-soft);
+}
+/* Something to act on: filled with the accent. */
+.ow-update-button[data-tone="accent"],
+.ow-update-button[data-tone="accent"]:hover {
+  color: var(--ow-on-accent);
+  background: var(--ow-accent);
+  box-shadow: 0 0 0 1px var(--ow-accent-line), var(--ow-shadow-1);
+}
+.ow-update-button[data-tone="accent"]:hover {
+  background: color-mix(in srgb, var(--ow-accent) 86%, var(--ow-text));
+}
+.ow-update-button[aria-expanded="true"] {
+  box-shadow: 0 0 0 2px var(--ow-surface), 0 0 0 4px var(--ow-accent-line);
+}
+
+.ow-update-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--ow-text);
+  box-shadow: 0 0 0 2px var(--ow-accent);
+}
+.ow-update-button[data-tone="error"] .ow-update-dot {
+  background: var(--ow-warn);
+  box-shadow: 0 0 0 2px var(--ow-surface);
+}
+
+/* The gentle attention pulse: a ring that grows and fades. Paused while the window is hidden
+   and run once at most for reduced motion (see base.css). */
+.ow-update-button[data-attention]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: 0 0 0 0 var(--ow-accent);
+  animation: ow-update-pulse 2.4s var(--ow-ease) infinite;
+  pointer-events: none;
+}
+@keyframes ow-update-pulse {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--ow-accent) 70%, transparent);
+  }
+  70%,
+  100% {
+    box-shadow: 0 0 0 9px color-mix(in srgb, var(--ow-accent) 0%, transparent);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ow-update-button[data-attention]::after {
+    animation: none;
+  }
+}
+
+.ow-update-spinner {
+  position: absolute;
+  inset: 3px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  border-top-color: currentColor;
+  animation: ow-update-spin 0.9s linear infinite;
+}
+@keyframes ow-update-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.ow-update-ring {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  transform: rotate(-90deg);
+  pointer-events: none;
+}
+.ow-update-ring circle {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  transition: stroke-dasharray var(--ow-dur) linear;
+}
+
+/* "You're up to date — version X", beside the button for a few seconds. */
+.ow-update-bubble {
+  position: absolute;
+  left: calc(100% + 12px);
+  bottom: 6px;
+  z-index: 65;
+  margin: 0;
+  padding: 6px 10px;
+  white-space: nowrap;
+  border-radius: var(--ow-radius-sm);
+  border: 1px solid var(--ow-hairline-strong);
+  background: var(--ow-glass-solid);
+  color: var(--ow-text);
+  font-size: var(--ow-fs-sm);
+  box-shadow: var(--ow-shadow-2);
+  animation: ow-pop-in var(--ow-dur) var(--ow-ease);
+}
+
+.ow-update-panel {
+  position: absolute;
+  left: calc(100% + 12px);
+  bottom: 0;
+  z-index: 65;
+  display: flex;
+  flex-direction: column;
+  gap: var(--ow-space-2);
+  width: 360px;
+  max-height: min(520px, calc(100vh - var(--ow-titlebar-h) - 32px));
+  padding: var(--ow-space-4);
+  border-radius: var(--ow-radius-lg);
+  border: 1px solid var(--ow-hairline-strong);
+  background: var(--ow-glass-solid);
+  box-shadow: var(--ow-shadow-3);
+  animation: ow-pop-in var(--ow-dur) var(--ow-ease);
+}
+.ow-update-title {
+  margin: 0;
+  font-size: var(--ow-fs-md);
+  font-weight: 650;
+}
+.ow-update-meta,
+.ow-update-foot {
+  margin: 0;
+  color: var(--ow-text-muted);
+  font-size: var(--ow-fs-sm);
+}
+.ow-update-foot {
+  font-size: var(--ow-fs-xs);
+  color: var(--ow-text-faint);
+}
+.ow-update-status {
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: var(--ow-radius-sm);
+  background: var(--ow-accent-soft);
+  font-size: var(--ow-fs-sm);
+}
+.ow-update-status-error {
+  background: var(--ow-warn-soft);
+  color: var(--ow-warn);
+}
+.ow-update-notes {
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--ow-space-2) var(--ow-space-3);
+  border-radius: var(--ow-radius-sm);
+  background: var(--ow-field);
+  border: 1px solid var(--ow-hairline);
+}
+.ow-update-notes:focus-visible,
+.ow-whats-new-body:focus-visible {
+  outline: none;
+  box-shadow: var(--ow-focus-ring);
+}
+.ow-update-progress {
+  display: flex;
+  align-items: center;
+  gap: var(--ow-space-2);
+}
+.ow-update-bar {
+  flex: 1;
+  height: 6px;
+  border-radius: var(--ow-radius-pill);
+  background: var(--ow-hairline-strong);
+  overflow: hidden;
+}
+.ow-update-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--ow-accent);
+  transition: width var(--ow-dur) linear;
+}
+.ow-update-progress-text {
+  color: var(--ow-text-muted);
+  font-size: var(--ow-fs-xs);
+  font-variant-numeric: tabular-nums;
+}
+.ow-update-actions,
+.ow-whats-new-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--ow-space-2);
+}
+
+/* Release notes (Markdown subset). */
+.ow-markdown {
+  font-size: var(--ow-fs-sm);
+  line-height: 1.5;
+}
+.ow-markdown > :first-child {
+  margin-top: 0;
+}
+.ow-markdown > :last-child {
+  margin-bottom: 0;
+}
+.ow-markdown h2,
+.ow-markdown h3,
+.ow-markdown h4,
+.ow-markdown h5,
+.ow-markdown h6 {
+  margin: var(--ow-space-3) 0 var(--ow-space-1);
+  font-size: var(--ow-fs-base);
+  font-weight: 650;
+}
+.ow-markdown h2,
+.ow-markdown h3 {
+  font-size: var(--ow-fs-md);
+}
+.ow-markdown p {
+  margin: var(--ow-space-1) 0 var(--ow-space-2);
+}
+.ow-markdown ul,
+.ow-markdown ol {
+  margin: var(--ow-space-1) 0 var(--ow-space-2);
+  padding-left: 1.3em;
+}
+.ow-markdown li + li {
+  margin-top: 2px;
+}
+.ow-markdown code {
+  padding: 1px 4px;
+  border-radius: var(--ow-radius-xs);
+  background: var(--ow-hover);
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 0.92em;
+}
+.ow-markdown pre {
+  overflow-x: auto;
+  padding: var(--ow-space-2);
+  border-radius: var(--ow-radius-sm);
+  background: var(--ow-hover);
+}
+.ow-markdown pre code {
+  padding: 0;
+  background: none;
+}
+.ow-markdown a {
+  color: var(--ow-accent);
+}
+
+/* "What's new in X". */
+.ow-whats-new-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 75;
+  display: grid;
+  place-items: center;
+  padding: var(--ow-space-6);
+  background: rgb(0 0 0 / 0.45);
+  animation: ow-fade-in var(--ow-dur-fast) linear;
+}
+.ow-whats-new {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ow-space-3);
+  width: min(560px, 100%);
+  max-height: 100%;
+  padding: var(--ow-space-5);
+  border-radius: var(--ow-radius-lg);
+  border: 1px solid var(--ow-hairline-strong);
+  background: var(--ow-glass-solid);
+  box-shadow: var(--ow-shadow-3);
+  outline: none;
+  animation: ow-pop-in var(--ow-dur) var(--ow-ease);
+}
+.ow-whats-new-title {
+  margin: 0;
+  font-family: var(--ow-font-display);
+  font-size: var(--ow-fs-xl);
+  font-weight: 650;
+}
+.ow-whats-new-body {
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: var(--ow-space-2);
+}
+
+.ow-about-whats-new {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ow-space-3);
+  margin-top: var(--ow-space-3);
+}
+.ow-about-whats-new .ow-error {
+  margin: 0;
+}
