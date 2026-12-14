@@ -191,7 +191,9 @@ export default function About({ embedded = false }: { embedded?: boolean }) {
           Overworld contacts the internet only for: artwork lookups (game name or store id); update
           checks and release notes from GitHub (shortly after start, every 6 hours while the app runs,
           when the window is shown after a long time, and when you press the update button); and the
-          one-time FFmpeg download from GitHub (again only when you press Download or Retry). These
+          one-time FFmpeg download from GitHub (it starts by itself in first-run setup, and once in a
+          dialog when an existing installation has no FFmpeg; otherwise only when you press
+          Download or Retry). These
           are plain downloads that send no account, settings or system details. No accounts, no
           telemetry.
         </p>

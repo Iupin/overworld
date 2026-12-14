@@ -106,6 +106,10 @@ describe("About", () => {
     expect(note).toHaveTextContent(/update checks and release notes from GitHub \(shortly after start, every 6 hours/);
     expect(note).toHaveTextContent(/when the window is shown after a long time/);
     expect(note).toHaveTextContent(/one-time FFmpeg download from GitHub/);
+    // It also starts by itself: in first-run setup, and in the one-time dialog of an
+    // existing install.
+    expect(note).toHaveTextContent(/FFmpeg download from GitHub \(it starts by itself in first-run setup/);
+    expect(note).not.toHaveTextContent(/again only when you press Download or Retry/);
     expect(note).toHaveTextContent(/No accounts, no telemetry\./);
   });
 

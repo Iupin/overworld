@@ -2147,7 +2147,10 @@ The same check applies to the user's own file.
 stores its path in settings (`ffmpegCustomPath`, changed only through the FFmpeg commands) and
 runs it in place. "Download the standard build" clears it and uses the managed copy, downloading
 it if needed. At start-up a vanished or failing own file is not silently replaced: FFmpeg is
-missing, with a notice saying why.
+missing, with a notice saying why (even when a downloaded copy exists; there is no automatic
+fall-back to it). Only a full path is used: an empty or relative `ffmpegCustomPath` (a
+hand-edited settings file) is dropped when the settings load and refused when picked, and the
+capability check never runs a path that is not absolute (a bare name would come from PATH).
 
 ### Without FFmpeg, and when it arrives
 
@@ -2176,8 +2179,40 @@ stopping would throw away the rolling buffer the user may be about to save; a do
 finishes mid-game is rare (first start, or after an update from an older version) and waiting
 costs nothing.
 
-**Known limitation:** after a switch while no game runs, the recorder uses the new path from its
-next session, but its quality re-probe closure keeps the path it was created with until restart.
+**A switch while the app runs** (own file, standard build, a new download) chooses the
+encoders again with the new FFmpeg (cached per FFmpeg version, else probed) on a thread of its
+own that holds a lease. Until it is done the recorder refuses to start ("checking the encoders
+of the new FFmpeg"), so the encoder chosen with the old FFmpeg never runs against the new one;
+then sessions, saves, exports and the quality re-probe use the new FFmpeg and its choice, the
+old CPU and constant-bitrate fallbacks are forgotten, and a game running meanwhile is recorded.
+If no encoder works with the new FFmpeg, recording stays off with a message saying so (exports
+use the CPU encoder). Chosen over "restart to apply": the switch is already gated, so nothing
+records while it happens, and the encoder choice is the same code the start-up runs.
+
+### Deferred to 1.0.1
+
+Found in the final review; none blocks 1.0.0.
+
+- **Ask before using the fallback build.** The fallback (the publisher's newest n9.1 build,
+  checked only against the publisher's own checksum file) downloads and is run by the
+  capability check without asking. Ask once ("The tested build is no longer published.
+  Download the newest build of the same series (untested)?") before the download or at least
+  before the first run.
+- **Keep a verified download when the final rename fails.** An antivirus lock (or an unleased
+  FFmpeg run) on the rename throws the verified 178 MB away and Retry downloads it again. Retry
+  the rename a few times and keep the verified file until the install succeeds.
+- **An overall download time limit.** Only the per-chunk stall timeout (45 s) applies; a
+  server dripping a byte every 40 s never ends (Cancel works; the hash bounds any harm). Add a
+  generous overall cap or a minimum rate.
+- **Thumbnail backfill after an interrupted backfill.** The backfill of thumbnails and
+  durations runs only when FFmpeg arrives during the run; if the app exits or crashes during it,
+  clips stay without them. Also run it at start-up when FFmpeg is found.
+- **An update install while an FFmpeg download runs.** `update_busy` ignores the FFmpeg job, so
+  "Update now" during a first-start download closes the app and loses the download (the next
+  start shows the banner). Hold the install while the FFmpeg job runs.
+- **Start-up blocking on a hanging own exe.** The start-up capability check (6 runs, 60 s
+  timeout each) of an own exe on a slow share or behind an antivirus prompt can delay the
+  watcher by minutes. Use a shorter start-up timeout or check off the start-up path.
 
 ### Open owner decisions
 

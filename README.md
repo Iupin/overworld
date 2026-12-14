@@ -84,7 +84,11 @@ The warning appears because Windows cannot check who made the file. It does not 
 anything harmful was found. If you prefer not to run an unsigned installer, you can build the
 app from source (see below).
 
-To uninstall, use Windows Settings, Apps, Installed apps.
+To uninstall, use Windows Settings, Apps, Installed apps. The uninstaller removes the app
+(`%LOCALAPPDATA%\Overworld`). It offers a checkbox, "Delete the application data", which is
+off by default: ticked, it also deletes the data folder `%LOCALAPPDATA%\app.overworld.clipper`
+(settings, clip library, thumbnails, the log and the downloaded FFmpeg). Your clips are never
+deleted: they are in your clips folder. An update never deletes the data folder.
 
 ## First launch
 
@@ -156,9 +160,11 @@ time it starts.
   FFmpeg. A quiet banner offers the download. When FFmpeg arrives, recording (also of a game
   that is already running), the encoder test and the missing thumbnails start without a
   restart.
-- **Removing it.** Uninstalling Overworld does not remove its data folder. Delete
-  `%LOCALAPPDATA%\app.overworld.clipper\ffmpeg` (with Overworld closed) to remove FFmpeg; the
-  next start offers the download again.
+- **Removing it.** FFmpeg is in Overworld's data folder, so uninstalling removes it only
+  when you tick "Delete the application data" in the uninstaller (which also deletes your
+  settings and clip library, not your clips). To remove only FFmpeg, delete
+  `%LOCALAPPDATA%\app.overworld.clipper\ffmpeg` with Overworld closed; the next start offers
+  the download again.
 - **Network.** The download is a plain HTTPS request to GitHub (and the GitHub download hosts
   it redirects to) with a generic client name; nothing about you or your PC is sent. It
   happens in setup, when you press **Download FFmpeg** or **Retry**, and once for an install
@@ -608,7 +614,8 @@ The app makes network requests for these things only:
   **Update now**. Nothing about you, your PC or your settings is sent; the
   only identification is the updater's generic client name.
 - **FFmpeg, from GitHub.** The one-time download of FFmpeg from the FFmpeg-Builds project's
-  releases (see "FFmpeg"), in setup or when you press Download or Retry. A plain download with
+  releases (see "FFmpeg"), in setup, once in a dialog when an existing installation has no
+  FFmpeg, or when you press Download or Retry. A plain download with
   a generic client name.
 - **Release notes, from GitHub's API**, for "What's new" when the notes were not stored by an
   update (for example after a manual install): one request for the running version's release.

@@ -100,8 +100,9 @@ workflow runs only by hand (see Part C).
    - About shows version 1.0.0, the MIT licence, and the FFmpeg section (version, "Standard
      download", its path under `%LOCALAPPDATA%\app.overworld.clipper\ffmpeg`, its source and
      the LGPL statement);
-   - "What's new in 1.0.0" appears once after setup (the release description), and About's
-     "What's new in this version" shows it again;
+   - **no** "What's new" appears after setup: a fresh install has nothing new to tell (it
+     appears only after an update); About's "What's new in this version" shows the 1.0.0
+     notes (the release description);
    - pressing the update button says "You're up to date — version 1.0.0".
 
 ### A5. Tell users
