@@ -80,9 +80,12 @@ research 2). Caching avoids up to four probes on every start. The app version is
 because an update can ship a new ffmpeg. The logged reasons are what will make AMD and Intel
 field reports diagnosable, since those paths could not be tested here.
 
-**Cost / revisit.** The probe uses a CPU-side test pattern. It proves the encoder exists, not that
-the full window-capture chain works with it; for AMF and QSV that chain is unverified. In the worst
-case probing takes about 40 s (four timeouts); it runs on a background thread at start-up.
+**Cost / revisit.** The probe used a CPU-side test pattern until 1.1.2: it proved the encoder
+exists, not that the capture chain works with it. The first AMD field report showed exactly that
+gap (see "Hardware encoders are probed with capture-like frames, on input paths, and step down
+while recording"): since then a hardware encoder's probe is fed D3D11 frames through the
+recorder's own filters. In the worst case probing takes about 40 s (four timeouts); it runs on a
+background thread at start-up.
 
 ### The CPU encoder is Windows' `h264_mf` in software mode
 
@@ -294,9 +297,10 @@ only while recording costs one failed start per app run.
   Monitor capture could start unpaused in the background until the next focus change. This
   needs a lost event and Monitor mode; having the watcher re-report the foreground after every
   `GameStarted` would close it, and is left for later.
-- *Probe worst case*: six probes (NVENC and AMF in two modes, QSV, CPU) at up to 10 s each is
-  about 60 s on a machine where everything hangs. It runs in the background, once per driver and
-  app version.
+- *Probe worst case*: thirteen probes since the input paths (NVENC two paths, AMF three, each in
+  two modes; QSV two paths; CPU) at up to 10 s each is about 130 s on a machine where everything
+  hangs. Missing encoders fail in well under a second, so a real machine takes a few seconds. It
+  runs in the background, once per driver and app version.
 
 ---
 
@@ -444,6 +448,12 @@ gives up, the status becomes Failed as before. The fallback is logged and never 
 encoder cache, so the next app start uses the cached (or newly probed) hardware encoder again.
 This lives in the session supervisor (`Session::fall_back_to_cpu`).
 
+Since the input paths (next section) this applies only to failures that are *not* zero-frame
+encoder failures: runs that encoded frames and then ended, and capture errors. Those can be
+passing (a driver reset after minutes of healthy recording, a game that closed its window), so
+"the choice on disk is unchanged" still holds for them. A run that encodes nothing at all within
+seconds takes the faster, remembered step-down instead.
+
 **Why.** The start-up probe encodes CPU frames, but recording feeds the encoder GPU frames.
 On some hybrid-GPU laptops a hardware encoder may pass the probe and still fail at recording time;
 the user would then get no recording at all.
@@ -452,6 +462,83 @@ the user would then get no recording at all.
 about 7 s more before Failed (and the CPU encoder is not remembered, because its run does not
 last). Tested with a test source whose "hardware" codec does not exist, not with a real failing
 GPU encoder.
+
+### Hardware encoders are probed with capture-like frames, on input paths, and step down while recording
+
+**Field report (first AMD machine, 1.1.2).** Two AMD adapters (an integrated one with an older
+driver and a discrete one). The probe chose `h264_amf` with Quality rate control; every recording
+ffmpeg with `h264_amf` then died after about 0.8 s with zero frames, in window and monitor capture
+alike (`Task finished with error: Unknown error occurred … Output file is empty, nothing was
+encoded`). The supervisor reached the CPU encoder only after about 43 s and nine failed starts
+(window twice, monitor, pause, …), and since that fallback is per run, every start repeated it.
+The only difference between probe and recording: the probe fed system-memory NV12, the recorder
+hands the encoder the capture's D3D11 BGRA frames (`-vf fps=N` only). The encoder's own error line
+was lost because the log kept only the last 6 lines.
+
+**Decision.**
+1. *Input paths* (`encoder::InputPath`), per hardware encoder, fastest first
+   (`encoder::paths_for`, filters in `command::video_filters`):
+   - `Direct`: D3D11 frames straight in (`fps=N`; QSV keeps its own
+     `hwmap=derive_device=qsv,format=qsv,vpp_qsv=format=nv12`). NVENC, AMF, QSV.
+   - `GpuConvert` (AMF only): `fps=N,vpp_amf=format=nv12:color_profile=bt709:out_color_range=studio`,
+     NV12 BT.709 limited range on the GPU, matching the CPU chain. Option names checked with the
+     pinned build's `-h filter=vpp_amf`.
+   - `Download`: `fps=N,hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=tv,format=nv12`,
+     the CPU encoder's chain, then the hardware encoder: the frames the 1.1.2 probe proved on the
+     AMD machine. NVENC, AMF, QSV; the CPU encoder always takes this path.
+2. *Faithful probe* (`encoder::probe_args`): a hardware encoder gets
+   `-init_hw_device d3d11va=probe -filter_hw_device probe -f lavfi -i color=c=black:s=1280x720:r=60
+   -frames:v 30 -vf format=bgra,hwupload,<the path's recorder filters at 60 fps> <the recorder's codec
+   arguments> -f null -`. No screen is captured. The CPU probe is unchanged. Order: each encoder in
+   the existing order, each of its paths, each rate-control mode; the first that works wins, so a
+   hardware encoder on a slower path beats the CPU encoder. Rejection/failure, cancellation,
+   timeouts and cacheability are as before, per encoder and path (a transient quality failure of
+   the chosen path is not cached).
+3. *Cache* (`encoder.json`) gains `path`. A cache without it (1.1.2 and earlier) is not trusted
+   and the encoders are probed again (the app version in the key already forces that after an
+   update; the rule also covers a hand-copied file).
+4. *Runtime step-down* (`supervisor::pipeline_failed`, `Session::step_down`): a hardware-encoder
+   run that ends within 5 s having encoded nothing (final `frame=` count 0, or ffmpeg's "nothing
+   was encoded" / "Could not open encoder" / "Error selecting an encoder" messages) and shows no
+   capture error (an error line of `gfxcapture`, `ddagrab` or `in#0`, or "Error during demuxing")
+   is an encoder/path failure. It does not count towards the window-to-monitor fallback or the
+   backoff: the same path is retried after 1 s, and after two in a row the session switches to the
+   next path (`encoder::next_step`), then to the CPU encoder, with fresh retries. A quality-mode
+   rejection still switches to constant bitrate on the same path first. Timing with the field
+   report's 0.8 s failures: about 2.6 s per path, so the download path records after about 5 s
+   (CPU after about 8 s if that fails too), instead of 43 s.
+5. *Remembered*: when the stepped run has recorded 3 s, later sessions of the app run start with
+   it, and it is written to the encoder cache for the same driver key and app version (encoder,
+   path, current rate-control mode), so the next start does not repeat the failures; a driver
+   change re-probes as before. The quality re-probe is not run after a step (it would write the
+   old path back).
+6. *Diagnostics*: a capture's stderr keeps, besides its last 20 lines, its first 6 error lines and
+   first 6 lines naming an encoder (`amf`, `nvenc`, `qsv`, …), each line cut at 400 bytes; the exit
+   log line shows those first lines (when not among the last 6) and the last 6, at most 2000 bytes;
+   paths are left as before. Probe failure reasons use the same summary (the AMF runtime's missing
+   DLL line, for instance, is far from the end). Start-up logs `encoder chosen: h264_amf (direct
+   path, Quality rate control)`; each step-down and what was remembered are logged.
+
+**Why.** The probe must test what recording does, or it chooses an encoder that cannot record; and
+a choice that fails at once while recording must not cost every start 40 s or end on the CPU
+encoder when a slower hardware path works.
+
+**Verified here (NVIDIA RTX 3080, pinned build).** The faithful probe passes for NVENC on `Direct`
+and `Download` in both modes; a deliberately broken chain (GPU frames into a software `format`)
+fails the probe; the AMF probes on all three paths fail cleanly with the DLL line kept. A recorder
+test with a test source whose "hardware encoder" works only on the download path steps from
+direct to GPU conversion to download in about 4 s, keeps the hardware encoder, remembers the
+download path, and the next session starts on it.
+
+**Unverified (no AMD hardware here).** Whether `vpp_amf` accepts the capture's D3D11 frames and
+derives its AMF device from them; whether its `color_profile`/`out_color_range` give BT.709
+limited range as intended; whether the probe's D3D11 device (the default adapter) matches the
+capture's adapter on a two-adapter machine like the reporter's: if it does not, the probe can pass
+on one adapter and recording fail on the other, which the runtime step-down then covers. The
+probe's uploaded frames also need not have the same D3D11 bind flags as the capture's. The
+zero-frame classification depends on ffmpeg's message wording, and a capture error worded
+without "error"/"fail"/"closed"/"lost"/"invalid"/"denied" would be taken for an encoder failure
+(cost: a slower path remembered until the next driver or app update).
 
 ---
 

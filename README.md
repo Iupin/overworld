@@ -64,7 +64,15 @@ What has **not** been verified:
      slower and gives larger files at the same quality. Windows "N" editions need the
      Media Feature Pack for it.
 
-  The choice depends on what works, not on the name of your graphics card.
+  The choice depends on what works, not on the name of your graphics card. The test encode
+  gives a graphics-card encoder the same kind of frames the screen capture does (frames on
+  the graphics card). If an encoder cannot take those as they are, Overworld tries slower
+  ways of handing them over before it moves on: for AMD, converting them on the graphics card
+  first, then copying them to memory and converting them there (as for the CPU encoder); for
+  NVIDIA and Intel, the copy to memory. A graphics-card encoder this way is still much lighter
+  than the CPU encoder. If the chosen way still records nothing once a game is recorded,
+  Overworld switches to the next way within a few seconds, and remembers the one that works
+  (see "Troubleshooting").
 
 ## Install
 
@@ -615,8 +623,10 @@ with the defaults for that session. A file that can be read but is damaged is ke
   - `library.db`: the clip library (names, tags, mix choices);
   - `thumbs\`: clip thumbnails;
   - `theme-cache\`: downloaded game artwork and colours;
-  - `encoder.json`: which encoder worked, and whether in its quality mode or at a constant
-    bitrate, so it is not tested again at every start;
+  - `encoder.json`: which encoder worked, how the frames reach it (`path`: `direct`,
+    `gpuConvert` or `download`), and whether in its quality mode or at a constant bitrate, so
+    it is not tested again at every start. A file from 1.1.2 or earlier has no `path` and is
+    tested again;
   - `overworld.log` and `overworld.log.1`: the log;
   - `ffmpeg\`: the downloaded `ffmpeg.exe` and its `ffmpeg.json` (see "FFmpeg");
   - `whats-new.json`: the release notes of the version just installed by an update, and the
@@ -674,10 +684,22 @@ of an error, and the notification says why. The log has the details (FFmpeg's la
 Recording starts again when the game restarts. If the hardware encoder refuses its quality
 mode when it opens (some older graphics cards or drivers), Overworld first switches that recording
 to a constant bitrate on the same encoder (the log says `retrying with constant bitrate`).
-If Overworld's hardware encoder keeps failing
-while recording, Overworld switches that recording to the CPU encoder once before it gives
-up (the log says `retrying with the CPU encoder`); if that works, it keeps using the CPU
-encoder until Overworld is restarted. Please report it with the log attached.
+If the graphics-card encoder encodes nothing at all (each attempt ends within a few seconds
+without a frame), Overworld tries the next way of handing it the frames after two such
+attempts, and then the CPU encoder (the log says `encoded nothing 2 times in a row … trying
+…`); the way that works is remembered for this graphics driver (`remembered … later starts
+begin with it`), so the next start does not repeat the failures. After a driver update
+Overworld tests again. If the hardware encoder keeps failing after it had recorded, Overworld
+switches that recording to the CPU encoder once before it gives up (the log says `retrying
+with the CPU encoder`); if that works, it keeps using the CPU encoder until Overworld is
+restarted, without remembering it. Please report it with the log attached.
+
+**The save sound is not heard.** Overworld plays it as a Windows system sound, and the log
+says for each save whether Windows started it (`sound: started`), refused it or the sound is
+off. If it was started but you hear nothing, open the Windows volume mixer (right-click the
+speaker icon, **Volume mixer**) and check **System sounds**: its volume, whether it is muted,
+and its own output device (System sounds can be set to play on another device than your
+speakers or headset).
 
 **"This clip could not be played".** The player could not open the clip's file. Check that the
 file at the path shown still exists and that its drive is connected.

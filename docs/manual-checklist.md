@@ -150,6 +150,17 @@ size is in the library card; `ffmpeg -i clip.mp4` prints the bitrate.
 | Q8 | While a game is recorded, change the frame rate (60 → 30), then the maximum height (e.g. 1440 → 720), each time wait ~10 s and save; also change two of them at once | Each change shows the toast once (two changed at once: one toast) and the header returns to `Buffering`; each clip starts after the change and has the new frame rate / height (`ffmpeg -i clip.mp4`: `30 fps`, `…x720`); the game keeps running smoothly | NOT RUN — for the owner. Engine unit tests and the FFmpeg test `a_save_in_progress_finishes_on_the_old_footage_when_video_settings_restart_the_recording` cover the restart and a save that was running |
 | Q9 | Press the save hotkey and change the frame rate within a second | The clip is saved (with the footage from before the change) and the recording restarts | NOT RUN — for the owner (covered by the FFmpeg test above) |
 
+## AMD encoder paths and save log (after 1.1.2)
+
+| # | Step | Expected | Result |
+|---|------|----------|--------|
+| A1 | **AMD machine:** first start of the new version, then open `overworld.log` | One line `encoder chosen: h264_amf (<path> path, <mode> rate control)`, where `<path>` is `direct`, `GPU conversion` or `download`. Lines `encoder h264_amf on the … path failed in …` before it name each path that failed in the test encode, with the encoder's own error line kept | NOT RUN — for the AMD tester |
+| A2 | Start a game, wait 15 s, save | A clip that plays. If the log shows `video with h264_amf on the direct path encoded nothing 2 times in a row … trying h264_amf on the GPU conversion path` (and so on), the step happened within about 5–10 s of the game start, not 40 s; then `… works where the earlier path encoded nothing` and `remembered h264_amf (… path, …) for this graphics driver` | NOT RUN — for the AMD tester |
+| A3 | Quit Overworld, start it again, start the game | No probe runs (`encoder chosen:` shows the remembered path at once) and no `encoded nothing` lines: recording starts first time | NOT RUN — for the AMD tester |
+| A4 | If the path is `GPU conversion` or `download`: compare a clip's colours with the game (and with a CPU-encoder clip if available) | Same colours and brightness (BT.709 limited range); no washed-out or crushed blacks | NOT RUN — for the AMD tester |
+| A5 | Any machine: save a clip and take a screenshot | One info line each, e.g. `clip saved (<game>, 30.0 s); sound: started (Windows system sounds); notice: in-game card`. If the sound is not heard although the line says `started`, check **System sounds** in the Windows volume mixer (volume, mute, output device) | NOT RUN — for the owner |
+| A6 | NVIDIA machine: first start of the new version | `encoder chosen: h264_nvenc (direct path, Quality rate control)`; recording as before | NOT RUN — for the owner |
+
 ## Clip editor (2026-12-14)
 
 The integration run (debug app, temporary profile and synthetic sample clips with a flash and a
