@@ -1104,6 +1104,33 @@ describe("Player loudness", () => {
     }
   });
 
+  it("does nothing when its wait ends after it was closed or replaced by another clip's Player (F3)", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      // Closed during the wait.
+      const closed = render(<Harness />);
+      await user.click(screen.getByRole("button", { name: "Normalise" }));
+      closed.unmount();
+      // Replaced during the wait (the Library keys the Player on the clip).
+      const props = { onClose: () => {}, onChanged: () => {}, onEdit: () => {} };
+      const other = { ...clip, id: 8, name: "Other" };
+      const replaced = render(<Player key={7} clip={clip} {...props} />);
+      await user.click(screen.getByRole("button", { name: "Normalise" }));
+      replaced.rerender(<Player key={8} clip={other} {...props} />);
+      vi.mocked(setOpenClip).mockClear();
+      await act(async () => {
+        vi.advanceTimersByTime(NORMALISE_WAIT_MS);
+      });
+      await act(async () => {});
+      // The backend's open clip stays what the Library said (no take-back for clip 7).
+      expect(setOpenClip).not.toHaveBeenCalled();
+      expect(screen.queryByText(/taking longer than expected/)).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("shows a clip queued in the background as waiting, and still lets the user start it now", async () => {
     render(<Harness />);
     loudness("queued");

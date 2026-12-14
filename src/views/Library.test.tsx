@@ -82,7 +82,9 @@ import {
   setOpenClip,
   revealClip,
   setClipTags,
+  normaliseClip,
 } from "../api";
+import { NORMALISE_WAIT_MS } from "../components/Player";
 import Library from "./Library";
 
 const clip = (over: Partial<Clip> & Pick<Clip, "id" | "name">): Clip => ({
@@ -723,6 +725,51 @@ describe("Library", () => {
     await vi.waitFor(() => expect(setOpenClip).toHaveBeenLastCalledWith(2));
     await user.keyboard("{Escape}");
     await vi.waitFor(() => expect(setOpenClip).toHaveBeenLastCalledWith(null));
+  });
+
+  describe("a Player closed while it waits for its normalisation (F3)", () => {
+    async function normaliseThenClose() {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      await renderLibrary();
+      await user.click(screen.getByRole("button", { name: "Play Chase" }));
+      await vi.waitFor(() => expect(setOpenClip).toHaveBeenLastCalledWith(2));
+      await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Normalise" }));
+      await vi.waitFor(() => expect(normaliseClip).toHaveBeenCalledWith(2, true));
+      await user.keyboard("{Escape}");
+      await vi.waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+      await vi.waitFor(() => expect(setOpenClip).toHaveBeenLastCalledWith(null));
+      return user;
+    }
+
+    it("leaves no clip open once its wait times out, as an ordinary close does", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        await normaliseThenClose();
+        await act(async () => {
+          vi.advanceTimersByTime(NORMALISE_WAIT_MS);
+        });
+        await act(async () => {});
+        expect(setOpenClip).toHaveBeenLastCalledWith(null);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("keeps another clip opened meanwhile protected when the wait times out", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const user = await normaliseThenClose();
+        await user.click(screen.getByRole("button", { name: "Play Boss run" }));
+        await vi.waitFor(() => expect(setOpenClip).toHaveBeenLastCalledWith(1));
+        await act(async () => {
+          vi.advanceTimersByTime(NORMALISE_WAIT_MS);
+        });
+        await act(async () => {});
+        expect(setOpenClip).toHaveBeenLastCalledWith(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   it("shows a normalisation the user asked for from a card that failed as an error toast", async () => {

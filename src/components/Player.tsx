@@ -130,6 +130,16 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [revealError, setRevealError] = useState<string | null>(null);
+  // Whether this Player is still open, and the clip it shows (read by late callbacks).
+  const mountedRef = useRef(true);
+  const clipIdRef = useRef(clip.id);
+  clipIdRef.current = clip.id;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   async function confirmDelete() {
     setDeleting(true);
@@ -373,19 +383,24 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
 
   async function normalise() {
     if (locked) return;
+    const id = clip.id;
+    // The wait may end (or time out) after this Player was closed or replaced by another
+    // clip's: then nothing of it may act, least of all tell the backend which clip is open.
+    const stillShown = () => mountedRef.current && clipIdRef.current === id;
     setNormalising(true);
     setError(null);
     setNormaliseNote(null);
     releaseFile();
     // Before asking, so the ending cannot be missed.
-    const ended = waitForLoudness(clip.id, NORMALISE_WAIT_MS);
+    const ended = waitForLoudness(id, NORMALISE_WAIT_MS);
     try {
-      await normaliseClip(clip.id, true);
+      await normaliseClip(id, true);
       const event = await ended;
+      if (!stillShown()) return;
       if (event === null) {
         setNormaliseNote("Normalising is taking longer than expected; it goes on in the background.");
         // The player takes its file back: the job must not count on the release any more.
-        setOpenClip(clip.id).catch(() => {});
+        setOpenClip(id).catch(() => {});
       } else if (event.phase === "queued" || event.phase === "dropped") {
         // It has to wait (in use elsewhere, no room on the drive…) or was given up: the clip
         // plays as it is.
@@ -399,10 +414,12 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
         announce("Loudness normalised.");
       }
     } catch (e) {
-      setError({ kind: "normalise", message: errorMessage(e) });
+      if (stillShown()) setError({ kind: "normalise", message: errorMessage(e) });
     } finally {
-      setNormalising(false);
-      setReleased(false); // the source comes back: the normalised file, else the old one
+      if (stillShown()) {
+        setNormalising(false);
+        setReleased(false); // the source comes back: the normalised file, else the old one
+      }
     }
   }
 
