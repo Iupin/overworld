@@ -228,6 +228,14 @@ pub fn startup_hotkey(settings: &Settings) -> Option<&str> {
     settings.setup_complete.then_some(settings.hotkey.as_str())
 }
 
+/// The screenshot hotkey to register when the app starts: once setup is complete, if set.
+pub fn startup_screenshot_hotkey(settings: &Settings) -> Option<&str> {
+    settings
+        .screenshot_hotkey
+        .as_deref()
+        .filter(|_| settings.setup_complete)
+}
+
 /// The engine's link to the UI: events to the webview and the tray tooltip. Runs on the
 /// engine's status thread and the watcher and theme threads, never on the main thread.
 /// Setting the tooltip waits for the main thread, which never waits for those threads.
@@ -344,6 +352,7 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
     app.manage(hotkey::CurrentHotkey::new(&handle));
     app.manage(LiveTheme::default());
     let hotkey_text = startup_hotkey(&settings).map(str::to_string);
+    let screenshot_hotkey_text = startup_screenshot_hotkey(&settings).map(str::to_string);
     let setup_complete = settings.setup_complete;
     let autostart = settings.autostart;
     let shared = Arc::new(Mutex::new(settings));
@@ -371,17 +380,28 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
     if !std::env::args().any(|a| a == MINIMIZED_ARG) || just_updated {
         show_main_window(&handle);
     }
-    if let Some(text) = hotkey_text {
+    for (id, text) in [
+        (hotkey::HotkeyId::Clip, hotkey_text),
+        (hotkey::HotkeyId::Screenshot, screenshot_hotkey_text),
+    ] {
+        let Some(text) = text else { continue };
         // On the main thread, registration runs directly.
-        match hotkey::register(&handle, &text) {
-            Ok(()) => match hotkey::status(&handle).problem {
-                None => applog::info(&format!("save hotkey registered: {text}")),
-                // A mouse hotkey Windows would not let Overworld watch (logged by `hotkey`).
-                Some(problem) => notify(&handle, &problem),
-            },
+        match hotkey::register(&handle, id, &text) {
+            Ok(()) => {
+                let status = hotkey::status(&handle);
+                let problem = match id {
+                    hotkey::HotkeyId::Clip => status.problem,
+                    hotkey::HotkeyId::Screenshot => status.screenshot_problem,
+                };
+                match problem {
+                    None => applog::info(&format!("{} registered: {text}", id.label())),
+                    // A mouse hotkey Windows would not let Overworld watch (logged by `hotkey`).
+                    Some(problem) => notify(&handle, &problem),
+                }
+            }
             Err(e) => {
-                applog::warn(&format!("save hotkey {text} not registered: {e}"));
-                notify(&handle, &format!("The save hotkey is not active: {e}"));
+                applog::warn(&format!("{} {text} not registered: {e}", id.label()));
+                notify(&handle, &format!("The {} is not active: {e}", id.label()));
             }
         }
     }
@@ -891,6 +911,12 @@ pub fn trigger_save(app: &AppHandle) {
         });
 }
 
+/// What the screenshot hotkey does: saves a picture of what is being recorded (see
+/// `screenshot.rs`).
+pub fn trigger_screenshot(_app: &AppHandle) {
+    applog::info("screenshots are not available yet");
+}
+
 /// [`save_clip_flow`] unless another save is running, in which case
 /// [`AppError::SaveInProgress`] (and no sound or notification). The hotkey, the tray and the
 /// header's Save clip button all come through here, so they never save the same moment twice.
@@ -1178,6 +1204,13 @@ pub fn merged_settings(previous: &Settings, incoming: Settings) -> Result<Settin
     next.ffmpeg_custom_path = previous.ffmpeg_custom_path.clone();
     next.audio.allowed_apps = normalize_apps(&next.audio.allowed_apps)?;
     next.ignored_exes = normalize_exe_names(&next.ignored_exes)?;
+    // A clash is reported for the hotkey that changed (the save hotkey only if it alone did).
+    let changed = if next.hotkey != previous.hotkey && next.screenshot_hotkey == previous.screenshot_hotkey {
+        hotkey::HotkeyId::Clip
+    } else {
+        hotkey::HotkeyId::Screenshot
+    };
+    hotkey::check_distinct(&next.hotkey, next.screenshot_hotkey.as_deref(), changed)?;
     settings::validate(&next)?;
     Ok(next)
 }
@@ -1208,8 +1241,9 @@ pub fn ignore_current_game(app: &AppHandle) -> Result<Settings> {
     commit_settings(app, &state, &previous, next)
 }
 
-/// Stores new settings. A hotkey that cannot be registered fails with `HotkeyTaken`,
-/// keeping the previous hotkey registered and the previous settings saved. Audio changes go
+/// Stores new settings. A hotkey that cannot be registered fails with `HotkeyTaken` (or
+/// `HotkeyClash` when the save and screenshot hotkeys would be the same), keeping the
+/// previous hotkeys registered and the previous settings saved. Audio changes go
 /// to the recorder (which decides whether to restart); autostart follows the setting.
 ///
 /// Clip length applies at once: the next save uses it and the buffer keeps that much from
@@ -1224,35 +1258,62 @@ pub fn update_settings(app: &AppHandle, incoming: Settings) -> Result<Settings> 
     commit_settings(app, &state, &previous, next)
 }
 
-/// Registers a changed hotkey, then saves `next` to `settings_file`.
-/// - If registration fails (`HotkeyTaken`), nothing is saved, and `register` itself
-///   guarantees the previous hotkey stays registered.
-/// - If the save fails, the previous hotkey is registered again.
+/// The text of hotkey `id` in `settings` (None: no screenshot hotkey).
+fn hotkey_text(settings: &Settings, id: hotkey::HotkeyId) -> Option<&str> {
+    match id {
+        hotkey::HotkeyId::Clip => Some(settings.hotkey.as_str()),
+        hotkey::HotkeyId::Screenshot => settings.screenshot_hotkey.as_deref(),
+    }
+}
+
+/// Registers the changed hotkeys (save hotkey first), then saves `next` to `settings_file`.
+/// A hotkey counts as changed when its combination differs (not only its spelling), and
+/// both are registered when setup completes (a missing screenshot hotkey needs nothing).
+/// - If a registration fails (`HotkeyTaken`, `HotkeyClash`, ...), nothing is saved:
+///   `register` itself keeps that hotkey's previous value, and a hotkey registered before
+///   it in this call is registered back to its previous value.
+/// - If the save fails, the previous values are registered again.
 ///
-/// `register` is [`hotkey::register`] in the app; tests pass a fake.
-pub(crate) fn save_with_hotkey(
+/// `register` is [`hotkey::set`] in the app (None clears); tests pass a fake.
+pub(crate) fn save_with_hotkeys(
     settings_file: &Path,
     previous: &Settings,
     next: &Settings,
-    register: &mut dyn FnMut(&str) -> Result<()>,
+    register: &mut dyn FnMut(hotkey::HotkeyId, Option<&str>) -> Result<()>,
 ) -> Result<()> {
-    let hotkey_changed = next.setup_complete
-        && (!previous.setup_complete
-            || hotkey::parse(&previous.hotkey).ok() != hotkey::parse(&next.hotkey).ok());
-    if hotkey_changed {
-        register(&next.hotkey)?;
+    let parsed = |s: &Settings, id| hotkey_text(s, id).and_then(|t| hotkey::parse(t).ok());
+    let changed = |id| {
+        next.setup_complete
+            && if previous.setup_complete {
+                parsed(previous, id) != parsed(next, id)
+            } else {
+                hotkey_text(next, id).is_some()
+            }
+    };
+    let mut done = Vec::new();
+    let undo = |done: &[hotkey::HotkeyId], register: &mut dyn FnMut(hotkey::HotkeyId, Option<&str>) -> Result<()>| {
+        if previous.setup_complete {
+            for &id in done.iter().rev() {
+                let _ = register(id, hotkey_text(previous, id));
+            }
+        }
+    };
+    for id in hotkey::HotkeyId::ALL.into_iter().filter(|&id| changed(id)) {
+        if let Err(e) = register(id, hotkey_text(next, id)) {
+            undo(&done, register);
+            return Err(e);
+        }
+        done.push(id);
     }
     if let Err(e) = settings::save(settings_file, next) {
-        if hotkey_changed && previous.setup_complete {
-            let _ = register(&previous.hotkey);
-        }
+        undo(&done, register);
         return Err(e);
     }
     Ok(())
 }
 
-/// Registers a changed hotkey, saves, publishes and applies `next` (see
-/// [`save_with_hotkey`]). The only writer of `AppState::settings`. The caller holds
+/// Registers the changed hotkeys, saves, publishes and applies `next` (see
+/// [`save_with_hotkeys`]). The only writer of `AppState::settings`. The caller holds
 /// `settings_write`.
 fn commit_settings(
     app: &AppHandle,
@@ -1260,8 +1321,8 @@ fn commit_settings(
     previous: &Settings,
     next: Settings,
 ) -> Result<Settings> {
-    save_with_hotkey(&state.paths.settings_file, previous, &next, &mut |text| {
-        hotkey::register(app, text)
+    save_with_hotkeys(&state.paths.settings_file, previous, &next, &mut |id, text| {
+        hotkey::set(app, id, text)
     })?;
     *lock(&state.settings) = next.clone();
     state.engine.settings_changed(previous, &next);
@@ -1991,6 +2052,18 @@ mod tests {
     }
 
     #[test]
+    fn the_screenshot_hotkey_is_registered_at_startup_only_after_setup_and_if_set() {
+        let mut s = Settings::default();
+        assert_eq!(startup_screenshot_hotkey(&s), None);
+        s.screenshot_hotkey = Some("Mouse5".into());
+        assert_eq!(startup_screenshot_hotkey(&s), None);
+        s.setup_complete = true;
+        assert_eq!(startup_screenshot_hotkey(&s), Some("Mouse5"));
+        s.screenshot_hotkey = None;
+        assert_eq!(startup_screenshot_hotkey(&s), None);
+    }
+
+    #[test]
     fn completing_setup_registers_the_hotkey_even_if_unchanged() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("settings.json");
@@ -2000,13 +2073,25 @@ mod tests {
             ..previous.clone()
         };
         let mut calls = Vec::new();
-        save_with_hotkey(&file, &previous, &next, &mut |h| {
-            calls.push(h.to_string());
+        save_with_hotkeys(&file, &previous, &next, &mut |id, h| {
+            calls.push(call(id, h));
             Ok(())
         })
         .unwrap();
         assert_eq!(calls, vec!["Ctrl+Shift+F8".to_string()]);
         assert!(settings::load(&file).setup_complete);
+        // With a screenshot hotkey (a settings file from before setup was finished), both.
+        let next = Settings {
+            screenshot_hotkey: Some("Ctrl+Shift+F9".into()),
+            ..next
+        };
+        let mut calls = Vec::new();
+        save_with_hotkeys(&file, &previous, &next, &mut |id, h| {
+            calls.push(call(id, h));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, ["Ctrl+Shift+F8", "shot Ctrl+Shift+F9"]);
     }
 
     #[test]
@@ -2037,6 +2122,15 @@ mod tests {
         assert_eq!(clip.game_id, "steam:1145360");
     }
 
+    /// How the fake registration records a call: `Ctrl+F9`, `shot Ctrl+F9`, `shot -`.
+    fn call(id: hotkey::HotkeyId, text: Option<&str>) -> String {
+        let text = text.unwrap_or("-");
+        match id {
+            hotkey::HotkeyId::Clip => text.to_string(),
+            hotkey::HotkeyId::Screenshot => format!("shot {text}"),
+        }
+    }
+
     fn file_settings(dir: &Path, hotkey: &str) -> (PathBuf, Settings) {
         let file = dir.join("settings.json");
         let s = Settings {
@@ -2058,9 +2152,9 @@ mod tests {
             ..previous.clone()
         };
         let mut calls = Vec::new();
-        let result = save_with_hotkey(&file, &previous, &next, &mut |h| {
-            calls.push(h.to_string());
-            Err(AppError::HotkeyTaken(h.to_string()))
+        let result = save_with_hotkeys(&file, &previous, &next, &mut |id, h| {
+            calls.push(call(id, h));
+            Err(AppError::HotkeyTaken(h.unwrap_or_default().to_string()))
         });
         assert!(
             matches!(result, Err(AppError::HotkeyTaken(_))),
@@ -2084,8 +2178,8 @@ mod tests {
             ..previous.clone()
         };
         let mut calls = Vec::new();
-        let result = save_with_hotkey(&unwritable, &previous, &next, &mut |h| {
-            calls.push(h.to_string());
+        let result = save_with_hotkeys(&unwritable, &previous, &next, &mut |id, h| {
+            calls.push(call(id, h));
             Ok(())
         });
         assert!(result.is_err());
@@ -2102,13 +2196,106 @@ mod tests {
             ..previous.clone()
         };
         let mut calls = 0;
-        save_with_hotkey(&file, &previous, &next, &mut |_| {
+        save_with_hotkeys(&file, &previous, &next, &mut |_, _| {
             calls += 1;
             Ok(())
         })
         .unwrap();
         assert_eq!(calls, 0);
         assert_eq!(settings::load(&file).clip_seconds, 60);
+    }
+
+    #[test]
+    fn a_changed_screenshot_hotkey_is_registered_and_a_removed_one_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, previous) = file_settings(dir.path(), "Alt+F10");
+        let next = Settings {
+            screenshot_hotkey: Some("Mouse5".into()),
+            ..previous.clone()
+        };
+        let mut calls = Vec::new();
+        save_with_hotkeys(&file, &previous, &next, &mut |id, h| {
+            calls.push(call(id, h));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, ["shot Mouse5"], "the save hotkey is left alone");
+        assert_eq!(settings::load(&file).screenshot_hotkey.as_deref(), Some("Mouse5"));
+        let cleared = Settings {
+            screenshot_hotkey: None,
+            ..next.clone()
+        };
+        let mut calls = Vec::new();
+        save_with_hotkeys(&file, &next, &cleared, &mut |id, h| {
+            calls.push(call(id, h));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, ["shot -"]);
+        assert_eq!(settings::load(&file).screenshot_hotkey, None);
+    }
+
+    #[test]
+    fn a_refused_screenshot_hotkey_saves_nothing_and_restores_a_changed_save_hotkey() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, previous) = file_settings(dir.path(), "Alt+F10");
+        let next = Settings {
+            hotkey: "Ctrl+F9".into(),
+            screenshot_hotkey: Some("Ctrl+F8".into()),
+            ..previous.clone()
+        };
+        let mut calls = Vec::new();
+        let result = save_with_hotkeys(&file, &previous, &next, &mut |id, h| {
+            calls.push(call(id, h));
+            match id {
+                hotkey::HotkeyId::Screenshot => Err(AppError::HotkeyTaken("Ctrl+F8".into())),
+                hotkey::HotkeyId::Clip => Ok(()),
+            }
+        });
+        assert!(matches!(result, Err(AppError::HotkeyTaken(_))), "{result:?}");
+        assert_eq!(calls, ["Ctrl+F9", "shot Ctrl+F8", "Alt+F10"]);
+        assert_eq!(settings::load(&file), previous, "saved settings unchanged");
+    }
+
+    #[test]
+    fn a_failed_save_restores_the_previous_screenshot_hotkey() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, previous) = file_settings(dir.path(), "Alt+F10");
+        let unwritable = dir.path().join("as-folder");
+        fs::create_dir_all(unwritable.join("x")).unwrap();
+        let next = Settings {
+            screenshot_hotkey: Some("Mouse4".into()),
+            ..previous.clone()
+        };
+        let mut calls = Vec::new();
+        let result = save_with_hotkeys(&unwritable, &previous, &next, &mut |id, h| {
+            calls.push(call(id, h));
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, ["shot Mouse4", "shot -"]);
+    }
+
+    #[test]
+    fn a_clash_is_reported_for_the_field_that_changed() {
+        let previous = Settings {
+            hotkey: "Alt+F10".into(),
+            screenshot_hotkey: Some("Mouse5".into()),
+            ..Settings::default()
+        };
+        let clip_now_mouse5 = Settings {
+            hotkey: "Mouse5".into(),
+            ..previous.clone()
+        };
+        let err = merged_settings(&previous, clip_now_mouse5).unwrap_err();
+        assert!(matches!(&err, AppError::HotkeyClash(m) if m.contains("already the screenshot hotkey")), "{err:?}");
+        let shot_now_alt_f10 = Settings {
+            screenshot_hotkey: Some("alt+f10".into()),
+            ..previous.clone()
+        };
+        let err = merged_settings(&previous, shot_now_alt_f10).unwrap_err();
+        assert!(matches!(&err, AppError::HotkeyClash(m) if m.contains("already the save hotkey")), "{err:?}");
+        assert!(merged_settings(&previous, previous.clone()).is_ok());
     }
 
     #[test]

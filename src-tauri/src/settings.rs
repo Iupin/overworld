@@ -39,6 +39,7 @@ impl Default for Settings {
             ffmpeg_custom_path: None,
             desktop_capture: false,
             desktop_monitor: None,
+            screenshot_hotkey: None,
         }
     }
 }
@@ -164,6 +165,10 @@ pub fn validate(s: &Settings) -> Result<()> {
         )));
     }
     crate::hotkey::validate(&s.hotkey)?;
+    if let Some(shot) = &s.screenshot_hotkey {
+        crate::hotkey::validate(shot)?;
+    }
+    crate::hotkey::check_distinct(&s.hotkey, s.screenshot_hotkey.as_deref(), crate::hotkey::HotkeyId::Screenshot)?;
     if s.audio.mic_volume > MAX_MIC_VOLUME {
         return Err(invalid(format!(
             "microphone volume must be 0-{MAX_MIC_VOLUME}, got {}",
@@ -359,6 +364,50 @@ mod tests {
         assert_eq!(load(&file), expected);
         assert!(file.exists());
         assert!(!dir.path().join("settings.json.bad").exists());
+    }
+
+    #[test]
+    fn there_is_no_screenshot_hotkey_by_default_nor_in_older_files() {
+        assert_eq!(Settings::default().screenshot_hotkey, None);
+        let dir = tempfile::tempdir().unwrap();
+        let file = settings_file(&dir);
+        fs::write(&file, r#"{"setupComplete": true, "hotkey": "Ctrl+F9", "desktopCapture": true}"#).unwrap();
+        let loaded = load(&file);
+        assert_eq!(loaded.screenshot_hotkey, None);
+        assert_eq!(loaded.hotkey, "Ctrl+F9");
+        assert!(loaded.desktop_capture);
+    }
+
+    #[test]
+    fn the_screenshot_hotkey_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = settings_file(&dir);
+        let s = Settings {
+            screenshot_hotkey: Some("Ctrl+Mouse5".into()),
+            ..Settings::default()
+        };
+        save(&file, &s).unwrap();
+        assert!(fs::read_to_string(&file).unwrap().contains(r#""screenshotHotkey": "Ctrl+Mouse5""#));
+        assert_eq!(load(&file), s);
+    }
+
+    #[test]
+    fn validate_screenshot_hotkey() {
+        let with = |shot: Option<&str>| Settings {
+            hotkey: "Ctrl+Shift+F8".into(),
+            screenshot_hotkey: shot.map(String::from),
+            ..Settings::default()
+        };
+        assert!(validate(&with(None)).is_ok());
+        assert!(validate(&with(Some("Ctrl+Shift+F9"))).is_ok());
+        assert!(validate(&with(Some("Mouse5"))).is_ok());
+        assert!(matches!(validate(&with(Some("S"))), Err(AppError::InvalidInput(_))));
+        assert!(matches!(validate(&with(Some(""))), Err(AppError::InvalidInput(_))));
+        let clash = validate(&with(Some("ctrl+shift+f8")));
+        assert!(
+            matches!(&clash, Err(AppError::HotkeyClash(m)) if m.contains("already the save hotkey")),
+            "{clash:?}"
+        );
     }
 
     #[test]

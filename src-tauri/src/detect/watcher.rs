@@ -301,6 +301,7 @@ mod tests {
             ffmpeg_custom_path: None,
             desktop_capture: false,
             desktop_monitor: None,
+            screenshot_hotkey: None,
         }
     }
 

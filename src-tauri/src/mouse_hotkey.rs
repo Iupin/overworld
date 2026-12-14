@@ -1,4 +1,6 @@
-//! Mouse-button save hotkeys (`Mouse4`, `Ctrl+Mouse5`, `Shift+MouseMiddle`, ...).
+//! Mouse-button hotkeys (`Mouse4`, `Ctrl+Mouse5`, `Shift+MouseMiddle`, ...): the save hotkey
+//! and the screenshot hotkey, both watched by one watcher (one thread, one window, one raw
+//! input registration).
 //!
 //! Windows' hotkey registration (`RegisterHotKey`, used by the global-shortcut plugin for
 //! keyboard hotkeys) cannot express mouse buttons, so a mouse hotkey is watched with Raw
@@ -19,7 +21,8 @@
 //! - It fires on the button's press, once per press: the press is remembered until its
 //!   release, or for [`MISSED_RELEASE`] if the release never arrives.
 //! - The hotkey's modifiers must be held; more may be (`Mouse4` still fires while Shift is
-//!   held to sprint).
+//!   held to sprint). When both hotkeys use the same button (`Mouse4` and `Ctrl+Mouse4`), the
+//!   one whose modifiers are all held and that needs the most of them fires, only that one.
 //! - Injected presses (`SendInput`, as mouse vendors' remapping tools produce) are not told
 //!   apart and fire like real ones.
 //! - Only one window per process can receive a device class's raw input: the last one
@@ -55,6 +58,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::applog;
+use crate::hotkey::HotkeyId;
 
 /// How often the watcher checks that the mouse's raw input still comes to its window.
 pub const CHECK_MS: u32 = 10_000;
@@ -129,6 +133,11 @@ impl Mods {
 
     pub fn contains(self, other: Mods) -> bool {
         self.0 & other.0 == other.0
+    }
+
+    /// How many modifiers are set.
+    fn count(self) -> u32 {
+        self.0.count_ones()
     }
 }
 
@@ -216,38 +225,67 @@ pub struct Press {
     at: Instant,
 }
 
-/// Whether `event`, at `now`, fires the hotkey `target` (None: no hotkey, nothing fires)
-/// while the modifiers `held` are down. Fires on the press of the hotkey's button when at
-/// least the hotkey's modifiers are held, once per press: `pressed` remembers the press that
-/// fired until its release, or for [`MISSED_RELEASE`] if the release never comes.
+/// Which hotkey `event`, at `now`, fires while the modifiers `held` are down, if any.
+/// `targets` are the save and the screenshot hotkey, in [`HotkeyId::index`] order (None: that
+/// hotkey is not a mouse button, or not watched now). A hotkey fires on the press of its
+/// button when at least its modifiers are held; when two would, the one needing more
+/// modifiers fires (two hotkeys are never equal). Once per press: `pressed` remembers the
+/// press that fired until its release, or for [`MISSED_RELEASE`] if the release never comes.
 pub fn fires(
-    target: Option<MouseCombo>,
+    targets: [Option<MouseCombo>; 2],
     event: ButtonEvent,
     held: Mods,
     pressed: &mut Option<Press>,
     now: Instant,
-) -> bool {
+) -> Option<HotkeyId> {
     if !event.down {
         if pressed.is_some_and(|p| p.button == event.button) {
             *pressed = None;
         }
-        return false;
+        return None;
     }
-    let Some(target) = target else { return false };
-    if event.button != target.button || !held.contains(target.mods) {
-        return false;
-    }
+    let (id, _) = HotkeyId::ALL
+        .into_iter()
+        .filter_map(|id| Some((id, targets[id.index()]?)))
+        .filter(|(_, t)| t.button == event.button && held.contains(t.mods))
+        .max_by_key(|(_, t)| t.mods.count())?;
     let repeat = pressed.is_some_and(|p| {
         p.button == event.button && now.saturating_duration_since(p.at) < MISSED_RELEASE
     });
     if repeat {
-        return false;
+        return None;
     }
     *pressed = Some(Press {
         button: event.button,
         at: now,
     });
-    true
+    Some(id)
+}
+
+/// The watched combinations of both hotkeys, shared lock-free between the app and the
+/// watcher thread (packed: 0 is "not watched").
+pub struct Targets([AtomicU16; 2]);
+
+impl Targets {
+    pub fn new(targets: [Option<MouseCombo>; 2]) -> Self {
+        let pack = |t: Option<MouseCombo>| AtomicU16::new(t.map_or(0, MouseCombo::encode));
+        Targets([pack(targets[0]), pack(targets[1])])
+    }
+
+    pub fn load(&self) -> [Option<MouseCombo>; 2] {
+        [0, 1].map(|i| MouseCombo::decode(self.0[i].load(Ordering::SeqCst)))
+    }
+
+    pub fn set(&self, id: HotkeyId, combo: Option<MouseCombo>) {
+        self.0[id.index()].store(combo.map_or(0, MouseCombo::encode), Ordering::SeqCst);
+    }
+
+    /// Watches nothing from now on.
+    pub fn clear(&self) {
+        for target in &self.0 {
+            target.store(0, Ordering::SeqCst);
+        }
+    }
 }
 
 /// The modifier keys held now.
@@ -273,15 +311,15 @@ fn held_modifiers() -> Mods {
 /// What the watcher thread reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WatchEvent {
-    /// The hotkey was pressed.
-    Pressed(MouseCombo),
+    /// This hotkey was pressed.
+    Pressed(HotkeyId),
     /// Something for the log, written by the receiving thread (never on the message path).
     Note(String),
 }
 
 /// What the watcher's window procedure works with, on the watcher thread only.
 struct WatchContext {
-    target: Arc<AtomicU16>,
+    targets: Arc<Targets>,
     events: Sender<WatchEvent>,
     pressed: Option<Press>,
     /// The mouse registration this process had before ours, restored when watching ends.
@@ -351,15 +389,13 @@ fn on_raw_input(handle: HRAWINPUT) {
     CONTEXT.with(|cell| {
         let Ok(mut slot) = cell.try_borrow_mut() else { return };
         let Some(ctx) = slot.as_mut() else { return };
-        let target = MouseCombo::decode(ctx.target.load(Ordering::SeqCst));
+        let targets = ctx.targets.load();
         let now = Instant::now();
         for event in events {
-            let relevant = event.down && target.is_some_and(|t| t.button == event.button);
+            let relevant = event.down && targets.iter().flatten().any(|t| t.button == event.button);
             let held = if relevant { held_modifiers() } else { Mods::NONE };
-            if fires(target, event, held, &mut ctx.pressed, now) {
-                if let Some(target) = target {
-                    let _ = ctx.events.send(WatchEvent::Pressed(target));
-                }
+            if let Some(id) = fires(targets, event, held, &mut ctx.pressed, now) {
+                let _ = ctx.events.send(WatchEvent::Pressed(id));
             }
         }
     });
@@ -415,7 +451,7 @@ impl Drop for Finished {
 /// the window (or the failure) on `ready`, then runs the message loop until it is told to
 /// stop. Restores the previous registration and destroys the window on the way out.
 fn run(
-    target: Arc<AtomicU16>,
+    targets: Arc<Targets>,
     events: Sender<WatchEvent>,
     ready: SyncSender<Result<isize, String>>,
     done: SyncSender<()>,
@@ -469,7 +505,7 @@ fn run(
     }
     CONTEXT.with(|c| {
         *c.borrow_mut() = Some(WatchContext {
-            target,
+            targets,
             events,
             pressed: None,
             previous,
@@ -492,17 +528,21 @@ fn run(
     }
     let previous = CONTEXT.with(|c| c.borrow_mut().take()).and_then(|ctx| ctx.previous);
     // Stop receiving: hand the mouse class back to the registration that had it, or remove
-    // ours. Neither changes what any other program receives.
-    let restore = match previous {
-        Some(previous) => previous,
-        None => RAWINPUTDEVICE {
-            usUsagePage: MOUSE_USAGE_PAGE,
-            usUsage: MOUSE_USAGE,
-            dwFlags: RIDEV_REMOVE,
-            hwndTarget: HWND::default(),
-        },
-    };
-    let _ = register(&[restore]);
+    // ours. Neither changes what any other program receives. Only while the class still
+    // points at this window: a newer watcher (started after this one's stop timed out) has
+    // taken it, and keeps it.
+    if registered_mouse().is_some_and(|d| d.hwndTarget == hwnd) {
+        let restore = match previous {
+            Some(previous) => previous,
+            None => RAWINPUTDEVICE {
+                usUsagePage: MOUSE_USAGE_PAGE,
+                usUsage: MOUSE_USAGE,
+                dwFlags: RIDEV_REMOVE,
+                hwndTarget: HWND::default(),
+            },
+        };
+        let _ = register(&[restore]);
+    }
     // SAFETY: our own timer and window.
     unsafe {
         if timer != 0 {
@@ -512,7 +552,7 @@ fn run(
     }
 }
 
-/// A running mouse watcher on its own thread. Presses of the watched combination are sent on
+/// A running mouse watcher on its own thread. Presses of the watched combinations are sent on
 /// the channel given to [`WatcherThread::start`]. Stopped by [`WatcherThread::stop`] or when
 /// dropped.
 pub struct WatcherThread {
@@ -520,17 +560,20 @@ pub struct WatcherThread {
     hwnd: isize,
     thread: Option<JoinHandle<()>>,
     finished: Receiver<()>,
-    target: Arc<AtomicU16>,
+    targets: Arc<Targets>,
 }
 
 impl WatcherThread {
-    /// Starts the thread and registers for the mouse's raw input, watching `combo`. Returns
-    /// once registered, or with the reason it could not be.
-    pub fn start(combo: MouseCombo, events: Sender<WatchEvent>) -> Result<WatcherThread, String> {
-        let target = Arc::new(AtomicU16::new(combo.encode()));
+    /// Starts the thread and registers for the mouse's raw input, watching `targets` (see
+    /// [`fires`]). Returns once registered, or with the reason it could not be.
+    pub fn start(
+        targets: [Option<MouseCombo>; 2],
+        events: Sender<WatchEvent>,
+    ) -> Result<WatcherThread, String> {
+        let targets = Arc::new(Targets::new(targets));
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (done_tx, finished) = mpsc::sync_channel(1);
-        let shared = target.clone();
+        let shared = targets.clone();
         let thread = std::thread::Builder::new()
             .name("overworld-mouse-hotkey".into())
             .spawn(move || run(shared, events, ready_tx, done_tx))
@@ -540,7 +583,7 @@ impl WatcherThread {
                 hwnd,
                 thread: Some(thread),
                 finished,
-                target,
+                targets,
             }),
             Ok(Err(e)) => {
                 let _ = thread.join();
@@ -553,9 +596,9 @@ impl WatcherThread {
         }
     }
 
-    /// Watches `combo` from now on.
-    pub fn set_target(&self, combo: MouseCombo) {
-        self.target.store(combo.encode(), Ordering::SeqCst);
+    /// Watches `combo` for hotkey `id` from now on (None: nothing for it).
+    pub fn set_target(&self, id: HotkeyId, combo: Option<MouseCombo>) {
+        self.targets.set(id, combo);
     }
 
     /// Whether the watcher thread is still running.
@@ -569,7 +612,7 @@ impl WatcherThread {
     }
 
     fn shut_down(&mut self) {
-        self.target.store(0, Ordering::SeqCst);
+        self.targets.clear();
         let Some(thread) = self.thread.take() else { return };
         // SAFETY: posting to our own window; failing means the thread has already ended.
         let _ = unsafe {
@@ -594,43 +637,66 @@ impl Drop for WatcherThread {
     }
 }
 
-/// What watches a mouse save hotkey: the real watcher in the app, a fake in tests.
+/// What watches the mouse hotkeys: the real watcher in the app, a fake in tests. One watcher
+/// serves both hotkeys.
 pub(crate) trait MouseWatcher {
-    /// Watches `combo`, starting the watcher if it is not running. The reason if it cannot
-    /// start.
-    fn watch(&self, combo: MouseCombo) -> Result<(), String>;
-    /// Stops watching (nothing to do if it is not running).
-    fn stop(&self);
+    /// Watches `combo` for hotkey `id`, starting the watcher if it is not running. The reason
+    /// if it cannot start.
+    fn watch(&self, id: HotkeyId, combo: MouseCombo) -> Result<(), String>;
+    /// Stops watching for hotkey `id`; the watcher stops when no hotkey is left to watch.
+    fn stop(&self, id: HotkeyId);
 }
 
-/// The app's mouse watcher: a [`WatcherThread`] while watching, and a thread that calls
-/// `on_press` for each press it reports and writes its notes to the log.
+/// What the app's mouse watcher watches, and its thread while it runs.
+#[derive(Default)]
+struct Watching {
+    thread: Option<WatcherThread>,
+    targets: [Option<MouseCombo>; 2],
+}
+
+/// The app's mouse watcher: a [`WatcherThread`] while any hotkey is watched, and a thread that
+/// calls `on_press` with the hotkey of each press it reports and writes its notes to the log.
 pub struct SystemMouseWatcher {
-    running: Mutex<Option<WatcherThread>>,
-    on_press: Arc<dyn Fn() + Send + Sync>,
+    running: Mutex<Watching>,
+    on_press: Arc<dyn Fn(HotkeyId) + Send + Sync>,
 }
 
 impl SystemMouseWatcher {
-    pub fn new(on_press: impl Fn() + Send + Sync + 'static) -> Self {
+    pub fn new(on_press: impl Fn(HotkeyId) + Send + Sync + 'static) -> Self {
         SystemMouseWatcher {
-            running: Mutex::new(None),
+            running: Mutex::default(),
             on_press: Arc::new(on_press),
+        }
+    }
+
+    /// Stops watching altogether (app exit, update install).
+    pub fn stop_all(&self) {
+        let thread = {
+            let mut running = self.running.lock().unwrap_or_else(|p| p.into_inner());
+            running.targets = [None, None];
+            running.thread.take()
+        };
+        if let Some(thread) = thread {
+            thread.stop();
         }
     }
 }
 
 impl MouseWatcher for SystemMouseWatcher {
-    fn watch(&self, combo: MouseCombo) -> Result<(), String> {
+    fn watch(&self, id: HotkeyId, combo: MouseCombo) -> Result<(), String> {
         let mut running = self.running.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(watcher) = running.as_ref().filter(|w| w.is_running()) {
-            watcher.set_target(combo);
+        if let Some(watcher) = running.thread.as_ref().filter(|w| w.is_running()) {
+            watcher.set_target(id, Some(combo));
+            running.targets[id.index()] = Some(combo);
             return Ok(());
         }
-        if let Some(ended) = running.take() {
+        if let Some(ended) = running.thread.take() {
             ended.stop();
         }
+        let mut targets = running.targets;
+        targets[id.index()] = Some(combo);
         let (tx, rx) = mpsc::channel::<WatchEvent>();
-        let watcher = WatcherThread::start(combo, tx)?;
+        let watcher = WatcherThread::start(targets, tx)?;
         let on_press = self.on_press.clone();
         // Ends when the watcher thread drops its sender.
         std::thread::Builder::new()
@@ -638,20 +704,31 @@ impl MouseWatcher for SystemMouseWatcher {
             .spawn(move || {
                 for event in rx {
                     match event {
-                        WatchEvent::Pressed(_) => on_press(),
+                        WatchEvent::Pressed(id) => on_press(id),
                         WatchEvent::Note(note) => applog::warn(&note),
                     }
                 }
             })
             .map_err(|e| format!("cannot start the mouse hotkey's thread: {e}"))?;
-        *running = Some(watcher);
+        running.thread = Some(watcher);
+        running.targets = targets;
         Ok(())
     }
 
-    fn stop(&self) {
-        let watcher = self.running.lock().unwrap_or_else(|p| p.into_inner()).take();
-        if let Some(watcher) = watcher {
-            watcher.stop();
+    fn stop(&self, id: HotkeyId) {
+        let thread = {
+            let mut running = self.running.lock().unwrap_or_else(|p| p.into_inner());
+            running.targets[id.index()] = None;
+            if let Some(watcher) = &running.thread {
+                watcher.set_target(id, None);
+            }
+            if running.targets.iter().any(Option::is_some) {
+                return;
+            }
+            running.thread.take()
+        };
+        if let Some(thread) = thread {
+            thread.stop();
         }
     }
 }
@@ -676,9 +753,72 @@ mod tests {
         }
     }
 
-    /// `fires` at a fixed moment.
+    /// `fires` at a fixed moment with `target` as the save hotkey and no screenshot hotkey:
+    /// whether the save hotkey fires.
     fn fire(target: Option<MouseCombo>, event: ButtonEvent, held: Mods, pressed: &mut Option<Press>) -> bool {
-        fires(target, event, held, pressed, Instant::now())
+        let fired = fires([target, None], event, held, pressed, Instant::now());
+        assert_ne!(fired, Some(HotkeyId::Screenshot), "no screenshot hotkey is set");
+        fired == Some(HotkeyId::Clip)
+    }
+
+    fn combo(button: MouseButton, mods: Mods) -> MouseCombo {
+        MouseCombo { button, mods }
+    }
+
+    #[test]
+    fn each_hotkey_fires_for_its_own_button() {
+        let targets = [Some(BACK), Some(combo(MouseButton::Forward, Mods::NONE))];
+        let mut pressed = None;
+        let now = Instant::now();
+        assert_eq!(fires(targets, down(MouseButton::Back), Mods::NONE, &mut pressed, now), Some(HotkeyId::Clip));
+        assert_eq!(fires(targets, up(MouseButton::Back), Mods::NONE, &mut pressed, now), None);
+        assert_eq!(
+            fires(targets, down(MouseButton::Forward), Mods::NONE, &mut pressed, now),
+            Some(HotkeyId::Screenshot)
+        );
+        assert_eq!(fires(targets, down(MouseButton::Middle), Mods::NONE, &mut pressed, now), None);
+        // Only a screenshot hotkey set: the save hotkey's slot is empty.
+        let mut pressed = None;
+        let only_shot = [None, Some(BACK)];
+        assert_eq!(fires(only_shot, down(MouseButton::Back), Mods::NONE, &mut pressed, now), Some(HotkeyId::Screenshot));
+    }
+
+    #[test]
+    fn on_a_shared_button_the_hotkey_needing_more_modifiers_wins() {
+        let ctrl_back = combo(MouseButton::Back, Mods::CTRL);
+        let now = Instant::now();
+        for targets in [[Some(BACK), Some(ctrl_back)], [Some(ctrl_back), Some(BACK)]] {
+            let (plain, with_ctrl) = if targets[0] == Some(BACK) {
+                (HotkeyId::Clip, HotkeyId::Screenshot)
+            } else {
+                (HotkeyId::Screenshot, HotkeyId::Clip)
+            };
+            let mut pressed = None;
+            assert_eq!(fires(targets, down(MouseButton::Back), Mods::NONE, &mut pressed, now), Some(plain));
+            fires(targets, up(MouseButton::Back), Mods::NONE, &mut pressed, now);
+            // Shift (sprint) held: still the plain one.
+            assert_eq!(fires(targets, down(MouseButton::Back), Mods::SHIFT, &mut pressed, now), Some(plain));
+            fires(targets, up(MouseButton::Back), Mods::NONE, &mut pressed, now);
+            // Ctrl held: only the Ctrl one, never both.
+            assert_eq!(
+                fires(targets, down(MouseButton::Back), Mods::CTRL | Mods::SHIFT, &mut pressed, now),
+                Some(with_ctrl)
+            );
+            // The same press seen again fires nothing.
+            assert_eq!(fires(targets, down(MouseButton::Back), Mods::CTRL, &mut pressed, now), None);
+        }
+    }
+
+    #[test]
+    fn both_targets_survive_the_packing_for_the_watcher() {
+        let targets = [Some(BACK), Some(combo(MouseButton::Middle, Mods::ALT | Mods::WIN))];
+        let packed = Targets::new(targets);
+        assert_eq!(packed.load(), targets);
+        packed.set(HotkeyId::Clip, None);
+        assert_eq!(packed.load(), [None, targets[1]]);
+        packed.set(HotkeyId::Clip, Some(BACK));
+        packed.clear();
+        assert_eq!(packed.load(), [None, None]);
     }
 
     #[test]
@@ -790,13 +930,13 @@ mod tests {
     fn a_missed_release_does_not_swallow_the_next_press() {
         let start = Instant::now();
         let mut pressed = None;
-        assert!(fires(Some(BACK), down(MouseButton::Back), Mods::NONE, &mut pressed, start));
+        assert_eq!(fires([Some(BACK), None], down(MouseButton::Back), Mods::NONE, &mut pressed, start), Some(HotkeyId::Clip));
         // The release never arrived; a press shortly after is taken as the same press ...
         let soon = start + Duration::from_millis(200);
-        assert!(!fires(Some(BACK), down(MouseButton::Back), Mods::NONE, &mut pressed, soon));
+        assert_eq!(fires([Some(BACK), None], down(MouseButton::Back), Mods::NONE, &mut pressed, soon), None);
         // ... but after MISSED_RELEASE it is a new press.
         let later = start + MISSED_RELEASE + Duration::from_millis(1);
-        assert!(fires(Some(BACK), down(MouseButton::Back), Mods::NONE, &mut pressed, later));
+        assert_eq!(fires([Some(BACK), None], down(MouseButton::Back), Mods::NONE, &mut pressed, later), Some(HotkeyId::Clip));
     }
 
     #[test]
@@ -925,7 +1065,7 @@ mod tests {
     fn real_watcher_reports_one_synthetic_thumb_button_press() {
         let catcher = PressCatcher::under_cursor();
         let (tx, rx) = mpsc::channel();
-        let watcher = WatcherThread::start(BACK, tx).expect("the watcher starts");
+        let watcher = WatcherThread::start([Some(BACK), None], tx).expect("the watcher starts");
         assert!(watcher.is_running());
         let ours = HWND(watcher.hwnd as *mut _);
         assert!(
@@ -943,7 +1083,7 @@ mod tests {
         }
         watcher.stop();
         seen.extend(rx.try_iter());
-        assert_eq!(seen, vec![WatchEvent::Pressed(BACK)], "exactly one press reported");
+        assert_eq!(seen, vec![WatchEvent::Pressed(HotkeyId::Clip)], "exactly one press reported");
         // The thread has ended and dropped its sender; the registration is gone.
         assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
         assert_eq!(registered_mouse(), None);

@@ -27,6 +27,10 @@ pub enum AppError {
     /// shown as it is.
     #[error("{0}")]
     HotkeyUnavailable(String),
+    /// A hotkey that the other hotkey already is (save and screenshot hotkeys must differ);
+    /// the message says so and is shown as it is.
+    #[error("{0}")]
+    HotkeyClash(String),
     #[error("not implemented")]
     NotImplemented,
     /// Nothing can be saved because recording is off; the message says why and is shown
@@ -61,6 +65,7 @@ impl AppError {
             AppError::ClipsDirUnavailable(_) => "clipsDirUnavailable",
             AppError::HotkeyTaken(_) => "hotkeyTaken",
             AppError::HotkeyUnavailable(_) => "hotkeyUnavailable",
+            AppError::HotkeyClash(_) => "hotkeyClash",
             AppError::NotImplemented => "notImplemented",
             AppError::RecordingOff(_) => "recordingOff",
             AppError::SaveInProgress => "saveInProgress",
@@ -133,6 +138,15 @@ mod tests {
         assert_eq!(
             value,
             json!({ "kind": "hotkeyTaken", "message": "hotkey Alt+F10 is already in use" })
+        );
+    }
+
+    #[test]
+    fn hotkey_clash_serializes_its_message_as_it_is() {
+        let clash = AppError::HotkeyClash("Ctrl+F9 is already the save hotkey.".into());
+        assert_eq!(
+            serde_json::to_value(clash).unwrap(),
+            json!({ "kind": "hotkeyClash", "message": "Ctrl+F9 is already the save hotkey." })
         );
     }
 

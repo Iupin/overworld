@@ -129,6 +129,10 @@ pub struct Settings {
     /// The screen desktop capture records: a [`Monitor::id`]; `None` = the primary screen.
     /// Kept while that screen is unplugged (the primary is recorded meanwhile).
     pub desktop_monitor: Option<String>,
+    /// The hotkey that saves a screenshot of what is being recorded, in the same format as
+    /// `hotkey`; `None` = no screenshot hotkey (the default; absent in files from older
+    /// versions). Never the same combination as `hotkey`.
+    pub screenshot_hotkey: Option<String>,
 }
 
 /// A screen desktop capture can record (returned by `list_monitors`).
