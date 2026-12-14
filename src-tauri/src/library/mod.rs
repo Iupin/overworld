@@ -1,5 +1,6 @@
 //! The clip library: database, naming and rescans.
 
+pub mod backfill;
 pub mod db;
 pub mod imports;
 pub mod names;

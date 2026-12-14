@@ -20,7 +20,8 @@ use crate::hotkey;
 use crate::updater::{self, machine::UpdateState, whats_new::Notes};
 use crate::desktop;
 use crate::types::{
-    About, AudioApp, AudioDevice, Clip, GameCount, Monitor, RecorderStatus, Settings, Theme,
+    About, AudioApp, AudioDevice, Clip, GameCount, ImportPreview, ImportSummary, Monitor, RecorderStatus, Settings,
+    Theme,
 };
 
 #[tauri::command]
@@ -217,6 +218,33 @@ pub async fn reveal_clip(app: AppHandle, id: i64) -> Result<()> {
 #[tauri::command]
 pub async fn rescan_library(app: AppHandle) -> Result<Vec<Clip>> {
     blocking(move || app::rescan_library(&app)).await
+}
+
+// ---- Import from Medal (src/components/MedalImport.tsx) ----
+
+/// Medal's clips folder from Medal's settings; `null` if Medal is not found.
+#[tauri::command]
+pub async fn medal_detect() -> Result<Option<PathBuf>> {
+    blocking(|| Ok(crate::medal_import::flow::detect())).await
+}
+
+/// What importing `folder` would do (counts, sizes, free space, what is skipped).
+#[tauri::command]
+pub async fn medal_import_preview(app: AppHandle, folder: PathBuf) -> Result<ImportPreview> {
+    blocking(move || crate::medal_import::flow::preview(&app, &folder)).await
+}
+
+/// Imports `folder`'s new clips; progress as `medal-import-progress`; resolves with the summary.
+#[tauri::command]
+pub async fn medal_import_start(app: AppHandle, folder: PathBuf) -> Result<ImportSummary> {
+    blocking(move || crate::medal_import::flow::start(&app, &folder)).await
+}
+
+/// Stops a running import after nothing of the clip being copied is left.
+#[tauri::command]
+pub async fn medal_import_cancel(app: AppHandle) -> Result<()> {
+    crate::medal_import::flow::cancel(&app);
+    Ok(())
 }
 
 #[tauri::command]

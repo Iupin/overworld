@@ -58,6 +58,7 @@ pub fn run() {
                 })
                 .build(),
         )
+        .manage(medal_import::flow::ImportJob::default())
         .on_window_event(app::on_window_event)
         .on_page_load(app::on_page_load)
         .setup(app::setup)
@@ -94,6 +95,10 @@ pub fn run() {
             commands::editor_cancel_export,
             commands::editor_close,
             commands::rescan_library,
+            commands::medal_detect,
+            commands::medal_import_preview,
+            commands::medal_import_start,
+            commands::medal_import_cancel,
             commands::get_about,
             commands::start_mic_test,
             commands::stop_mic_test,

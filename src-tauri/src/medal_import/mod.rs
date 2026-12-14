@@ -10,6 +10,7 @@
 
 pub mod copy;
 pub mod discover;
+pub mod flow;
 pub mod games;
 #[cfg(test)]
 pub(crate) mod fixture;

@@ -197,6 +197,12 @@ impl AppState {
     pub fn recorder(&self) -> Option<&Recorder> {
         self.engine.recorder()
     }
+
+    /// The gate rescans, moves and changes to clip files hold (`scan_or_move`); the Medal
+    /// import holds it while it puts a copied clip in place.
+    pub(crate) fn library_gate(&self) -> &Mutex<()> {
+        &self.scan_or_move
+    }
 }
 
 /// Locks a mutex, recovering from poisoning (every value guarded here stays consistent
@@ -506,7 +512,8 @@ pub fn ffmpeg_busy(app: &AppHandle) -> Option<ffmpeg::machine::Busy> {
         state.saving.load(Ordering::SeqCst),
         exporting,
         state.moving.load(Ordering::SeqCst),
-        false,
+        // A Medal import checks every clip it copies with FFmpeg.
+        crate::medal_import::flow::busy(app),
     )
 }
 
@@ -574,53 +581,54 @@ pub fn ffmpeg_available(app: &AppHandle, info: &ffmpeg::FfmpegInfo, fresh: bool)
     }
     state.engine.set_ffmpeg_missing(false);
     if fresh && state.settings().setup_complete {
-        let handle = app.clone();
-        let _ = std::thread::Builder::new()
-            .name("overworld-backfill".into())
-            .spawn(move || backfill_media(&handle));
+        backfill_in_background(app);
+    }
+}
+
+/// Clips [`backfill_media`] has tried in this run (each is tried once; see
+/// `library::backfill`), and whether it runs now.
+static BACKFILL_TRIED: Mutex<std::collections::BTreeSet<i64>> = Mutex::new(std::collections::BTreeSet::new());
+static BACKFILLING: AtomicBool = AtomicBool::new(false);
+
+/// [`backfill_media`] on a thread of its own, unless it runs already.
+fn backfill_in_background(app: &AppHandle) {
+    if BACKFILLING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let handle = app.clone();
+    let spawned = std::thread::Builder::new().name("overworld-backfill".into()).spawn(move || {
+        backfill_media(&handle);
+        BACKFILLING.store(false, Ordering::SeqCst);
+    });
+    if spawned.is_err() {
+        BACKFILLING.store(false, Ordering::SeqCst);
     }
 }
 
 /// Makes the thumbnails, durations and track lists the library lacks (clips found by a
-/// rescan while FFmpeg was missing), then tells the UI.
+/// rescan, also while FFmpeg was missing), then tells the UI.
 fn backfill_media(app: &AppHandle) {
     let Ok(state) = state(app) else { return };
-    let clips = match state.library.clips_missing_media() {
-        Ok(clips) if !clips.is_empty() => clips,
-        Ok(_) => return,
-        Err(e) => {
-            applog::warn(&format!("cannot list clips for thumbnails: {e}"));
-            return;
-        }
-    };
-    applog::info(&format!("making thumbnails and reading durations of {} clip(s)", clips.len()));
-    let mut changed = 0;
-    for clip in clips {
-        if !clip.path.is_file() {
-            continue;
-        }
-        let Ok(lease) = ffmpeg::acquire(app) else { return };
-        let probe = if clip.duration_ms == 0 || clip.tracks.is_empty() {
-            probe_clip_file(&lease.path, &clip.path)
-        } else {
-            FileProbe::default()
-        };
+    let mut tried: std::collections::HashSet<i64> = lock(&BACKFILL_TRIED).iter().copied().collect();
+    let filled = crate::library::backfill::fill_missing(&state.library, &mut tried, |clip, needs_probe| {
+        let lease = ffmpeg::acquire(app).ok()?;
+        let probe = if needs_probe { probe_clip_file(&lease.path, &clip.path) } else { FileProbe::default() };
         let duration = probe.duration_ms.unwrap_or(clip.duration_ms);
         let thumbnail = clip
             .thumbnail_path
             .is_none()
             .then(|| recorder::save::thumbnail(&lease.path, &clip.path, &state.paths.thumbs_dir, duration))
             .flatten();
-        drop(lease);
-        match state.library.fill_missing_media(clip.id, probe.duration_ms, &probe.track_titles, thumbnail.as_deref()) {
-            Ok(true) => changed += 1,
-            Ok(false) => {}
-            Err(e) => applog::warn(&format!("cannot update {}: {e}", clip.path.display())),
+        Some((probe, thumbnail))
+    });
+    *lock(&BACKFILL_TRIED) = tried.into_iter().collect();
+    match filled {
+        Ok(0) => {}
+        Ok(changed) => {
+            applog::info(&format!("{changed} clip(s) got their thumbnail or duration"));
+            let _ = app.emit(events::LIBRARY_CHANGED, ());
         }
-    }
-    applog::info(&format!("{changed} clip(s) got their thumbnail or duration"));
-    if changed > 0 {
-        let _ = app.emit(events::LIBRARY_CHANGED, ());
+        Err(e) => applog::warn(&format!("cannot make the missing thumbnails: {e}")),
     }
 }
 
@@ -812,7 +820,9 @@ pub fn update_busy(app: &AppHandle) -> Option<updater::machine::Busy> {
     );
     let exporting = app.try_state::<Editor>().is_some_and(|e| e.is_busy());
     // A mix change or a rescan holds the library lock (a move also sets `moving`).
-    let library = matches!(state.scan_or_move.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+    let library = matches!(state.scan_or_move.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+        // A Medal import also adds to the library.
+        || crate::medal_import::flow::busy(app);
     updater::machine::busy_reason(
         recording,
         state.saving.load(Ordering::SeqCst),
@@ -1416,6 +1426,11 @@ pub fn move_clips_dir(app: &AppHandle, new_dir: PathBuf, move_files: bool) -> Re
     if app.try_state::<Editor>().is_some_and(|e| e.is_busy()) {
         return Err(AppError::InvalidInput(editor::MOVE_WHILE_EXPORTING_MESSAGE.into()));
     }
+    if crate::medal_import::flow::busy(app) {
+        return Err(AppError::InvalidInput(
+            "clips are being imported from Medal; move the folder when that has finished".into(),
+        ));
+    }
     if state.moving.swap(true, Ordering::SeqCst) {
         return Err(move_busy());
     }
@@ -1573,6 +1588,8 @@ pub fn rename_clip(app: &AppHandle, id: i64, name: &str) -> Result<Clip> {
 /// the file while it is rewritten).
 pub fn set_clip_mix(app: &AppHandle, id: i64, tracks: &[u32]) -> Result<Clip> {
     refuse_if_exporting(app, id)?;
+    // An imported clip has no Overworld track layout to re-mix.
+    crate::medal_import::refuse_mix(&state(app)?.library.get(id)?)?;
     let ffmpeg = ffmpeg::acquire(app)?;
     let state = state(app)?;
     let _no_scans_or_moves = no_scans_or_moves(&state.scan_or_move, &state.moving)?;
@@ -1622,6 +1639,7 @@ fn clip_editor(app: &AppHandle) -> Result<State<'_, Editor>> {
 /// missing.
 pub fn editor_open(app: &AppHandle, id: i64) -> Result<EditorMedia> {
     let clip = state(app)?.library.get(id)?;
+    crate::medal_import::refuse_editor(&clip)?;
     let ffmpeg = ffmpeg::acquire(app)?;
     clip_editor(app)?.open(&ffmpeg.path, &clip)
 }
@@ -1674,6 +1692,7 @@ pub fn editor_export(app: &AppHandle, project: &EditProject, name: &str, replace
         return Err(AppError::InvalidInput(editor::MOVE_RUNNING_MESSAGE.into()));
     }
     let clip = state.library.get(project.clip_id)?;
+    crate::medal_import::refuse_editor(&clip)?;
     // Held to the end: FFmpeg is not replaced during an export.
     let lease = ffmpeg::acquire(app)?;
     let ffmpeg = lease.path.clone();
@@ -1726,6 +1745,11 @@ pub fn rescan_library(app: &AppHandle) -> Result<Vec<Clip>> {
             probe_with(ffmpeg.as_ref(), p)
         })? {
             let _ = app.emit(events::LIBRARY_CHANGED, ());
+            // Clips the rescan added get their thumbnails now (with FFmpeg there they would
+            // otherwise never get one; without it they get them when it arrives).
+            if ffmpeg.is_some() {
+                backfill_in_background(app);
+            }
         }
     }
     allow_library_dirs(app, &state);
