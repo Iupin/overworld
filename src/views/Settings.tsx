@@ -689,13 +689,16 @@ export default function Settings({ settings, onChange, initialSection = "recordi
                 <label className="ow-setting-label" htmlFor="settings-hotkey">
                   Save hotkey
                 </label>
-                <p className="ow-setting-desc">Click the field, then press the combination. Works while a game has focus.</p>
+                <p className="ow-setting-desc">
+                  Click the field, then press the new combination (Esc cancels). Works while a game has focus.
+                </p>
               </div>
               <div className="ow-setting-control is-wide">
                 <HotkeyInput
                   id="settings-hotkey"
                   value={settings.hotkey}
-                  onChange={(hotkey) => void setField("hotkey", hotkey, "hotkey")}
+                  onChange={(hotkey) => setField("hotkey", hotkey, "hotkey")}
+                  suspendAppHotkey
                 />
               </div>
             </div>

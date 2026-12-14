@@ -6,6 +6,8 @@ import type { About, AudioApp, Settings as AppSettings } from "../types";
 
 vi.mock("../api", () => ({
   updateSettings: vi.fn(),
+  suspendHotkey: vi.fn(async () => {}),
+  resumeHotkey: vi.fn(async () => {}),
   moveClipsDir: vi.fn(),
   pickFolder: vi.fn(),
   listMicrophones: vi.fn(),
@@ -26,8 +28,10 @@ import {
   listMicrophones,
   moveClipsDir,
   pickFolder,
+  resumeHotkey,
   startMicTest,
   stopMicTest,
+  suspendHotkey,
   updateSettings,
 } from "../api";
 import Settings, { AUDIO_APPS_REFRESH_MS } from "./Settings";
@@ -104,6 +108,8 @@ describe("Settings", () => {
     ]);
     vi.mocked(getAbout).mockReset().mockResolvedValue(about(false));
     vi.mocked(open).mockReset();
+    vi.mocked(suspendHotkey).mockReset().mockResolvedValue(undefined);
+    vi.mocked(resumeHotkey).mockReset().mockResolvedValue(undefined);
   });
 
   it("changing the clip length to 60 calls updateSettings with clipSeconds 60", async () => {
@@ -196,23 +202,43 @@ describe("Settings", () => {
     renderSettings(base, onChange);
     openSection("Hotkey");
     const hotkey = screen.getByLabelText("Save hotkey");
+    fireEvent.click(hotkey);
     fireEvent.keyDown(hotkey, { key: "s", code: "KeyS", ctrlKey: true, shiftKey: true });
 
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Ctrl+Shift+S is already used by another program",
     );
     expect(lastUpdate().hotkey).toBe("Ctrl+Shift+S");
-    expect(hotkey).toHaveValue("Alt+F10");
+    await vi.waitFor(() => expect(hotkey).toHaveValue("Alt+F10"));
     expect(onChange).not.toHaveBeenCalled();
+    // The old hotkey was suspended for the recording and is registered again afterwards.
+    expect(suspendHotkey).toHaveBeenCalledTimes(1);
+    expect(resumeHotkey).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(resumeHotkey).mock.invocationCallOrder[0]).toBeGreaterThan(
+      vi.mocked(updateSettings).mock.invocationCallOrder[0],
+    );
   });
 
   it("saves a new hotkey", async () => {
     renderSettings();
     openSection("Hotkey");
     const hotkey = screen.getByLabelText("Save hotkey");
+    fireEvent.click(hotkey);
+    expect(hotkey).toHaveAttribute("placeholder", "Press a key combination…");
     fireEvent.keyDown(hotkey, { key: "F9" });
-    await vi.waitFor(() => expect(hotkey).toHaveValue("F9"));
-    expect(lastUpdate().hotkey).toBe("F9");
+    await vi.waitFor(() => expect(lastUpdate()?.hotkey).toBe("F9"));
+    await vi.waitFor(() => expect(hotkey).not.toHaveAttribute("aria-busy"));
+    expect(hotkey).toHaveValue("F9");
+  });
+
+  it("leaving the Hotkey section while recording registers the old hotkey again", async () => {
+    renderSettings();
+    openSection("Hotkey");
+    fireEvent.click(screen.getByLabelText("Save hotkey"));
+    await vi.waitFor(() => expect(suspendHotkey).toHaveBeenCalledTimes(1));
+    openSection("Recording");
+    await vi.waitFor(() => expect(resumeHotkey).toHaveBeenCalledTimes(1));
+    expect(updateSettings).not.toHaveBeenCalled();
   });
 
   it("moves the clips folder with the dialog answer", async () => {

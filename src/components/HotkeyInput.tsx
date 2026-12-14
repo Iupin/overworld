@@ -1,6 +1,8 @@
-// Capturing a hotkey combination.
+// Recording a hotkey combination.
 
-import type { KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { resumeHotkey, suspendHotkey } from "../api";
+import { errorMessage } from "../lib/errors";
 
 const MODIFIER_KEYS = new Set(["Alt", "AltGraph", "Control", "Shift", "Meta", "OS", "Super", "Hyper"]);
 const IGNORED_KEYS = new Set(["Dead", "Unidentified", "Process"]);
@@ -22,48 +24,229 @@ function keyName(e: KeyboardEvent): string {
 
 const FUNCTION_KEY = /^F([1-9]|1[0-9]|2[0-4])$/;
 
+function modifierNames(e: Pick<KeyboardEvent, "ctrlKey" | "altKey" | "shiftKey" | "metaKey">): string[] {
+  const parts: string[] = [];
+  if (e.ctrlKey) parts.push("Ctrl");
+  if (e.altKey) parts.push("Alt");
+  if (e.shiftKey) parts.push("Shift");
+  if (e.metaKey) parts.push("Super");
+  return parts;
+}
+
 /**
  * e.g. "Alt+F10" or "Ctrl+Shift+S"; null while only modifiers are held, and for a key
  * without a modifier unless it is F1–F24 (a bare letter would hijack typing everywhere).
  */
 export function formatHotkey(e: KeyboardEvent): string | null {
   if (!e.key || MODIFIER_KEYS.has(e.key) || IGNORED_KEYS.has(e.key)) return null;
-  const parts: string[] = [];
-  if (e.ctrlKey) parts.push("Ctrl");
-  if (e.altKey) parts.push("Alt");
-  if (e.shiftKey) parts.push("Shift");
-  if (e.metaKey) parts.push("Super");
+  const parts = modifierNames(e);
   const name = keyName(e);
   if (parts.length === 0 && !FUNCTION_KEY.test(name)) return null;
   parts.push(name);
   return parts.join("+");
 }
 
+export const RECORDING_PROMPT = "Press a key combination…";
+const NEEDS_MODIFIER_HINT = "Add Ctrl, Alt, Shift or Win: only F1–F24 work on their own.";
+const HELD_ELSEWHERE_HINT = "Another program uses that combination, so Overworld cannot see it. Try another.";
+
+// Suspending and resuming the app's hotkey run one after another, so a resume never
+// overtakes the suspension before it (each is a separate command on its own thread).
+let hotkeyOps: Promise<unknown> = Promise.resolve();
+function queueHotkeyOp(op: () => Promise<void>): Promise<void> {
+  const result = hotkeyOps.then(op);
+  hotkeyOps = result.catch(() => undefined);
+  return result;
+}
+
+type Phase = "idle" | "recording" | "saving";
+
 interface Props {
   id: string;
   value: string;
-  onChange: (hotkey: string) => void;
+  /** Called with the recorded combination; resolve false if it was not saved. */
+  onChange: (hotkey: string) => void | Promise<boolean>;
+  /**
+   * Unregister the app's save hotkey while recording, so its keys can be recorded and do
+   * not save a clip; registered again when recording ends however it ends. Leave off when
+   * no hotkey is registered yet (first-run setup).
+   */
+  suspendAppHotkey?: boolean;
 }
 
-/** A read-only field: focus it and press the combination to record it. */
-export function HotkeyInput({ id, value, onChange }: Props) {
-  function onKeyDown(e: ReactKeyboardEvent<HTMLInputElement>) {
-    if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey) return; // keep keyboard navigation
-    e.preventDefault();
-    const hotkey = formatHotkey(e.nativeEvent);
-    if (hotkey) onChange(hotkey);
+/**
+ * A read-only field. Click it (or press Enter or Space on it) to record: the next valid
+ * combination is reported through `onChange`; Escape, leaving the field or hiding the page
+ * cancels and keeps the old value.
+ */
+export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: Props) {
+  const [phase, setPhaseState] = useState<Phase>("idle");
+  const [heldModifiers, setHeldModifiers] = useState<string[]>([]);
+  const [recorded, setRecorded] = useState<string | null>(null);
+  const [hint, setHint] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const phaseRef = useRef<Phase>("idle");
+  const mounted = useRef(true);
+  /** The pending or finished suspension of this recording; null when none was asked for. */
+  const suspension = useRef<Promise<void> | null>(null);
+  const suspendRef = useRef(suspendAppHotkey);
+  suspendRef.current = suspendAppHotkey;
+  /** Keys whose press this field saw and whose release has not come yet. */
+  const pressed = useRef(new Set<string>());
+
+  function setPhase(next: Phase) {
+    phaseRef.current = next;
+    if (mounted.current) setPhaseState(next);
   }
 
+  function showError(e: unknown) {
+    if (mounted.current) setError(errorMessage(e));
+  }
+
+  /** Registers the app's hotkey again if this recording suspended it. */
+  function restoreAppHotkey(): Promise<void> {
+    if (!suspension.current) return Promise.resolve();
+    suspension.current = null;
+    return queueHotkeyOp(resumeHotkey).catch(showError);
+  }
+
+  function start() {
+    if (phaseRef.current !== "idle") return;
+    setHint(null);
+    setError(null);
+    setHeldModifiers([]);
+    setPhase("recording");
+    if (suspendRef.current) suspension.current = queueHotkeyOp(suspendHotkey).catch(showError);
+  }
+
+  function cancel() {
+    if (phaseRef.current !== "recording") return;
+    setHint(null);
+    setHeldModifiers([]);
+    setPhase("idle");
+    void restoreAppHotkey();
+  }
+
+  async function commit(hotkey: string) {
+    setPhase("saving");
+    setRecorded(hotkey);
+    setHint(null);
+    // The new hotkey is registered only once the old one is out of the way.
+    await suspension.current;
+    try {
+      await onChange(hotkey);
+    } catch (e) {
+      showError(e);
+    }
+    // A saved new hotkey has already ended the suspension; otherwise the old one returns.
+    await restoreAppHotkey();
+    if (mounted.current) {
+      setRecorded(null);
+      setHeldModifiers([]);
+    }
+    setPhase("idle");
+  }
+
+  function onKeyDown(e: ReactKeyboardEvent<HTMLInputElement>) {
+    pressed.current.add(e.code || e.key);
+    const plainTab = e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey;
+    if (phaseRef.current === "idle") {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        start();
+      }
+      return; // Tab and everything else behave as in any read-only field
+    }
+    if (plainTab) return; // focus moves on; the blur cancels
+    e.preventDefault();
+    e.stopPropagation();
+    if (phaseRef.current !== "recording" || e.nativeEvent.repeat) return;
+    const mods = modifierNames(e);
+    if (e.key === "Escape" && mods.length === 0) {
+      cancel();
+      return;
+    }
+    const hotkey = formatHotkey(e.nativeEvent);
+    if (hotkey) {
+      void commit(hotkey);
+    } else if (MODIFIER_KEYS.has(e.key)) {
+      setHeldModifiers(mods);
+    } else if (!IGNORED_KEYS.has(e.key)) {
+      setHint(NEEDS_MODIFIER_HINT);
+    }
+  }
+
+  function onKeyUp(e: ReactKeyboardEvent<HTMLInputElement>) {
+    const seenPress = pressed.current.delete(e.code || e.key);
+    if (phaseRef.current !== "recording") return;
+    setHeldModifiers(modifierNames(e));
+    // A release without its press: the system gave the press to another program's global
+    // hotkey, so this combination can never be recorded (nor registered).
+    if (!seenPress && !MODIFIER_KEYS.has(e.key) && !IGNORED_KEYS.has(e.key)) setHint(HELD_ELSEWHERE_HINT);
+  }
+
+  // Hiding the page (minimised, or behind a game) ends a recording.
+  useEffect(() => {
+    if (phase !== "recording") return;
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") cancel();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [phase]); // cancel reads refs only
+
+  // Leaving the section unmounts the field: a recording ends with it.
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      if (phaseRef.current === "recording") {
+        phaseRef.current = "idle";
+        void restoreAppHotkey();
+      }
+    };
+  }, []); // restoreAppHotkey reads refs only
+
+  const recording = phase === "recording";
+  const shown =
+    phase === "saving"
+      ? (recorded ?? value)
+      : recording
+        ? heldModifiers.length > 0
+          ? `${heldModifiers.join("+")}+…`
+          : ""
+        : value;
+  const noteId = `${id}-note`;
+  const note = error ?? hint;
+
   return (
-    <input
-      id={id}
-      className="ow-input ow-hotkey"
-      type="text"
-      readOnly
-      value={value}
-      onKeyDown={onKeyDown}
-      title="Click here, then press the key combination"
-      spellCheck={false}
-    />
+    <div className="ow-hotkey-field">
+      <input
+        id={id}
+        className={`ow-input ow-hotkey${recording ? " is-recording" : ""}`}
+        type="text"
+        readOnly
+        value={shown}
+        placeholder={recording ? RECORDING_PROMPT : undefined}
+        aria-busy={phase === "idle" ? undefined : true}
+        aria-describedby={note ? noteId : undefined}
+        onClick={start}
+        onKeyDown={onKeyDown}
+        onKeyUp={onKeyUp}
+        onBlur={cancel}
+        title={recording ? "Press the new combination, or Esc to cancel" : "Click to change"}
+        spellCheck={false}
+      />
+      {error ? (
+        <p id={noteId} className="ow-hotkey-note is-error" role="alert">
+          {error}
+        </p>
+      ) : hint ? (
+        <p id={noteId} className="ow-hotkey-note" role="status">
+          {hint}
+        </p>
+      ) : null}
+    </div>
   );
 }

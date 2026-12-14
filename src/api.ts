@@ -35,6 +35,16 @@ export const listAudioApps = () => invoke<AudioApp[]>("list_audio_apps");
 export const updateSettings = (settings: Settings) =>
   invoke<Settings>("update_settings", { settings });
 
+/**
+ * Unregisters the save hotkey while a new one is being recorded, so its keys reach the
+ * window instead of saving a clip. Always follow with `resumeHotkey` (a successful
+ * `updateSettings` with a new hotkey also ends the suspension).
+ */
+export const suspendHotkey = () => invoke<void>("suspend_hotkey");
+
+/** Registers the suspended save hotkey again; rejects with `hotkeyTaken` if another program took it. */
+export const resumeHotkey = () => invoke<void>("resume_hotkey");
+
 /** Adds the program the current game is captured from to the ignored executables. */
 export const ignoreCurrentGame = () => invoke<Settings>("ignore_current_game");
 

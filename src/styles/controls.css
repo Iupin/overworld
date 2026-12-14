@@ -169,6 +169,33 @@ select.ow-input option {
   font-weight: 650;
   letter-spacing: 0.03em;
 }
+.ow-hotkey-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+/* Recording: an unmistakable "listening" look, not just a focus border. */
+.ow-hotkey.is-recording,
+.ow-hotkey.is-recording:hover {
+  border-color: var(--ow-accent);
+  border-style: dashed;
+  background: color-mix(in srgb, var(--ow-accent) 14%, var(--ow-field));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ow-accent) 30%, transparent);
+}
+.ow-hotkey.is-recording::placeholder {
+  color: var(--ow-text);
+  font-weight: 600;
+  opacity: 0.9;
+}
+.ow-hotkey-note {
+  margin: 0;
+  font-size: var(--ow-fs-xs);
+  color: var(--ow-text-muted);
+}
+.ow-hotkey-note.is-error {
+  color: var(--ow-warn);
+}
 
 .ow-label {
   font-size: var(--ow-fs-xs);

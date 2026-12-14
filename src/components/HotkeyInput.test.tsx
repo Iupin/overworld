@@ -1,5 +1,12 @@
-import { describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+
+vi.mock("../api", () => ({
+  suspendHotkey: vi.fn(async () => {}),
+  resumeHotkey: vi.fn(async () => {}),
+}));
+
+import { resumeHotkey, suspendHotkey } from "../api";
 import { formatHotkey, HotkeyInput } from "./HotkeyInput";
 
 const key = (init: Partial<KeyboardEvent>) => init as KeyboardEvent;
@@ -54,28 +61,233 @@ describe("formatHotkey", () => {
   });
 });
 
+/** Lets queued promise callbacks run. */
+const settle = () => act(async () => {});
+
+function setup(
+  props: Partial<{ value: string; onChange: (h: string) => void | Promise<boolean>; suspendAppHotkey: boolean }> = {},
+) {
+  const onChange = props.onChange ?? vi.fn(async () => true);
+  const utils = render(
+    <HotkeyInput id="hk" value={props.value ?? "Alt+F10"} onChange={onChange} suspendAppHotkey={props.suspendAppHotkey ?? true} />,
+  );
+  const input = screen.getByRole("textbox");
+  return { ...utils, input, onChange };
+}
+
+async function startRecording(input: HTMLElement) {
+  input.focus();
+  fireEvent.click(input);
+  await settle();
+}
+
 describe("HotkeyInput", () => {
-  it("shows the current hotkey", () => {
-    render(<HotkeyInput id="hk" value="Alt+F10" onChange={() => {}} />);
-    expect(screen.getByRole("textbox")).toHaveValue("Alt+F10");
+  beforeEach(() => {
+    vi.mocked(suspendHotkey).mockReset().mockResolvedValue(undefined);
+    vi.mocked(resumeHotkey).mockReset().mockResolvedValue(undefined);
   });
 
-  it("reports a pressed combination and ignores modifier-only presses", () => {
-    const onChange = vi.fn();
-    render(<HotkeyInput id="hk" value="Alt+F10" onChange={onChange} />);
-    const input = screen.getByRole("textbox");
-
-    fireEvent.keyDown(input, { key: "Control", ctrlKey: true });
+  it("shows the current hotkey and does not record before it is clicked", () => {
+    const { input, onChange } = setup();
+    expect(input).toHaveValue("Alt+F10");
+    fireEvent.keyDown(input, { key: "s", code: "KeyS", ctrlKey: true });
     expect(onChange).not.toHaveBeenCalled();
+    expect(suspendHotkey).not.toHaveBeenCalled();
+  });
+
+  it("clicking enters a visible recording state and suspends the app's hotkey", async () => {
+    const { input } = setup();
+    await startRecording(input);
+    expect(input).toHaveValue("");
+    expect(input).toHaveAttribute("placeholder", "Press a key combination…");
+    expect(input).toHaveAttribute("aria-busy", "true");
+    expect(input.className).toContain("is-recording");
+    expect(suspendHotkey).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["Enter", " "])("the %j key enters the recording state", async (k) => {
+    const { input } = setup();
+    input.focus();
+    const notPrevented = fireEvent.keyDown(input, { key: k });
+    await settle();
+    expect(notPrevented).toBe(false);
+    expect(input).toHaveAttribute("placeholder", "Press a key combination…");
+    expect(suspendHotkey).toHaveBeenCalledTimes(1);
+  });
+
+  it("records the next valid combination, saves it, then restores the hotkey", async () => {
+    const order: string[] = [];
+    vi.mocked(resumeHotkey).mockImplementation(async () => void order.push("resume"));
+    const onChange = vi.fn(async (h: string) => {
+      order.push(`save ${h}`);
+      return true;
+    });
+    const { input } = setup({ onChange });
+    await startRecording(input);
 
     fireEvent.keyDown(input, { key: "s", code: "KeyS", ctrlKey: true, shiftKey: true });
+    await settle();
+
     expect(onChange).toHaveBeenCalledWith("Ctrl+Shift+S");
+    expect(order).toEqual(["save Ctrl+Shift+S", "resume"]);
+    expect(input).not.toHaveAttribute("aria-busy");
   });
 
-  it("ignores a bare letter so typing is never hijacked", () => {
-    const onChange = vi.fn();
-    render(<HotkeyInput id="hk" value="Alt+F10" onChange={onChange} />);
-    fireEvent.keyDown(screen.getByRole("textbox"), { key: "s", code: "KeyS" });
+  it("saves only after the suspension has gone through", async () => {
+    let finishSuspend = () => {};
+    vi.mocked(suspendHotkey).mockImplementation(() => new Promise<void>((r) => (finishSuspend = r)));
+    const { input, onChange } = setup();
+    await startRecording(input);
+    fireEvent.keyDown(input, { key: "F9" });
+    await settle();
     expect(onChange).not.toHaveBeenCalled();
+    expect(input).toHaveValue("F9");
+    await act(async () => finishSuspend());
+    expect(onChange).toHaveBeenCalledWith("F9");
+  });
+
+  it("shows held modifiers while waiting for the key", async () => {
+    const { input, onChange } = setup();
+    await startRecording(input);
+    fireEvent.keyDown(input, { key: "Control", ctrlKey: true });
+    fireEvent.keyDown(input, { key: "Shift", ctrlKey: true, shiftKey: true });
+    expect(input).toHaveValue("Ctrl+Shift+…");
+    fireEvent.keyUp(input, { key: "Shift", ctrlKey: true });
+    expect(input).toHaveValue("Ctrl+…");
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("a bare letter shows a short hint and keeps recording", async () => {
+    const { input, onChange } = setup();
+    await startRecording(input);
+    fireEvent.keyDown(input, { key: "k", code: "KeyK" });
+    expect(onChange).not.toHaveBeenCalled();
+    expect(screen.getByText(/add ctrl, alt, shift or win/i)).toBeInTheDocument();
+    expect(input).toHaveAttribute("aria-busy", "true");
+    fireEvent.keyDown(input, { key: "k", code: "KeyK", altKey: true });
+    await settle();
+    expect(onChange).toHaveBeenCalledWith("Alt+K");
+    expect(screen.queryByText(/add ctrl, alt, shift or win/i)).toBeNull();
+  });
+
+  it("says so when a key is released whose press never arrived (another program holds the combination)", async () => {
+    const { input, onChange } = setup();
+    await startRecording(input);
+    fireEvent.keyDown(input, { key: "Alt", altKey: true });
+    // The system delivered only the release of F10: its press went to another program's hotkey.
+    fireEvent.keyUp(input, { key: "F10", code: "F10", altKey: true });
+    expect(screen.getByText(/another program/i)).toBeInTheDocument();
+    expect(onChange).not.toHaveBeenCalled();
+    expect(input).toHaveAttribute("aria-busy", "true");
+  });
+
+  it("a normal press and release shows no such note", async () => {
+    const onChange = vi.fn(() => new Promise<boolean>(() => {}));
+    const { input } = setup({ onChange });
+    await startRecording(input);
+    fireEvent.keyDown(input, { key: "k", code: "KeyK" });
+    fireEvent.keyUp(input, { key: "k", code: "KeyK" });
+    expect(screen.queryByText(/another program/i)).toBeNull();
+  });
+
+  it("Escape cancels, restores the old value and resumes the hotkey", async () => {
+    const { input, onChange } = setup();
+    await startRecording(input);
+    fireEvent.keyDown(input, { key: "Control", ctrlKey: true });
+    fireEvent.keyDown(input, { key: "Escape" });
+    await settle();
+    expect(input).toHaveValue("Alt+F10");
+    expect(input).not.toHaveAttribute("aria-busy");
+    expect(onChange).not.toHaveBeenCalled();
+    expect(resumeHotkey).toHaveBeenCalledTimes(1);
+  });
+
+  it("blur cancels and resumes the hotkey", async () => {
+    const { input, onChange } = setup();
+    await startRecording(input);
+    fireEvent.blur(input);
+    await settle();
+    expect(input).toHaveValue("Alt+F10");
+    expect(onChange).not.toHaveBeenCalled();
+    expect(resumeHotkey).toHaveBeenCalledTimes(1);
+  });
+
+  it("resumes only after the suspension, even when cancelled at once", async () => {
+    const order: string[] = [];
+    let finishSuspend = () => {};
+    vi.mocked(suspendHotkey).mockImplementation(
+      () => new Promise<void>((r) => (finishSuspend = () => (order.push("suspend"), r()))),
+    );
+    vi.mocked(resumeHotkey).mockImplementation(async () => void order.push("resume"));
+    const { input } = setup();
+    await startRecording(input);
+    fireEvent.keyDown(input, { key: "Escape" });
+    await settle();
+    expect(resumeHotkey).not.toHaveBeenCalled();
+    await act(async () => finishSuspend());
+    expect(order).toEqual(["suspend", "resume"]);
+  });
+
+  it("leaving the section (unmount) while recording resumes the hotkey", async () => {
+    const { input, unmount } = setup();
+    await startRecording(input);
+    unmount();
+    await settle();
+    expect(resumeHotkey).toHaveBeenCalledTimes(1);
+  });
+
+  it("the page being hidden cancels the recording", async () => {
+    const { input } = setup();
+    await startRecording(input);
+    const hidden = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    fireEvent(document, new Event("visibilitychange"));
+    hidden.mockRestore();
+    await settle();
+    expect(input).toHaveValue("Alt+F10");
+    expect(resumeHotkey).toHaveBeenCalledTimes(1);
+  });
+
+  it("Tab moves focus when not recording", () => {
+    const { input } = setup();
+    input.focus();
+    expect(fireEvent.keyDown(input, { key: "Tab" })).toBe(true);
+    expect(fireEvent.keyDown(input, { key: "Tab", shiftKey: true })).toBe(true);
+    expect(suspendHotkey).not.toHaveBeenCalled();
+  });
+
+  it("a refused combination shows the old value again after the hotkey is restored", async () => {
+    const onChange = vi.fn(async () => false);
+    const { input } = setup({ onChange });
+    await startRecording(input);
+    fireEvent.keyDown(input, { key: "F10", altKey: true });
+    await settle();
+    expect(onChange).toHaveBeenCalledWith("Alt+F10");
+    expect(resumeHotkey).toHaveBeenCalledTimes(1);
+    expect(input).toHaveValue("Alt+F10");
+    expect(input).not.toHaveAttribute("aria-busy");
+  });
+
+  it("says so when the old hotkey cannot be restored", async () => {
+    vi.mocked(resumeHotkey).mockRejectedValue({
+      kind: "hotkeyTaken",
+      message: "hotkey Alt+F10 is already in use",
+    });
+    const { input } = setup();
+    await startRecording(input);
+    fireEvent.keyDown(input, { key: "Escape" });
+    await settle();
+    expect(screen.getByRole("alert")).toHaveTextContent("hotkey Alt+F10 is already in use");
+  });
+
+  it("does not touch the app's hotkey when told not to (first-run setup)", async () => {
+    const onChange = vi.fn();
+    const { input } = setup({ onChange, suspendAppHotkey: false });
+    await startRecording(input);
+    expect(input).toHaveAttribute("placeholder", "Press a key combination…");
+    fireEvent.keyDown(input, { key: "F9" });
+    await settle();
+    expect(onChange).toHaveBeenCalledWith("F9");
+    expect(suspendHotkey).not.toHaveBeenCalled();
+    expect(resumeHotkey).not.toHaveBeenCalled();
   });
 });
