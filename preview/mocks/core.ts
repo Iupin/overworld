@@ -1,5 +1,6 @@
 // Stand-in for @tauri-apps/api/core in the preview harness: commands answer from fixtures.
 
+import { EDITOR_COMMANDS } from "../editor-fixtures";
 import { about, assets, audioApps, clips, games, microphones, params, settings, status, theme } from "../fixtures";
 
 const library = clips();
@@ -43,6 +44,7 @@ const COMMANDS: Record<string, (args: Record<string, unknown>) => unknown> = {
   },
   stop_mic_test: () => undefined,
   preview_mic_threshold: () => undefined,
+  ...EDITOR_COMMANDS,
 };
 
 export async function invoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {

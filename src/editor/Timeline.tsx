@@ -46,7 +46,7 @@ export default function Timeline() {
     <section className="ow-editor-timeline ow-timeline-placeholder" aria-label="Timeline">
       <div
         ref={barRef}
-        className="ow-scrub"
+        className="ow-tl-scrub"
         role="slider"
         tabIndex={0}
         aria-label="Playhead"
@@ -65,14 +65,14 @@ export default function Timeline() {
             <div
               key={s.id}
               data-segment={s.id}
-              className={selected ? "ow-scrub-segment is-selected" : "ow-scrub-segment"}
+              className={selected ? "ow-tl-scrub-segment is-selected" : "ow-tl-scrub-segment"}
               style={{ flexGrow: segmentLength(s) }}
             >
-              {s.speed !== 1 && <span className="ow-scrub-speed">{formatSpeed(s.speed)}</span>}
+              {s.speed !== 1 && <span className="ow-tl-scrub-speed">{formatSpeed(s.speed)}</span>}
             </div>
           );
         })}
-        <div className="ow-scrub-playhead" style={{ left: `${fraction * 100}%` }} aria-hidden="true" />
+        <div className="ow-tl-scrub-playhead" style={{ left: `${fraction * 100}%` }} aria-hidden="true" />
       </div>
     </section>
   );

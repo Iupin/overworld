@@ -35,6 +35,21 @@ if (!existsSync(sample)) {
   );
 }
 
+// ---- the editor's sample media (generated, not committed): a test pattern with a running
+// counter (short keyframe interval, so seeks land quickly) and two tone tracks ----
+const editorMedia = [
+  ["editor-sample.webm", ["-f", "lavfi", "-i", "testsrc=s=1280x720:r=30:d=12", "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-b:v", "0", "-crf", "42", "-g", "15", "-pix_fmt", "yuv420p", "-an"]],
+  ["editor-track-1.webm", ["-f", "lavfi", "-i", "sine=f=220:d=12", "-c:a", "libopus", "-b:a", "32k", "-vn"]],
+  ["editor-track-2.webm", ["-f", "lavfi", "-i", "sine=f=660:beep_factor=4:d=12", "-c:a", "libopus", "-b:a", "32k", "-vn"]],
+];
+for (const [name, args] of editorMedia) {
+  const file = join(root, "preview", "public", name);
+  if (existsSync(file)) continue;
+  mkdirSync(join(root, "preview", "public"), { recursive: true });
+  const ffmpeg = join(root, "src-tauri", "binaries", "ffmpeg-x86_64-pc-windows-msvc.exe");
+  spawnSync(ffmpeg, ["-hide_banner", "-loglevel", "error", "-y", ...args, file], { stdio: "inherit" });
+}
+
 // ---- scenes ----
 const S = { default: 1280, wide: 1920, narrow: 960 };
 const size = (w) => (w === 1920 ? [1920, 1080] : w === 960 ? [960, 600] : [1280, 800]);
@@ -122,6 +137,28 @@ notice("ingame-card-saved-default-theme", "theme=default&kind=saved");
 scene("theme-unlocked-no-game-follows-rail", "theme=default", { actions: [{ do: "clickText", selector: ".ow-game", text: "Night Harbor" }, wait(1400)] });
 scene("sidebar-artwork-icons-bright", "theme=bright");
 scene("tag-filter-live-typing", "theme=dark", { actions: [click(".ow-toolbar .ow-tag-input"), { do: "type", text: "fun" }, wait(500)] });
+// Editor (editor.html: the Editor over the stage with fixture media; see preview/editor-fixtures.ts).
+const editorScene = (name, query, opts = {}) =>
+  scene(name, query, { path: "editor.html", ready: ".ow-editor-transport, .ow-editor [role=alert], .ow-editor-loading", ...opts });
+const press = (key, extra = {}) => evaluate(`document.dispatchEvent(new KeyboardEvent("keydown", ${JSON.stringify({ key, ...extra })})); true`);
+const videoReady = evaluate(`new Promise((r) => { const v = document.querySelector(".ow-editor-video"); if (!v) return r(false);
+  if (v.readyState >= 2) return r(true); v.addEventListener("loadeddata", () => r(true), { once: true }); setTimeout(() => r(false), 5000); })`);
+const seconds = (n) => Array.from({ length: n }, () => press("ArrowRight", { shiftKey: true }));
+for (const w of [1280, 1920, 960]) {
+  editorScene(`editor-${w}`, "theme=bright", { width: w, actions: [videoReady, ...seconds(4), press("ArrowRight"), press("ArrowRight"), wait(800)] });
+}
+editorScene("editor-dark-1280", "theme=dark", { actions: [videoReady, ...seconds(7), wait(800)] });
+editorScene("editor-draft-segment-selected-1280", "theme=dark&draft=1", { actions: [videoReady, click('[data-segment="s-b"]'), wait(900)] });
+editorScene("editor-draft-default-1280", "theme=default&draft=1", { actions: [videoReady, ...seconds(8), wait(900)] });
+editorScene("editor-split-keyframe-1280", "theme=bright", {
+  actions: [videoReady, ...seconds(5), press("s"), ...seconds(2), press("s"), press("k"), wait(300), click("[data-segment]:nth-child(2)"), wait(800)],
+});
+editorScene("editor-playing-1280", "theme=bright&draft=1", { actions: [videoReady, press(" "), wait(2300)] });
+editorScene("editor-export-tooltip-1280", "theme=default", { actions: [videoReady, hover(".ow-editor-actions .ow-button-primary"), wait(900)] });
+editorScene("editor-focus-undo-1280", "theme=dark&draft=1", { actions: [videoReady, press("s"), evaluate("document.querySelector('.ow-editor-actions button').focus()"), key("Tab"), wait(400)] });
+editorScene("editor-loading-1280", "theme=bright&editor=loading", { actions: [wait(400)] });
+editorScene("editor-error-1280", "theme=dark&editor=error", { actions: [wait(400)] });
+editorScene("editor-error-960", "theme=default&editor=error", { width: 960, actions: [wait(400)] });
 
 // ---- DevTools protocol ----
 class Cdp {

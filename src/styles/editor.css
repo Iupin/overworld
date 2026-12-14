@@ -196,7 +196,7 @@
   background: var(--ow-glass-strong);
   box-shadow: var(--ow-glass-sheen);
 }
-.ow-scrub {
+.ow-tl-scrub {
   position: relative;
   display: flex;
   gap: 2px;
@@ -205,11 +205,11 @@
   touch-action: none;
   border-radius: var(--ow-radius-sm);
 }
-.ow-scrub:focus-visible {
+.ow-tl-scrub:focus-visible {
   outline: none;
   box-shadow: var(--ow-focus-ring);
 }
-.ow-scrub-segment {
+.ow-tl-scrub-segment {
   position: relative;
   flex-basis: 0;
   min-width: 2px;
@@ -220,14 +220,14 @@
     background-color var(--ow-dur-fast) linear,
     border-color var(--ow-dur-fast) linear;
 }
-.ow-scrub-segment:hover {
+.ow-tl-scrub-segment:hover {
   background: color-mix(in srgb, var(--ow-accent) 26%, transparent);
 }
-.ow-scrub-segment.is-selected {
+.ow-tl-scrub-segment.is-selected {
   border-color: var(--ow-accent);
   box-shadow: inset 0 0 0 1px var(--ow-accent);
 }
-.ow-scrub-speed {
+.ow-tl-scrub-speed {
   position: absolute;
   top: 4px;
   left: 6px;
@@ -239,7 +239,7 @@
   font-weight: 700;
   font-variant-numeric: tabular-nums;
 }
-.ow-scrub-playhead {
+.ow-tl-scrub-playhead {
   position: absolute;
   top: -6px;
   bottom: -6px;
