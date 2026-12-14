@@ -78,6 +78,17 @@ export const setClipTags = (id: number, tags: string[]) =>
 export const setClipMix = (id: number, tracks: number[]) =>
   invoke<Clip>("set_clip_mix", { id, tracks });
 
+/**
+ * Quick trim: cuts the clip to `startMs..endMs` without re-encoding. The cut starts at the key
+ * frame at or before `startMs` (at most about a second earlier); resolves with the clip as it
+ * is now (its real length). Rejects with a message for the user (busy, too short, ...).
+ */
+export const trimClip = (clipId: number, startMs: number, endMs: number) =>
+  invoke<Clip>("trim_clip", { clipId, startMs, endMs });
+
+/** Whether the clip has an unfinished Editor edit (a trim discards it). */
+export const editorHasDraft = (clipId: number) => invoke<boolean>("editor_has_draft", { clipId });
+
 export const deleteClip = (id: number) => invoke<void>("delete_clip", { id });
 
 export const revealClip = (id: number) => invoke<void>("reveal_clip", { id });

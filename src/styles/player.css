@@ -67,8 +67,10 @@
 
 /* The stage keeps its box whatever the <video> does: its size comes from the clip's aspect
    ratio and the room available, never from the element's intrinsic size (which drops to
-   zero while the source is swapped for a remix). */
+   zero while the source is swapped for a remix or a trim). The control bar sits under the
+   video, inside the same "screen" (which is what goes full screen). */
 .ow-player-stage {
+  --ow-player-bar-h: 92px;
   container-type: size;
   min-width: 0;
   min-height: 0;
@@ -77,9 +79,15 @@
   justify-items: center;
   gap: var(--ow-space-3);
 }
+.ow-player-screen {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ow-space-2);
+  width: min(100cqw, calc((100cqh - var(--ow-player-bar-h)) * var(--ratio, 1.7778)));
+}
 .ow-video-frame {
   position: relative;
-  width: min(100cqw, calc(100cqh * var(--ratio, 1.7778)));
+  width: 100%;
   aspect-ratio: var(--ratio, 16 / 9);
   border-radius: var(--ow-radius-lg);
   overflow: hidden;
@@ -93,6 +101,9 @@
   height: 100%;
   object-fit: contain;
   background: #000;
+}
+.ow-player-video {
+  cursor: pointer;
 }
 .ow-player-video[hidden] {
   display: none;
@@ -138,6 +149,241 @@
 }
 .ow-player-stage .ow-error {
   max-width: 560px;
+}
+
+/* ---- Control bar: timeline, then play, time, volume, Trim / Reset, full screen ---- */
+
+.ow-player-bar {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--ow-space-1) var(--ow-space-3) var(--ow-space-2);
+  border-radius: var(--ow-radius-lg);
+  border: 1px solid var(--ow-hairline);
+  background: var(--ow-glass-strong);
+  box-shadow: var(--ow-glass-sheen), var(--ow-shadow-1);
+}
+.ow-player-bar-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--ow-space-2);
+  min-height: 34px;
+  min-width: 0;
+}
+.ow-player-play {
+  width: 34px;
+  height: 34px;
+  color: var(--ow-text);
+}
+.ow-player-bar .ow-icon-button:focus-visible {
+  outline: none;
+  box-shadow: var(--ow-focus-ring);
+}
+.ow-player-time {
+  font-size: var(--ow-fs-sm);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--ow-text);
+}
+.ow-player-time-total {
+  color: var(--ow-text-muted);
+}
+.ow-player-volume {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+.ow-player-volume-range {
+  flex: 0 1 96px;
+  width: 96px;
+  min-width: 48px;
+}
+.ow-player-bar-gap {
+  flex: 1;
+}
+.ow-trim-actions {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--ow-space-1);
+  animation: ow-fade-in var(--ow-dur) linear;
+}
+.ow-trim-button[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: progress;
+}
+/* The question before a trim that discards an Editor draft: just above Trim. */
+.ow-trim-confirm {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + var(--ow-space-2));
+  z-index: 3;
+  width: 300px;
+  box-shadow: var(--ow-shadow-2);
+}
+.ow-trim-confirm .ow-row {
+  justify-content: flex-end;
+}
+
+/* The timeline: a rail with what has played, the selection between the two handles (the
+   parts outside it hatched once a handle moved) and the playhead. The padding leaves room
+   for the handles at the very ends. */
+.ow-timeline {
+  padding: 0 var(--ow-space-2);
+}
+.ow-timeline-track {
+  position: relative;
+  height: 30px;
+  cursor: pointer;
+  touch-action: none;
+}
+.ow-timeline-track[aria-disabled="true"] {
+  cursor: default;
+}
+.ow-timeline-rail,
+.ow-timeline-played,
+.ow-timeline-cut,
+.ow-timeline-selection {
+  position: absolute;
+  top: 50%;
+  height: 6px;
+  margin-top: -3px;
+  border-radius: 3px;
+  pointer-events: none;
+}
+.ow-timeline-rail {
+  left: 0;
+  right: 0;
+  background: color-mix(in srgb, var(--ow-text) 20%, transparent);
+}
+.ow-timeline-played {
+  left: 0;
+  width: var(--time);
+  background: color-mix(in srgb, var(--ow-text) 60%, transparent);
+}
+.ow-timeline-cut {
+  display: none;
+  background: repeating-linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--ow-surface) 80%, transparent) 0 3px,
+    transparent 3px 6px
+  );
+}
+.ow-timeline.is-trimmed .ow-timeline-cut {
+  display: block;
+}
+.ow-timeline-cut.is-before {
+  left: 0;
+  width: var(--start);
+}
+.ow-timeline-cut.is-after {
+  left: var(--end);
+  right: 0;
+}
+.ow-timeline-selection {
+  left: var(--start);
+  width: calc(var(--end) - var(--start));
+  height: 16px;
+  margin-top: -8px;
+  border-radius: var(--ow-radius-xs);
+  border: 2px solid var(--ow-accent-line);
+  transition: border-color var(--ow-dur-fast) linear;
+}
+.ow-timeline.is-trimmed .ow-timeline-selection {
+  border-color: var(--ow-accent);
+  background: var(--ow-accent-soft);
+}
+.ow-timeline-playhead {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: var(--time);
+  z-index: 1;
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: var(--ow-text);
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 0.35);
+}
+.ow-timeline-playhead::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--ow-text);
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 0.35);
+  transform: translate(-50%, -50%);
+}
+.ow-timeline-playhead:focus-visible {
+  outline: none;
+}
+.ow-timeline-playhead:focus-visible::after {
+  box-shadow: var(--ow-focus-ring);
+}
+.ow-trim-handle {
+  position: absolute;
+  top: 50%;
+  z-index: 2;
+  width: 10px;
+  height: 24px;
+  margin-top: -12px;
+  border-radius: var(--ow-radius-xs);
+  background: var(--ow-accent);
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 0.35), var(--ow-shadow-1);
+  transform: translateX(-50%);
+  cursor: ew-resize;
+  touch-action: none;
+}
+.ow-trim-handle.is-start {
+  left: var(--start);
+}
+.ow-trim-handle.is-end {
+  left: var(--end);
+}
+/* A grip line. */
+.ow-trim-handle::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 6px;
+  bottom: 6px;
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: var(--ow-on-accent);
+  opacity: 0.7;
+}
+.ow-trim-handle:focus-visible {
+  outline: none;
+  box-shadow: var(--ow-focus-ring);
+}
+.ow-trim-handle[aria-disabled="true"] {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+/* Full screen: the video fills the screen, the bar stays under it. */
+.ow-player-screen:fullscreen {
+  width: 100vw;
+  height: 100vh;
+  min-width: 0;
+  padding: var(--ow-space-4);
+  gap: var(--ow-space-3);
+  background: #000;
+}
+.ow-player-screen:fullscreen .ow-video-frame {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  aspect-ratio: auto;
+  border-radius: 0;
+  box-shadow: none;
 }
 .ow-path {
   word-break: break-all;

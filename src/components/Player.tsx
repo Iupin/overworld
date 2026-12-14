@@ -1,11 +1,12 @@
 // Clip playback as a full view over the stage: the video large at the left; at the right the
 // track mixer (which audio tracks are in the clip's mix), the clip's details and actions,
-// with Delete behind the same confirmation as the card.
+// with Delete behind the same confirmation as the card. Under the video our own control bar
+// (PlayerBar) with the quick trim: two handles on the timeline and a Trim button.
 //
-// A mix change rewrites the file, so the video lets go of it meanwhile (Windows refuses to
-// rewrite a file that is open elsewhere). The frame keeps its size throughout: its box comes
-// from the clip's aspect ratio, and the last frame is held over it until the new file has
-// loaded at the old position.
+// A mix change or a trim rewrites the file, so the video lets go of it meanwhile (Windows
+// refuses to rewrite a file that is open elsewhere). The frame keeps its size throughout: its
+// box comes from the clip's aspect ratio, and the last frame is held over it until the new
+// file has loaded (at the old position after a mix change, at its start after a trim).
 
 import {
   useEffect,
@@ -16,14 +17,19 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
-import { deleteClip, revealClip, setClipMix } from "../api";
+import { flushSync } from "react-dom";
+import { deleteClip, editorHasDraft, revealClip, setClipMix, trimClip } from "../api";
 import { errorMessage } from "../lib/errors";
 import { clipVideoUrl, thumbnailUrl } from "../lib/clipUrls";
 import { formatDuration } from "../lib/filter";
+import { fullRange, isTrimmed, type TrimRange } from "../lib/trimRange";
+import { onVisibilityChange } from "../lib/visibility";
 import type { Clip } from "../types";
 import { ScissorsIcon } from "../editor/icons";
 import { AppIcon, BackIcon, FolderIcon, GamepadIcon, MicIcon, SpeakerIcon, TrashIcon } from "./Icons";
-import LiveRegion from "./LiveRegion";
+import LiveRegion, { announce } from "./LiveRegion";
+import { togglePlay } from "./playback";
+import PlayerBar from "./PlayerBar";
 
 interface Props {
   clip: Clip;
@@ -49,6 +55,14 @@ function formatSize(bytes: number): string {
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
+/** Whether Space belongs to the focused element (it then does not play or pause). */
+function spaceIsTheControls(target: EventTarget | null): boolean {
+  return (
+    target instanceof Element &&
+    target.closest("button, input, select, textarea, a[href], [contenteditable=''], [contenteditable='true']") !== null
+  );
+}
+
 function trackIcon(label: string): ReactNode {
   const l = label.toLowerCase();
   if (l === "game") return <GamepadIcon size={18} />;
@@ -61,7 +75,9 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
   const dialogRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const holdRef = useRef<HTMLCanvasElement>(null);
-  // Bumped after each remix: the file on disk was rewritten, so the source must not be cached.
+  const screenRef = useRef<HTMLDivElement>(null);
+  const playButtonRef = useRef<HTMLButtonElement>(null);
+  // Bumped after each remix or trim: the file on disk was rewritten, so the source must not be cached.
   // It follows the clip file's own version in the URL (see clipUrls.ts), which tells a
   // replaced or remixed file apart across Player openings too.
   const [version, setVersion] = useState(0);
@@ -79,7 +95,19 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
   // The ticks being saved; null when the clip's own `inMix` values are shown.
   const [pending, setPending] = useState<number[] | null>(null);
   const [toggling, setToggling] = useState<number | null>(null);
-  const [error, setError] = useState<{ kind: "mix" | "delete"; message: string } | null>(null);
+  const [error, setError] = useState<{ kind: "mix" | "delete" | "trim"; message: string } | null>(null);
+  // The video's own length once known (the library's until then).
+  const [mediaDuration, setMediaDuration] = useState<number | null>(null);
+  // The trim handles; null while they are at the ends.
+  const [range, setRange] = useState<TrimRange | null>(null);
+  const [trimming, setTrimming] = useState(false);
+  const [confirmingTrim, setConfirmingTrim] = useState(false);
+  const checkingDraft = useRef(false);
+  // Once a trim is done the Editor draft it discarded is gone (its note goes too).
+  const [draftGone, setDraftGone] = useState(false);
+  // The focus was on Trim, which goes once the trim is done: it moves to Play.
+  const refocusPlay = useRef(false);
+  const [fullscreen, setFullscreen] = useState(false);
   // The video failed to load (file gone, unreadable, or outside what the app may read).
   const [unplayable, setUnplayable] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -108,11 +136,35 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
   useEffect(() => {
     dialogRef.current?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onCloseRef.current();
+      if (e.key !== "Escape") return;
+      // In full screen Escape only leaves it (where the webview lets the page see the key).
+      if (document.fullscreenElement) void document.exitFullscreen?.().catch(() => {});
+      else onCloseRef.current();
     };
+    const onFullscreenChange = () =>
+      setFullscreen(document.fullscreenElement !== null && document.fullscreenElement === screenRef.current);
     document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
+    document.addEventListener("fullscreenchange", onFullscreenChange);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("fullscreenchange", onFullscreenChange);
+    };
   }, []);
+
+  // Hidden to the tray or minimised: play stops (nobody is watching).
+  useEffect(
+    () =>
+      onVisibilityChange((visible) => {
+        if (!visible) videoRef.current?.pause();
+      }),
+    [],
+  );
+
+  useEffect(() => {
+    if (!refocusPlay.current) return;
+    refocusPlay.current = false;
+    playButtonRef.current?.focus();
+  });
 
   // The held frame goes when the new file has loaded (or failed). Only as a last resort, if the
   // source is back and the video never reports at all, it goes after a while; the remix itself
@@ -128,7 +180,7 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
   async function toggle(index: number, on: boolean) {
     // The switches do nothing while a change runs (aria-disabled, so focus stays on them), so
     // changes never overlap and the result is always the last choice.
-    if (pending !== null) return;
+    if (pending !== null || trimming) return;
     const next = on ? [...ticked, index].sort((a, b) => a - b) : ticked.filter((i) => i !== index);
     setPending(next);
     setToggling(index);
@@ -169,17 +221,28 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
     if (!video) return;
     resume.current = { time: video.currentTime, paused: video.paused };
     awaitingSeek.current = false;
-    setHolding(holdFrame(video));
     video.pause();
+    // Rendered at once: a rewrite that fails quickly must not have its "source back" batched
+    // into the same render, which would leave the attribute removed below for good.
+    flushSync(() => {
+      setHolding(holdFrame(video));
+      setReleased(true);
+    });
     video.removeAttribute("src");
     video.load();
-    setReleased(true);
+  }
+
+  /** The video's own length, once it reports one. */
+  function readDuration() {
+    const d = videoRef.current?.duration;
+    if (d !== undefined && Number.isFinite(d) && d > 0) setMediaDuration(d);
   }
 
   function onLoadedMetadata() {
     const video = videoRef.current;
     if (!video) return;
     setUnplayable(false);
+    readDuration();
     if (video.videoWidth > 0 && video.videoHeight > 0) setRatio(video.videoWidth / video.videoHeight);
     const at = resume.current;
     if (!at) return;
@@ -199,6 +262,69 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
     if (!awaitingSeek.current) return;
     awaitingSeek.current = false;
     setHolding(false);
+  }
+
+  const duration = mediaDuration ?? clip.durationMs / 1000;
+  const selection = range ?? fullRange(duration);
+  const trimmed = range !== null && isTrimmed(range, duration);
+  const mixBusy = pending !== null;
+  const noSource = released || unplayable;
+  // A rewrite of the file runs (or the clip is going): nothing else may start one.
+  const locked = mixBusy || trimming || deleting;
+
+  function togglePlayback() {
+    const video = videoRef.current;
+    if (video && !noSource) togglePlay(video, selection, trimmed);
+  }
+
+  function toggleFullscreen() {
+    if (document.fullscreenElement) void document.exitFullscreen?.().catch(() => {});
+    else void screenRef.current?.requestFullscreen?.().catch(() => {});
+  }
+
+  /** Trim was pressed: asks first if that discards an Editor draft. */
+  async function requestTrim() {
+    if (locked || checkingDraft.current || !trimmed) return;
+    checkingDraft.current = true;
+    let draft: boolean;
+    try {
+      draft = await editorHasDraft(clip.id);
+    } catch {
+      // Not known: ask rather than lose an edit without a word.
+      draft = true;
+    } finally {
+      checkingDraft.current = false;
+    }
+    if (draft) setConfirmingTrim(true);
+    else void runTrim();
+  }
+
+  async function runTrim() {
+    const cut = selection;
+    setConfirmingTrim(false);
+    setTrimming(true);
+    setError(null);
+    refocusPlay.current = false;
+    releaseFile();
+    try {
+      const updated = await trimClip(clip.id, Math.round(cut.start * 1000), Math.round(cut.end * 1000));
+      // The new file plays from its start (its times are no longer the old ones).
+      resume.current = { time: 0, paused: resume.current?.paused ?? true };
+      refocusPlay.current = dialogRef.current?.querySelector(".ow-trim-actions")?.contains(document.activeElement) ?? false;
+      onChanged(updated);
+      setUnplayable(false);
+      setVersion((v) => v + 1);
+      setMediaDuration(null);
+      setRange(null);
+      setDraftGone(true);
+      // The real length: the start may have moved back to a key frame.
+      announce(`Trimmed. The clip is now ${formatDuration(updated.durationMs)} long.`);
+    } catch (e) {
+      setError({ kind: "trim", message: errorMessage(e) });
+    } finally {
+      setTrimming(false);
+      setReleased(false); // the source comes back: the trimmed file on success, else the old one
+    }
   }
 
   function showInFolder() {
@@ -225,15 +351,15 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
     const pressed = pressOnEmpty.current;
     pressOnEmpty.current = false;
     if (!pressed || !isEmpty(e.target) || e.button !== 0) return;
-    if (confirmingDelete) {
+    if (confirmingDelete || confirmingTrim) {
       setConfirmingDelete(false);
+      setConfirmingTrim(false);
       return;
     }
     onClose();
   }
 
   const date = new Date(clip.createdAt * 1000);
-  const mixBusy = pending !== null;
 
   return (
     <div
@@ -246,6 +372,11 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
       onPointerDown={onBackgroundPointerDown}
       onPointerUp={onBackgroundPointerUp}
       onClick={onBackgroundClick}
+      onKeyDown={(e) => {
+        if (e.key !== " " || e.ctrlKey || e.altKey || e.metaKey || spaceIsTheControls(e.target)) return;
+        e.preventDefault();
+        togglePlayback();
+      }}
     >
       {/* Announcements (e.g. the editor's toast) while this modal hides everything else. */}
       <LiveRegion />
@@ -270,6 +401,11 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
       <div className="ow-player-body">
         <div className="ow-player-stage">
           <div
+            ref={screenRef}
+            className={fullscreen ? "ow-player-screen is-fullscreen" : "ow-player-screen"}
+            style={{ "--ratio": ratio } as CSSProperties}
+          >
+          <div
             className="ow-video-frame"
             data-testid="video-frame"
             style={{ "--ratio": ratio } as CSSProperties}
@@ -279,10 +415,12 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
               className="ow-player-video"
               src={released ? undefined : clipVideoUrl(clip, version)}
               poster={thumbnailUrl(clip) ?? undefined}
-              controls
               autoPlay
               hidden={unplayable}
+              onClick={togglePlayback}
+              onDoubleClick={toggleFullscreen}
               onLoadedMetadata={onLoadedMetadata}
+              onDurationChange={readDuration}
               onLoadedData={onLoadedData}
               onSeeked={onSeeked}
               // While the file is let go for a remix there is no source; that is not a failure.
@@ -298,18 +436,35 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
                 This clip could not be played: <span className="ow-path">{clip.path}</span>
               </p>
             )}
-            {mixBusy && (
+            {(mixBusy || trimming) && (
               <span className="ow-video-busy" role="status">
                 <span className="ow-spinner" aria-hidden="true" />
-                Updating mix…
+                {trimming ? "Trimming…" : "Updating mix…"}
               </span>
             )}
+          </div>
+          <PlayerBar
+            videoRef={videoRef}
+            duration={duration}
+            range={selection}
+            trimmed={trimmed}
+            noSource={noSource}
+            locked={locked}
+            onRangeChange={setRange}
+            onTrim={() => void requestTrim()}
+            confirming={confirmingTrim}
+            onConfirm={() => void runTrim()}
+            onCancelConfirm={() => setConfirmingTrim(false)}
+            fullscreen={fullscreen}
+            onFullscreen={toggleFullscreen}
+            playButtonRef={playButtonRef}
+          />
           </div>
         </div>
 
         <aside className="ow-player-side" aria-label="Clip details">
           {clip.tracks.length > 0 && (
-            <fieldset className="ow-panel" aria-busy={mixBusy}>
+            <fieldset className="ow-panel" aria-busy={mixBusy || trimming}>
               <legend className="ow-panel-title ow-sr-only">Audio in this clip</legend>
               <span className="ow-panel-title" aria-hidden="true">
                 Audio tracks
@@ -327,7 +482,7 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
                         type="checkbox"
                         className="ow-switch"
                         checked={on}
-                        aria-disabled={mixBusy}
+                        aria-disabled={mixBusy || trimming}
                         aria-busy={toggling === t.index}
                         onChange={(e) => void toggle(t.index, e.target.checked)}
                       />
@@ -388,22 +543,27 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
             ) : (
               <div className="ow-player-actions">
                 {onEdit && (
-                  <button type="button" className="ow-button" onClick={onEdit} disabled={mixBusy || deleting}>
+                  <button type="button" className="ow-button" onClick={onEdit} disabled={locked}>
                     <ScissorsIcon size={16} />
                     Edit
                   </button>
                 )}
-                <button type="button" className="ow-button" onClick={showInFolder}>
+                <button type="button" className="ow-button" onClick={showInFolder} disabled={trimming}>
                   <FolderIcon size={16} />
                   Show in folder
                 </button>
-                <button type="button" className="ow-button ow-button-danger" onClick={() => setConfirmingDelete(true)}>
+                <button
+                  type="button"
+                  className="ow-button ow-button-danger"
+                  onClick={() => setConfirmingDelete(true)}
+                  disabled={trimming}
+                >
                   <TrashIcon size={16} />
                   Delete
                 </button>
               </div>
             )}
-            {notice && (
+            {notice && !draftGone && (
               <p className="ow-panel-note" role="status">
                 {notice}
               </p>
@@ -417,7 +577,12 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
 
           {error && (
             <p className="ow-error" role="alert">
-              {error.kind === "delete" ? "Could not delete the clip" : "Could not change the audio"}: {error.message}
+              {error.kind === "delete"
+                ? "Could not delete the clip"
+                : error.kind === "trim"
+                  ? "Could not trim the clip"
+                  : "Could not change the audio"}
+              : {error.message}
             </p>
           )}
         </aside>

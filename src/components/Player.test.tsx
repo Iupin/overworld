@@ -7,9 +7,16 @@ import type { Clip } from "../types";
 vi.mock("@tauri-apps/api/core", () => ({
   convertFileSrc: (path: string) => `http://asset.localhost/${encodeURIComponent(path)}`,
 }));
-vi.mock("../api", () => ({ setClipMix: vi.fn(), deleteClip: vi.fn(), revealClip: vi.fn() }));
+vi.mock("../api", () => ({
+  setClipMix: vi.fn(),
+  deleteClip: vi.fn(),
+  revealClip: vi.fn(),
+  trimClip: vi.fn(),
+  editorHasDraft: vi.fn(),
+}));
 
-import { deleteClip, revealClip, setClipMix } from "../api";
+import { deleteClip, editorHasDraft, revealClip, setClipMix, trimClip } from "../api";
+import { setWindowShown } from "../lib/visibility";
 import Player from "./Player";
 
 const clip: Clip = {
@@ -32,9 +39,17 @@ const clip: Clip = {
 const videoSrc = `http://asset.localhost/${encodeURIComponent(clip.path)}`;
 
 // Holds the clip as Library does, so the Player sees the clip returned by setClipMix.
-function Harness({ initial = clip, onClose = () => {} }: { initial?: Clip; onClose?: () => void }) {
+function Harness({
+  initial = clip,
+  onClose = () => {},
+  notice,
+}: {
+  initial?: Clip;
+  onClose?: () => void;
+  notice?: string | null;
+}) {
   const [current, setCurrent] = useState(initial);
-  return <Player clip={current} onClose={onClose} onChanged={setCurrent} />;
+  return <Player clip={current} onClose={onClose} onChanged={setCurrent} onEdit={() => {}} notice={notice} />;
 }
 
 function deferred<T>() {
@@ -83,11 +98,12 @@ describe("Player", () => {
     expect(video()).not.toBeVisible();
   });
 
-  it("plays the clip with controls and autoplay", () => {
+  it("plays the clip with autoplay under its own controls, not the browser's", () => {
     render(<Harness />);
-    expect(video()).toHaveAttribute("controls");
+    expect(video()).not.toHaveAttribute("controls");
     expect(video().autoplay).toBe(true);
     expect(video().getAttribute("src")).toMatch(new RegExp(`^${videoSrc.replace(/[.?]/g, "\\$&")}`));
+    expect(screen.getByRole("group", { name: "Playback" })).toBeInTheDocument();
   });
 
   it("shows a tick box per track, ticked when in the mix", () => {
@@ -475,6 +491,404 @@ describe("Player", () => {
       } finally {
         menu.remove();
       }
+    });
+  });
+  describe("its own control bar", () => {
+    const playback = () => screen.getByRole("group", { name: "Playback" });
+
+    it("plays and pauses from its button, following the video", async () => {
+      const user = userEvent.setup();
+      render(<Harness />);
+      setPaused(true);
+      await user.click(within(playback()).getByRole("button", { name: "Play" }));
+      expect(play).toHaveBeenCalledTimes(1);
+      setPaused(false);
+      fireEvent.play(video());
+      await user.click(within(playback()).getByRole("button", { name: "Pause" }));
+      expect(pause).toHaveBeenCalledTimes(1);
+      setPaused(true);
+      fireEvent.pause(video());
+      expect(within(playback()).getByRole("button", { name: "Play" })).toBeInTheDocument();
+    });
+
+    it("toggles play by a click on the video and by Space, but not Space on a control", async () => {
+      const user = userEvent.setup();
+      render(<Harness />);
+      setPaused(true);
+      await user.click(video());
+      expect(play).toHaveBeenCalledTimes(1);
+      setPaused(false);
+      await user.click(video());
+      expect(pause).toHaveBeenCalledTimes(1);
+
+      setPaused(true);
+      screen.getByRole("dialog").focus();
+      await user.keyboard(" ");
+      expect(play).toHaveBeenCalledTimes(2);
+
+      // Space on a track switch toggles the switch only.
+      vi.mocked(setClipMix).mockReturnValue(new Promise(() => {}));
+      screen.getByRole("checkbox", { name: "Game" }).focus();
+      await user.keyboard(" ");
+      expect(play).toHaveBeenCalledTimes(2);
+    });
+
+    it("shows the time and the length", () => {
+      render(<Harness />);
+      const time = screen.getByTestId("player-time");
+      expect(time).toHaveTextContent("0:00 / 0:30");
+      video().currentTime = 3.6;
+      fireEvent.timeUpdate(video());
+      expect(time).toHaveTextContent("0:03 / 0:30");
+      Object.defineProperty(video(), "duration", { configurable: true, get: () => 31.5 });
+      fireEvent.durationChange(video());
+      expect(time).toHaveTextContent("0:03 / 0:31");
+    });
+
+    it("sets the volume and mutes", async () => {
+      const user = userEvent.setup();
+      render(<Harness />);
+      const volume = screen.getByRole("slider", { name: "Volume" });
+      fireEvent.change(volume, { target: { value: "0.4" } });
+      expect(video().volume).toBeCloseTo(0.4);
+      await user.click(screen.getByRole("button", { name: "Mute" }));
+      expect(video().muted).toBe(true);
+      fireEvent.volumeChange(video());
+      await user.click(screen.getByRole("button", { name: "Unmute" }));
+      expect(video().muted).toBe(false);
+      // Turning the volume up unmutes, as a player does.
+      video().muted = true;
+      fireEvent.volumeChange(video());
+      fireEvent.change(volume, { target: { value: "0.7" } });
+      expect(video().muted).toBe(false);
+    });
+
+    it("goes full screen with the bar, and Escape leaves full screen before it closes the player", async () => {
+      const request = vi.fn().mockResolvedValue(undefined);
+      const exit = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(HTMLElement.prototype, "requestFullscreen", { configurable: true, value: request });
+      Object.defineProperty(document, "exitFullscreen", { configurable: true, value: exit });
+      let full: Element | null = null;
+      Object.defineProperty(document, "fullscreenElement", { configurable: true, get: () => full });
+      const onClose = vi.fn();
+      const user = userEvent.setup();
+      try {
+        render(<Harness onClose={onClose} />);
+        await user.click(screen.getByRole("button", { name: "Full screen" }));
+        expect(request).toHaveBeenCalledTimes(1);
+        const screenBox = request.mock.contexts[0] as HTMLElement;
+        expect(screenBox).toContainElement(video());
+        expect(screenBox).toContainElement(playback());
+
+        full = screenBox;
+        fireEvent(document, new Event("fullscreenchange"));
+        await user.keyboard("{Escape}");
+        expect(exit).toHaveBeenCalledTimes(1);
+        expect(onClose).not.toHaveBeenCalled();
+        await user.click(screen.getByRole("button", { name: "Exit full screen" }));
+        expect(exit).toHaveBeenCalledTimes(2);
+
+        full = null;
+        fireEvent(document, new Event("fullscreenchange"));
+        // A double click on the video also goes full screen.
+        await user.dblClick(video());
+        expect(request).toHaveBeenCalledTimes(2);
+      } finally {
+        delete (HTMLElement.prototype as { requestFullscreen?: unknown }).requestFullscreen;
+        delete (document as { exitFullscreen?: unknown }).exitFullscreen;
+        delete (document as { fullscreenElement?: unknown }).fullscreenElement;
+      }
+    });
+
+    it("pauses when the window is hidden to the tray", () => {
+      render(<Harness />);
+      setPaused(false);
+      act(() => setWindowShown(false));
+      expect(pause).toHaveBeenCalled();
+    });
+  });
+
+  describe("the timeline", () => {
+    // 30 s over 300 px: 10 px per second.
+    function measure() {
+      const track = screen.getByTestId("player-timeline");
+      vi.spyOn(track, "getBoundingClientRect").mockReturnValue({ left: 0, width: 300, top: 0, height: 20, right: 300, bottom: 20, x: 0, y: 0, toJSON: () => ({}) });
+      return track;
+    }
+    const startHandle = () => screen.getByRole("slider", { name: "Trim start" });
+    const endHandle = () => screen.getByRole("slider", { name: "Trim end" });
+    const trimButton = () => screen.queryByRole("button", { name: /^Trim to / });
+
+    it("seeks where it is clicked and can be scrubbed", () => {
+      render(<Harness />);
+      const track = measure();
+      fireEvent.pointerDown(track, { button: 0, clientX: 125, pointerId: 1 });
+      expect(video().currentTime).toBeCloseTo(12.5);
+      fireEvent.pointerMove(track, { buttons: 1, clientX: 200, pointerId: 1 });
+      expect(video().currentTime).toBeCloseTo(20);
+      fireEvent.pointerUp(track, { clientX: 200, pointerId: 1 });
+      fireEvent.pointerMove(track, { buttons: 0, clientX: 50, pointerId: 1 });
+      expect(video().currentTime).toBeCloseTo(20);
+    });
+
+    it("has a position slider that the keyboard moves 5 s at a time", async () => {
+      const user = userEvent.setup();
+      render(<Harness />);
+      const position = screen.getByRole("slider", { name: "Position" });
+      video().currentTime = 10;
+      fireEvent.timeUpdate(video());
+      expect(position).toHaveAttribute("aria-valuetext", "0:10 of 0:30");
+      position.focus();
+      await user.keyboard("{ArrowRight}");
+      expect(video().currentTime).toBeCloseTo(15);
+      await user.keyboard("{ArrowLeft}{ArrowLeft}{ArrowLeft}{ArrowLeft}");
+      expect(video().currentTime).toBe(0);
+      await user.keyboard("{End}");
+      expect(video().currentTime).toBeCloseTo(30);
+    });
+
+    it("has two labelled handles at the ends of the clip", () => {
+      render(<Harness />);
+      expect(startHandle()).toHaveAttribute("aria-valuemin", "0");
+      expect(startHandle()).toHaveAttribute("aria-valuenow", "0");
+      expect(startHandle()).toHaveAttribute("aria-valuetext", "0:00.00");
+      expect(endHandle()).toHaveAttribute("aria-valuenow", "30");
+      expect(endHandle()).toHaveAttribute("aria-valuemax", "30");
+      expect(endHandle()).toHaveAttribute("aria-valuetext", "0:30.00");
+      expect(startHandle()).toHaveAttribute("tabindex", "0");
+      expect(trimButton()).toBeNull();
+    });
+
+    it("moves a handle by keyboard 0.1 s, or 1 s with Shift, and shows its frame", async () => {
+      const user = userEvent.setup();
+      render(<Harness />);
+      startHandle().focus();
+      await user.keyboard("{ArrowRight}");
+      expect(startHandle()).toHaveAttribute("aria-valuenow", "0.1");
+      expect(video().currentTime).toBeCloseTo(0.1);
+      await user.keyboard("{Shift>}{ArrowRight}{ArrowRight}{/Shift}");
+      expect(startHandle()).toHaveAttribute("aria-valuenow", "2.1");
+      expect(video().currentTime).toBeCloseTo(2.1);
+      endHandle().focus();
+      await user.keyboard("{Shift>}{ArrowLeft}{/Shift}");
+      expect(endHandle()).toHaveAttribute("aria-valuenow", "29");
+      expect(video().currentTime).toBeCloseTo(29);
+      await user.keyboard("{Home}");
+      // The end stops 1 s after the start.
+      expect(endHandle()).toHaveAttribute("aria-valuenow", "3.1");
+      expect(startHandle()).toHaveAttribute("aria-valuemax", "2.1");
+    });
+
+    it("drags a handle, showing its frame, within the clip and the minimum span", () => {
+      render(<Harness />);
+      measure();
+      const end = endHandle();
+      fireEvent.pointerDown(end, { button: 0, clientX: 300, pointerId: 4 });
+      fireEvent.pointerMove(end, { buttons: 1, clientX: 180, pointerId: 4 });
+      expect(end).toHaveAttribute("aria-valuenow", "18");
+      expect(video().currentTime).toBeCloseTo(18);
+      fireEvent.pointerMove(end, { buttons: 1, clientX: 450, pointerId: 4 });
+      expect(end).toHaveAttribute("aria-valuenow", "30");
+      fireEvent.pointerMove(end, { buttons: 1, clientX: 120, pointerId: 4 });
+      fireEvent.pointerUp(end, { clientX: 120, pointerId: 4 });
+      expect(end).toHaveAttribute("aria-valuenow", "12");
+
+      const start = startHandle();
+      fireEvent.pointerDown(start, { button: 0, clientX: 0, pointerId: 5 });
+      fireEvent.pointerMove(start, { buttons: 1, clientX: 290, pointerId: 5 });
+      fireEvent.pointerUp(start, { clientX: 290, pointerId: 5 });
+      expect(start).toHaveAttribute("aria-valuenow", "11");
+      expect(trimButton()).toHaveTextContent("Trim to 0:01");
+    });
+
+    it("puts a dragged handle back on Escape", () => {
+      const onClose = vi.fn();
+      render(<Harness onClose={onClose} />);
+      measure();
+      fireEvent.pointerDown(startHandle(), { button: 0, clientX: 0, pointerId: 6 });
+      fireEvent.pointerMove(startHandle(), { buttons: 1, clientX: 80, pointerId: 6 });
+      expect(startHandle()).toHaveAttribute("aria-valuenow", "8");
+      fireEvent.keyDown(startHandle(), { key: "Escape" });
+      expect(startHandle()).toHaveAttribute("aria-valuenow", "0");
+      expect(onClose).not.toHaveBeenCalled();
+    });
+
+    it("offers Trim with the selected length and Reset once a handle moved, and hides them again", async () => {
+      const user = userEvent.setup();
+      render(<Harness />);
+      startHandle().focus();
+      await user.keyboard("{Shift>}{ArrowRight}{ArrowRight}{ArrowRight}{/Shift}");
+      expect(trimButton()).toHaveTextContent("Trim to 0:27");
+      endHandle().focus();
+      await user.keyboard("{Shift>}{ArrowLeft}{/Shift}");
+      expect(trimButton()).toHaveTextContent("Trim to 0:26");
+      await user.click(screen.getByRole("button", { name: "Reset the trim" }));
+      expect(trimButton()).toBeNull();
+      expect(startHandle()).toHaveAttribute("aria-valuenow", "0");
+      expect(endHandle()).toHaveAttribute("aria-valuenow", "30");
+      // A handle moved back to its end: nothing to trim.
+      startHandle().focus();
+      await user.keyboard("{ArrowRight}");
+      expect(trimButton()).not.toBeNull();
+      await user.keyboard("{ArrowLeft}");
+      expect(trimButton()).toBeNull();
+    });
+
+    it("plays from the start handle and stops at the end handle once they moved", async () => {
+      const user = userEvent.setup();
+      render(<Harness />);
+      startHandle().focus();
+      await user.keyboard("{Shift>}{ArrowRight}{ArrowRight}{ArrowRight}{ArrowRight}{/Shift}");
+      endHandle().focus();
+      await user.keyboard("{End}{Shift>}" + "{ArrowLeft}".repeat(20) + "{/Shift}");
+      expect(endHandle()).toHaveAttribute("aria-valuenow", "10");
+      video().currentTime = 25;
+      setPaused(true);
+      await user.click(screen.getByRole("button", { name: "Play" }));
+      expect(video().currentTime).toBe(4);
+      expect(play).toHaveBeenCalled();
+
+      setPaused(false);
+      fireEvent.play(video());
+      video().currentTime = 10.02;
+      fireEvent.timeUpdate(video());
+      expect(pause).toHaveBeenCalled();
+      expect(video().currentTime).toBe(10);
+
+      // Inside the selection play goes on from where it is.
+      setPaused(true);
+      fireEvent.pause(video());
+      video().currentTime = 6;
+      play.mockClear();
+      await user.click(screen.getByRole("button", { name: "Play" }));
+      expect(video().currentTime).toBe(6);
+      expect(play).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("trimming", () => {
+    const trimButton = () => screen.getByRole("button", { name: /^Trim to / });
+    const trimmed: Clip = { ...clip, durationMs: 12_400, sizeBytes: 400, thumbnailPath: "D:\\thumbs\\new.jpg" };
+
+    async function selectFourToSixteen(user: ReturnType<typeof userEvent.setup>) {
+      screen.getByRole("slider", { name: "Trim start" }).focus();
+      await user.keyboard("{Shift>}{ArrowRight}{ArrowRight}{ArrowRight}{ArrowRight}{/Shift}");
+      screen.getByRole("slider", { name: "Trim end" }).focus();
+      await user.keyboard("{Shift>}" + "{ArrowLeft}".repeat(14) + "{/Shift}");
+    }
+
+    beforeEach(() => {
+      vi.mocked(trimClip).mockReset();
+      vi.mocked(editorHasDraft).mockReset().mockResolvedValue(false);
+    });
+
+    it("trims to the selection without asking when there is no draft, then shows the shorter clip", async () => {
+      const pending = deferred<Clip>();
+      vi.mocked(trimClip).mockReturnValue(pending.promise);
+      const user = userEvent.setup();
+      render(<Harness />);
+      await selectFourToSixteen(user);
+      expect(trimButton()).toHaveTextContent("Trim to 0:12");
+      await user.click(trimButton());
+
+      expect(trimClip).toHaveBeenCalledWith(7, 4000, 16_000);
+      expect(screen.queryByRole("group", { name: "Confirm trim" })).toBeNull();
+      // Busy: the file is let go, everything that would touch it waits.
+      expect(within(screen.getByTestId("video-frame")).getByRole("status")).toHaveTextContent("Trimming…");
+      expect(video()).not.toHaveAttribute("src");
+      for (const name of ["Game", "Microphone"]) {
+        expect(screen.getByRole("checkbox", { name })).toHaveAttribute("aria-disabled", "true");
+      }
+      expect(screen.getByRole("button", { name: "Edit" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Show in folder" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Delete" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Play" })).toBeDisabled();
+      expect(trimButton()).toHaveAttribute("aria-disabled", "true");
+      expect(screen.getByRole("slider", { name: "Trim start" })).toHaveAttribute("aria-disabled", "true");
+      // A second press does nothing.
+      await user.click(trimButton());
+      expect(trimClip).toHaveBeenCalledTimes(1);
+      // Track switches do nothing meanwhile.
+      await user.click(screen.getByRole("checkbox", { name: "Game" }));
+      expect(setClipMix).not.toHaveBeenCalled();
+
+      await act(async () => pending.resolve(trimmed));
+      expect(screen.queryByText("Trimming…")).not.toBeInTheDocument();
+      expect(video().getAttribute("src")).toBe(`${videoSrc}?v=400-12400-1`);
+      // The same clip, shorter, handles back at the ends.
+      expect(screen.queryByRole("button", { name: /^Trim to / })).toBeNull();
+      expect(screen.getByRole("slider", { name: "Trim end" })).toHaveAttribute("aria-valuenow", "12.4");
+      expect(screen.getByTestId("player-time")).toHaveTextContent("/ 0:12");
+      expect(screen.getByText("0:12", { selector: "dd" })).toBeInTheDocument();
+      expect(screen.getByText("Trimmed. The clip is now 0:12 long.")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Show in folder" })).toBeEnabled();
+    });
+
+    it("loads the trimmed file from its start", async () => {
+      vi.mocked(trimClip).mockResolvedValue(trimmed);
+      const user = userEvent.setup();
+      render(<Harness />);
+      await selectFourToSixteen(user);
+      video().currentTime = 9;
+      setPaused(true);
+      await user.click(trimButton());
+      await vi.waitFor(() => expect(video().getAttribute("src")).toMatch(/-1$/));
+      fireEvent.loadedMetadata(video());
+      expect(video().currentTime).toBe(0);
+    });
+
+    it("asks once when the clip has an Editor draft, and trims only on confirm", async () => {
+      vi.mocked(editorHasDraft).mockResolvedValue(true);
+      vi.mocked(trimClip).mockResolvedValue(trimmed);
+      const user = userEvent.setup();
+      render(<Harness notice="Your edit is kept as a draft; Edit picks it up again." />);
+      await selectFourToSixteen(user);
+      await user.click(trimButton());
+      expect(editorHasDraft).toHaveBeenCalledWith(7);
+      const confirm = await screen.findByRole("group", { name: "Confirm trim" });
+      expect(confirm).toHaveTextContent("This clip has unfinished edits in the Editor. Trimming discards them.");
+      expect(trimClip).not.toHaveBeenCalled();
+
+      await user.click(within(confirm).getByRole("button", { name: "Cancel" }));
+      expect(screen.queryByRole("group", { name: "Confirm trim" })).toBeNull();
+      expect(trimClip).not.toHaveBeenCalled();
+
+      await user.click(trimButton());
+      await user.click(within(await screen.findByRole("group", { name: "Confirm trim" })).getByRole("button", { name: "Trim" }));
+      expect(trimClip).toHaveBeenCalledTimes(1);
+      expect(trimClip).toHaveBeenCalledWith(7, 4000, 16_000);
+      // The draft is gone: its note goes too.
+      await vi.waitFor(() => expect(screen.queryByText(/kept as a draft/)).not.toBeInTheDocument());
+    });
+
+    it("shows a failed trim and keeps the clip, its position and the handles", async () => {
+      vi.mocked(trimClip).mockRejectedValue({ kind: "invalidInput", message: "[trim-busy] The library is busy." });
+      const user = userEvent.setup();
+      render(<Harness />);
+      const before = video().getAttribute("src");
+      await selectFourToSixteen(user);
+      video().currentTime = 7;
+      setPaused(true);
+      await user.click(trimButton());
+      expect(await screen.findByRole("alert")).toHaveTextContent("Could not trim the clip: The library is busy.");
+      expect(video().getAttribute("src")).toBe(before);
+      expect(trimButton()).toHaveTextContent("Trim to 0:12");
+      expect(trimButton()).not.toHaveAttribute("aria-disabled", "true");
+      video().currentTime = 0;
+      fireEvent.loadedMetadata(video());
+      expect(video().currentTime).toBe(7);
+    });
+
+    it("cannot trim while the mix is being updated", async () => {
+      vi.mocked(setClipMix).mockReturnValue(new Promise(() => {}));
+      const user = userEvent.setup();
+      render(<Harness />);
+      await selectFourToSixteen(user);
+      await user.click(screen.getByRole("checkbox", { name: "Microphone" }));
+      expect(trimButton()).toHaveAttribute("aria-disabled", "true");
+      await user.click(trimButton());
+      expect(editorHasDraft).not.toHaveBeenCalled();
+      expect(trimClip).not.toHaveBeenCalled();
     });
   });
 });
