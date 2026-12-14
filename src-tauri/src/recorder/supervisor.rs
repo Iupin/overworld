@@ -26,7 +26,7 @@ use super::{RecordSource, RememberChoice, Stepped};
 use crate::audio::{self, slot_labels, SourceReport};
 use crate::encoder::{
     ffmpeg_name, has_quality_mode, is_encoder_rejection, is_transient_failure, next_step, Choice,
-    InputPath, RateControl,
+    InputPath, ProbeResult, RateControl,
 };
 use crate::error::{AppError, Result};
 use crate::types::{
@@ -553,9 +553,9 @@ impl Session {
     /// that merely stays alive (a filter stalled on its first frame, a minimised window that
     /// delivers no frames) proves nothing.
     fn step_recorded(&self) -> bool {
-        self.video.as_ref().is_some_and(|run| {
-            run.child.age() >= FALLBACK_PROVEN && !read_list(&run.list).is_empty()
-        })
+        self.video
+            .as_ref()
+            .is_some_and(|run| recorded(run.child.age(), &run.list))
     }
 
     /// The video run ended on its own after `age`. `judged` is what the exit is classified
@@ -678,7 +678,10 @@ impl Session {
             mode: self.cfg.rate_control,
         };
         *lock(&self.cfg.stepped) = Some((choice.encoder.clone(), choice.path));
-        // The probe's thread, if any, ends on its own (one probe, at most its timeout).
+        // The new path works: from now on a quality rejection on it is one again (it gets
+        // constant bitrate on the same path, not a step to the CPU encoder).
+        self.stepping = false;
+        // The probe's thread, if any, ends on its own (one probe, killed at its timeout).
         let _ = persist_step(&trial, self.cfg.remember.as_ref(), &choice);
     }
 
@@ -898,6 +901,11 @@ impl Session {
 
     fn stop_video(&mut self) {
         if let Some(run) = self.video.take() {
+            // A run that produced output breaks a series of pipeline failures, whether it
+            // exits or is stopped (a background pause, a restart after an audio failure).
+            if produced_output(run.child.age(), &run.list) {
+                self.pipeline_failures = 0;
+            }
             run.child.stop();
         }
         lock(&self.view).video_pid = None;
@@ -1031,12 +1039,16 @@ enum StepTrial {
 }
 
 /// What is written to the encoder cache once a step has recorded (`to`), as `trial` says:
-/// - [`StepTrial::ThisRun`], or no cache to write to: nothing.
+/// - [`StepTrial::ThisRun`], no cache to write to, or a retired choice (the user switched
+///   FFmpeg since the step began, [`RememberChoice::retired`]): nothing.
 /// - A step to another path of the hardware encoder: `to`, at once.
 /// - A step to the CPU encoder: only if the hardware encoder's own download-path probe
-///   (capture-independent, about 0.5 s) fails now too. If it works the encoder itself is
-///   fine and what failed may pass, so the CPU encoder is kept for this app run only. The
-///   probe runs on a thread of its own, returned, so the session keeps recording meanwhile.
+///   (capture-independent, about 0.5 s) gives a definite failure of the pipeline now
+///   ([`ProbeResult::Failed`]). Any other outcome (it works; the session could not be
+///   opened, memory ran out, the device was lost; a timeout; cancelled; a rejection of only
+///   the quality mode; ffmpeg could not start) says nothing settled about the encoder, so
+///   the CPU encoder is kept for this app run only. The probe runs on a thread of its own,
+///   returned, so the session keeps recording meanwhile; it is killed at its timeout.
 fn persist_step(
     trial: &StepTrial,
     remember: Option<&RememberChoice>,
@@ -1050,31 +1062,49 @@ fn persist_step(
         ));
         return None;
     };
+    let retired = |remember: &RememberChoice, to: &Choice| {
+        let retired = remember.retired.load(Ordering::SeqCst);
+        if retired {
+            crate::applog::info(&format!(
+                "not remembering {}: FFmpeg was switched since the step began",
+                to.describe()
+            ));
+        }
+        retired
+    };
     if to.encoder != VideoEncoder::Cpu {
         crate::applog::warn(&format!(
             "{} works where the earlier path encoded nothing: using it from now on",
             to.describe()
         ));
-        (remember.write)(to);
+        if !retired(remember, to) {
+            (remember.write)(to);
+        }
         return None;
     }
     let hardware = Choice { path: InputPath::Download, ..from.clone() };
     let (remember, to) = (remember.clone(), to.clone());
-    let probe = move || match (remember.probe)(&hardware) {
-        Ok(()) => crate::applog::warn(&format!(
-            "{} works where {} encoded nothing, but the hardware encoder passes its test \
-             encode now: using the CPU encoder for the rest of this run only (the encoder \
-             choice on disk is unchanged)",
-            to.describe(),
-            hardware.describe()
-        )),
-        Err(reason) => {
+    let probe = move || {
+        let result = (remember.probe)(&hardware);
+        let outcome = ProbeResult::from(result.clone());
+        let reason = result.err().unwrap_or_else(|| "it works".into());
+        if outcome != ProbeResult::Failed {
             crate::applog::warn(&format!(
-                "{} works where {} encoded nothing, and the hardware encoder fails its test \
-                 encode now too ({reason}): using the CPU encoder from now on",
+                "{} works where {} encoded nothing; the hardware encoder's test encode now \
+                 settles nothing ({outcome:?}: {reason}): using the CPU encoder for the rest of \
+                 this run only (the encoder choice on disk is unchanged)",
                 to.describe(),
                 hardware.describe()
             ));
+            return;
+        }
+        crate::applog::warn(&format!(
+            "{} works where {} encoded nothing, and the hardware encoder fails its test \
+             encode now too ({reason}): using the CPU encoder from now on",
+            to.describe(),
+            hardware.describe()
+        ));
+        if !retired(&remember, &to) {
             (remember.write)(&to);
         }
     };
@@ -1154,17 +1184,79 @@ fn step_mode(encoder: &VideoEncoder, start: RateControl, constant_proven: bool) 
 /// Whether a video run of `encoder` that ended after `age` with `message` (exit, and the
 /// first error and encoder lines and the last lines of stderr) failed in the encoder or its
 /// input path: a hardware encoder, ended within [`PIPELINE_FAILURE_WINDOW`], encoded no
-/// frame ([`encoded_nothing`]), no capture error ([`capture_failed`]) and no failure that
-/// may pass ([`is_transient_failure`]: the encoder session could not be opened, memory ran
-/// out, the device was lost). The field report of an AMD machine: `h264_amf` given the
-/// capture's D3D11 frames ends after 0.8 s with "Output file is empty, nothing was encoded",
-/// in window and monitor capture alike.
+/// frame ([`encoded_nothing`]), **an error line from the encoder or its filter chain**
+/// ([`pipeline_error`]), no capture error ([`capture_failed`]) and no failure that may pass
+/// ([`is_transient_failure`]: the encoder session could not be opened, memory ran out, the
+/// device was lost). Wording the code does not recognise is no pipeline failure: it takes
+/// the route of 1.1.2 (ordinary retries, the CPU encoder for this app run only, nothing
+/// remembered). The field report of an AMD machine: `h264_amf` given the capture's D3D11
+/// frames ends after 0.8 s with `[vost#0:0/h264_amf] Task finished with error` and "Output
+/// file is empty, nothing was encoded", in window and monitor capture alike.
 fn pipeline_failed(encoder: &VideoEncoder, age: Duration, message: &str) -> bool {
     *encoder != VideoEncoder::Cpu
         && age < PIPELINE_FAILURE_WINDOW
         && encoded_nothing(message)
+        && pipeline_error(message)
         && !capture_failed(message)
         && !is_transient_failure(message)
+}
+
+/// Lower-case markers of a line written by the encoder (its output stream `[vost#…]`, its
+/// task `[enc:…]`, the encoder itself, AMF's runtime) or by the path's filter chain.
+const PIPELINE_SOURCES: [&str; 14] = [
+    "[vost#",
+    "[enc:",
+    "[h264_amf",
+    "[h264_nvenc",
+    "[h264_qsv",
+    "[amf @",
+    "[vf#",
+    "vpp_amf",
+    "vpp_qsv",
+    "hwmap",
+    "hwdownload",
+    "hwupload",
+    "impossible to convert",
+    "error reinitializing filters",
+];
+
+/// The input ended before a frame reached the encoder (a capture that died, typically): not
+/// the encoder's failure, and the encoder task's end lines that follow are not either.
+const INPUT_ENDED: &str = "could not open encoder before eof";
+const TASK_END_LINES: [&str; 2] = ["task finished with error", "terminating thread with error"];
+
+/// Whether `message` has an error line from the encoder or its filter chain (see
+/// [`PIPELINE_SOURCES`]). Not "Could not open encoder before EOF", and, when that is
+/// present, not the encoder task's end lines that merely follow from it.
+fn pipeline_error(message: &str) -> bool {
+    let input_ended = message.to_ascii_lowercase().contains(INPUT_ENDED);
+    message.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        let from_pipeline = PIPELINE_SOURCES.iter().any(|s| lower.contains(s));
+        let error = ["error", "fail", "invalid", "impossible", "not implemented", "unknown encoder"]
+            .iter()
+            .any(|m| lower.contains(m));
+        let consequence = lower.contains(INPUT_ENDED)
+            || (input_ended && TASK_END_LINES.iter().any(|m| lower.contains(m)));
+        from_pipeline && error && !consequence
+    })
+}
+
+/// Whether a run that lasted `age`, writing the segment list `list`, has recorded: it lasted
+/// [`FALLBACK_PROVEN`] and closed at least one segment (a complete list line).
+fn recorded(age: Duration, list: &Path) -> bool {
+    age >= FALLBACK_PROVEN && closed_a_segment(list)
+}
+
+/// Whether a run that lasted `age`, writing `list`, produced output: it closed a segment, or
+/// lasted longer than a pipeline failure can ([`PIPELINE_FAILURE_WINDOW`]). Such a run ends
+/// a series of pipeline failures when it is stopped, as when it exits.
+fn produced_output(age: Duration, list: &Path) -> bool {
+    age >= PIPELINE_FAILURE_WINDOW || closed_a_segment(list)
+}
+
+fn closed_a_segment(list: &Path) -> bool {
+    !read_list(list).is_empty()
 }
 
 /// Whether ffmpeg's output says no frame was encoded: its final `frame=` count is 0, or one
@@ -1427,7 +1519,9 @@ mod tests {
         for cause in [
             "[h264_nvenc @ 0] OpenEncodeSessionEx failed: incompatible client key (21)",
             "[h264_nvenc @ 0] OpenEncodeSessionEx failed: out of memory (10)",
-            "[h264_amf @ 0] encoder->Init() failed with error AMF_OUT_OF_MEMORY",
+            "[h264_nvenc @ 0] EncodePicture failed!: encoder busy (19): (no details)",
+            "[h264_nvenc @ 0] Failed locking bitstream buffer: lock busy (20): (no details)",
+            "[h264_qsv @ 0] Error during encoding: device lost (-17)",
             "[d3d11va @ 0] Device removed: 0x887A0005",
             "[AVHWDeviceContext @ 0] DXGI_ERROR_DEVICE_RESET",
         ] {
@@ -1473,11 +1567,57 @@ mod tests {
         let capture = format!("[gfxcapture @ 0] Failed to capture frame: access lost\n{AMF_NOTHING_ENCODED}");
         let frames = "ffmpeg exited with code -1: [vost#0:0/h264_amf @ 0] Error submitting video frame\n\
             frame=  412 fps= 60 q=-0.0 size=    2048KiB time=00:00:06.86";
-        let busy = format!("[h264_amf @ 0] Init() failed: out of memory\n{AMF_NOTHING_ENCODED}");
+        let busy = format!("[h264_nvenc @ 0] EncodePicture failed!: encoder busy (19)\n{AMF_NOTHING_ENCODED}");
         for message in [capture.as_str(), frames, busy.as_str()] {
             let four = [message; 4];
             assert_eq!(actions(false, &four), ordinary_chain(), "{message}");
         }
+    }
+
+    /// A capture that died before its first frame, with NVENC: the encoder was never opened
+    /// ("before EOF"), and the encoder task's end lines follow from that.
+    const NVENC_INPUT_ENDED: &str = "ffmpeg exited with code -22: \
+        [vost#0:0/h264_nvenc @ 0] [enc:h264_nvenc @ 0] Could not open encoder before EOF\n\
+        [vost#0:0/h264_nvenc @ 0] Task finished with error: Invalid argument\n\
+        [vost#0:0/h264_nvenc @ 0] Terminating thread with error: Invalid argument\n\
+        [out#0/segment @ 0] Nothing was written into output file, because at least one of its streams received no packets.\n\
+        frame=    0 fps=0.0 q=0.0 Lsize=N/A time=N/A bitrate=N/A speed=N/A elapsed=0:00:00.40";
+    /// Zero frames, but no line from the encoder or its filters says why.
+    const UNKNOWN_NOTHING_ENCODED: &str = "ffmpeg exited with code -1: something unforeseen happened\n\
+        [out#0/segment @ 0] Output file is empty, nothing was encoded\n\
+        frame=    0 fps=0.0 q=0.0 Lsize=N/A time=N/A bitrate=N/A speed=N/A elapsed=0:00:00.70\n\
+        Conversion failed!";
+
+    #[test]
+    fn zero_frames_without_an_error_from_the_encoder_or_its_filters_take_the_1_1_2_route() {
+        let early = Duration::from_millis(800);
+        for message in [NVENC_INPUT_ENDED, UNKNOWN_NOTHING_ENCODED] {
+            assert!(!pipeline_failed(&VideoEncoder::Nvenc, early, message), "{message}");
+            assert_eq!(actions(false, &[message; 4]), ordinary_chain(), "{message}");
+        }
+    }
+
+    #[test]
+    fn an_error_from_the_encoder_or_its_filters_names_the_pipeline() {
+        // The field report: the encoder's own task ended with an error, no capture error.
+        assert!(pipeline_error(AMF_NOTHING_ENCODED));
+        // Opening the encoder failed (also with "before EOF" afterwards).
+        let init = "[h264_amf @ 0] encoder->Init() failed with error 4\n\
+            [vost#0:0/h264_amf @ 0] Could not open encoder before EOF";
+        assert!(pipeline_error(init));
+        // The path's filters failed.
+        for line in [
+            "[Parsed_vpp_amf_3 @ 0] Failed to configure output pad on Parsed_vpp_amf_3",
+            "Impossible to convert between the formats supported by the filter 'Parsed_fps_2' and the filter 'auto_scale_1'",
+            "[vf#0:0 @ 0] Error reinitializing filters!",
+            "[Parsed_hwmap_1 @ 0] Failed to map frame: -40",
+            "[vost#0:0 @ 0] Unknown encoder 'x'",
+        ] {
+            assert!(pipeline_error(&format!("{line}\n[vost#0:0/h264_amf @ 0] Could not open encoder before EOF")), "{line}");
+        }
+        // Not: the input ended, and lines that only follow from that; unknown text.
+        assert!(!pipeline_error(NVENC_INPUT_ENDED));
+        assert!(!pipeline_error(UNKNOWN_NOTHING_ENCODED));
     }
 
     #[test]
@@ -1536,8 +1676,79 @@ mod tests {
                 lock(&p).push(c.clone());
                 probe.clone()
             }),
+            retired: Arc::default(),
         };
         (remember, writes, probes)
+    }
+
+    #[test]
+    fn a_cpu_step_is_remembered_only_on_a_definite_failure_of_the_hardware_probe() {
+        use {InputPath::*, RateControl::*, VideoEncoder::*};
+        let trial = StepTrial::Remember { from: choice(Nvenc, Direct, Quality) };
+        let cpu = choice(Cpu, Download, Constant);
+        // Every outcome but a definite failure keeps the CPU for this run only.
+        for outcome in [
+            Ok(()),
+            Err("exit code -22; [h264_nvenc @ 0] OpenEncodeSessionEx failed: incompatible client key (21)".to_string()),
+            Err("exit code -22; [h264_nvenc @ 0] OpenEncodeSessionEx failed: out of memory (10)".to_string()),
+            Err("exit code -5; [h264_qsv @ 0] Error during encoding: device lost (-17)".to_string()),
+            Err("no result within 10 s; no exit code; no output".to_string()),
+            Err("cancelled".to_string()),
+            Err("exit code -22; [h264_nvenc @ 0] InitializeEncoder failed: invalid param (8) | Error while opening encoder".to_string()),
+            Err("could not start ffmpeg: ffmpeg error: cannot start C:\\x\\ffmpeg.exe".to_string()),
+        ] {
+            let (remember, writes, probes) = remember_spy(outcome.clone());
+            persist_step(&trial, Some(&remember), &cpu).unwrap().join().unwrap();
+            assert_eq!(*lock(&probes), [choice(Nvenc, Download, Quality)], "{outcome:?}");
+            assert!(lock(&writes).is_empty(), "{outcome:?}");
+        }
+        // A definite failure of the encoder on the download path: remembered.
+        let failed = "exit code -1; [vost#0:0/h264_nvenc @ 0] Task finished with error: Function not implemented";
+        let (remember, writes, _) = remember_spy(Err(failed.into()));
+        persist_step(&trial, Some(&remember), &cpu).unwrap().join().unwrap();
+        assert_eq!(*lock(&writes), std::slice::from_ref(&cpu));
+    }
+
+    #[test]
+    fn a_step_of_a_retired_encoder_choice_writes_nothing() {
+        // The user switched FFmpeg (or the cache key changed) after the step began.
+        use {InputPath::*, RateControl::*, VideoEncoder::*};
+        let (remember, writes, _) = remember_spy(Err("exit code -1; fails".into()));
+        remember.retired.store(true, Ordering::SeqCst);
+        let trial = StepTrial::Remember { from: choice(Amf, Direct, Quality) };
+        assert!(persist_step(&trial, Some(&remember), &choice(Amf, Download, Quality)).is_none());
+        persist_step(&trial, Some(&remember), &choice(Cpu, Download, Constant)).unwrap().join().unwrap();
+        assert!(lock(&writes).is_empty());
+    }
+
+    /// A segment list holding `text`.
+    fn list_with(dir: &Path, text: &str) -> PathBuf {
+        let list = dir.join("video-000000.csv");
+        std::fs::write(&list, text).unwrap();
+        list
+    }
+
+    #[test]
+    fn a_step_is_proven_by_3_s_and_one_closed_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("none.csv");
+        let partial = list_with(dir.path(), "v_000000.ts,0.000000,1.0");
+        let ms = Duration::from_millis;
+        assert!(!recorded(ms(3000), &missing));
+        assert!(!recorded(ms(3000), &partial), "an unfinished line is no closed segment");
+        let closed = list_with(dir.path(), "v_000000.ts,0.000000,1.000000\n");
+        assert!(!recorded(ms(2900), &closed));
+        assert!(recorded(ms(3000), &closed));
+    }
+
+    #[test]
+    fn a_stopped_run_that_produced_output_ends_a_series_of_pipeline_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("none.csv");
+        let closed = list_with(dir.path(), "v_000000.ts,0.000000,1.000000\n");
+        assert!(!produced_output(Duration::from_millis(800), &empty));
+        assert!(produced_output(Duration::from_millis(800), &closed));
+        assert!(produced_output(PIPELINE_FAILURE_WINDOW, &empty));
     }
 
     fn choice(encoder: VideoEncoder, path: InputPath, mode: RateControl) -> Choice {

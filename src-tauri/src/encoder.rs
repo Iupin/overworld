@@ -8,9 +8,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,7 +18,6 @@ use windows::core::Interface;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
 };
-use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use crate::recorder::command::{bitrate_kbps, codec_args, quality_level, video_filters};
 use crate::types::VideoEncoder::{Amf, Cpu, Nvenc, Qsv};
@@ -174,7 +171,13 @@ impl From<std::result::Result<(), String>> for ProbeResult {
         match result {
             Ok(()) => ProbeResult::Works,
             Err(reason) if reason.starts_with(TIMED_OUT) => ProbeResult::TimedOut,
-            Err(reason) if reason == CANCELLED || is_transient_failure(&reason) => ProbeResult::Transient,
+            Err(reason)
+                if reason == CANCELLED
+                    || reason.starts_with(COULD_NOT_START)
+                    || is_transient_failure(&reason) =>
+            {
+                ProbeResult::Transient
+            }
             Err(reason) if is_encoder_rejection(&reason) => ProbeResult::Rejected,
             Err(_) => ProbeResult::Failed,
         }
@@ -185,17 +188,30 @@ impl From<std::result::Result<(), String>> for ProbeResult {
 const TIMED_OUT: &str = "no result within";
 /// A probe's failure reason when it was cancelled (see [`run_probe`]).
 const CANCELLED: &str = "cancelled";
+/// How a probe's failure reason begins when ffmpeg could not be started (see [`run_probe`]).
+const COULD_NOT_START: &str = "could not start ffmpeg";
 
 /// Lower-case markers of failures that are not the fault of the encoder or its input path:
 /// the encoder session could not be opened (NVENC's `OpenEncodeSessionEx`, e.g. the session
-/// limit, "incompatible client key"), memory ran out, or the D3D device was removed, hung or
-/// reset (`DXGI_ERROR_DEVICE_REMOVED` 887a0005, `_HUNG` 887a0006, `_RESET` 887a0007).
-const TRANSIENT_MARKERS: [&str; 16] = [
+/// limit, "incompatible client key"), the encoder or a lock was busy, memory ran out, or the
+/// device was removed, hung, reset or lost.
+///
+/// Wording: NVENC's "out of memory", "incompatible client key", "encoder busy", "lock busy"
+/// and QSV's "device lost" are in the pinned build's own error tables (checked in the
+/// binary). The DXGI/HRESULT codes (`DXGI_ERROR_DEVICE_REMOVED` 887a0005, `_HUNG` 887a0006,
+/// `_RESET` 887a0007, `E_OUTOFMEMORY` 8007000e) and the spelled-out device words are not
+/// confirmed from ffmpeg's sources: matched if they appear, never relied on. AMF reports its
+/// results as numbers (`… failed with error %d`), which are not matched: an AMF failure keeps
+/// the safe default of the rest of the classification (see `supervisor::pipeline_failed`).
+const TRANSIENT_MARKERS: [&str; 19] = [
     "openencodesessionex",
     "incompatible client key",
+    "encoder busy",
+    "lock busy",
     "out of memory",
     "out_of_memory",
     "cannot allocate memory",
+    "8007000e",
     "887a0005",
     "887a0006",
     "887a0007",
@@ -243,10 +259,15 @@ struct Selection {
     cacheable: bool,
 }
 
-/// How long the probes of one encoder may take in all: a probe of an encoder starts only
-/// while its earlier probes took less. With [`PROBE_TIMEOUT`] per probe, an encoder takes
-/// under 20 s (the CPU encoder, one probe, at most 10 s), so probing ends within 70 s; a
-/// probe that times out ends its encoder's probes, so hangs cost at most 4 × 10 s = 40 s.
+/// How long the probes of one encoder may take in all, not counting its first probe that
+/// timed out: a probe of an encoder starts only while its earlier probes took less. The
+/// first timeout of an encoder (a cold start at login) leaves it its next probes; a second
+/// timeout ends its probes.
+///
+/// Bound, with [`PROBE_TIMEOUT`] per probe: a hardware encoder takes under 30 s (its first
+/// timeout, 10 s, plus probes that start while under 10 s have been used, the last of them
+/// up to 10 s), the CPU encoder (one probe) at most 10 s: **under 100 s in all**. When every
+/// probe hangs: two timeouts per hardware encoder and one for the CPU, **70 s**.
 const ENCODER_PROBE_BUDGET: Duration = PROBE_TIMEOUT;
 
 fn select_detailed<R: Into<ProbeResult>>(
@@ -256,17 +277,26 @@ fn select_detailed<R: Into<ProbeResult>>(
     // A probe timed out or an encoder was cut short: what follows is no settled answer.
     let mut unsettled = false;
     for e in CANDIDATES {
-        let started = Instant::now();
+        // Time `e`'s probes took, without its first timed-out probe.
+        let mut spent = Duration::ZERO;
+        let mut timeouts = 0;
         // A faster path of `e` failed for a reason that may pass.
         let mut faster_failed_transiently = false;
         'paths: for &path in paths_for(&e) {
             let mut cacheable = true;
             for &mode in modes_to_try(&e) {
-                if started.elapsed() >= budget {
+                if spent >= budget {
                     unsettled = true;
                     break 'paths;
                 }
-                match probe(e.clone(), path, mode).into() {
+                let started = Instant::now();
+                let result = probe(e.clone(), path, mode).into();
+                let took = started.elapsed();
+                match result {
+                    ProbeResult::TimedOut if timeouts == 0 => {}
+                    _ => spent += took,
+                }
+                match result {
                     ProbeResult::Works => {
                         let cacheable = cacheable && !faster_failed_transiently && !unsettled;
                         let choice = Choice { encoder: e, path, mode };
@@ -274,9 +304,12 @@ fn select_detailed<R: Into<ProbeResult>>(
                     }
                     ProbeResult::Rejected => {}
                     ProbeResult::TimedOut => {
-                        // A hang is rarely path-specific: the next encoder.
                         unsettled = true;
-                        break 'paths;
+                        timeouts += 1;
+                        if timeouts >= 2 {
+                            // Hung twice: the next encoder.
+                            break 'paths;
+                        }
                     }
                     ProbeResult::Transient => {
                         cacheable = false;
@@ -294,9 +327,9 @@ fn select_detailed<R: Into<ProbeResult>>(
 /// paths ([`paths_for`], fastest first) in one of its modes. Per encoder each path is tried
 /// in the quality mode, then with constant bitrate, before the next path; every path of an
 /// encoder before the next encoder, so a hardware encoder on a slower path beats the CPU
-/// encoder. A probe that times out, or an encoder whose probes took [`ENCODER_PROBE_BUDGET`],
-/// ends that encoder's probes. `probe` returns a `bool` or the `Result` of
-/// [`probe_with_reason`].
+/// encoder. An encoder's second probe that times out, or its probes having taken
+/// [`ENCODER_PROBE_BUDGET`] (its first timeout not counted), ends that encoder's probes.
+/// `probe` returns a `bool` or the `Result` of [`probe_with_reason`].
 pub fn select<R: Into<ProbeResult>>(
     probe: impl Fn(VideoEncoder, InputPath, RateControl) -> R,
 ) -> Option<Choice> {
@@ -406,14 +439,9 @@ fn run_probe(
     cancel: Option<&AtomicBool>,
 ) -> Result<(), String> {
     let cancelled = || cancel.is_some_and(|c| c.load(Ordering::SeqCst));
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .spawn()
-        .map_err(|e| format!("could not start ffmpeg: {e}"))?;
+    // In the app's kill-on-close job: a probe never outlives the app.
+    let mut child = crate::recorder::child::spawn_probe(program, args)
+        .map_err(|e| format!("{COULD_NOT_START}: {e}"))?;
     let reader = child.stderr.take().map(|mut pipe| {
         thread::spawn(move || {
             let mut bytes = Vec::new();
@@ -514,6 +542,17 @@ pub fn cache_choice(cache_file: &Path, driver_version: &str, choice: &Choice) {
         return;
     }
     let _ = write_cache(cache_file, &cache_of(driver_version, choice));
+}
+
+/// [`cache_choice`] under `key` (the key when the choice was made), only if `key` is still
+/// the key of the moment (`now`: the same graphics driver, app and FFmpeg) and known. True
+/// if it was written (or a write was attempted).
+pub fn cache_choice_if_current(cache_file: &Path, key: &str, now: &str, choice: &Choice) -> bool {
+    if key.is_empty() || key != now {
+        return false;
+    }
+    cache_choice(cache_file, key, choice);
+    true
 }
 
 fn cache_of(driver_version: &str, choice: &Choice) -> EncoderCache {
@@ -747,20 +786,26 @@ mod tests {
 
     /// Failures that say nothing about the encoder or its path: the session could not be
     /// opened (the session limit, a busy GPU), memory ran out, the device was removed or
-    /// reset, the probe was cancelled.
-    const TRANSIENT: [&str; 6] = [
-        "exit code -22; [h264_nvenc @ 0] OpenEncodeSessionEx failed: incompatible client key (21) | Error while opening encoder",
-        "exit code -22; [h264_nvenc @ 0] OpenEncodeSessionEx failed: out of memory (10)",
-        "exit code -1; [h264_amf @ 0] encoder->Init() failed with error AMF_OUT_OF_MEMORY",
+    /// reset, the probe was cancelled, ffmpeg could not be started. The NVENC texts ("out of
+    /// memory", "incompatible client key", "encoder busy", "lock busy") and QSV's "device
+    /// lost" are in the pinned build's error tables; the HRESULT lines are assumed wording.
+    const TRANSIENT: [&str; 9] = [
+        "exit code -22; [h264_nvenc @ 0] OpenEncodeSessionEx failed: incompatible client key (21): (no details) | Error while opening encoder",
+        "exit code -22; [h264_nvenc @ 0] OpenEncodeSessionEx failed: out of memory (10): (no details)",
+        "exit code -11; [h264_nvenc @ 0] EncodePicture failed!: encoder busy (19): (no details)",
+        "exit code -11; [h264_nvenc @ 0] Failed locking bitstream buffer: lock busy (20): (no details)",
+        "exit code -5; [h264_qsv @ 0] Error during encoding: device lost (-17)",
         "exit code -5; [d3d11va @ 0] Device removed: 0x887A0005 | Error while opening encoder",
-        "exit code -5; [AVHWDeviceContext @ 0] D3D11 device lost (DXGI_ERROR_DEVICE_HUNG)",
+        "exit code -12; [AVHWDeviceContext @ 0] Could not create the texture (8007000e)",
         "cancelled",
+        "could not start ffmpeg: The system cannot find the file specified. (os error 2)",
     ];
 
     #[test]
     fn transient_failures_are_told_apart_from_failures_of_the_encoder_or_path() {
         for reason in TRANSIENT {
-            assert!(reason == CANCELLED || is_transient_failure(reason), "{reason}");
+            let not_run = reason == CANCELLED || reason.starts_with(COULD_NOT_START);
+            assert!(not_run || is_transient_failure(reason), "{reason}");
             assert!(!is_encoder_rejection(reason), "a passing failure is no rejection: {reason}");
             assert_eq!(ProbeResult::from(Err::<(), _>(reason.to_string())), ProbeResult::Transient, "{reason}");
         }
@@ -794,23 +839,74 @@ mod tests {
         }
     }
 
+    const HUNG: &str = "no result within 10 s; no exit code; no output";
+
     #[test]
-    fn a_probe_that_times_out_ends_its_encoders_probes_and_nothing_is_cached() {
+    fn one_hung_probe_leaves_the_encoder_one_more_probe_and_nothing_is_cached() {
+        // A cold first probe at Windows login: the next one of the same encoder is warm.
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("encoder.json");
+        let cold = |e: VideoEncoder, p: InputPath, r: RateControl| -> std::result::Result<(), String> {
+            match (e, p, r) {
+                (Nvenc, Direct, Quality) => Err(HUNG.into()),
+                (Nvenc, Direct, Constant) => Ok(()),
+                _ => Err("not here".into()),
+            }
+        };
+        assert_eq!(cached_or_select(&cache, "1.0", cold), Some(choice(Nvenc, Direct, Constant)));
+        assert!(!cache.exists(), "a hang proves nothing: probe again next start");
+    }
+
+    #[test]
+    fn after_one_hang_the_encoders_other_paths_are_still_probed() {
+        let calls = RefCell::new(Vec::new());
+        let chosen = select(|e: VideoEncoder, p: InputPath, r: RateControl| -> std::result::Result<(), String> {
+            calls.borrow_mut().push((e.clone(), p, r));
+            match (e, p, r) {
+                (Nvenc, Direct, Quality) => Err(HUNG.into()),
+                (Nvenc, Download, Quality) => Ok(()),
+                _ => Err("exit code -1; this path fails".into()),
+            }
+        });
+        assert_eq!(chosen, Some(choice(Nvenc, Download, Quality)));
+        assert_eq!(calls.into_inner().len(), 3);
+    }
+
+    #[test]
+    fn the_first_hang_does_not_use_up_the_encoders_probe_time() {
+        // The hang takes longer than the budget (as a real timeout takes the whole 10 s).
+        let probe = |e: VideoEncoder, p: InputPath, r: RateControl| -> std::result::Result<(), String> {
+            match (e, p, r) {
+                (Nvenc, Direct, Quality) => {
+                    thread::sleep(Duration::from_millis(80));
+                    Err(HUNG.into())
+                }
+                (Nvenc, Direct, Constant) => Ok(()),
+                _ => Err("not here".into()),
+            }
+        };
+        let chosen = select_detailed(probe, Duration::from_millis(60)).unwrap();
+        assert_eq!(chosen.choice, choice(Nvenc, Direct, Constant));
+        assert!(!chosen.cacheable);
+    }
+
+    #[test]
+    fn a_second_hang_ends_that_encoders_probes_and_nothing_is_cached() {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path().join("encoder.json");
         let calls = RefCell::new(Vec::new());
         let hangs = |e: VideoEncoder, p: InputPath, r: RateControl| -> std::result::Result<(), String> {
             calls.borrow_mut().push((e.clone(), p, r));
             match e {
-                Nvenc => Err("no result within 10 s; no exit code; no output".into()),
+                Nvenc => Err(HUNG.into()),
                 Cpu => Ok(()),
                 _ => Err("exit code -40; Unknown encoder".into()),
             }
         };
         assert_eq!(cached_or_select(&cache, "1.0", hangs), Some(choice(Cpu, Download, Constant)));
         let nvenc: Vec<_> = calls.into_inner().into_iter().filter(|(e, _, _)| *e == Nvenc).collect();
-        assert_eq!(nvenc, [(Nvenc, Direct, Quality)], "a hang is rarely path-specific");
-        assert!(!cache.exists(), "a hang proves nothing: probe again next start");
+        assert_eq!(nvenc, [(Nvenc, Direct, Quality), (Nvenc, Direct, Constant)]);
+        assert!(!cache.exists());
     }
 
     #[test]
@@ -929,6 +1025,20 @@ mod tests {
         let other = dir.path().join("none.json");
         cache_choice(&other, "", &choice(Cpu, Download, Constant));
         assert!(!other.exists());
+    }
+
+    #[test]
+    fn a_step_is_cached_only_under_the_key_of_the_moment() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("encoder.json");
+        let step = choice(Nvenc, Download, Quality);
+        // The driver changed since the step began: nothing is written.
+        assert!(!cache_choice_if_current(&cache, "1.0|app 1", "2.0|app 1", &step));
+        assert!(!cache.exists());
+        assert!(!cache_choice_if_current(&cache, "", "", &step));
+        assert!(!cache.exists());
+        assert!(cache_choice_if_current(&cache, "1.0|app 1", "1.0|app 1", &step));
+        assert_eq!(cached_or_select(&cache, "1.0|app 1", |_, _, _| true), Some(step));
     }
 
     #[test]

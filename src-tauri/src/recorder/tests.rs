@@ -435,6 +435,32 @@ fn switching_ffmpeg_uses_the_new_exe_and_its_encoder_choice_from_the_next_start(
     assert!(matches!(err, Err(AppError::Ffmpeg(_))), "{err:?}");
 }
 
+/// A step that began with the old FFmpeg must not write its choice over the new FFmpeg's.
+#[test]
+fn switching_ffmpeg_retires_the_old_choices_cache_writes() {
+    use crate::encoder::{Choice, InputPath};
+    let root = tempfile::tempdir().unwrap();
+    let retired = Arc::new(AtomicBool::new(false));
+    let deps = RecorderDeps {
+        ffmpeg: ffmpeg_exe(),
+        buffer_root: root.path().join("buffer"),
+        encoder: VideoEncoder::Nvenc,
+        rate_control: RateControl::Quality,
+        path: InputPath::Direct,
+        remember: Some(RememberChoice {
+            write: Arc::new(|_: &Choice| {}),
+            probe: Arc::new(|_: &Choice| Ok(())),
+            retired: retired.clone(),
+        }),
+        modes: (CaptureMode::Window, AudioMode::Process),
+        quality_reprobe: None,
+    };
+    let recorder = Recorder::with_parts(deps, RecordSource::Lavfi, Arc::new(ToneAudio), |_| {});
+    assert!(!retired.load(Ordering::SeqCst));
+    recorder.begin_ffmpeg_switch(&root.path().join("new-ffmpeg.exe"));
+    assert!(retired.load(Ordering::SeqCst));
+}
+
 /// No encoder works with the new FFmpeg: recording stays off with a message saying so.
 #[test]
 fn switching_to_an_ffmpeg_without_a_working_encoder_says_so_at_the_next_start() {
@@ -1936,6 +1962,7 @@ fn a_path_that_encodes_nothing_steps_down_fast_and_the_working_path_is_remembere
         remember: Some(RememberChoice {
             write: Arc::new(move |choice: &Choice| lock(&sink).push(choice.clone())),
             probe: Arc::new(|choice: &Choice| panic!("no probe for a hardware step: {choice:?}")),
+            retired: Arc::default(),
         }),
         modes: (CaptureMode::Window, AudioMode::Process),
         quality_reprobe: None,
@@ -2001,6 +2028,7 @@ fn a_failure_after_frames_falls_back_to_cpu_for_this_run_only_and_remembers_noth
                 lock(&probes).push(format!("probe {c:?}"));
                 Err("fails".into())
             }),
+            retired: Arc::default(),
         }),
         modes: (CaptureMode::Window, AudioMode::Process),
         quality_reprobe: None,

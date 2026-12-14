@@ -1291,8 +1291,8 @@ pub struct RecorderInit {
 }
 
 /// Chooses the encoder (cached for this driver and app version, else probed, which takes
-/// under 70 s, at most 40 s of it for hung probes; see `encoder::select`), logging the choice and every rejected encoder with its reason, then
-/// creates the recorder. With no working encoder the status becomes `Failed`
+/// under 100 s, at most 70 s when probes hang; see `encoder::select`), logging the choice
+/// and every rejected encoder with its reason, then creates the recorder. With no working encoder the status becomes `Failed`
 /// ([`NO_ENCODER_MESSAGE`]), no recorder is created, and the engine probes again at the
 /// next game start (see [`Engine::set_reprobe`]). Call on a background thread.
 pub fn init_recorder(engine: &Arc<Engine<Recorder>>, init: RecorderInit) {
@@ -1352,7 +1352,8 @@ fn choose_encoder(
     init: &RecorderInit,
 ) -> Option<(crate::recorder::EncoderSetup, (crate::types::CaptureMode, crate::types::AudioMode))> {
     let driver = encoder::gpu_driver_version();
-    let key = encoder::cache_key(&driver, &format!("{} ffmpeg {}", init.app_version, init.ffmpeg_version));
+    let versions = format!("{} ffmpeg {}", init.app_version, init.ffmpeg_version);
+    let key = encoder::cache_key(&driver, &versions);
     if driver.is_empty() {
         applog::warn("GPU driver version unknown: probing encoders without the cache");
     }
@@ -1365,7 +1366,11 @@ fn choose_encoder(
             let outcome = encoder::ProbeResult::from(Err::<(), _>(reason.clone()));
             let what = match (mode, outcome) {
                 (_, encoder::ProbeResult::TimedOut) => {
-                    "a test encode that hung (skipping its other paths; probing again next start)"
+                    if mode == RateControl::Quality {
+                        lock(&transient).push((encoder::ffmpeg_name(e.clone()), path));
+                    }
+                    "a test encode that hung (a second hang ends this encoder's tests; \
+                     nothing is cached, so the next start tests again)"
                 }
                 (RateControl::Quality, encoder::ProbeResult::Rejected) => {
                     "its quality mode (trying constant bitrate next)"
@@ -1445,7 +1450,16 @@ fn choose_encoder(
                     ));
                     return;
                 }
-                encoder::cache_choice(&cache, &key, choice);
+                // The key of the moment: a driver changed since the choice was made (an
+                // update while Overworld runs) makes the step say nothing about the new one.
+                let now = encoder::cache_key(&encoder::gpu_driver_version(), &versions);
+                if !encoder::cache_choice_if_current(&cache, &key, &now, choice) {
+                    applog::info(&format!(
+                        "not remembering {}: the graphics driver changed since the step began",
+                        choice.describe()
+                    ));
+                    return;
+                }
                 applog::info(&format!(
                     "remembered {} for this graphics driver and app version: later starts begin \
                      with it (delete encoder.json in the data folder to test the encoders again)",
@@ -1455,6 +1469,8 @@ fn choose_encoder(
             probe: Arc::new(move |choice: &encoder::Choice| {
                 encoder::probe_with_reason(&ffmpeg, choice.encoder.clone(), choice.path, choice.mode)
             }),
+            // Set by the recorder when the user switches FFmpeg.
+            retired: Arc::default(),
         }
     };
     let setup = crate::recorder::EncoderSetup {

@@ -78,6 +78,10 @@ pub struct RememberChoice {
     /// is probed, and the step is written only if that fails too. Blocks up to the probe's
     /// timeout; run off the session thread.
     pub probe: ProbeChoice,
+    /// Set once the FFmpeg this choice was made for is no longer the recorder's (the user
+    /// switched FFmpeg, see [`Recorder::begin_ffmpeg_switch`]): a step that began before
+    /// writes nothing, so it cannot put the old FFmpeg's choice over the new one's cache.
+    pub retired: Arc<AtomicBool>,
 }
 
 /// See [`RememberChoice::probe`]: `Err` holds the failure reason.
@@ -336,7 +340,10 @@ impl Recorder {
     pub fn begin_ffmpeg_switch(&self, ffmpeg: &Path) {
         let _control = lock(&self.inner.control);
         self.cancel_reprobe();
-        *lock(&self.inner.setup) = Setup::Switching(ffmpeg.to_path_buf());
+        let old = std::mem::replace(&mut *lock(&self.inner.setup), Setup::Switching(ffmpeg.to_path_buf()));
+        if let Setup::Ready(EncoderSetup { remember: Some(remember), .. }) = old {
+            remember.retired.store(true, Ordering::SeqCst);
+        }
     }
 
     /// The encoders of the new FFmpeg were chosen (`None`: none works with it). What the

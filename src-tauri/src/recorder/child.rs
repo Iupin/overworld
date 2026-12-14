@@ -260,6 +260,12 @@ pub(crate) fn spawn_piped(ffmpeg: &Path, args: &[String], extra_flags: u32) -> R
     spawn_with(ffmpeg, args, None, Stdio::null(), Stdio::piped(), extra_flags)
 }
 
+/// Like [`spawn_piped`], but stdout discarded: for the encoder probes, so that a probe that
+/// hangs is killed with the app (the probe's own timeout kills it before that).
+pub(crate) fn spawn_probe(ffmpeg: &Path, args: &[String]) -> Result<Child> {
+    spawn_with(ffmpeg, args, None, Stdio::null(), Stdio::null(), 0)
+}
+
 /// Spawns with no console window, stdout discarded and stderr piped. The process is
 /// created suspended, put in the app's kill-on-close job and only then resumed, so ffmpeg
 /// never runs outside the job.
@@ -567,6 +573,17 @@ mod tests {
         ] {
             assert!(!is_notable(line), "{line}");
         }
+    }
+
+    #[test]
+    #[ignore = "runs the bundled ffmpeg"]
+    fn encoder_probes_run_in_the_kill_on_close_job() {
+        let mut child = spawn_probe(&ffmpeg_exe(), &endless()).unwrap();
+        let pid = child.id();
+        assert!(in_app_job(pid), "a probe must not outlive the app");
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(!process_alive(pid));
     }
 
     #[test]
