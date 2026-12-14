@@ -206,7 +206,7 @@ p2("p2-export-name-hint-bright-1280", "theme=bright&draft=1", {
 p2("p2-split-blocked-bright-1280", "theme=bright&draft=1", {
   actions: [videoReady, evaluate("document.querySelectorAll('[data-segment]')[0].setAttribute('data-shot', 'first')"), click("[data-shot=first]"), press("End"), wait(500)],
 });
-p2("p2-discard-confirm-dark-1280", "theme=dark&draft=1", { actions: [videoReady, click(".ow-editor-draft-discard"), wait(500)] });
+p2("p2-discard-confirm-dark-1280", "theme=dark&draft=1", { actions: [videoReady, { do: "clickText", selector: ".ow-editor-actions button", text: "Discard changes" }, wait(500)] });
 p2("p2-segment-menu-bright-1280", "theme=bright&draft=1", { actions: [videoReady, { do: "rightclick", selector: '[data-segment="s-c"]', fx: 0.4, fy: 0.5 }, wait(400)] });
 p2("p2-unchanged-default-960", "theme=default", { width: 960, actions: [videoReady, ...seconds(5), wait(900)] });
 p2("p2-draft-segment-960", "theme=dark&draft=1", { width: 960, actions: [videoReady, click('[data-segment="s-a"]'), wait(900)] });

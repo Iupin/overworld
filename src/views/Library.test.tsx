@@ -408,6 +408,8 @@ describe("Library", () => {
     await user.click(screen.getByRole("menuitem", { name: "Edit" }));
     await user.click(screen.getByRole("button", { name: "Back" }));
     expect(screen.getByText("Edit saved as a draft")).toBeInTheDocument();
+    // Not inside the library section: its other content is hidden (visibility) under the Player.
+    expect(screen.getByText("Edit saved as a draft").closest(".ow-library")).toBeNull();
   });
 
   it("says plainly when the edit could not be kept as a draft", async () => {
@@ -447,6 +449,7 @@ describe("Library", () => {
     expect(screen.getByRole("article", { name: "Chase (edited)" })).toBeInTheDocument();
     expect(screen.getByRole("article", { name: "Chase" })).toBeInTheDocument();
     expect(screen.getByText("Edited clip saved")).toBeInTheDocument();
+    expect(screen.getByText("Edited clip saved").closest(".ow-library")).toBeNull();
   });
 
   it("after a replacing export: the clip is updated in place and opens in the Player", async () => {

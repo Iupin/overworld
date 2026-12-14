@@ -729,17 +729,6 @@
   font-size: var(--ow-fs-xs);
   white-space: nowrap;
 }
-.ow-editor-draft-discard {
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--ow-accent);
-  font: inherit;
-  font-weight: 650;
-  cursor: pointer;
-  text-decoration: underline;
-  text-underline-offset: 2px;
-}
 .ow-editor-draft-close.ow-icon-button {
   width: 22px;
   height: 22px;

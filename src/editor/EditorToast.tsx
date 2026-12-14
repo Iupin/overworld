@@ -1,9 +1,10 @@
 // A short toast for what the Editor did once it is gone (an export finished, the edit was kept
 // as a draft). Shown by the Library; goes away by itself, its time running only while the
 // window is shown (one finished in the tray is still there to see). Styled like the app's
-// toasts, at the bottom centre so it never covers them.
+// toasts, at the bottom centre so it never covers them; rendered on the body (see below).
 
 import { useEffect, useRef } from "react";
+import { createPortal } from "react-dom";
 import { useDocumentVisible } from "../lib/visibility";
 import { CheckIcon, CloseIcon, InfoIcon } from "../components/Icons";
 
@@ -32,7 +33,9 @@ export default function EditorToast({ toast, onDone }: { toast: EditorToastMessa
   }, [toast, onDone, visible]);
 
   if (!toast) return null;
-  return (
+  // On the body, not in the Library: the Library hides its other content under the Player,
+  // which is open whenever this toast shows.
+  return createPortal(
     <div className="ow-toasts ow-editor-toasts">
       <div className="ow-toast" role="status" key={toast.id}>
         <span className={toast.tone === "info" ? "ow-toast-icon ow-toast-icon-info" : "ow-toast-icon"} aria-hidden="true">
@@ -46,6 +49,7 @@ export default function EditorToast({ toast, onDone }: { toast: EditorToastMessa
           <CloseIcon size={16} />
         </button>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

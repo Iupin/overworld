@@ -252,9 +252,6 @@ function Workspace({
         {draftNotice && !unchanged && (
           <div className="ow-editor-draft" role="status">
             <span>Draft restored</span>
-            <button type="button" className="ow-editor-draft-discard" onClick={() => setDialog("discard")}>
-              Discard changes
-            </button>
             <button
               type="button"
               className="ow-icon-button ow-editor-draft-close"
