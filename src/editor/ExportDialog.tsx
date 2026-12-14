@@ -21,8 +21,11 @@ export interface ExportDialogProps {
   beforeExport?: () => Promise<unknown>;
   onClose: () => void;
   onExported: (clip: Clip, result: { replaced: boolean }) => void;
-  /** Leaves the editor (after an export that was kept as a new clip instead of replacing). */
-  onLeave?: () => void;
+  /**
+   * A replace was kept as a new clip (the original could not be recycled): leave the editor.
+   * Gets the backend's message, which names the new clip.
+   */
+  onKeptAsNew?: (message: string) => void;
 }
 
 type Phase = "form" | "running" | "cancelling" | "kept";
@@ -52,7 +55,7 @@ function isBusy(e: unknown): boolean {
   return kind === "exportInProgress" || kind === "busy" || /another export|already (running|exporting)|in progress/i.test(errorMessage(e));
 }
 
-export default function ExportDialog({ clip, media, store, beforeExport, onClose, onExported, onLeave }: ExportDialogProps) {
+export default function ExportDialog({ clip, media, store, beforeExport, onClose, onExported, onKeptAsNew }: ExportDialogProps) {
   const [name, setName] = useState(() => editedName(clip.name));
   const [touched, setTouched] = useState(false);
   const [replace, setReplace] = useState(false);
@@ -133,11 +136,12 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
   }
 
   const running = phase === "running" || phase === "cancelling";
+  const leaveKept = () => (onKeptAsNew ? onKeptAsNew(note ?? "") : onClose());
   const percent = Math.round(Math.min(Math.max(progress?.fraction ?? 0, 0), 1) * 100);
   const eta = formatEta(progress?.etaS ?? null);
 
   return (
-    <Dialog labelledBy="ow-export-title" onEscape={running ? undefined : phase === "kept" ? onLeave : onClose} className="ow-export">
+    <Dialog labelledBy="ow-export-title" onEscape={running ? undefined : phase === "kept" ? leaveKept : onClose} className="ow-export">
       <h3 id="ow-export-title" className="ow-editor-dialog-title">
         <ExportIcon size={18} />
         Export the edit
@@ -246,7 +250,7 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
 
         <div className="ow-editor-dialog-actions">
           {phase === "kept" ? (
-            <button type="button" className="ow-button ow-button-primary" onClick={onLeave ?? onClose}>
+            <button type="button" className="ow-button ow-button-primary" onClick={leaveKept}>
               Back to the clip
             </button>
           ) : running ? (

@@ -9,7 +9,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { BackIcon, CloseIcon } from "../components/Icons";
 import { errorMessage } from "../lib/errors";
 import type { Clip } from "../types";
-import { openEditor } from "./api";
+import { discardEditorDraft, openEditor } from "./api";
 import { ConfirmDialog } from "./Dialog";
 import ExportDialog from "./ExportDialog";
 import { ExportIcon } from "./icons";
@@ -38,6 +38,11 @@ export interface EditorCloseResult {
   draftKept: boolean;
   /** The user left although the edit could not be saved as a draft: why (for a notice). */
   saveError?: string;
+  /**
+   * A replacing export could not recycle the original, so the edit was saved as a new clip
+   * (the backend's message, naming it). The draft is gone; the library lists the new clip.
+   */
+  keptAsNew?: string;
 }
 
 export interface EditorProps {
@@ -51,6 +56,8 @@ export interface EditorProps {
 }
 
 type Loaded = { media: EditorClipInfo; store: EditorStore; openedWithDraft: boolean };
+
+const NOTHING_TO_EXPORT = "Nothing to export yet — make a change first";
 
 export default function Editor({ clip, onClose, onExport, onExported }: EditorProps) {
   const [loaded, setLoaded] = useState<Loaded | null>(null);
@@ -110,6 +117,17 @@ export default function Editor({ clip, onClose, onExport, onExported }: EditorPr
     onClose({ draftKept: !unchanged && (a?.hasDraft() ?? false) });
   }, [loaded, autosave, onClose]);
 
+  // The edit lives on as a new clip: the original's draft would only offer it again (the
+  // backend keeps it when the export ends in an error, as this one does).
+  const leaveKeptAsNew = useCallback(
+    async (message: string) => {
+      await autosave.current?.flush();
+      await Promise.resolve(discardEditorDraft(clip.id)).catch(() => {});
+      onClose({ draftKept: false, keptAsNew: message });
+    },
+    [autosave, clip.id, onClose],
+  );
+
   return (
     <div ref={rootRef} className="ow-editor" role="region" aria-label={`Editing ${clip.name}`} tabIndex={-1}>
       {loaded ? (
@@ -119,6 +137,7 @@ export default function Editor({ clip, onClose, onExport, onExported }: EditorPr
             media={loaded.media}
             openedWithDraft={loaded.openedWithDraft}
             onBack={() => void leave()}
+            onKeptAsNew={(message) => void leaveKeptAsNew(message)}
             onExport={onExport}
             onExported={onExported}
             beforeExport={async () => autosave.current?.flush()}
@@ -197,6 +216,7 @@ function Workspace({
   media,
   openedWithDraft,
   onBack,
+  onKeptAsNew,
   onExport,
   onExported,
   beforeExport,
@@ -205,6 +225,7 @@ function Workspace({
   media: EditorClipInfo;
   openedWithDraft: boolean;
   onBack: () => void;
+  onKeptAsNew: (message: string) => void;
   onExport?: EditorProps["onExport"];
   onExported?: EditorProps["onExported"];
   beforeExport: () => Promise<unknown>;
@@ -253,16 +274,24 @@ function Workspace({
           >
             Discard changes
           </button>
-          <button
-            type="button"
-            className="ow-button ow-button-primary"
-            disabled={unchanged}
-            data-tip={unchanged ? "Change something first" : undefined}
-            onClick={openExport}
-          >
-            <ExportIcon size={16} />
-            Export
-          </button>
+          {/* A disabled button gets no hover, so the reason's tip sits on a wrapper. */}
+          <span data-tip={unchanged ? NOTHING_TO_EXPORT : undefined} className="ow-editor-export-wrap">
+            <button
+              type="button"
+              className="ow-button ow-button-primary"
+              disabled={unchanged}
+              aria-describedby={unchanged ? "ow-editor-export-hint" : undefined}
+              onClick={openExport}
+            >
+              <ExportIcon size={16} />
+              Export
+            </button>
+          </span>
+          {unchanged && (
+            <span id="ow-editor-export-hint" className="ow-sr-only">
+              {NOTHING_TO_EXPORT}
+            </span>
+          )}
         </div>
       </Header>
       <div className="ow-editor-body">
@@ -296,7 +325,7 @@ function Workspace({
           beforeExport={beforeExport}
           onClose={() => setDialog(null)}
           onExported={(result, how) => onExported?.(result, how)}
-          onLeave={onBack}
+          onKeptAsNew={onKeptAsNew}
         />
       )}
     </>

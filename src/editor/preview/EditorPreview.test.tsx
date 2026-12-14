@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render } from "@testing-library/react";
+import { StrictMode } from "react";
 
 vi.mock("@tauri-apps/api/core", () => ({
   convertFileSrc: (path: string) => `http://asset.localhost/${encodeURIComponent(path)}`,
@@ -68,5 +69,33 @@ describe("EditorPreview", () => {
     view.unmount();
     expect(v.hasAttribute("src")).toBe(false);
     expect(load.mock.instances).toContain(v);
+  });
+
+  it("keeps its video under StrictMode's double mount (and releases it on the real unmount)", () => {
+    const store = createEditorStore(media, createProject(media));
+    const view = render(
+      <StrictMode>
+        <EditorProvider store={store}>
+          <EditorPreview media={media} />
+        </EditorProvider>
+      </StrictMode>,
+    );
+    const v = video();
+    expect(v.getAttribute("src")).toContain("asset.localhost");
+    view.unmount();
+    expect(v.hasAttribute("src")).toBe(false);
+  });
+
+  it("under StrictMode, a released source stays released", () => {
+    const store = createEditorStore(media, createProject(media));
+    act(() => releasePreviewSource(store));
+    render(
+      <StrictMode>
+        <EditorProvider store={store}>
+          <EditorPreview media={media} />
+        </EditorProvider>
+      </StrictMode>,
+    );
+    expect(video().hasAttribute("src")).toBe(false);
   });
 });

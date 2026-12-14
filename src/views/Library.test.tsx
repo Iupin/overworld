@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { Clip, Settings } from "../types";
 
@@ -31,7 +31,7 @@ vi.mock("../editor/Editor", () => ({
     onExported,
   }: {
     clip: Clip;
-    onClose: (r: { draftKept: boolean; saveError?: string }) => void;
+    onClose: (r: { draftKept: boolean; saveError?: string; keptAsNew?: string }) => void;
     onExported?: (c: Clip, r: { replaced: boolean }) => void;
   }) => (
     <div role="region" aria-label={`Editing ${clip.name}`}>
@@ -40,6 +40,12 @@ vi.mock("../editor/Editor", () => ({
       </button>
       <button type="button" onClick={() => onClose({ draftKept: false, saveError: "disk full" })}>
         Leave without saving
+      </button>
+      <button
+        type="button"
+        onClick={() => onClose({ draftKept: false, keptAsNew: "The original could not be moved; saved as a new clip, \"Chase (edited)\"." })}
+      >
+        Kept as new
       </button>
       <button type="button" onClick={() => onExported?.({ ...clip, id: 900, name: `${clip.name} (edited)` }, { replaced: false })}>
         Export as new
@@ -410,6 +416,21 @@ describe("Library", () => {
     await user.click(screen.getByRole("button", { name: "Leave without saving" }));
     const dialog = screen.getByRole("dialog", { name: "Chase" });
     expect(within(dialog).getByRole("status")).toHaveTextContent("Your edit could not be saved as a draft: disk full");
+  });
+
+  it("a replace kept as a new clip: says so (not a draft) and reloads the list", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.click(screen.getByRole("button", { name: "More actions for Chase" }));
+    await user.click(screen.getByRole("menuitem", { name: "Edit" }));
+    vi.mocked(listClips).mockClear();
+    await user.click(screen.getByRole("button", { name: "Kept as new" }));
+    expect(screen.getByText("Saved as a new clip")).toBeInTheDocument();
+    expect(screen.getByText('The original could not be moved; saved as a new clip, "Chase (edited)".')).toBeInTheDocument();
+    expect(screen.queryByText("Edit saved as a draft")).not.toBeInTheDocument();
+    const dialog = screen.getByRole("dialog", { name: "Chase" });
+    expect(within(dialog).queryByText(/kept as a draft/)).not.toBeInTheDocument();
+    await waitFor(() => expect(listClips).toHaveBeenCalled());
   });
 
   it("after an export as a new clip: toast, the new clip is listed and opens in the Player", async () => {

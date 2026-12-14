@@ -252,8 +252,17 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
         <Editor
           key={playing.id}
           clip={playing}
-          onClose={({ draftKept, saveError }) => {
+          onClose={({ draftKept, saveError, keptAsNew }) => {
             setEditing(false);
+            if (keptAsNew !== undefined) {
+              // A replace that could not recycle the original: the edit is a new clip (the
+              // backend also says library-changed; reloading here doesn't wait for it).
+              setDraftNotice(null);
+              load(listClips);
+              onMutatedRef.current?.();
+              showToast({ title: "Saved as a new clip", body: keptAsNew, tone: "info" });
+              return;
+            }
             if (saveError) setDraftNotice(`Your edit could not be saved as a draft: ${saveError}`);
             else setDraftNotice(draftKept ? "Your edit is kept as a draft; Edit picks it up again." : null);
             if (draftKept) showToast({ title: "Edit saved as a draft", body: "Edit picks it up where you left off.", tone: "info" });

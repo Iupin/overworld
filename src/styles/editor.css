@@ -929,3 +929,6 @@
   font-size: var(--ow-fs-sm);
   overflow-wrap: anywhere;
 }
+.ow-editor-export-wrap {
+  display: inline-flex;
+}

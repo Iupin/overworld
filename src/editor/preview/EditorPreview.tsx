@@ -23,6 +23,10 @@ export default function EditorPreview({ media }: { media: EditorClipInfo }) {
     const video = videoRef.current;
     if (!video) return;
     video.muted = true;
+    // The cleanup below drops the src, and React won't set an unchanged prop again: after
+    // StrictMode's development unmount/remount (or any re-run of this effect) put it back here.
+    const src = convertFileSrc(media.videoPath);
+    if (!store.getState().sourceReleased && video.getAttribute("src") !== src) video.src = src;
 
     // Created here, not rendered: an element can feed only one Web Audio source ever, and a
     // remount (or React's development double run) needs fresh ones.

@@ -96,6 +96,12 @@ describe("Editor", () => {
     render(<Editor clip={clip} onClose={() => {}} onExport={onExport} />);
     await screen.findByRole("group", { name: "Playback" });
     expect(exportButton()).toBeDisabled();
+    // A disabled button gets no hover: the tip sits on a wrapper, and the reason is its description.
+    expect(exportButton()).toHaveAccessibleDescription("Nothing to export yet — make a change first");
+    expect(exportButton().closest("[data-tip]")).toHaveAttribute(
+      "data-tip",
+      "Nothing to export yet — make a change first",
+    );
     expect(screen.getByRole("button", { name: "Discard changes" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Undo" })).toBeDisabled();
 
@@ -106,6 +112,8 @@ describe("Editor", () => {
     expect(time()).toBe("0:28.00");
     fireEvent.keyDown(document, { key: "s" });
     expect(exportButton()).toBeEnabled();
+    expect(exportButton()).not.toHaveAccessibleDescription();
+    expect(exportButton().closest("[data-tip]")).toBeNull();
     expect(screen.getByRole("button", { name: "Undo" })).toBeEnabled();
 
     await userEvent.click(exportButton());

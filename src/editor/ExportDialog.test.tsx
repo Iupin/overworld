@@ -17,7 +17,15 @@ vi.mock("./api", () => ({
   onEditorExportProgress: vi.fn(),
 }));
 
-import { cancelEditorExport, closeEditor, exportEdit, onEditorExportProgress, openEditor, saveEditorDraft } from "./api";
+import {
+  cancelEditorExport,
+  closeEditor,
+  discardEditorDraft,
+  exportEdit,
+  onEditorExportProgress,
+  openEditor,
+  saveEditorDraft,
+} from "./api";
 import Editor from "./Editor";
 import { formatEta } from "./ExportDialog";
 
@@ -231,8 +239,16 @@ describe("Export dialog", () => {
     expect(alert).toHaveTextContent("Saved as a new clip");
     expect(alert).toHaveTextContent("the edit was saved as a new clip: Run (edited 2).");
     expect(within(dialog).queryByRole("button", { name: "Export and replace" })).not.toBeInTheDocument();
+    vi.mocked(discardEditorDraft).mockClear();
     await userEvent.click(within(dialog).getByRole("button", { name: "Back to the clip" }));
-    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    // The edit lives on as the new clip: its draft on the original goes (the backend keeps it).
+    await waitFor(() =>
+      expect(onClose).toHaveBeenCalledWith({
+        draftKept: false,
+        keptAsNew: "The original could not be moved to the Recycle Bin; the edit was saved as a new clip: Run (edited 2).",
+      }),
+    );
+    expect(discardEditorDraft).toHaveBeenCalledWith(7);
   });
 
   it("formats the time left", () => {
