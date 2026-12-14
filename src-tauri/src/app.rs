@@ -1241,23 +1241,34 @@ fn refuse_if_exporting(app: &AppHandle, id: i64) -> Result<()> {
 
 /// Takes `scan_or_move` like [`no_scans_or_moves`], but waits for a clips-folder move too,
 /// for up to `limit` (then the move's busy error). For finishing an export, whose render
-/// must not be thrown away because a move is still copying.
+/// must not be thrown away because a move is still copying. While it waits, `waiting` is
+/// called about once a second, and it gives up with the cancelled error as soon as
+/// `cancelled` says so.
 fn scans_and_moves_done<'a>(
     scan_or_move: &'a Mutex<()>,
     limit: std::time::Duration,
+    cancelled: &dyn Fn() -> bool,
+    waiting: &mut dyn FnMut(),
 ) -> Result<MutexGuard<'a, ()>> {
-    let until = std::time::Instant::now() + limit;
+    let started = std::time::Instant::now();
+    let mut told = None::<std::time::Instant>;
     loop {
         match scan_or_move.try_lock() {
             Ok(guard) => return Ok(guard),
             Err(std::sync::TryLockError::Poisoned(p)) => return Ok(p.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() >= until => {
-                return Err(move_busy());
-            }
-            Err(std::sync::TryLockError::WouldBlock) => {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
+            Err(std::sync::TryLockError::WouldBlock) => {}
         }
+        if cancelled() {
+            return Err(AppError::InvalidInput(editor::export::CANCELLED_MESSAGE.into()));
+        }
+        if started.elapsed() >= limit {
+            return Err(move_busy());
+        }
+        if told.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1)) {
+            told = Some(std::time::Instant::now());
+            waiting();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
 
@@ -1363,6 +1374,9 @@ fn export_encoder(state: &AppState) -> EncoderChoice {
 pub fn editor_export(app: &AppHandle, project: &EditProject, name: &str, replace: bool) -> Result<Clip> {
     let state = state(app)?;
     let clip_editor = clip_editor(app)?;
+    if state.moving.load(Ordering::SeqCst) {
+        return Err(AppError::InvalidInput(editor::MOVE_RUNNING_MESSAGE.into()));
+    }
     let clip = state.library.get(project.clip_id)?;
     let ffmpeg = ffmpeg_path();
     let emit = |progress: editor::ExportProgress| {
@@ -1371,7 +1385,17 @@ pub fn editor_export(app: &AppHandle, project: &EditProject, name: &str, replace
     clip_editor.export(&ffmpeg, &clip, project, export_encoder(&state), &emit, |mut rendered| {
         // Before the guard: ffmpeg may take a while.
         rendered.make_thumbnail(&ffmpeg, &state.paths.thumbs_dir, name);
-        let _no_scans_or_moves = scans_and_moves_done(&state.scan_or_move, FINISH_WAIT)?;
+        // A move that was already running when the export started: wait for it (it can be
+        // cancelled), telling the dialog it is still working, just short of done.
+        let mut waiting = || {
+            emit(editor::ExportProgress { clip_id: clip.id, fraction: 0.999, eta_s: None });
+        };
+        let _no_scans_or_moves = scans_and_moves_done(
+            &state.scan_or_move,
+            FINISH_WAIT,
+            &|| clip_editor.cancel_requested(),
+            &mut waiting,
+        )?;
         let context = FinishContext {
             library: &state.library,
             ffmpeg: &ffmpeg,
@@ -1644,6 +1668,34 @@ mod save_guard_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn finishing_waits_for_a_move_and_can_be_cancelled_meanwhile() {
+        use std::sync::atomic::AtomicBool;
+        let gate = Mutex::new(());
+        // Free: taken at once, nobody told to wait.
+        let mut told = 0;
+        drop(super::scans_and_moves_done(&gate, std::time::Duration::from_secs(5), &|| false, &mut || told += 1).unwrap());
+        assert_eq!(told, 0);
+        // Held by a move: the dialog hears about the wait; a cancel ends it.
+        let held = gate.lock().unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut told = 0;
+        let started = std::time::Instant::now();
+        let result = super::scans_and_moves_done(
+            &gate,
+            std::time::Duration::from_secs(60),
+            &|| started.elapsed() > std::time::Duration::from_millis(1500) || cancel.load(Ordering::SeqCst),
+            &mut || told += 1,
+        );
+        let err = result.err().unwrap();
+        assert!(err.message().starts_with(crate::editor::export::CANCELLED_PREFIX), "{err}");
+        assert!(told >= 2, "told {told} times");
+        // Without a cancel it gives up at the limit with the move's busy error.
+        let err = super::scans_and_moves_done(&gate, std::time::Duration::from_millis(200), &|| false, &mut || {}).err().unwrap();
+        assert!(!err.message().contains("export-cancelled"));
+        drop(held);
+    }
+
     use super::*;
     use crate::types::{AudioSettings, ClipTrack, GameSource, VideoEncoder};
 

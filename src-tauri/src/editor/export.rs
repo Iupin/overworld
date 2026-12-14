@@ -368,8 +368,11 @@ fn replace_original(rendered: Rendered, current: Clip, stem: &str, ctx: &FinishC
     if wanted_original_name && !same_path(&replaced.path, &original) {
         match ctx.library.rename_clip(replaced.id, stem) {
             Ok(renamed) => return Ok(renamed),
+            // Still a success: the returned clip carries the name it really has.
             Err(e) => crate::applog::warn(&format!(
-                "export: the edit keeps the name {} ({e})",
+                "export: clip {} could not take back the name \"{stem}\" ({e}); it is now \"{}\" at {}",
+                replaced.id,
+                replaced.name,
                 replaced.path.display()
             )),
         }
@@ -700,6 +703,7 @@ mod tests {
         drop(held);
         assert_eq!(clip.id, s.clip.id);
         assert_eq!(clip.path, staged);
+        assert_eq!(clip.name, format!("{} (2)", s.clip.name), "the returned clip says its real name");
         assert_eq!(fs::read(&clip.path).unwrap(), b"edited");
         assert_eq!(clip.tags, s.clip.tags);
         assert_eq!(s.lib.list_clips().unwrap(), vec![clip]);

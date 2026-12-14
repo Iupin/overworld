@@ -16,13 +16,17 @@ use crate::error::Result;
 use crate::recorder::child;
 
 const POLL: Duration = Duration::from_millis(50);
-/// A job that has neither advanced its output time nor used any CPU for this long is
-/// killed. (Decoding up to a late first cut advances no output time for a long while, but
-/// it uses CPU; a job that is starved of CPU by a game also counts as alive as long as it
-/// gets some.)
+/// A job that for this long has neither advanced its output time nor used real CPU (see
+/// [`MIN_CPU`]) is killed. Decoding up to a late first cut advances no output time for a
+/// while, but it works the CPU.
 const STALL_AFTER: Duration = Duration::from_secs(120);
+/// However busy the CPU, a job whose output time has not advanced for this long is killed.
+const NO_OUTPUT_LIMIT: Duration = Duration::from_secs(600);
 /// How often the CPU time is checked.
 const CPU_CHECK: Duration = Duration::from_secs(5);
+/// CPU time per [`CPU_CHECK`] window that counts as work (a hung ffmpeg still writing its
+/// progress lines uses a few milliseconds).
+const MIN_CPU: Duration = Duration::from_millis(300);
 const STDERR_LINES: usize = 30;
 
 /// How a run ended.
@@ -71,26 +75,19 @@ pub fn run(
         })
     });
     let mut frames = 0;
-    let last_time = std::cell::Cell::new(-1.0);
-    let last_move = std::cell::Cell::new(Instant::now());
+    let watchdog = std::cell::RefCell::new(Watchdog::new(Instant::now()));
     let mut handle = |s: Snapshot, frames: &mut u64| {
         *frames = s.frames;
-        if s.out_time_s > last_time.get() {
-            last_time.set(s.out_time_s);
-            last_move.set(Instant::now());
-        }
+        watchdog.borrow_mut().output(Instant::now(), s.out_time_s);
         on_snapshot(s);
     };
-    let mut cpu = process_cpu_time(child.id());
     let mut cpu_checked = Instant::now();
     let status = loop {
         if cpu_checked.elapsed() >= CPU_CHECK {
             cpu_checked = Instant::now();
-            let now = process_cpu_time(child.id());
-            if now.is_some() && now != cpu {
-                last_move.set(Instant::now());
+            if let Some(cpu) = process_cpu_time(child.id()) {
+                watchdog.borrow_mut().cpu(cpu_checked, cpu);
             }
-            cpu = now;
         }
         if cancel.load(Ordering::SeqCst) {
             let _ = child.kill();
@@ -104,13 +101,10 @@ pub fn run(
         if let Ok(Some(status)) = child.try_wait() {
             break status;
         }
-        if last_move.get().elapsed() > STALL_AFTER {
+        if let Some(why) = watchdog.borrow().stalled(Instant::now()) {
             let _ = child.kill();
             let _ = child.wait();
-            return Ok(RunEnd::Failed {
-                message: format!("ffmpeg did nothing for {} s", STALL_AFTER.as_secs()),
-                frames,
-            });
+            return Ok(RunEnd::Failed { message: why, frames });
         }
     };
     // The last blocks may still be in the pipe.
@@ -135,6 +129,50 @@ pub fn run(
     })
 }
 
+/// Decides when a job has hung: from its output time and its CPU time (100 ns units).
+struct Watchdog {
+    last_out: f64,
+    out_moved: Instant,
+    last_cpu: Option<u64>,
+    active: Instant,
+}
+
+impl Watchdog {
+    fn new(now: Instant) -> Self {
+        Watchdog { last_out: -1.0, out_moved: now, last_cpu: None, active: now }
+    }
+
+    /// A progress block with output time `out_s`.
+    fn output(&mut self, now: Instant, out_s: f64) {
+        if out_s > self.last_out {
+            self.last_out = out_s;
+            self.out_moved = now;
+            self.active = now;
+        }
+    }
+
+    /// The job's CPU time, sampled every [`CPU_CHECK`]: at least [`MIN_CPU`] since the last
+    /// sample counts as work.
+    fn cpu(&mut self, now: Instant, cpu: u64) {
+        if let Some(last) = self.last_cpu {
+            let used = Duration::from_nanos(cpu.saturating_sub(last).saturating_mul(100));
+            if used >= MIN_CPU {
+                self.active = now;
+            }
+        }
+        self.last_cpu = Some(cpu);
+    }
+
+    /// Why the job counts as hung, if it does.
+    fn stalled(&self, now: Instant) -> Option<String> {
+        if now.duration_since(self.out_moved) > NO_OUTPUT_LIMIT {
+            return Some(format!("ffmpeg wrote nothing for {} minutes", NO_OUTPUT_LIMIT.as_secs() / 60));
+        }
+        (now.duration_since(self.active) > STALL_AFTER)
+            .then(|| format!("ffmpeg did nothing for {} s", STALL_AFTER.as_secs()))
+    }
+}
+
 /// Kernel plus user CPU time of process `pid` (100 ns units), or `None` if it cannot be read.
 fn process_cpu_time(pid: u32) -> Option<u64> {
     use windows::Win32::Foundation::{CloseHandle, FILETIME};
@@ -157,6 +195,49 @@ fn process_cpu_time(pid: u32) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs a watchdog for `secs` seconds with CPU samples every 5 s that grow by
+    /// `cpu_ms_per_window` and no output progress after the start; when it trips.
+    fn trips_after(cpu_ms_per_window: u64, output_every: Option<u64>, secs: u64) -> Option<(u64, String)> {
+        let t0 = Instant::now();
+        let mut w = Watchdog::new(t0);
+        let mut cpu = 0u64;
+        for s in (5..=secs).step_by(5) {
+            let now = t0 + Duration::from_secs(s);
+            cpu += cpu_ms_per_window * 10_000;
+            w.cpu(now, cpu);
+            if let Some(every) = output_every {
+                if s % every == 0 {
+                    w.output(now, s as f64);
+                }
+            }
+            if let Some(why) = w.stalled(now) {
+                return Some((s, why));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn creeping_cpu_does_not_keep_a_hung_job_alive() {
+        // A few ms per window (progress lines only): killed after 120 s.
+        let (at, why) = trips_after(5, None, 3600).unwrap();
+        assert!((120..=130).contains(&at), "{at}");
+        assert!(why.contains("did nothing"));
+    }
+
+    #[test]
+    fn real_decode_work_is_not_killed_until_the_ceiling() {
+        // A full core decoding up to a late first cut: alive, but not past 10 minutes
+        // without output.
+        let (at, why) = trips_after(5000, None, 3600).unwrap();
+        assert!((600..=610).contains(&at), "{at}");
+        assert!(why.contains("10 minutes"));
+        // Output advancing: never killed, even with no CPU samples growing.
+        assert_eq!(trips_after(0, Some(60), 3600), None);
+        // Busy CPU just over the threshold keeps a job alive before the ceiling.
+        assert_eq!(trips_after(300, None, 590), None);
+    }
 
     #[test]
     fn cpu_time_of_this_process_grows_with_work() {

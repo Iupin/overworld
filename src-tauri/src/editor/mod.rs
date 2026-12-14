@@ -42,6 +42,9 @@ pub const EXPORT_PROGRESS_EVENT: &str = "editor-export-progress";
 const PROGRESS_PERIOD: Duration = Duration::from_millis(200);
 /// The error message when an export is asked for while one runs.
 pub const BUSY_MESSAGE: &str = "[export-busy] Wait for another export to finish first.";
+/// The error message when an export is asked for while the clips folder is being moved.
+pub const MOVE_RUNNING_MESSAGE: &str =
+    "[export-busy] The clips folder is being moved. Export when the move has finished.";
 /// The error message for a change to a clip that is being exported (rename, delete, mix).
 pub const CLIP_EXPORTING_MESSAGE: &str =
     "[export-in-progress] This clip is being exported. Try again when the export has finished.";
@@ -219,6 +222,11 @@ impl Editor {
             Err(_) => {}
         }
         result
+    }
+
+    /// Whether the running export was asked to stop (for waits outside the render).
+    pub fn cancel_requested(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
     }
 
     /// Whether `clip_id` is being exported (its file is open and will be replaced or
