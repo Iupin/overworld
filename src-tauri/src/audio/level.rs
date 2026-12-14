@@ -5,10 +5,11 @@
 //! - The game's (or an allowed app's) slider in the Windows volume mixer: [`session_gain`].
 //! - The master volume, for the endpoint loopback (System mode) only: [`master_gain`].
 //! - Gain changes are ramped ([`Ramp`]), never stepped.
-//! - Surround output devices: the capture is opened in the device's channel layout and
-//!   mixed down here ([`downmix_gains`], [`downmix`]) instead of by Windows, whose
-//!   normalised mix-down loses 5–16 dB.
-//! - [`Limiter`] keeps every non-microphone slot below full scale after those gains.
+//! - Surround output devices, only with the experimental setting on: the capture is opened
+//!   in the device's channel layout and mixed down here ([`downmix_gains`], [`downmix`])
+//!   with headroom, and [`ChannelMeter`] / [`assess_channels`] log what each channel held.
+//! - [`Limiter`] keeps a non-microphone slot below full scale while a gain or mix-down is
+//!   active; without either the slot is exactly as in 1.1.3 (see `audio/mod.rs`).
 //! - [`LevelInfo`] and [`describe`]: what is logged at the start of a recording and on change.
 //!
 //! The Windows reads that feed these live in `volumes.rs`.
@@ -51,8 +52,9 @@ pub struct SessionVolume {
 pub struct SessionGain {
     /// Linear gain that undoes the slider (1.0 when there is nothing to undo).
     pub gain: f32,
-    /// Part or all of the tree's sound is muted in the volume mixer (or its slider is at
-    /// zero): that sound is silence in the capture and cannot be brought back.
+    /// The tree's sound is muted in the volume mixer (or its slider is at zero) and none
+    /// of its considered sessions is audible: it is silence in the capture and cannot be
+    /// brought back.
     pub muted: bool,
 }
 
@@ -65,7 +67,7 @@ pub fn session_gain(sessions: &[SessionVolume]) -> SessionGain {
     let considered: Vec<&SessionVolume> =
         if playing.is_empty() { sessions.iter().collect() } else { playing };
     let silent = |s: &&SessionVolume| s.muted || s.volume <= 0.0;
-    let muted = considered.iter().any(silent);
+    let muted = !considered.is_empty() && considered.iter().all(silent);
     let loudest = considered
         .iter()
         .filter(|s| !silent(s))
@@ -76,6 +78,15 @@ pub fn session_gain(sessions: &[SessionVolume]) -> SessionGain {
         None => 1.0,
     };
     SessionGain { gain, muted }
+}
+
+/// The volume mixer compensation of an endpoint loopback (System mode), which records
+/// every program on the device together: the [`session_gain`] rule over *all* sessions on
+/// the endpoint, so a slider is undone only when everything that plays is turned down and
+/// never boosts another program above its full level (review I2). The chip follows the
+/// game's own sessions (`game`, empty when no game is known).
+pub fn endpoint_session(all: &[SessionVolume], game: &[SessionVolume]) -> SessionGain {
+    SessionGain { gain: session_gain(all).gain, muted: session_gain(game).muted }
 }
 
 // ---- master volume compensation ----
@@ -116,6 +127,11 @@ impl Ramp {
 
     pub fn target(&self) -> f32 {
         self.target
+    }
+
+    /// The gain is steady at exactly 1.0: [`Ramp::apply`] leaves the samples untouched.
+    pub fn is_unity(&self) -> bool {
+        self.remaining == 0 && self.current == 1.0
     }
 
     /// Starts moving to `target` (from wherever the gain is now).
@@ -213,6 +229,11 @@ pub fn channel_mask(channels: usize, mask: u32) -> u32 {
 /// come in ascending speaker-bit order of the mask; channels beyond the mask's speakers
 /// are dropped. A layout without a usable mask that is not a known one keeps its first
 /// two channels as left and right.
+///
+/// The matrix has headroom (review I1): it is scaled so that the larger of the two sums
+/// of weights is 1, so fully correlated content at full scale in every channel (a
+/// virtual-surround driver copying a stereo game into all of them) cannot exceed full
+/// scale before the limiter. For 7.1 that sum was 1 + 3·0.707 = 3.121 (+9.89 dB).
 pub fn downmix_gains(channels: usize, mask: u32) -> Vec<[f32; 2]> {
     let mask = channel_mask(channels, mask);
     let mut gains: Vec<[f32; 2]> =
@@ -221,7 +242,31 @@ pub fn downmix_gains(channels: usize, mask: u32) -> Vec<[f32; 2]> {
         gains = vec![[1.0, 0.0], [0.0, 1.0]];
     }
     gains.resize(channels, [0.0, 0.0]);
+    let worst = worst_case_sum(&gains);
+    if worst > 1.0 {
+        for [l, r] in &mut gains {
+            *l /= worst;
+            *r /= worst;
+        }
+    }
     gains
+}
+
+/// The larger of the left and right sums of weights: the output for every input channel
+/// at full scale with the same sign.
+fn worst_case_sum(gains: &[[f32; 2]]) -> f32 {
+    let left: f32 = gains.iter().map(|[l, _]| l.abs()).sum();
+    let right: f32 = gains.iter().map(|[_, r]| r.abs()).sum();
+    left.max(right)
+}
+
+/// The headroom (dB) the mix-down of this layout takes: how much a lone front channel is
+/// lowered. 0 for stereo.
+pub fn downmix_headroom_db(channels: usize, mask: u32) -> f32 {
+    let mask = channel_mask(channels, mask);
+    let unscaled: Vec<[f32; 2]> =
+        (0..32).map(|bit| 1u32 << bit).filter(|s| mask & s != 0).map(speaker_weights).collect();
+    to_db(worst_case_sum(&unscaled).max(1.0))
 }
 
 /// Appends to `out` the stereo mix-down of interleaved `input` frames of
@@ -238,6 +283,184 @@ pub fn downmix(input: &[f32], gains: &[[f32; 2]], out: &mut Vec<f32>) {
         out.push(left);
         out.push(right);
     }
+}
+
+// ---- per-channel levels of a surround capture ----
+
+/// One measuring window of [`ChannelMeter`]: 2 s at 48 kHz.
+pub const METER_WINDOW_FRAMES: usize = 96_000;
+/// The first windows are all reported (the first 10 s of a capture)...
+const METER_FIRST_WINDOWS: u32 = 5;
+/// ...then one in this many (once a minute).
+const METER_EVERY: u32 = 30;
+/// Below this peak a channel counts as silent (−90 dBFS).
+const SILENT_PEAK: f32 = 3.16e-5;
+/// Above this peak the data is not plausible (+12 dBFS).
+const IMPLAUSIBLE_PEAK: f32 = 4.0;
+
+/// Peak and RMS (linear) per input channel over one window, so a field log shows what
+/// Windows delivered in a surround capture.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChannelLevels {
+    /// 1-based number of the window since the capture started.
+    pub window: u32,
+    pub peak: Vec<f32>,
+    pub rms: Vec<f32>,
+    /// No sample was NaN or infinite.
+    pub finite: bool,
+}
+
+/// Measures interleaved multichannel input window by window, cheaply enough for the
+/// capture thread (no allocation except when a window is reported).
+#[derive(Debug, Clone)]
+pub struct ChannelMeter {
+    peak: Vec<f32>,
+    sum_sq: Vec<f64>,
+    frames: usize,
+    window: u32,
+    finite: bool,
+}
+
+impl ChannelMeter {
+    pub fn new(channels: usize) -> ChannelMeter {
+        ChannelMeter {
+            peak: vec![0.0; channels.max(1)],
+            sum_sq: vec![0.0; channels.max(1)],
+            frames: 0,
+            window: 0,
+            finite: true,
+        }
+    }
+
+    /// Feeds interleaved frames (an incomplete last frame is ignored). Returns the levels
+    /// of a window that completed and is due for the log: each of the first
+    /// [`METER_FIRST_WINDOWS`], then every [`METER_EVERY`]th.
+    pub fn feed(&mut self, input: &[f32]) -> Option<ChannelLevels> {
+        let channels = self.peak.len();
+        let mut due = None;
+        for frame in input.chunks_exact(channels) {
+            for ((sample, peak), sum) in frame.iter().zip(&mut self.peak).zip(&mut self.sum_sq) {
+                if !sample.is_finite() {
+                    self.finite = false;
+                    continue;
+                }
+                *peak = peak.max(sample.abs());
+                *sum += f64::from(*sample) * f64::from(*sample);
+            }
+            self.frames += 1;
+            if self.frames == METER_WINDOW_FRAMES {
+                self.window += 1;
+                if self.window <= METER_FIRST_WINDOWS || self.window.is_multiple_of(METER_EVERY) {
+                    due = Some(ChannelLevels {
+                        window: self.window,
+                        peak: self.peak.clone(),
+                        rms: self
+                            .sum_sq
+                            .iter()
+                            .map(|s| (s / METER_WINDOW_FRAMES as f64).sqrt() as f32)
+                            .collect(),
+                        finite: self.finite,
+                    });
+                }
+                self.peak.fill(0.0);
+                self.sum_sq.fill(0.0);
+                self.frames = 0;
+                self.finite = true;
+            }
+        }
+        due
+    }
+}
+
+/// What is wrong with a surround capture's window, if anything: data that is not
+/// plausible, or a stereo mix delivered in a surround layout (only the first two
+/// channels carry sound). A silent window proves nothing and is accepted.
+pub fn assess_channels(levels: &ChannelLevels) -> Option<String> {
+    if !levels.finite {
+        return Some("not plausible: the capture delivered NaN or infinite samples".into());
+    }
+    let audible = |c: usize| levels.peak.get(c).is_some_and(|p| *p >= SILENT_PEAK);
+    let channels = levels.peak.len();
+    if !(0..channels).any(audible) {
+        return None;
+    }
+    if levels.peak.iter().any(|p| *p > IMPLAUSIBLE_PEAK) {
+        return Some("not plausible: a channel peaks above +12 dBFS".into());
+    }
+    if channels > 2 {
+        let front = audible(0) || audible(1);
+        let rest = (2..channels).any(audible);
+        if front && !rest {
+            return Some(
+                "only the first two channels carry sound: Windows delivered a stereo mix in the \
+                 surround layout, so the mix-down adds nothing and its headroom makes the capture \
+                 quieter than a stereo capture; consider switching \"Record surround devices \
+                 channel by channel\" off"
+                    .into(),
+            );
+        }
+        if !front && rest {
+            return Some(
+                "not plausible: the front left and right channels are silent while others carry sound"
+                    .into(),
+            );
+        }
+    }
+    None
+}
+
+/// The short name of a speaker bit.
+fn speaker_name(speaker: u32) -> &'static str {
+    match speaker {
+        FL => "FL",
+        FR => "FR",
+        FC => "FC",
+        LFE => "LFE",
+        BL => "BL",
+        BR => "BR",
+        FLC => "FLC",
+        FRC => "FRC",
+        BC => "BC",
+        SL => "SL",
+        SR => "SR",
+        TC => "TC",
+        TFL => "TFL",
+        TFC => "TFC",
+        TFR => "TFR",
+        TBL => "TBL",
+        TBC => "TBC",
+        TBR => "TBR",
+        _ => "?",
+    }
+}
+
+/// The log line of one window of a surround capture: per channel, named after the
+/// speaker in `mask` (or numbered), its peak and RMS in dBFS.
+pub fn describe_channels(label: &str, mask: u32, levels: &ChannelLevels) -> String {
+    let channels = levels.peak.len();
+    let mask = channel_mask(channels, mask);
+    let mut names: Vec<String> = (0..32)
+        .map(|bit| 1u32 << bit)
+        .filter(|s| mask & s != 0)
+        .map(|s| speaker_name(s).to_string())
+        .collect();
+    names.extend((names.len()..channels).map(|c| format!("ch{}", c + 1)));
+    let parts: Vec<String> = (0..channels)
+        .map(|c| {
+            let (peak, rms) = (levels.peak[c], levels.rms[c]);
+            if peak < SILENT_PEAK {
+                format!("{} silent", names[c])
+            } else {
+                format!("{} peak {:.1} dBFS rms {:.1}", names[c], to_db(peak), to_db(rms))
+            }
+        })
+        .collect();
+    format!(
+        "audio channels {label} (window {} (2 s) of the capture{}): {}",
+        levels.window,
+        if levels.finite { "" } else { ", NaN/infinite samples seen" },
+        parts.join(", ")
+    )
 }
 
 // ---- safety limiter ----
@@ -259,15 +482,41 @@ impl Default for Limiter {
 }
 
 impl Limiter {
+    /// The limiter is still reducing the gain (releasing after an over).
+    pub fn active(&self) -> bool {
+        self.gain < 1.0
+    }
+
+    fn recover(&mut self, release: f32) {
+        if self.gain < 1.0 {
+            self.gain += (1.0 - self.gain) * release;
+            // In f32 the release step rounds to nothing once the gain is within about
+            // 1.4e-4 of 1 (the step is ~2e-4 of the distance), so it must snap before
+            // that: the last 0.004 dB jump is inaudible.
+            if self.gain > 0.999_5 {
+                self.gain = 1.0;
+            }
+        }
+    }
+
+    /// For sound without a gain of Overworld's after an over: only lets the gain return to
+    /// 1 (no new peak lowers it) and clamps at ±1 as 1.1.3 did, so the slot fades back to
+    /// the plain mix instead of jumping and is never held down by near-full-scale content.
+    pub fn release_only(&mut self, samples: &mut [f32]) {
+        let release = 1.0 - (-1.0 / RELEASE_FRAMES).exp();
+        for frame in samples.as_chunks_mut::<2>().0 {
+            self.recover(release);
+            if self.gain < 1.0 {
+                frame[0] = (frame[0] * self.gain).clamp(-1.0, 1.0);
+                frame[1] = (frame[1] * self.gain).clamp(-1.0, 1.0);
+            }
+        }
+    }
+
     pub fn process(&mut self, samples: &mut [f32]) {
         let release = 1.0 - (-1.0 / RELEASE_FRAMES).exp();
         for frame in samples.as_chunks_mut::<2>().0 {
-            if self.gain < 1.0 {
-                self.gain += (1.0 - self.gain) * release;
-                if self.gain > 0.999_99 {
-                    self.gain = 1.0;
-                }
-            }
+            self.recover(release);
             let peak = frame[0].abs().max(frame[1].abs());
             if peak * self.gain > LIMIT {
                 self.gain = LIMIT / peak;
@@ -304,6 +553,19 @@ pub struct MasterInfo {
     pub hardware: bool,
 }
 
+/// How a loopback capture was opened.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CaptureLayout {
+    /// The setting "Record surround devices channel by channel (experimental)".
+    pub surround_mode: bool,
+    /// Channels asked of Windows: 2 (as 1.1.3), or the device's count in surround mode.
+    pub requested: u16,
+    /// The speaker mask asked for.
+    pub requested_mask: u32,
+    /// Channels Windows accepted; above 2 Overworld mixes down to stereo.
+    pub granted: u16,
+}
+
 /// One capture source's levels: what it found and the gains it applies.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LevelInfo {
@@ -312,8 +574,7 @@ pub struct LevelInfo {
     /// The sessions of the captured tree (process loopback), or of the game's tree
     /// (endpoint loopback while a game is known); empty when there are none.
     pub sessions: Vec<SessionVolume>,
-    /// Channels the capture was opened with; above 2 Overworld mixes down to stereo.
-    pub capture_channels: u16,
+    pub layout: CaptureLayout,
     /// The volume mixer compensation applied (linear).
     pub session_gain: f32,
     /// The master volume compensation applied (linear; 1 for process loopback).
@@ -330,8 +591,42 @@ fn signed_db(gain: f32) -> String {
     format!("{:+.1} dB", to_db(gain))
 }
 
+/// The capture layout part of the log line: what was requested and granted, and who
+/// mixes down. `device_channels` is the output device's channel count (0 if unknown).
+fn describe_layout(layout: &CaptureLayout, device_channels: u16) -> String {
+    let channels = |n: u16| if n == 2 { "stereo".to_string() } else { format!("{n} ch") };
+    let requested = if layout.requested == 2 {
+        "stereo".to_string()
+    } else {
+        format!("{} ch (mask 0x{:x})", layout.requested, layout.requested_mask)
+    };
+    let windows_mixes = if device_channels > 2 {
+        format!("Windows mixes the device's {device_channels} channels down")
+    } else {
+        String::new()
+    };
+    let outcome = if layout.granted > 2 {
+        format!(
+            ": mixed down to stereo by Overworld (LFE dropped, {:.1} dB headroom)",
+            downmix_headroom_db(usize::from(layout.granted), layout.requested_mask)
+        )
+    } else if layout.requested > 2 {
+        format!(" (the request failed; {})", if windows_mixes.is_empty() { "Windows mixes down".into() } else { windows_mixes })
+    } else if windows_mixes.is_empty() {
+        String::new()
+    } else {
+        format!(" ({windows_mixes})")
+    };
+    format!(
+        "capture requested {requested}, granted {}{outcome}; surround channel by channel {}",
+        channels(layout.granted),
+        if layout.surround_mode { "on" } else { "off" }
+    )
+}
+
 /// The log line for one source's [`LevelInfo`]: device format and spatial sound, master
-/// volume, the tree's session volumes, the capture layout and mix-down, and the gains.
+/// volume, the tree's session volumes, the capture layout requested and granted and who
+/// mixes down, and the gains.
 pub fn describe(label: &str, endpoint: bool, info: &LevelInfo) -> String {
     let device = match &info.device {
         Some(d) => format!(
@@ -374,11 +669,7 @@ pub fn describe(label: &str, endpoint: bool, info: &LevelInfo) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let layout = if info.capture_channels > 2 {
-        format!("captured {} ch, mixed down to stereo by Overworld (LFE dropped)", info.capture_channels)
-    } else {
-        "captured stereo".to_string()
-    };
+    let layout = describe_layout(&info.layout, info.device.as_ref().map_or(0, |d| d.channels));
     let master_gain = if endpoint {
         format!(", master compensation {}", signed_db(info.master_gain))
     } else {
@@ -447,12 +738,53 @@ mod tests {
     fn a_muted_session_is_reported_and_not_boosted() {
         let muted = SessionVolume { volume: 0.5, muted: true, active: true };
         assert_eq!(session_gain(&[muted]), SessionGain { gain: 1.0, muted: true });
-        // A muted session beside an audible one: the audible one's slider is undone and
-        // the chip still shows.
-        let g = session_gain(&[muted, session(0.25)]);
-        assert!(close(g.gain, 4.0, 1e-6) && g.muted, "{g:?}");
         // A slider at zero records silence like a mute.
         assert_eq!(session_gain(&[session(0.0)]), SessionGain { gain: 1.0, muted: true });
+        assert_eq!(session_gain(&[muted, session(0.0)]), SessionGain { gain: 1.0, muted: true });
+    }
+
+    #[test]
+    fn a_tree_still_audible_from_another_session_is_not_reported_muted() {
+        // Review M2: a muted session beside an audible one; the audible one's slider is
+        // undone and the tree is still heard, so no chip.
+        let muted = SessionVolume { volume: 0.5, muted: true, active: true };
+        let g = session_gain(&[muted, session(0.25)]);
+        assert!(close(g.gain, 4.0, 1e-6) && !g.muted, "{g:?}");
+    }
+
+    // ---- endpoint (System mode) ----
+
+    #[test]
+    fn endpoint_gain_never_boosts_other_programs_with_the_games_slider() {
+        // Review I2: the game at 10 % in the mixer, voice chat at 100 %, both playing.
+        let game = [session(0.1)];
+        let all = [session(0.1), session(1.0)];
+        let g = endpoint_session(&all, &game);
+        assert_eq!(g, SessionGain { gain: 1.0, muted: false }, "chat would be boosted +20 dB");
+    }
+
+    #[test]
+    fn endpoint_gain_boosts_only_when_everything_playing_is_turned_down() {
+        let idle_full = SessionVolume { volume: 1.0, muted: false, active: false };
+        let all = [session(0.1), session(0.5), idle_full];
+        let g = endpoint_session(&all, &[session(0.1)]);
+        assert!(close(g.gain, 2.0, 1e-6) && !g.muted, "{g:?}");
+        // Without a known game (whole desktop) the same rule holds.
+        let g = endpoint_session(&all, &[]);
+        assert!(close(g.gain, 2.0, 1e-6) && !g.muted, "{g:?}");
+    }
+
+    #[test]
+    fn endpoint_chip_follows_the_games_sessions_only() {
+        let game_muted = SessionVolume { volume: 1.0, muted: true, active: true };
+        let other_muted = SessionVolume { volume: 1.0, muted: true, active: true };
+        let g = endpoint_session(&[game_muted, session(1.0)], &[game_muted]);
+        assert_eq!(g, SessionGain { gain: 1.0, muted: true });
+        // Another program muted: not the game's chip.
+        let g = endpoint_session(&[other_muted, session(0.5)], &[session(0.5)]);
+        assert!(!g.muted && close(g.gain, 2.0, 1e-6), "{g:?}");
+        // No game known: no chip.
+        assert!(!endpoint_session(&[other_muted], &[]).muted);
     }
 
     // ---- master gain ----
@@ -489,6 +821,20 @@ mod tests {
         let mut out = input.clone();
         Ramp::default().apply(&mut out);
         assert!(input.iter().zip(&out).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+
+    #[test]
+    fn ramp_is_unity_only_at_a_steady_gain_of_one() {
+        let mut ramp = Ramp::default();
+        assert!(ramp.is_unity());
+        ramp.set_target(2.0);
+        assert!(!ramp.is_unity());
+        ramp.apply(&mut constant(RAMP_FRAMES as usize, 0.1));
+        assert!(!ramp.is_unity(), "steady at 2");
+        ramp.set_target(1.0);
+        assert!(!ramp.is_unity(), "on its way back");
+        ramp.apply(&mut constant(RAMP_FRAMES as usize, 0.1));
+        assert!(ramp.is_unity());
     }
 
     #[test]
@@ -543,47 +889,74 @@ mod tests {
     const C71: (usize, u32) = (8, 0x63F);
 
     #[test]
-    fn downmix_5_1_keeps_front_and_centre_at_level() {
+    fn downmix_5_1_keeps_the_balance_with_headroom() {
         let (n, mask) = C51;
+        // Worst case per side: FL + 0.707·FC + 0.707·BL = 2.414 (+7.66 dB), scaled to 1.
+        let headroom = to_db(1.0 + 2.0 * HALF_POWER);
+        assert!(close(downmix_headroom_db(n, mask), headroom, 0.01));
         let fl = downmixed_db(n, mask, &[0]);
-        assert!(close(fl[0], 0.0, 0.01) && fl[1] == f32::NEG_INFINITY, "{fl:?}");
+        assert!(close(fl[0], -headroom, 0.01) && fl[1] == f32::NEG_INFINITY, "{fl:?}");
         let fc = downmixed_db(n, mask, &[2]);
-        assert!(close(fc[0], -3.01, 0.01) && close(fc[1], -3.01, 0.01), "{fc:?}");
+        assert!(close(fc[0], fl[0] - 3.01, 0.01) && close(fc[1], fl[0] - 3.01, 0.01), "{fc:?}");
         assert_eq!(downmixed_db(n, mask, &[3]), [f32::NEG_INFINITY; 2], "LFE dropped");
         let bl = downmixed_db(n, mask, &[4]);
-        assert!(close(bl[0], -3.01, 0.01), "{bl:?}");
+        assert!(close(bl[0], fl[0] - 3.01, 0.01), "{bl:?}");
         // Research §2: Windows' mix-down gave −10.62 (front-left only) and −13.63 (centre
-        // only). Overworld's must be at least 10 dB louder for both.
-        assert!(fl[0] - (-10.62) >= 10.0);
-        assert!(fc[0] - (-13.63) >= 10.0);
+        // only). Even with the headroom Overworld's is about 3 dB louder.
+        assert!(fl[0] - (-10.62) >= 2.5, "{fl:?}");
+        assert!(fc[0] - (-13.63) >= 2.5, "{fc:?}");
     }
 
     #[test]
-    fn downmix_7_1_keeps_front_and_centre_at_level() {
+    fn downmix_7_1_keeps_the_balance_with_headroom() {
         let (n, mask) = C71;
+        // Worst case per side: FL + 0.707·(FC + BL + SL) = 3.121 (+9.89 dB), scaled to 1.
+        let headroom = to_db(1.0 + 3.0 * HALF_POWER);
+        assert!(close(headroom, 9.89, 0.01));
+        assert!(close(downmix_headroom_db(n, mask), headroom, 0.01));
         let fl = downmixed_db(n, mask, &[0]);
-        assert!(close(fl[0], 0.0, 0.01), "{fl:?}");
+        assert!(close(fl[0], -headroom, 0.01), "{fl:?}");
         let fc = downmixed_db(n, mask, &[2]);
-        assert!(close(fc[0], -3.01, 0.01) && close(fc[1], -3.01, 0.01), "{fc:?}");
+        assert!(close(fc[0], fl[0] - 3.01, 0.01) && close(fc[1], fl[0] - 3.01, 0.01), "{fc:?}");
         let sides = downmixed_db(n, mask, &[6, 7]);
-        assert!(close(sides[0], -3.01, 0.01) && close(sides[1], -3.01, 0.01), "{sides:?}");
+        assert!(close(sides[0], fl[0] - 3.01, 0.01) && close(sides[1], fl[0] - 3.01, 0.01), "{sides:?}");
         assert_eq!(downmixed_db(n, mask, &[3]), [f32::NEG_INFINITY; 2], "LFE dropped");
         // Research §2: Windows gave −13.48 (front-left only) and −16.46 (centre only).
-        assert!(fl[0] - (-13.48) >= 13.0);
-        assert!(fc[0] - (-16.46) >= 13.0);
+        assert!(fl[0] - (-13.48) >= 3.0, "{fl:?}");
+        assert!(fc[0] - (-16.46) >= 3.0, "{fc:?}");
     }
 
     #[test]
-    fn downmix_of_uncorrelated_surround_content_is_not_quieter_than_stereo() {
-        // Equal-power, uncorrelated content on every channel but LFE: the power sum per
-        // side is FL + 0.5·FC + 0.5·BL (5.1) and + 0.5·SL (7.1): +3.0 / +4.0 dB over one
-        // channel; Windows' normalised mix-down was ~5 dB *under* (research §2).
-        for ((n, mask), want) in [(C51, 10.0 * 2.0f32.log10()), (C71, 10.0 * 2.5f32.log10())] {
+    fn downmix_of_fully_correlated_content_in_every_channel_stays_within_full_scale() {
+        // Review I1: a virtual-surround driver that copies a stereo game into every channel.
+        // The unscaled matrix summed 7.1 to 3.121 (+9.89 dB) per side; scaled, the worst
+        // case of every channel at full scale with the same sign is exactly 1.0 (0 dBFS).
+        let layouts = [
+            (2, 0x3),
+            (3, 0x7),
+            (4, 0x33),
+            (5, 0x37),
+            (6, 0x3F),
+            (6, 0x60F),
+            (8, 0x63F),
+            (12, 0x2_D63F),
+            (18, 0x3_FFFF),
+        ];
+        for (n, mask) in layouts {
             let gains = downmix_gains(n, mask);
-            let power: f32 = gains.iter().map(|[l, _]| l * l).sum();
-            let got = 10.0 * power.log10();
-            assert!(got >= 2.0 && close(got, want, 0.01), "{n} ch: {got} dB, want {want}");
+            for sign in [1.0f32, -1.0] {
+                let mut out = Vec::new();
+                downmix(&vec![sign; n], &gains, &mut out);
+                let peak = out[0].abs().max(out[1].abs());
+                assert!(peak <= 1.0 + 1e-6, "{n} ch 0x{mask:x}: worst case {peak}");
+            }
+            let left: f32 = gains.iter().map(|[l, _]| l).sum();
+            let right: f32 = gains.iter().map(|[_, r]| r).sum();
+            assert!(close(left.max(right), 1.0, 1e-5), "{n} ch 0x{mask:x}: worst-case sum {left}/{right}");
         }
+        // Stereo is unchanged: no headroom taken.
+        assert_eq!(downmix_gains(2, 0x3), vec![[1.0, 0.0], [0.0, 1.0]]);
+        assert_eq!(downmix_headroom_db(2, 0x3), 0.0);
     }
 
     #[test]
@@ -601,10 +974,100 @@ mod tests {
     #[test]
     fn downmix_interleaves_frames_and_ignores_a_partial_frame() {
         let gains = downmix_gains(6, 0x3F);
+        let s = 1.0 / (1.0 + 2.0 * HALF_POWER);
         let input = [1.0, 0.5, 0.0, 9.0, 0.0, 0.0, 0.2, 0.4, 0.0, 9.0, 0.0, 0.0, 1.0];
         let mut out = vec![7.0];
         downmix(&input, &gains, &mut out);
-        assert_eq!(out, [7.0, 1.0, 0.5, 0.2, 0.4]);
+        let want = [7.0, s, 0.5 * s, 0.2 * s, 0.4 * s];
+        assert!(out.len() == 5 && out.iter().zip(want).all(|(a, b)| close(*a, b, 1e-6)), "{out:?}");
+    }
+
+    // ---- channel meter (surround captures) ----
+
+    /// `frames` frames of `channels` interleaved channels: a sine at `level(c)` per channel.
+    fn channel_signal(channels: usize, frames: usize, level: impl Fn(usize) -> f32) -> Vec<f32> {
+        let level = &level;
+        (0..frames)
+            .flat_map(|i| {
+                let s = (i as f32 * 0.05).sin();
+                (0..channels).map(move |c| s * level(c))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn channel_meter_reports_the_first_windows_then_rarely() {
+        let mut meter = ChannelMeter::new(8);
+        let window = channel_signal(8, METER_WINDOW_FRAMES, |_| 0.5);
+        let mut reported = Vec::new();
+        for w in 0..65 {
+            // Fed in packets of 480 frames, as WASAPI delivers them.
+            for packet in window.chunks(480 * 8) {
+                if let Some(levels) = meter.feed(packet) {
+                    reported.push((w, levels.window));
+                }
+            }
+        }
+        let windows: Vec<u32> = reported.iter().map(|(_, n)| *n).collect();
+        assert_eq!(windows, [1, 2, 3, 4, 5, 30, 60], "the first 10 s, then once a minute");
+        assert!(reported.iter().all(|(w, n)| *w + 1 == *n as usize));
+    }
+
+    #[test]
+    fn channel_meter_measures_peak_and_rms_per_channel() {
+        let mut meter = ChannelMeter::new(6);
+        let input = channel_signal(6, METER_WINDOW_FRAMES, |c| [0.5, 0.25, 0.0, 0.0, 0.1, 0.1][c]);
+        let levels = meter.feed(&input).expect("first window");
+        assert!(close(levels.peak[0], 0.5, 1e-3) && close(levels.peak[1], 0.25, 1e-3), "{levels:?}");
+        assert_eq!(levels.peak[2], 0.0);
+        // A sine's RMS is 3 dB under its peak.
+        assert!(close(to_db(levels.rms[0]), to_db(0.5) - 3.01, 0.05), "{levels:?}");
+        assert!(levels.finite);
+    }
+
+    #[test]
+    fn channel_assessment_flags_a_stereo_mix_in_a_surround_layout() {
+        let mut meter = ChannelMeter::new(8);
+        let levels = meter
+            .feed(&channel_signal(8, METER_WINDOW_FRAMES, |c| if c < 2 { 0.3 } else { 0.0 }))
+            .unwrap();
+        let note = assess_channels(&levels).expect("flagged");
+        assert!(note.contains("only the first two channels"), "{note}");
+    }
+
+    #[test]
+    fn channel_assessment_accepts_real_surround_and_silence() {
+        let mut meter = ChannelMeter::new(8);
+        let surround = meter.feed(&channel_signal(8, METER_WINDOW_FRAMES, |c| 0.1 + c as f32 * 0.01)).unwrap();
+        assert_eq!(assess_channels(&surround), None);
+        let silence = meter.feed(&vec![0.0; METER_WINDOW_FRAMES * 8]).unwrap();
+        assert_eq!(assess_channels(&silence), None, "nothing playing proves nothing");
+    }
+
+    #[test]
+    fn channel_assessment_flags_implausible_data() {
+        let mut meter = ChannelMeter::new(6);
+        let mut input = channel_signal(6, METER_WINDOW_FRAMES, |_| 0.2);
+        input[7] = f32::NAN;
+        let levels = meter.feed(&input).unwrap();
+        assert!(!levels.finite);
+        assert!(assess_channels(&levels).unwrap().contains("not plausible"));
+        let mut meter = ChannelMeter::new(6);
+        let loud = meter.feed(&channel_signal(6, METER_WINDOW_FRAMES, |_| 8.0)).unwrap();
+        assert!(assess_channels(&loud).unwrap().contains("not plausible"));
+        let mut meter = ChannelMeter::new(6);
+        let no_front = meter.feed(&channel_signal(6, METER_WINDOW_FRAMES, |c| if c < 2 { 0.0 } else { 0.2 })).unwrap();
+        assert!(assess_channels(&no_front).unwrap().contains("not plausible"));
+    }
+
+    #[test]
+    fn the_channel_line_names_each_speaker() {
+        let mut meter = ChannelMeter::new(6);
+        let levels = meter.feed(&channel_signal(6, METER_WINDOW_FRAMES, |c| if c == 3 { 0.0 } else { 0.5 })).unwrap();
+        let line = describe_channels("Game (pid 4)", 0x3F, &levels);
+        for part in ["audio channels Game (pid 4)", "window 1 (2 s)", "FL peak -6.0 dBFS rms -9.0", "LFE silent", "BR peak"] {
+            assert!(line.contains(part), "{part:?} missing from {line:?}");
+        }
     }
 
     // ---- limiter ----
@@ -659,7 +1122,7 @@ mod tests {
             }),
             master: Some(MasterInfo { db: -10.5, scalar: 0.5, muted: false, hardware: false }),
             sessions: vec![session(0.5), SessionVolume { volume: 1.0, muted: true, active: false }],
-            capture_channels: 8,
+            layout: CaptureLayout { surround_mode: true, requested: 8, requested_mask: 0x63F, granted: 8 },
             session_gain: 2.0,
             master_gain: 1.0,
             muted: false,
@@ -674,7 +1137,8 @@ mod tests {
             "output \"Headset\" 8 ch (mask 0x63f) 48000 Hz, spatial sound off",
             "master 50 % (-10.5 dB)",
             "sessions [50 %, 100 % muted idle]",
-            "captured 8 ch, mixed down to stereo by Overworld (LFE dropped)",
+            "capture requested 8 ch (mask 0x63f), granted 8 ch: mixed down to stereo by Overworld (LFE dropped, 9.9 dB headroom)",
+            "surround channel by channel on",
             "mixer compensation +6.0 dB",
         ] {
             assert!(line.contains(part), "{part:?} missing from {line:?}");
@@ -684,9 +1148,54 @@ mod tests {
     }
 
     #[test]
+    fn the_log_line_states_the_stereo_request_by_default_and_a_refused_surround_request() {
+        let mut i = info();
+        i.layout = CaptureLayout { surround_mode: false, requested: 2, requested_mask: 0x3, granted: 2 };
+        let line = describe("Game", false, &i);
+        for part in [
+            "output \"Headset\" 8 ch (mask 0x63f) 48000 Hz, spatial sound off",
+            "capture requested stereo, granted stereo (Windows mixes the device's 8 channels down)",
+            "surround channel by channel off",
+        ] {
+            assert!(line.contains(part), "{part:?} missing from {line:?}");
+        }
+        i.layout = CaptureLayout { surround_mode: true, requested: 8, requested_mask: 0x63F, granted: 2 };
+        let line = describe("Game", false, &i);
+        assert!(
+            line.contains("capture requested 8 ch (mask 0x63f), granted stereo (the request failed; Windows mixes the device's 8 channels down)"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn limiter_reports_whether_it_is_reducing() {
+        let mut limiter = Limiter::default();
+        assert!(!limiter.active());
+        limiter.process(&mut [2.0, 0.0]);
+        assert!(limiter.active());
+        limiter.process(&mut vec![0.0; 2 * 2 * 48_000]);
+        assert!(!limiter.active(), "back at 1 after the release");
+    }
+
+    #[test]
+    fn release_only_fades_back_to_unity_without_new_limiting() {
+        let mut limiter = Limiter::default();
+        limiter.process(&mut [2.0, 0.0]);
+        let start = limiter.gain;
+        // Sustained 0.99 (above the ceiling) would hold `process` down; `release_only`
+        // lets go, so the plain mix returns.
+        let mut out = vec![0.99; 2 * 48_000];
+        limiter.release_only(&mut out);
+        assert!(close(out[0], 0.99 * start, 0.01), "{}", out[0]);
+        assert!(out.windows(2).all(|w| w[1] >= w[0] - 1e-7), "only rises");
+        assert!(!limiter.active());
+        assert_eq!(*out.last().unwrap(), 0.99);
+    }
+
+    #[test]
     fn the_log_line_of_an_endpoint_shows_the_master_compensation_and_a_mute() {
         let mut i = info();
-        i.capture_channels = 2;
+        i.layout = CaptureLayout { surround_mode: false, requested: 2, requested_mask: 0x3, granted: 2 };
         i.master_gain = master_gain(-10.5, false);
         i.muted = true;
         i.sessions.clear();
@@ -696,7 +1205,7 @@ mod tests {
             "(endpoint loopback)",
             "spatial sound unknown",
             "sessions [none]",
-            "captured stereo",
+            "granted stereo",
             "master compensation +10.5 dB",
             "MUTED in the Windows volume mixer",
         ] {

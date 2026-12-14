@@ -53,6 +53,7 @@ impl Default for AudioSettings {
             allowed_apps: Vec::new(),
             mic_noise_suppression: Default::default(),
             mic_noise_gate: Default::default(),
+            surround_capture: false,
         }
     }
 }
@@ -261,6 +262,7 @@ mod tests {
                 allowed_apps: Vec::new(),
                 mic_noise_suppression: MicNoiseSuppression::Off,
                 mic_noise_gate: MicNoiseGate { enabled: false, threshold_db: -45.0 },
+                surround_capture: false,
             }
         );
         assert!(validate(&s).is_ok());
@@ -489,6 +491,24 @@ mod tests {
         // A gate object missing a field fills it in.
         fs::write(&file, r#"{"audio": {"micNoiseGate": {"enabled": true}}}"#).unwrap();
         assert_eq!(load(&file).audio.mic_noise_gate, MicNoiseGate { enabled: true, threshold_db: -45.0 });
+    }
+
+    #[test]
+    fn surround_recording_is_off_in_older_files_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = settings_file(&dir);
+        fs::write(&file, r#"{"audio": {"microphone": "{mic}", "micVolume": 70, "allowedApps": []}}"#).unwrap();
+        let s = load(&file);
+        assert!(!s.audio.surround_capture);
+        assert_eq!(s.audio.mic_volume, 70);
+        assert!(!dir.path().join("settings.json.bad").exists());
+        let on = Settings {
+            audio: AudioSettings { surround_capture: true, ..AudioSettings::default() },
+            ..Settings::default()
+        };
+        assert_eq!(serde_json::to_value(&on).unwrap()["audio"]["surroundCapture"], serde_json::json!(true));
+        save(&file, &on).unwrap();
+        assert!(load(&file).audio.surround_capture);
     }
 
     #[test]

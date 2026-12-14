@@ -623,6 +623,7 @@ export default function Settings({ settings, onChange, initialSection = "recordi
             onAllow={(exe) => void addAllowed(exe)}
             onDisallow={removeAllowed}
             onAddTyped={addTypedApp}
+            onSurround={(on) => void setAudio("surroundCapture", on)}
           />
         )}
 
@@ -1036,6 +1037,7 @@ function AudioSection({
   onAllow,
   onDisallow,
   onAddTyped,
+  onSurround,
 }: {
   settings: AppSettings;
   mics: AudioDevice[] | null;
@@ -1058,6 +1060,7 @@ function AudioSection({
   onAllow: (exe: string) => void;
   onDisallow: (exe: string) => void;
   onAddTyped: () => void;
+  onSurround: (on: boolean) => void;
 }) {
   const mic = settings.audio.microphone;
   const allowed = settings.audio.allowedApps;
@@ -1245,8 +1248,20 @@ function AudioSection({
         </div>
       </fieldset>
 
+      <div className="ow-card-group">
+        <h3 className="ow-card-group-title">Surround</h3>
+        <SwitchSetting
+          id="settings-surround-capture"
+          label="Record surround devices channel by channel (experimental)"
+          description="For 5.1/7.1 and virtual-surround headsets whose clips are too quiet. Not yet tested on real hardware."
+          checked={settings.audio.surroundCapture ?? false}
+          onChange={onSurround}
+        />
+      </div>
+
       <p className="ow-note">
-        Adding or removing the microphone or applications while a game is running restarts the recording buffer.
+        Adding or removing the microphone or applications, or switching surround recording, while a game is running
+        restarts the recording buffer.
       </p>
     </>
   );

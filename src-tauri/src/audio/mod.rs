@@ -40,7 +40,7 @@ use level::Limiter;
 use mixer::{frames_due, gain, interleave_slots, mix, sum, TICK_FRAMES};
 use pipe::{Event, Pipe};
 use sources::{
-    app_roots, lock_ring, stop_all, SharedRing, Source, SourceKind, SourceState,
+    app_roots, lock_ring, stop_all, CaptureOptions, SharedRing, Source, SourceKind, SourceState,
 };
 
 /// Most allowed applications that get a slot.
@@ -96,6 +96,8 @@ fn level_label(slot: &str, kind: &SourceKind) -> String {
 pub struct AudioCapture {
     mode: AudioMode,
     labels: Vec<String>,
+    /// How the sources were started (the surround setting applies at a start only).
+    options: CaptureOptions,
     shared: Arc<Shared>,
     writer: Option<JoinHandle<()>>,
     supervisor: Option<JoinHandle<()>>,
@@ -152,7 +154,13 @@ pub fn start(
     pipe: &str,
     on_report: impl Fn(SourceReport) + Send + 'static,
 ) -> Result<AudioCapture> {
-    start_with(mode, game_pid, settings, pipe, on_report, Environment::real())
+    let env = Environment::real(capture_options(&settings));
+    start_with(mode, game_pid, settings, pipe, on_report, env)
+}
+
+/// How sources capture under `settings`.
+fn capture_options(settings: &AudioSettings) -> CaptureOptions {
+    CaptureOptions { surround: settings.surround_capture }
 }
 
 /// [`start`] with the way sources are created and processes are listed passed in.
@@ -168,6 +176,7 @@ fn start_with(
         return Err(AppError::InvalidInput(format!("not a local pipe name: {pipe}")));
     }
     let labels = slot_labels(mode.clone(), &settings);
+    let options = capture_options(&settings);
     let layout = Layout::new(&labels, &settings, mode.clone());
     let shared = Arc::new(Shared {
         stop: AtomicBool::new(false),
@@ -202,17 +211,26 @@ fn start_with(
             return Err(err.into());
         }
     };
-    Ok(AudioCapture { mode, labels, shared, writer: Some(writer), supervisor: Some(supervisor) })
+    Ok(AudioCapture {
+        mode,
+        labels,
+        options,
+        shared,
+        writer: Some(writer),
+        supervisor: Some(supervisor),
+    })
 }
 
 impl AudioCapture {
     /// Applies `settings` in place and returns `true` when the slot layout is unchanged
     /// (microphone volume, noise suppression and gate, or another microphone device in the
     /// same slot); returns
-    /// `false`, changing nothing, when `slot_labels` would change: the caller must
-    /// restart recording.
+    /// `false`, changing nothing, when `slot_labels` would change or the surround setting
+    /// changed (it applies when sources start): the caller must restart recording.
     pub fn update(&self, settings: AudioSettings) -> bool {
-        if slot_labels(self.mode.clone(), &settings) != self.labels {
+        if slot_labels(self.mode.clone(), &settings) != self.labels
+            || capture_options(&settings) != self.options
+        {
             return false;
         }
         self.shared.mic_volume.store(settings.mic_volume.min(100), Ordering::SeqCst);
@@ -324,10 +342,10 @@ struct Environment {
 }
 
 impl Environment {
-    /// WASAPI sources and the real process list.
-    fn real() -> Environment {
+    /// WASAPI sources started with `options`, and the real process list.
+    fn real(options: CaptureOptions) -> Environment {
         Environment {
-            spawn: Box::new(Source::spawn),
+            spawn: Box::new(move |kind| Source::spawn(kind, options)),
             processes: Box::new(|| ProcessSnapshot { procs: crate::platform::process_entries() }),
         }
     }
@@ -490,17 +508,26 @@ impl Supervisor {
     }
 
     /// Logs each source's levels when it has read them first, and their changes (see
-    /// [`level_log_due`]).
+    /// [`level_log_due`]); and, for a surround capture, each window of per-channel levels
+    /// it reports (the first 10 s, then once a minute) with a warning when the channels
+    /// look wrong.
     fn log_levels(&mut self, now: Instant) {
         for attached in &mut self.attached {
             let Some(info) = attached.source.levels() else { continue };
             let slot = self.layout.labels.get(attached.slot).map_or("?", String::as_str);
+            let label = level_label(slot, &attached.source.kind);
             let endpoint = matches!(attached.source.kind, SourceKind::SystemLoopback(_));
-            let line =
-                level::describe(&level_label(slot, &attached.source.kind), endpoint, &info);
+            let line = level::describe(&label, endpoint, &info);
             if level_log_due(attached.logged.as_ref(), &line, now) {
                 crate::applog::info(&line);
                 attached.logged = Some((now, line));
+            }
+            if let Some(channels) = attached.source.take_channels() {
+                let mask = info.layout.requested_mask;
+                crate::applog::info(&level::describe_channels(&label, mask, &channels));
+                if let Some(note) = level::assess_channels(&channels) {
+                    crate::applog::warn(&format!("audio channels {label}: {note}"));
+                }
             }
         }
     }
@@ -651,27 +678,34 @@ impl TickMixer {
     /// Appends one tick (`TICK_FRAMES` frames of `2 * slots` channels) to `out`. A slot
     /// without sources, or whose rings are short, is silent where data is missing. The
     /// microphone slot gets `mic_gain`, then `mic_fx`; with both effects off (and none
-    /// fading out) its samples are exactly the plain mix. Every other slot is summed and
-    /// goes through its safety limiter (transparent below [`level::LIMIT`]): the sources
-    /// record at full level, so a slot can exceed full scale.
+    /// fading out) its samples are exactly the plain mix. Every other slot is the plain mix
+    /// of 1.1.3 (sum, clamp at ±1) unless one of its sources pushed samples with a
+    /// compensation gain or mix-down in this tick: then it is summed without the clamp and
+    /// goes through its safety limiter (transparent below [`level::LIMIT`]). After such
+    /// ticks a limiter still lowering the gain fades back to 1 over the plain mix
+    /// ([`Limiter::release_only`]).
     fn tick(&mut self, routes: &[Vec<SharedRing>], mic_gain: f32, mic_fx: FxSettings, out: &mut Vec<f32>) {
         for slot in 0..self.slots {
             let rings = routes.get(slot).map_or(&[][..], Vec::as_slice);
             if self.taken.len() < rings.len() {
                 self.taken.resize_with(rings.len(), Vec::new);
             }
+            let mut boosted = false;
             for (ring, taken) in rings.iter().zip(self.taken.iter_mut()) {
-                lock_ring(ring).take(TICK_FRAMES, taken);
+                boosted |= lock_ring(ring).take(TICK_FRAMES, taken);
             }
             let is_mic = Some(slot) == self.mic_slot;
             let slot_gain = if is_mic { mic_gain } else { 1.0 };
             let inputs: Vec<(&[f32], f32)> =
                 self.taken[..rings.len()].iter().map(|t| (t.as_slice(), slot_gain)).collect();
-            if is_mic {
-                mix(&inputs, &mut self.mixed[slot]);
-            } else {
+            if !is_mic && boosted {
                 sum(&inputs, &mut self.mixed[slot]);
                 self.limiters[slot].process(&mut self.mixed[slot]);
+            } else {
+                mix(&inputs, &mut self.mixed[slot]);
+                if !is_mic && self.limiters[slot].active() {
+                    self.limiters[slot].release_only(&mut self.mixed[slot]);
+                }
             }
             if is_mic {
                 let ring_id = |ring: &SharedRing| Arc::as_ptr(ring) as usize;
@@ -920,6 +954,17 @@ mod tests {
         capture.stop();
     }
 
+    #[test]
+    fn switching_surround_recording_restarts_the_capture() {
+        let capture = start(AudioMode::System, 0, settings(None, &[]), &test_pipe(40), |_| {}).unwrap();
+        let mut on = settings(None, &[]);
+        on.surround_capture = true;
+        assert!(!capture.update(on), "applies when the sources start: restart");
+        assert!(capture.update(settings(None, &[])), "unchanged");
+        capture.stop();
+        assert_eq!(capture_options(&AudioSettings::default()), CaptureOptions { surround: false });
+    }
+
     // ---- source selection (pure) ----
 
     fn layout(mode: AudioMode, s: &AudioSettings) -> Layout {
@@ -1063,7 +1108,7 @@ mod tests {
             device: None,
             master: None,
             sessions: vec![level::SessionVolume { volume: 1.0, muted, active: true }],
-            capture_channels: 2,
+            layout: level::CaptureLayout { surround_mode: false, requested: 2, requested_mask: 0x3, granted: 2 },
             session_gain: 1.0,
             master_gain: 1.0,
             muted,
@@ -1108,9 +1153,75 @@ mod tests {
     }
 
     #[test]
+    fn a_loopback_slot_without_any_gain_is_bit_identical_to_1_1_3() {
+        // 1.1.3 mixed every slot with `mix` (sum, clamp at ±1). Without a compensation gain
+        // or mix-down (sliders at 100 %, Process mode, stereo) the slot must be exactly
+        // that: the limiter must not touch 0.97..1.0, and two sources summing above full
+        // scale are clamped as before.
+        let near_full: Vec<f32> = (0..TICK_FRAMES * 2 * 4)
+            .map(|i| [0.971, -0.985, 0.999, -1.0, 0.5][i % 5])
+            .collect();
+        let other: Vec<f32> = signal(TICK_FRAMES * 4, 5).iter().map(|s| s * 0.6).collect();
+        // Slot 0: one source near full scale; slot 1: two sources (an app's two instances)
+        // whose sum goes above full scale.
+        let ring = |samples: &[f32]| {
+            let ring = SharedRing::default();
+            lock_ring(&ring).push(samples);
+            ring
+        };
+        let routes = vec![vec![ring(&near_full)], vec![ring(&near_full), ring(&other)]];
+        let mut ticker = TickMixer::new(2, None);
+        ticker.trim(&routes, TICK_FRAMES * 4);
+        for t in 0..4 {
+            let mut out = Vec::new();
+            ticker.tick(&routes, 1.0, FX_OFF, &mut out);
+            let range = t * TICK_FRAMES * 2..(t + 1) * TICK_FRAMES * 2;
+            let mut slot0 = vec![0.0; TICK_FRAMES * 2];
+            mix(&[(&near_full[range.clone()], 1.0)], &mut slot0);
+            let mut slot1 = vec![0.0; TICK_FRAMES * 2];
+            mix(&[(&near_full[range.clone()], 1.0), (&other[range], 1.0)], &mut slot1);
+            let mut expected = Vec::new();
+            interleave_slots(&[&slot0, &slot1], &mut expected);
+            assert!(
+                out.iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "tick {t} differs from 1.1.3's mix"
+            );
+        }
+    }
+
+    #[test]
+    fn a_boosted_loopback_slot_is_limited_then_returns_to_the_plain_mix() {
+        let ring = SharedRing::default();
+        lock_ring(&ring).push_with(&vec![1.5; 2 * TICK_FRAMES * 4], true);
+        let routes = vec![vec![ring.clone()]];
+        let mut ticker = TickMixer::new(1, None);
+        ticker.trim(&routes, TICK_FRAMES * 4);
+        let mut out = Vec::new();
+        for _ in 0..4 {
+            ticker.tick(&routes, 1.0, FX_OFF, &mut out);
+        }
+        assert!(out.iter().all(|s| s.abs() <= level::LIMIT && *s > 0.9), "limited while boosted");
+        // Plain samples follow: while the limiter releases it keeps limiting; once released
+        // the plain samples are untouched again.
+        let mut released_at = None;
+        for t in 0..300 {
+            lock_ring(&ring).push(&vec![0.99; 2 * TICK_FRAMES]);
+            ticker.trim(&routes, TICK_FRAMES);
+            out.clear();
+            ticker.tick(&routes, 1.0, FX_OFF, &mut out);
+            if released_at.is_none() && out.iter().all(|s| *s == 0.99) {
+                released_at = Some(t);
+            }
+        }
+        let released_at = released_at.expect("back to the plain mix");
+        assert!(released_at > 10, "the release is gradual, not a jump: {released_at}");
+        assert!(out.iter().all(|s| *s == 0.99), "and it stays plain");
+    }
+
+    #[test]
     fn tick_mixer_limits_loopback_slots_but_not_the_microphone() {
         let (game, mic) = (SharedRing::default(), SharedRing::default());
-        lock_ring(&game).push(&vec![1.5; 2 * TICK_FRAMES * 4]);
+        lock_ring(&game).push_with(&vec![1.5; 2 * TICK_FRAMES * 4], true);
         lock_ring(&mic).push(&vec![1.5; 2 * TICK_FRAMES * 4]);
         let routes = vec![vec![game], vec![mic]];
         let mut ticker = TickMixer::new(2, Some(1));

@@ -3,8 +3,10 @@
 //!
 //! A loopback source records at full level (`level.rs`, `volumes.rs`): it undoes the
 //! volume mixer slider of what it captures (and, for the endpoint, the master volume) with
-//! a ramped gain, and on a surround output device it captures the device's channels and
-//! mixes them down itself. The microphone is captured as before.
+//! a ramped gain read on its own level thread, and, only with the experimental surround
+//! setting, captures a surround output device's channels and mixes them down itself.
+//! Samples without a gain or mix-down are pushed exactly as Windows delivered them. The
+//! microphone is captured as before.
 //!
 //! Process audio is captured only through WASAPI process loopback: no process is opened,
 //! attached to or injected into here.
@@ -40,9 +42,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::level::{self, LevelInfo, Ramp};
+use super::level::{self, CaptureLayout, ChannelLevels, ChannelMeter, DeviceInfo, LevelInfo, Ramp};
 use super::mixer::{RATE, TICK_FRAMES};
-use super::volumes::{self, Target, Tracker};
+use super::volumes::{self, GainLink, Target};
 
 /// One running process as the process list reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,14 +157,32 @@ pub struct Ring {
     /// The writer takes samples only while primed. A ring becomes primed in [`Ring::trim`]
     /// once it holds [`PRIME_FRAMES`] and stops being primed when it runs short.
     primed: bool,
+    /// The first this many samples may carry a gain or mix-down of Overworld's (pushed with
+    /// `boosted`); the rest are exactly what Windows delivered.
+    boosted: usize,
 }
 
 impl Ring {
-    /// Appends interleaved stereo samples, dropping the oldest beyond [`MAX_FRAMES`].
+    /// Appends interleaved stereo samples exactly as Windows delivered them, dropping the
+    /// oldest beyond [`MAX_FRAMES`].
     pub fn push(&mut self, samples: &[f32]) {
+        self.push_with(samples, false);
+    }
+
+    /// [`Ring::push`]; `boosted` marks samples that carry a compensation gain or a
+    /// mix-down of Overworld's (and so may need the slot's limiter).
+    pub fn push_with(&mut self, samples: &[f32], boosted: bool) {
         self.samples.extend(samples.iter().copied());
+        if boosted {
+            self.boosted = self.samples.len();
+        }
         let excess = self.samples.len().saturating_sub(MAX_FRAMES * 2);
-        self.samples.drain(..excess);
+        self.drop_oldest(excess);
+    }
+
+    fn drop_oldest(&mut self, n: usize) {
+        self.samples.drain(..n);
+        self.boosted = self.boosted.saturating_sub(n);
     }
 
     /// Called by the writer once per wake, before its takes, with `owed_frames`: the
@@ -183,23 +203,26 @@ impl Ring {
             return;
         };
         if held > limit {
-            self.samples.drain(..(held - keep) * 2);
+            self.drop_oldest((held - keep) * 2);
         }
     }
 
     /// Replaces `out` with up to `frames` stereo frames. Returns fewer (possibly none)
     /// while unprimed or when the ring runs short (which unprimes it); the writer treats
-    /// the rest as silence.
-    pub fn take(&mut self, frames: usize, out: &mut Vec<f32>) {
+    /// the rest as silence. Returns whether any sample taken was pushed `boosted`.
+    pub fn take(&mut self, frames: usize, out: &mut Vec<f32>) -> bool {
         out.clear();
         if !self.primed {
-            return;
+            return false;
         }
         let n = self.samples.len().min(frames * 2) & !1;
         out.extend(self.samples.drain(..n));
+        let boosted = n > 0 && self.boosted > 0;
+        self.boosted = self.boosted.saturating_sub(n);
         if n < frames * 2 {
             self.primed = false;
         }
+        boosted
     }
 }
 
@@ -208,6 +231,7 @@ impl Ring {
     /// Moves everything the ring holds into `out` (the full-level tests read rings directly).
     pub fn drain_for_test(&mut self, out: &mut Vec<f32>) {
         out.extend(self.samples.drain(..));
+        self.boosted = 0;
     }
 }
 
@@ -260,6 +284,7 @@ pub struct SourceContext {
     stop: Arc<AtomicBool>,
     state: Arc<AtomicU8>,
     levels: SharedLevels,
+    channels: SharedChannels,
 }
 
 impl SourceContext {
@@ -272,18 +297,37 @@ impl SourceContext {
         self.state.store(RUNNING, Ordering::SeqCst);
     }
 
-    /// Publishes the source's levels when they differ from the last ones published.
-    pub fn set_levels(&self, info: &LevelInfo) {
-        let mut levels = self.levels.lock().unwrap_or_else(|p| p.into_inner());
-        if levels.as_ref() != Some(info) {
-            *levels = Some(info.clone());
+    /// Hands a window of per-channel levels to the supervisor for the log, without ever
+    /// waiting: if the supervisor holds the slot just now, this window is skipped.
+    fn offer_channels(&self, levels: ChannelLevels) {
+        if let Ok(mut slot) = self.channels.try_lock() {
+            *slot = Some(levels);
         }
+    }
+}
+
+/// Publishes a source's levels when they differ from the last ones published.
+fn publish_levels(shared: &SharedLevels, info: &LevelInfo) {
+    let mut levels = shared.lock().unwrap_or_else(|p| p.into_inner());
+    if levels.as_ref() != Some(info) {
+        *levels = Some(info.clone());
     }
 }
 
 /// A loopback source's latest levels, read by the supervisor (`None` for the microphone
 /// and until the source has read them).
 type SharedLevels = Arc<Mutex<Option<LevelInfo>>>;
+/// A surround capture's latest per-channel levels not yet logged.
+type SharedChannels = Arc<Mutex<Option<ChannelLevels>>>;
+
+/// How sources capture, from the audio settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CaptureOptions {
+    /// "Record surround devices channel by channel (experimental)": a loopback on a
+    /// surround output device asks for the device's layout and mixes down itself. Off: the
+    /// stereo request of 1.1.3, Windows mixing down.
+    pub surround: bool,
+}
 
 /// A capture thread and its ring.
 pub struct Source {
@@ -292,6 +336,7 @@ pub struct Source {
     stop: Arc<AtomicBool>,
     state: Arc<AtomicU8>,
     levels: SharedLevels,
+    channels: SharedChannels,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -302,12 +347,12 @@ impl Source {
     /// A source that could record Overworld's own sound holds a
     /// [`super::monitor_mute::CaptureGuard`] from before its loopback opens until it has
     /// closed, so a running microphone test plays silence meanwhile.
-    pub fn spawn(kind: SourceKind) -> Source {
+    pub fn spawn(kind: SourceKind, options: CaptureOptions) -> Source {
         use super::monitor_mute::{could_capture_overworld, MuteBoard};
         let guard = could_capture_overworld(&kind).then(|| MuteBoard::global().capture());
         Source::spawn_with(kind, move |kind, context| {
             let _guard = guard;
-            capture_thread(kind, context)
+            capture_thread(kind, options, context)
         })
     }
 
@@ -322,11 +367,13 @@ impl Source {
         let stop = Arc::new(AtomicBool::new(false));
         let state = Arc::new(AtomicU8::new(STARTING));
         let levels = SharedLevels::default();
+        let channels = SharedChannels::default();
         let context = SourceContext {
             ring: ring.clone(),
             stop: stop.clone(),
             state: state.clone(),
             levels: levels.clone(),
+            channels: channels.clone(),
         };
         let thread_kind = kind.clone();
         let thread =
@@ -344,7 +391,7 @@ impl Source {
                 None
             }
         };
-        Source { kind, ring, stop, state, levels, thread }
+        Source { kind, ring, stop, state, levels, channels, thread }
     }
 
     /// A source without a thread whose state the test sets through the returned cell.
@@ -358,14 +405,20 @@ impl Source {
             stop: Arc::new(AtomicBool::new(false)),
             state: state.clone(),
             levels: levels.clone(),
+            channels: SharedChannels::default(),
             thread: None,
         };
         (source, FakeState(state, levels))
     }
 
-    /// The source's latest levels (see [`SourceContext::set_levels`]).
+    /// The source's latest levels, as its level thread last published them.
     pub fn levels(&self) -> Option<LevelInfo> {
         self.levels.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// A window of per-channel levels of a surround capture not yet logged, if any.
+    pub fn take_channels(&self) -> Option<ChannelLevels> {
+        self.channels.lock().unwrap_or_else(|p| p.into_inner()).take()
     }
 
     pub fn state(&self) -> SourceState {
@@ -439,12 +492,16 @@ impl FakeState {
 
 /// Initialises COM for this thread, captures until `stop`, and closes COM again after
 /// every COM object is dropped.
-fn capture_thread(kind: &SourceKind, context: &SourceContext) -> Result<(), String> {
+fn capture_thread(
+    kind: &SourceKind,
+    options: CaptureOptions,
+    context: &SourceContext,
+) -> Result<(), String> {
     let init = wasapi::initialize_mta();
     if init.is_err() {
         return Err(format!("COM initialisation failed: {init:?}"));
     }
-    let result = capture(kind, context).map_err(|e| e.to_string());
+    let result = capture(kind, options, context).map_err(|e| e.to_string());
     // SAFETY: balances the successful initialisation above; `capture` has returned, so
     // every COM object it created is dropped.
     unsafe { wasapi::deinitialize() };
@@ -481,19 +538,43 @@ fn initialize(
     client.initialize_client(&format, Direction::Capture, mode, None)
 }
 
-fn capture(kind: &SourceKind, context: &SourceContext) -> Result<(), wasapi::WasapiError> {
+/// Stops a source's level thread when the capture ends, however it ends.
+struct StopLevels(Arc<GainLink>);
+
+impl Drop for StopLevels {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+/// `(channels, mask)` to ask a surround output device for, when the surround setting is
+/// on and `device` has more than two channels; `None` means the stereo request of 1.1.3.
+fn surround_request(options: CaptureOptions, device: Option<&DeviceInfo>) -> Option<(usize, u32)> {
+    let device = device.filter(|d| options.surround && d.channels > 2)?;
+    let channels = usize::from(device.channels);
+    Some((channels, level::channel_mask(channels, device.mask)))
+}
+
+/// Captures until stopped. The real-time loop only waits for packets, converts, mixes down,
+/// applies the ramped gain and pushes to the ring: the volumes are read on the source's
+/// level thread (`volumes::spawn`) and arrive through an atomic.
+fn capture(
+    kind: &SourceKind,
+    options: CaptureOptions,
+    context: &SourceContext,
+) -> Result<(), wasapi::WasapiError> {
     let target = match kind {
         SourceKind::SystemLoopback(game) => Some(Target::Endpoint { game: *game }),
         SourceKind::ProcessTree(pid) => Some(Target::Tree(*pid)),
         SourceKind::Microphone(_) => None,
     };
-    // A loopback taps the output in the device's own format (research §2): on a surround
-    // device it is captured in that layout and mixed down here, not by Windows.
-    let device = target.and(volumes::default_render()).and_then(|d| volumes::device_info(&d));
-    let surround = device
-        .as_ref()
-        .filter(|d| d.channels > 2)
-        .map(|d| (usize::from(d.channels), level::channel_mask(usize::from(d.channels), d.mask)));
+    // Only with the experimental setting: a loopback on a surround device asks for that
+    // layout and mixes down here (research §2). The device is read before the stream starts.
+    let device = (target.is_some() && options.surround)
+        .then(volumes::default_render)
+        .flatten()
+        .and_then(|d| volumes::device_info(&d));
+    let surround = surround_request(options, device.as_ref());
 
     let mut client = open_client(kind)?;
     // A source stopped during activation was detached and should not start streaming.
@@ -521,16 +602,29 @@ fn capture(kind: &SourceKind, context: &SourceContext) -> Result<(), wasapi::Was
     let event = client.set_get_eventhandle()?;
     let capture = client.get_audiocaptureclient()?;
 
-    let downmix = (channels > 2).then(|| level::downmix_gains(channels, mask));
-    let mut tracker = target.map(|t| Tracker::new(t, device, channels as u16));
-    // The first gain applies from the first sample; later ones are ramped.
-    let mut ramp = Ramp::default();
-    if let Some(tracker) = tracker.as_mut() {
-        if let Some(gain) = tracker.poll(Instant::now()) {
-            ramp = Ramp::new(gain);
+    let (requested, requested_mask) = surround.unwrap_or((2, 0x3));
+    let layout = CaptureLayout {
+        surround_mode: options.surround,
+        requested: requested as u16,
+        requested_mask,
+        granted: channels as u16,
+    };
+    let link = GainLink::new();
+    let _stop_levels = StopLevels(link.clone());
+    if let Some(target) = target {
+        let levels = context.levels.clone();
+        let publish = move |info: &LevelInfo| publish_levels(&levels, info);
+        if !volumes::spawn(target, device, layout, link.clone(), publish) {
+            crate::applog::warn("audio: the volume reader could not start; recording at the volume Windows delivers");
         }
-        context.set_levels(tracker.info());
     }
+
+    let downmix = (channels > 2).then(|| level::downmix_gains(channels, mask));
+    let mut meter = (channels > 2).then(|| ChannelMeter::new(channels));
+    // Until the level thread's first reading the gain is 1; the first reading applies from
+    // the first sample if it comes before any, and is ramped otherwise.
+    let mut ramp = Ramp::default();
+    let mut pushed = false;
 
     client.start_stream()?;
     context.set_running();
@@ -548,10 +642,11 @@ fn capture(kind: &SourceKind, context: &SourceContext) -> Result<(), wasapi::Was
         if let Err(err) = drained {
             break Err(err);
         }
-        if let Some(tracker) = tracker.as_mut() {
-            if let Some(gain) = tracker.poll(Instant::now()) {
+        if let Some(gain) = link.gain() {
+            if pushed {
                 ramp.set_target(gain);
-                context.set_levels(tracker.info());
+            } else {
+                ramp = Ramp::new(gain);
             }
         }
         if bytes.is_empty() {
@@ -561,6 +656,9 @@ fn capture(kind: &SourceKind, context: &SourceContext) -> Result<(), wasapi::Was
         let (whole_samples, _) = bytes.make_contiguous().as_chunks::<4>();
         samples.extend(whole_samples.iter().map(|b| f32::from_le_bytes(*b)));
         bytes.clear();
+        if let Some(levels) = meter.as_mut().and_then(|m| m.feed(&samples)) {
+            context.offer_channels(levels);
+        }
         let out = match &downmix {
             Some(gains) => {
                 stereo.clear();
@@ -569,10 +667,11 @@ fn capture(kind: &SourceKind, context: &SourceContext) -> Result<(), wasapi::Was
             }
             None => &mut samples,
         };
-        if tracker.is_some() {
-            ramp.apply(out);
-        }
-        lock_ring(&context.ring).push(out);
+        // Exactly what Windows delivered (as in 1.1.3) unless a gain or mix-down applies.
+        let boosted = downmix.is_some() || !ramp.is_unity();
+        ramp.apply(out);
+        lock_ring(&context.ring).push_with(out, boosted);
+        pushed = true;
     };
     let _ = client.stop_stream();
     result
@@ -951,6 +1050,47 @@ mod tests {
                 "round {round}: backlog {backlog}"
             );
         }
+    }
+
+    #[test]
+    fn ring_tells_which_takes_carry_boosted_samples() {
+        let mut ring = Ring::default();
+        let mut out = Vec::new();
+        ring.push(&frames(PRIME_FRAMES, 0.1));
+        ring.trim(0);
+        assert!(!ring.take(480, &mut out), "pushed plain");
+        ring.push_with(&frames(480, 0.2), true);
+        ring.push(&frames(480, 0.3));
+        // Conservative: everything up to the last boosted sample counts as boosted.
+        assert!(ring.take(PRIME_FRAMES - 480, &mut out));
+        assert_eq!(out, frames(PRIME_FRAMES - 480, 0.1));
+        assert!(ring.take(480, &mut out));
+        assert_eq!(out, frames(480, 0.2));
+        assert!(!ring.take(480, &mut out), "pushed plain");
+        assert_eq!(out, frames(480, 0.3));
+        // Dropping the oldest moves the mark with them.
+        let mut ring = Ring::default();
+        ring.push_with(&frames(MAX_FRAMES, 0.1), true);
+        ring.push(&frames(MAX_FRAMES, 0.2));
+        ring.trim(0);
+        assert!(!ring.take(TICK_FRAMES, &mut out), "the boosted samples were dropped");
+    }
+
+    fn device(channels: u16, mask: u32) -> DeviceInfo {
+        DeviceInfo { name: "d".into(), channels, rate: 48_000, mask, spatial: Some(false) }
+    }
+
+    #[test]
+    fn surround_devices_are_asked_for_stereo_unless_the_setting_is_on() {
+        let off = CaptureOptions::default();
+        let on = CaptureOptions { surround: true };
+        let d71 = device(8, 0x63F);
+        assert_eq!(surround_request(off, Some(&d71)), None, "1.1.3's stereo request");
+        assert_eq!(surround_request(on, Some(&d71)), Some((8, 0x63F)));
+        assert_eq!(surround_request(on, Some(&device(6, 0))), Some((6, 0x3F)), "usual mask");
+        assert_eq!(surround_request(on, Some(&device(2, 0x3))), None, "stereo device");
+        assert_eq!(surround_request(on, None), None, "device unknown");
+        assert!(!CaptureOptions::default().surround, "off by default");
     }
 
     #[test]

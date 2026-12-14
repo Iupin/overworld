@@ -462,6 +462,24 @@ describe("Settings", () => {
     await vi.waitFor(() => expect(lastUpdate().audio.micNoiseGate).toEqual({ enabled: true, thresholdDb: -38 }));
   });
 
+  it("offers the experimental surround recording, off by default, and saves it", async () => {
+    const user = userEvent.setup();
+    renderSettings();
+    openSection("Audio");
+    const surround = screen.getByRole("checkbox", {
+      name: "Record surround devices channel by channel (experimental)",
+    });
+    expect(surround).not.toBeChecked();
+    expect(
+      screen.getByText(
+        "For 5.1/7.1 and virtual-surround headsets whose clips are too quiet. Not yet tested on real hardware.",
+      ),
+    ).toBeInTheDocument();
+    await user.click(surround);
+    await vi.waitFor(() => expect(lastUpdate()?.audio.surroundCapture).toBe(true));
+    await vi.waitFor(() => expect(surround).toBeChecked());
+  });
+
   it("disables the microphone effects and the test without a microphone", () => {
     renderSettings();
     openSection("Audio");
@@ -724,7 +742,7 @@ describe("Settings", () => {
     openSection("Audio");
     expect(
       screen.getByText(
-        "Adding or removing the microphone or applications while a game is running restarts the recording buffer.",
+        "Adding or removing the microphone or applications, or switching surround recording, while a game is running restarts the recording buffer.",
       ),
     ).toBeInTheDocument();
   });

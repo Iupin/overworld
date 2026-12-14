@@ -107,7 +107,7 @@ impl Drop for Helper {
 
 /// Captures `kind` for `length` and returns its left channel.
 fn capture_left(kind: SourceKind, length: Duration) -> Vec<f32> {
-    let source = Source::spawn(kind.clone());
+    let source = Source::spawn(kind.clone(), super::sources::CaptureOptions::default());
     let started = Instant::now();
     while source.state() == SourceState::Starting && started.elapsed() < Duration::from_secs(5) {
         std::thread::sleep(Duration::from_millis(10));

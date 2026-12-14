@@ -200,6 +200,10 @@ pub struct AudioSettings {
     pub mic_noise_suppression: MicNoiseSuppression,
     /// Noise gate on the microphone (default off, -45 dB).
     pub mic_noise_gate: MicNoiseGate,
+    /// "Record surround devices channel by channel (experimental)": a 5.1/7.1 output
+    /// device is captured in its own layout and mixed down by Overworld. Default off
+    /// (absent in files from older versions); applies when a recording starts.
+    pub surround_capture: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]

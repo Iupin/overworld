@@ -26,7 +26,7 @@ use windows::Win32::Media::Audio::ISimpleAudioVolume;
 use windows::Win32::System::Com::CLSCTX_ALL;
 
 use super::level::to_db;
-use super::sources::{lock_ring, Source, SourceKind, SourceState};
+use super::sources::{lock_ring, CaptureOptions, Source, SourceKind, SourceState};
 
 const RATE: usize = 48_000;
 const FREQ: f64 = 997.0;
@@ -444,16 +444,21 @@ fn check(what: &str, reference: f64, got: f64) {
     assert!(off.abs() <= TOLERANCE_DB, "{what}: {off:+.2} dB off the reference");
 }
 
-/// Session volume 100 / 50 / 25 % for `kind` (built from the child's pid): the app's
-/// capture stays within ±0.5 dB of the 100 % level, the plain capture loses the slider.
+/// Session volume 100 / 50 / 25 % for `kind` (built from the child's pid). A process tree:
+/// the app's capture stays within ±0.5 dB of the 100 % level, the plain capture loses the
+/// slider. An endpoint records every program, so its slider is undone only by the
+/// loudest playing session on the device (review I2): with other sound playing at 100 %
+/// nothing is added; the check is that what was applied follows that rule and the level
+/// is the plain capture's plus what was applied.
 fn session_volume_is_undone(kind: impl Fn(u32) -> SourceKind, label: &str) {
     let _ = wasapi::initialize_mta();
     let master = MasterGuard::new();
     let mut child = ToneChild::spawn();
-    let source = Source::spawn(kind(child.pid()));
+    let source = Source::spawn(kind(child.pid()), CaptureOptions::default());
     wait_running(&source);
     let app = Collector::source(&source);
     let plain = Collector::plain(source.kind.clone());
+    let endpoint = matches!(source.kind, SourceKind::SystemLoopback(_));
 
     child.session_volume(1.0);
     let (reference, plain_reference) = measure(&app, &plain, &format!("{label} session 100 %"));
@@ -468,9 +473,17 @@ fn session_volume_is_undone(kind: impl Fn(u32) -> SourceKind, label: &str) {
         let (got, plain) = measure(&app, &plain, &what);
         print_levels(&source, &what);
         println!("   before (plain capture): {:+.2} dB (research: {loss})", plain - plain_reference);
-        check(&what, reference, got);
-        let applied = f64::from(to_db(source.levels().expect("levels").session_gain));
-        assert!((applied + loss).abs() < 0.1, "{what}: applied {applied:+.2} dB");
+        let info = source.levels().expect("levels");
+        let applied = f64::from(to_db(info.session_gain));
+        if endpoint {
+            let rule = f64::from(to_db(super::level::session_gain(&info.sessions).gain));
+            println!("   endpoint sessions {:?}: rule {rule:+.2} dB, applied {applied:+.2} dB", info.sessions);
+            assert!((applied - rule).abs() < 0.01, "{what}: applied {applied:+.2}, rule {rule:+.2}");
+            check(&format!("{what}: plain + applied"), plain + applied, got);
+        } else {
+            check(&what, reference, got);
+            assert!((applied + loss).abs() < 0.1, "{what}: applied {applied:+.2} dB");
+        }
     }
     child.session_volume(1.0);
     drop((app, plain, source, child));
@@ -497,7 +510,7 @@ fn full_level_endpoint_undoes_the_master_volume() {
     master.set(1.0);
     let child = ToneChild::spawn();
     // No game known: only the master volume is undone.
-    let source = Source::spawn(SourceKind::SystemLoopback(0));
+    let source = Source::spawn(SourceKind::SystemLoopback(0), CaptureOptions::default());
     wait_running(&source);
     let app = Collector::source(&source);
     let plain = Collector::plain(source.kind.clone());
@@ -518,18 +531,59 @@ fn full_level_endpoint_undoes_the_master_volume() {
     drop(master);
 }
 
+/// The capture layout on this PC's device, with the surround setting off and on: off is
+/// always the 1.1.3 stereo request; on asks for the device's layout only on a surround
+/// device (this PC's is stereo, so it must still be stereo). The level line is printed.
 #[test]
 #[ignore = "plays a −56 dBFS tone; run with --ignored --test-threads=1"]
 fn full_level_process_tree_capture_layout_on_this_device() {
-    // Logs what the capture found on this PC's device (stereo here: no mix-down).
     let _ = wasapi::initialize_mta();
     let child = ToneChild::spawn();
-    let source = Source::spawn(SourceKind::ProcessTree(child.pid()));
+    for surround in [false, true] {
+        let source = Source::spawn(SourceKind::ProcessTree(child.pid()), CaptureOptions { surround });
+        wait_running(&source);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while source.levels().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        print_levels(&source, &format!("levels (surround setting {surround})"));
+        let info = source.levels().expect("levels");
+        let device = info.device.expect("device read");
+        assert_eq!(info.layout.surround_mode, surround);
+        if surround && device.channels > 2 {
+            assert_eq!(info.layout.requested, device.channels);
+        } else {
+            assert_eq!((info.layout.requested, info.layout.granted), (2, 2), "1.1.3's stereo request");
+        }
+        drop(source);
+    }
+    drop(child);
+}
+
+/// Process mode at a 100 % slider: the app's capture is sample for sample what the plain
+/// (1.1.3) capture records, apart from where each started: the two are aligned on the
+/// tone and compared bit for bit over 1 s.
+#[test]
+#[ignore = "plays a −56 dBFS tone; run with --ignored --test-threads=1"]
+fn full_level_process_tree_at_full_slider_is_bit_identical_to_the_plain_capture() {
+    let _ = wasapi::initialize_mta();
+    let mut child = ToneChild::spawn();
+    child.session_volume(1.0);
+    let source = Source::spawn(SourceKind::ProcessTree(child.pid()), CaptureOptions::default());
     wait_running(&source);
-    std::thread::sleep(Duration::from_millis(500));
-    print_levels(&source, "levels");
-    let info = source.levels().expect("levels");
-    let device = info.device.expect("device read");
-    assert_eq!(info.capture_channels, if device.channels > 2 { device.channels } else { 2 });
-    drop((source, child));
+    let app = Collector::source(&source);
+    let plain = Collector::plain(source.kind.clone());
+    std::thread::sleep(Duration::from_millis(700));
+    app.begin();
+    plain.begin();
+    std::thread::sleep(Duration::from_secs(3));
+    let (a, p) = (app.end(), plain.end());
+    drop((app, plain, source, child));
+    // Find the 1 s block of the app's capture (from 0.5 s in) inside the plain capture.
+    let block = &a[RATE..RATE * 3];
+    let found = p.windows(block.len()).step_by(2).any(|w| {
+        w.iter().zip(block).all(|(x, y)| x.to_bits() == y.to_bits())
+    });
+    println!("app {} samples, plain {} samples; bit-identical block found: {found}", a.len(), p.len());
+    assert!(found, "the app's capture differs from the plain capture at a 100 % slider");
 }

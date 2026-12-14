@@ -102,6 +102,9 @@ export interface AudioSettings {
   micNoiseSuppression?: MicNoiseSuppression;
   /** Noise gate on the microphone. Absent = off at -45 dB. */
   micNoiseGate?: MicNoiseGate;
+  /** Record 5.1/7.1 output devices in their own channels and mix down in Overworld
+   * (experimental). Absent = off. Applies when a recording starts. */
+  surroundCapture?: boolean;
 }
 
 export type MicNoiseSuppression = "off" | "on";
