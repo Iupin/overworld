@@ -81,9 +81,10 @@ pub fn clip_file_stem(game_name: &str, local: chrono::NaiveDateTime) -> String {
 }
 
 /// Kinds of temporary file the app writes beside clips: a clip being joined in the game's
-/// folder and a re-mixed clip beside the original (`recorder/save.rs`), and an edited clip
-/// being exported beside its source (`editor/export.rs`).
-pub const RECORDER_TEMP_KINDS: [&str; 3] = ["clip", "remix", "edit"];
+/// folder and a re-mixed clip beside the original (`recorder/save.rs`), an edited clip
+/// being exported beside its source (`editor/export.rs`), and a trimmed clip beside the
+/// original (`trim.rs`).
+pub const RECORDER_TEMP_KINDS: [&str; 4] = ["clip", "remix", "edit", "trim"];
 
 /// The recorder's temporary file name: `.overworld-<kind>-<pid>-<n>.tmp.mp4`.
 pub fn recorder_temp_name(kind: &str, pid: u32, n: u64) -> String {
@@ -148,6 +149,7 @@ mod tests {
             ".overworld-clip-12-3.tmp.mp4",
             ".overworld-remix-4242-0.tmp.mp4",
             ".overworld-edit-77-2.tmp.mp4",
+            ".overworld-trim-77-3.tmp.mp4",
             ".Overworld-Clip-1-1.TMP.MP4",
         ] {
             assert!(is_recorder_temp(&dir.join(name)), "{name}");

@@ -168,6 +168,11 @@ impl Editor {
         self.drafts.discard(clip_id);
     }
 
+    /// Whether the clip has a readable draft (a quick trim discards it, so the UI asks first).
+    pub fn has_draft(&self, clip_id: i64) -> bool {
+        self.drafts.load(clip_id).is_some()
+    }
+
     /// Removes drafts of clips that are no longer in the library (e.g. dropped by a rescan).
     pub fn prune_drafts(&self, exists: impl Fn(i64) -> bool) {
         self.drafts.prune(exists);

@@ -22,6 +22,7 @@ pub mod platform;
 pub mod recorder;
 pub mod settings;
 pub mod theme;
+pub mod trim;
 pub mod types;
 pub mod updater;
 
@@ -80,11 +81,13 @@ pub fn run() {
             commands::rename_clip,
             commands::set_clip_tags,
             commands::set_clip_mix,
+            commands::trim_clip,
             commands::delete_clip,
             commands::reveal_clip,
             commands::editor_open,
             commands::editor_save_draft,
             commands::editor_discard_draft,
+            commands::editor_has_draft,
             commands::editor_export,
             commands::editor_cancel_export,
             commands::editor_close,

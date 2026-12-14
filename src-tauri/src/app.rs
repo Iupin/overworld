@@ -42,6 +42,7 @@ use crate::recorder::command::{clip_track_titles, probe_titles_args};
 use crate::recorder::{self, Recorder, SavedClip};
 use crate::settings;
 use crate::theme;
+use crate::trim;
 use crate::types::{
     events, About, CaptureMode, Clip, ClipSaveFailed, Game, InGameNotice, NoticeKind, RecorderStatus,
     Settings, Theme, VideoEncoder,
@@ -1519,6 +1520,34 @@ pub fn set_clip_mix(app: &AppHandle, id: i64, tracks: &[u32]) -> Result<Clip> {
             recorder::remix_clip(&ffmpeg.path, clip, labels, mix)
         })
     })
+}
+
+/// Quick trim (see `trim`): refused while the clip is being exported or the clips folder is
+/// being moved, and when a rescan or an audio change is still running after
+/// [`trim::GATE_WAIT`]. Holds the library gate throughout, so the update install waits for
+/// it (see [`update_busy`]). The clip's Editor draft goes once its file was trimmed.
+pub fn trim_clip(app: &AppHandle, id: i64, start_ms: i64, end_ms: i64) -> Result<Clip> {
+    refuse_if_exporting(app, id)?;
+    let state = state(app)?;
+    if state.moving.load(Ordering::SeqCst) {
+        return Err(move_busy());
+    }
+    let ffmpeg = ffmpeg::acquire(app)?;
+    let _gate = trim::library_gate(&state.scan_or_move, trim::GATE_WAIT)?;
+    let ops = trim::FfmpegOps { ffmpeg: &ffmpeg.path, thumbs_dir: &state.paths.thumbs_dir };
+    let clip_editor = app.try_state::<Editor>();
+    let trimmed = trim::trim_clip(&ops, &state.library, id, start_ms, end_ms, |id| {
+        if let Some(clip_editor) = &clip_editor {
+            clip_editor.discard_draft(id);
+        }
+    })?;
+    let _ = app.emit(events::LIBRARY_CHANGED, ());
+    Ok(trimmed)
+}
+
+/// Whether the clip has an unfinished Editor edit (a quick trim discards it, so the UI asks).
+pub fn editor_has_draft(app: &AppHandle, clip_id: i64) -> Result<bool> {
+    Ok(clip_editor(app)?.has_draft(clip_id))
 }
 
 // ---- editor ----

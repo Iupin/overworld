@@ -70,17 +70,22 @@ impl AppError {
     }
 }
 
-/// Messages that start with this are sent to the UI as they are, without the kind's
-/// "invalid input: " or "I/O error: " label, so the UI can match their fixed start (the
-/// editor's export errors, see `editor::export`).
-const MARKED: &str = "[export-";
+/// Messages that start with one of these are sent to the UI as they are, without the kind's
+/// "invalid input: ", "I/O error: " or "ffmpeg error: " label, so the UI can match their
+/// fixed start (the editor's export errors, see `editor::export`; the quick trim's, see
+/// `trim`).
+const MARKED: [&str; 2] = ["[export-", "[trim-"];
+
+fn marked(message: &str) -> bool {
+    MARKED.iter().any(|m| message.starts_with(m))
+}
 
 impl AppError {
     /// The message the UI gets.
     pub fn message(&self) -> String {
         match self {
-            AppError::InvalidInput(m) if m.starts_with(MARKED) => m.clone(),
-            AppError::Io(e) if e.to_string().starts_with(MARKED) => e.to_string(),
+            AppError::InvalidInput(m) | AppError::Ffmpeg(m) if marked(m) => m.clone(),
+            AppError::Io(e) if marked(&e.to_string()) => e.to_string(),
             _ => self.to_string(),
         }
     }
@@ -108,6 +113,18 @@ mod tests {
         assert_eq!(serde_json::to_value(kept).unwrap()["message"], "[export-kept-as-new] [clip 3] x");
         let plain = AppError::InvalidInput("bad".into());
         assert_eq!(serde_json::to_value(plain).unwrap()["message"], "invalid input: bad");
+    }
+
+    #[test]
+    fn marked_trim_messages_are_sent_without_the_kind_label() {
+        let busy = AppError::InvalidInput("[trim-busy] Wait.".into());
+        assert_eq!(serde_json::to_value(busy).unwrap(), json!({ "kind": "invalidInput", "message": "[trim-busy] Wait." }));
+        let check = AppError::Ffmpeg("[trim-check] Not right.".into());
+        assert_eq!(serde_json::to_value(check).unwrap(), json!({ "kind": "ffmpeg", "message": "[trim-check] Not right." }));
+        let in_use = AppError::Io(std::io::Error::other("[trim-in-use] Open elsewhere."));
+        assert_eq!(serde_json::to_value(in_use).unwrap()["message"], "[trim-in-use] Open elsewhere.");
+        let plain = AppError::Ffmpeg("trimming failed".into());
+        assert_eq!(serde_json::to_value(plain).unwrap()["message"], "ffmpeg error: trimming failed");
     }
 
     #[test]

@@ -150,6 +150,13 @@ pub async fn set_clip_mix(app: AppHandle, id: i64, tracks: Vec<u32>) -> Result<C
     blocking(move || app::set_clip_mix(&app, id, &tracks)).await
 }
 
+/// Quick trim: cuts the clip to `start_ms..end_ms` without re-encoding (the start moves back
+/// to the key frame at or before it, at most a second); returns the clip as it is now.
+#[tauri::command]
+pub async fn trim_clip(app: AppHandle, clip_id: i64, start_ms: i64, end_ms: i64) -> Result<Clip> {
+    blocking(move || app::trim_clip(&app, clip_id, start_ms, end_ms)).await
+}
+
 #[tauri::command]
 pub async fn delete_clip(app: AppHandle, id: i64) -> Result<()> {
     blocking(move || app::delete_clip(&app, id)).await
@@ -169,6 +176,12 @@ pub async fn editor_save_draft(app: AppHandle, project: EditProject) -> Result<(
 #[tauri::command]
 pub async fn editor_discard_draft(app: AppHandle, clip_id: i64) -> Result<()> {
     blocking(move || app::editor_discard_draft(&app, clip_id)).await
+}
+
+/// Whether the clip has an unfinished Editor edit (a quick trim discards it, so the UI asks).
+#[tauri::command]
+pub async fn editor_has_draft(app: AppHandle, clip_id: i64) -> Result<bool> {
+    blocking(move || app::editor_has_draft(&app, clip_id)).await
 }
 
 /// Renders and saves the edit; progress arrives as `editor-export-progress` events.
