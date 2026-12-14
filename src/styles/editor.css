@@ -937,3 +937,9 @@
 .ow-tl-tool-wrap {
   display: inline-flex;
 }
+.ow-export-hint {
+  margin: calc(var(--ow-space-1) * -1) 0 0;
+  font-size: var(--ow-fs-xs);
+  color: var(--ow-text-muted);
+  overflow-wrap: anywhere;
+}

@@ -255,12 +255,14 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
           onClose={({ draftKept, saveError, keptAsNew }) => {
             setEditing(false);
             if (keptAsNew !== undefined) {
-              // A replace that could not recycle the original: the edit is a new clip (the
-              // backend also says library-changed; reloading here doesn't wait for it).
+              // A replace that could not recycle the original: the edit is a new clip, opened in
+              // the Player once the list has it (the backend also says library-changed; reloading
+              // here doesn't wait for it).
               setDraftNotice(null);
               load(listClips);
               onMutatedRef.current?.();
-              showToast({ title: "Saved as a new clip", body: keptAsNew, tone: "info" });
+              if (keptAsNew.clipId !== null) setPlayingId(keptAsNew.clipId);
+              showToast({ title: "Saved as a new clip", body: keptAsNew.message, tone: "info" });
               return;
             }
             if (saveError) setDraftNotice(`Your edit could not be saved as a draft: ${saveError}`);

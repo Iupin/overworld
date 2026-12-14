@@ -39,10 +39,10 @@ export interface EditorCloseResult {
   /** The user left although the edit could not be saved as a draft: why (for a notice). */
   saveError?: string;
   /**
-   * A replacing export could not recycle the original, so the edit was saved as a new clip
-   * (the backend's message, naming it). The draft is gone; the library lists the new clip.
+   * A replacing export could not recycle the original, so the edit was saved as a new clip:
+   * the backend's message (naming it) and the clip's id, to open it. The draft is gone.
    */
-  keptAsNew?: string;
+  keptAsNew?: { message: string; clipId: number | null };
 }
 
 export interface EditorProps {
@@ -117,13 +117,13 @@ export default function Editor({ clip, onClose, onExport, onExported }: EditorPr
     onClose({ draftKept: !unchanged && (a?.hasDraft() ?? false) });
   }, [loaded, autosave, onClose]);
 
-  // The edit lives on as a new clip: the original's draft would only offer it again (the
-  // backend keeps it when the export ends in an error, as this one does).
+  // The edit lives on as a new clip: the original's draft would only offer it again.
   const leaveKeptAsNew = useCallback(
-    async (message: string) => {
+    async (kept: { message: string; clipId: number | null }) => {
       await autosave.current?.flush();
+      // The backend drops it too; asking again is harmless.
       await Promise.resolve(discardEditorDraft(clip.id)).catch(() => {});
-      onClose({ draftKept: false, keptAsNew: message });
+      onClose({ draftKept: false, keptAsNew: kept });
     },
     [autosave, clip.id, onClose],
   );
@@ -137,7 +137,7 @@ export default function Editor({ clip, onClose, onExport, onExported }: EditorPr
             media={loaded.media}
             openedWithDraft={loaded.openedWithDraft}
             onBack={() => void leave()}
-            onKeptAsNew={(message) => void leaveKeptAsNew(message)}
+            onKeptAsNew={(kept) => void leaveKeptAsNew(kept)}
             onExport={onExport}
             onExported={onExported}
             beforeExport={async () => autosave.current?.flush()}
@@ -225,7 +225,7 @@ function Workspace({
   media: EditorClipInfo;
   openedWithDraft: boolean;
   onBack: () => void;
-  onKeptAsNew: (message: string) => void;
+  onKeptAsNew: (kept: { message: string; clipId: number | null }) => void;
   onExport?: EditorProps["onExport"];
   onExported?: EditorProps["onExported"];
   beforeExport: () => Promise<unknown>;

@@ -4,11 +4,11 @@
 // message here and leaves the project as it was; a cancel says nothing changed.
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { errorMessage } from "../lib/errors";
+import { errorMessage, hasErrorMarker, keptAsNewClipId } from "../lib/errors";
 import type { Clip } from "../types";
 import { cancelEditorExport, exportEdit, onEditorExportProgress } from "./api";
 import { Dialog } from "./Dialog";
-import { formatTime } from "./format";
+import { cleanFileName, formatTime } from "./format";
 import { ExportIcon } from "./icons";
 import { selectProject, selectTotal, type EditorClipInfo, type EditorStore } from "./model/store";
 import { releasePreviewSource, restorePreviewSource } from "./preview/release";
@@ -22,10 +22,10 @@ export interface ExportDialogProps {
   onClose: () => void;
   onExported: (clip: Clip, result: { replaced: boolean }) => void;
   /**
-   * A replace was kept as a new clip (the original could not be recycled): leave the editor.
-   * Gets the backend's message, which names the new clip.
+   * A replace was kept as a new clip (the original could not be recycled): leave the editor
+   * and open that clip. Gets the backend's message (naming it) and its id.
    */
-  onKeptAsNew?: (message: string) => void;
+  onKeptAsNew?: (kept: { message: string; clipId: number | null }) => void;
 }
 
 type Phase = "form" | "running" | "cancelling" | "kept";
@@ -40,20 +40,16 @@ export function formatEta(etaS: number | null): string | null {
   return `about ${Math.round(etaS / 60)} min left`;
 }
 
-/**
- * Replacing, the render succeeded but the original could not go to the Recycle Bin: the backend
- * kept the edit as a new clip (and says so, with its name). Not a failure.
- */
-function isKeptAsNew(e: unknown, replacing: boolean): boolean {
-  const kind = typeof e === "object" && e !== null && "kind" in e ? String((e as { kind: unknown }).kind) : "";
-  return replacing && kind === "io" && /new clip/i.test(errorMessage(e));
-}
-
-/** Another export is running (the backend allows one at a time). */
-function isBusy(e: unknown): boolean {
-  const kind = typeof e === "object" && e !== null && "kind" in e ? String((e as { kind: unknown }).kind) : "";
-  return kind === "exportInProgress" || kind === "busy" || /another export|already (running|exporting)|in progress/i.test(errorMessage(e));
-}
+// The backend starts these errors with fixed markers (errors.ts strips them from the text):
+//   [export-cancelled]                   the export was cancelled
+//   [export-busy]                        another export is running
+//   [export-unchanged]                   nothing to export
+//   [export-kept-as-new] [clip <id>]     replacing, the original could not go to the Recycle
+//                                        Bin: the edit was kept as new clip <id> (not a failure)
+const isCancelledError = (e: unknown) => hasErrorMarker(e, "export-cancelled");
+const isBusy = (e: unknown) => hasErrorMarker(e, "export-busy");
+const isUnchangedError = (e: unknown) => hasErrorMarker(e, "export-unchanged");
+const isKeptAsNew = (e: unknown) => hasErrorMarker(e, "export-kept-as-new");
 
 export default function ExportDialog({ clip, media, store, beforeExport, onClose, onExported, onKeptAsNew }: ExportDialogProps) {
   const [name, setName] = useState(() => editedName(clip.name));
@@ -62,6 +58,7 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
   const [phase, setPhase] = useState<Phase>("form");
   const [error, setError] = useState<{ title: string; message: string } | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  const [keptId, setKeptId] = useState<number | null>(null);
   const [progress, setProgress] = useState<{ fraction: number; etaS: number | null } | null>(null);
   const [invalid, setInvalid] = useState(false);
   const cancelled = useRef(false);
@@ -80,6 +77,7 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
     [],
   );
 
+  const cleaned = cleanFileName(name.trim());
   const state = store.getState();
   const total = selectTotal(state);
   const project = selectProject(state);
@@ -135,14 +133,15 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
     } catch (err) {
       if (released) restorePreviewSource(store);
       if (!mounted.current) return;
-      if (isKeptAsNew(err, replace)) {
+      if (isKeptAsNew(err)) {
         setNote(errorMessage(err));
+        setKeptId(keptAsNewClipId(err));
         setPhase("kept");
         return;
       }
-      if (cancelled.current) setNote("Export cancelled. Nothing was changed.");
-      else if (isBusy(err))
-        setError({ title: "Another export is running", message: `${errorMessage(err)} Wait for it to finish, then try again.` });
+      if (cancelled.current || isCancelledError(err)) setNote("Export cancelled. Nothing was changed.");
+      else if (isBusy(err)) setError({ title: "Another export is running", message: errorMessage(err) });
+      else if (isUnchangedError(err)) setError({ title: "Nothing to export", message: errorMessage(err) });
       else setError({ title: "The export failed", message: errorMessage(err) });
       setPhase("form");
     } finally {
@@ -168,7 +167,7 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
   }
 
   const running = phase === "running" || phase === "cancelling";
-  const leaveKept = () => (onKeptAsNew ? onKeptAsNew(note ?? "") : onClose());
+  const leaveKept = () => (onKeptAsNew ? onKeptAsNew({ message: note ?? "", clipId: keptId }) : onClose());
   const percent = Math.round(Math.min(Math.max(progress?.fraction ?? 0, 0), 1) * 100);
   const eta = formatEta(progress?.etaS ?? null);
 
@@ -188,7 +187,7 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
             disabled={running || phase === "kept"}
             data-autofocus
             aria-invalid={invalid}
-            aria-describedby={invalid ? "ow-export-name-error" : undefined}
+            aria-describedby={invalid ? "ow-export-name-error ow-export-name-hint" : "ow-export-name-hint"}
             onChange={(ev) => {
               setName(ev.target.value);
               setTouched(true);
@@ -196,6 +195,11 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
             }}
           />
         </label>
+        <p id="ow-export-name-hint" className="ow-export-hint">
+          The clip's name is also its file name: characters Windows doesn't allow are removed, and a name already
+          taken gets a number.
+          {name.trim() && cleaned !== name.trim() && <> It will be saved as “{cleaned}”.</>}
+        </p>
         {invalid && (
           <p id="ow-export-name-error" className="ow-export-invalid" role="alert">
             Enter a name for the clip.
@@ -283,7 +287,7 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
         <div className="ow-editor-dialog-actions">
           {phase === "kept" ? (
             <button ref={keptRef} type="button" className="ow-button ow-button-primary" onClick={leaveKept}>
-              Back to the clip
+              {keptId !== null ? "Open the new clip" : "Back to the library"}
             </button>
           ) : running ? (
             // Cancel export takes Cancel's place; where Export was there is a disabled button, so

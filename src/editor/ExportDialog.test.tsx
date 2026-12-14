@@ -124,6 +124,16 @@ describe("Export dialog", () => {
     expect(nameField(dialog)).toHaveValue("Best bit");
   });
 
+  it("says the name becomes the file's name, and shows the cleaned name when characters are removed", async () => {
+    const { dialog } = await openDialog();
+    const field = nameField(dialog);
+    expect(field).toHaveAccessibleDescription(/also its file name/);
+    expect(dialog).not.toHaveTextContent("It will be saved as");
+    await userEvent.clear(field);
+    await userEvent.type(field, "Boss: round 2?");
+    expect(field).toHaveAccessibleDescription(/It will be saved as “Boss round 2”/);
+  });
+
   it("needs a name", async () => {
     const { dialog } = await openDialog();
     await userEvent.clear(nameField(dialog));
@@ -173,7 +183,7 @@ describe("Export dialog", () => {
   });
 
   it("says plainly when another export is running", async () => {
-    vi.mocked(exportEdit).mockRejectedValue({ kind: "invalidInput", message: "another export is still running" });
+    vi.mocked(exportEdit).mockRejectedValue({ kind: "invalidInput", message: "[export-busy] Wait for another export to finish first." });
     const { dialog } = await openDialog();
     await userEvent.click(within(dialog).getByRole("button", { name: "Export" }));
     expect(await within(dialog).findByRole("alert")).toHaveTextContent("Another export is running");
@@ -223,11 +233,10 @@ describe("Export dialog", () => {
     expect(within(dialog).getByRole("status")).toHaveTextContent("Finishing");
   });
 
-  it("a replace that could not recycle the original: kept as a new clip, said as such, then leaves", async () => {
-    vi.mocked(exportEdit).mockRejectedValue({
-      kind: "io",
-      message: "The original could not be moved to the Recycle Bin; the edit was saved as a new clip: Run (edited 2).",
-    });
+  it("a replace that could not recycle the original: kept as a new clip, said as such, then opens it", async () => {
+    const message =
+      '[export-kept-as-new] [clip 42] The original could not be moved to the Recycle Bin. The edit was saved as a new clip, "Run (2)".';
+    vi.mocked(exportEdit).mockRejectedValue({ kind: "io", message });
     const onClose = vi.fn();
     render(<Editor clip={clip} onClose={onClose} />);
     await screen.findByRole("group", { name: "Playback" });
@@ -237,18 +246,41 @@ describe("Export dialog", () => {
     await userEvent.click(within(dialog).getByRole("button", { name: "Export and replace" }));
     const alert = await within(dialog).findByRole("alert");
     expect(alert).toHaveTextContent("Saved as a new clip");
-    expect(alert).toHaveTextContent("the edit was saved as a new clip: Run (edited 2).");
+    expect(alert).toHaveTextContent('The edit was saved as a new clip, "Run (2)".');
+    expect(alert).not.toHaveTextContent("[");
     expect(within(dialog).queryByRole("button", { name: "Export and replace" })).not.toBeInTheDocument();
     vi.mocked(discardEditorDraft).mockClear();
-    await userEvent.click(within(dialog).getByRole("button", { name: "Back to the clip" }));
-    // The edit lives on as the new clip: its draft on the original goes (the backend keeps it).
+    await userEvent.click(within(dialog).getByRole("button", { name: "Open the new clip" }));
     await waitFor(() =>
       expect(onClose).toHaveBeenCalledWith({
         draftKept: false,
-        keptAsNew: "The original could not be moved to the Recycle Bin; the edit was saved as a new clip: Run (edited 2).",
+        keptAsNew: { message: 'The original could not be moved to the Recycle Bin. The edit was saved as a new clip, "Run (2)".', clipId: 42 },
       }),
     );
+    // the backend drops the draft too; asking again is harmless
     expect(discardEditorDraft).toHaveBeenCalledWith(7);
+  });
+
+  it("matches the backend's markers: busy, cancelled, nothing to export (and never shows them)", async () => {
+    const { dialog } = await openDialog();
+    vi.mocked(exportEdit).mockRejectedValueOnce({ kind: "invalidInput", message: "[export-busy] Wait for another export to finish first." });
+    await userEvent.click(within(dialog).getByRole("button", { name: "Export" }));
+    let alert = await within(dialog).findByRole("alert");
+    expect(alert).toHaveTextContent("Another export is running");
+    expect(alert).toHaveTextContent("Wait for another export to finish first.");
+    expect(alert).not.toHaveTextContent("[");
+
+    vi.mocked(exportEdit).mockRejectedValueOnce({ kind: "invalidInput", message: "[export-unchanged] Nothing has changed yet — there is nothing to export." });
+    await userEvent.click(within(dialog).getByRole("button", { name: "Export" }));
+    await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("Nothing to export"));
+    alert = within(dialog).getByRole("alert");
+    expect(alert).toHaveTextContent("Nothing has changed yet — there is nothing to export.");
+
+    // cancelled by the backend (e.g. from elsewhere): the quiet note, no error
+    vi.mocked(exportEdit).mockRejectedValueOnce({ kind: "invalidInput", message: "[export-cancelled] The export was cancelled." });
+    await userEvent.click(within(dialog).getByRole("button", { name: "Export" }));
+    await waitFor(() => expect(within(dialog).getByRole("status")).toHaveTextContent("Export cancelled. Nothing was changed."));
+    expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("Cancel while the export is still starting stops it before the render (nothing is released or replaced)", async () => {
