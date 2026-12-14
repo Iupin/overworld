@@ -14,6 +14,7 @@ import ClipCard from "../components/ClipCard";
 import { LibraryIcon, SearchIcon } from "../components/Icons";
 import Player from "../components/Player";
 import Editor from "../editor/Editor";
+import EditorToast, { type EditorToastMessage } from "../editor/EditorToast";
 import TagEditor from "../components/TagEditor";
 import { errorMessage } from "../lib/errors";
 import { applyQuery, type SortKey } from "../lib/filter";
@@ -57,6 +58,11 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
   const [editing, setEditing] = useState(false);
   // Shown in the Player after the Editor closed with its changes kept as a draft.
   const [draftNotice, setDraftNotice] = useState<string | null>(null);
+  // What the Editor did once it is gone (an export, a kept draft).
+  const [editorToast, setEditorToast] = useState<EditorToastMessage | null>(null);
+  const toastSeq = useRef(0);
+  const showToast = useCallback((t: Omit<EditorToastMessage, "id">) => setEditorToast({ ...t, id: ++toastSeq.current }), []);
+  const expireToast = useCallback((id: number) => setEditorToast((t) => (t?.id === id ? null : t)), []);
 
   // Only the latest load applies. Clips saved while a load is in flight may be missing from
   // its result, so they are kept until a load that started after them has landed.
@@ -246,9 +252,20 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
         <Editor
           key={playing.id}
           clip={playing}
-          onClose={({ draftKept }) => {
+          onClose={({ draftKept, saveError }) => {
             setEditing(false);
-            setDraftNotice(draftKept ? "Your edit is kept as a draft; Edit picks it up again." : null);
+            if (saveError) setDraftNotice(`Your edit could not be saved as a draft: ${saveError}`);
+            else setDraftNotice(draftKept ? "Your edit is kept as a draft; Edit picks it up again." : null);
+            if (draftKept) showToast({ title: "Edit saved as a draft", body: "Edit picks it up where you left off.", tone: "info" });
+          }}
+          onExported={(result, { replaced }) => {
+            // The list shows the result at once (a replaced clip keeps its id), and the Player opens it.
+            onChanged(result);
+            if (!replaced) onMutatedRef.current?.();
+            setPlayingId(result.id);
+            setEditing(false);
+            setDraftNotice(null);
+            showToast({ title: replaced ? "Clip replaced" : "Edited clip saved", body: result.name });
           }}
         />
       )}
@@ -266,6 +283,7 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
           }}
         />
       )}
+      <EditorToast toast={editorToast} onDone={expireToast} />
     </section>
   );
 }

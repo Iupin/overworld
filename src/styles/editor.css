@@ -906,3 +906,15 @@
 .ow-tl-head-row:has(.ow-tl-unavailable) .ow-tl-db {
   display: none;
 }
+
+/* ---- The Editor's toasts (shown by the Library after it closes): bottom centre ---- */
+.ow-toasts.ow-editor-toasts {
+  right: auto;
+  left: calc(var(--ow-sidebar-w) + (100vw - var(--ow-sidebar-w)) / 2);
+  align-items: center;
+  transform: translateX(-50%);
+}
+.ow-toast-icon.ow-toast-icon-info {
+  background: var(--ow-accent-soft);
+  color: var(--ow-accent);
+}

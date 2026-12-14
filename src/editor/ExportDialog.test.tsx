@@ -1,0 +1,216 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import type { Clip } from "../types";
+import type { EditorExportProgress, EditorMedia } from "./types";
+
+vi.mock("@tauri-apps/api/core", () => ({
+  convertFileSrc: (path: string) => `http://asset.localhost/${encodeURIComponent(path)}`,
+}));
+vi.mock("./api", () => ({
+  openEditor: vi.fn(),
+  closeEditor: vi.fn(),
+  saveEditorDraft: vi.fn(),
+  discardEditorDraft: vi.fn(),
+  exportEdit: vi.fn(),
+  cancelEditorExport: vi.fn(),
+  onEditorExportProgress: vi.fn(),
+}));
+
+import { cancelEditorExport, closeEditor, exportEdit, onEditorExportProgress, openEditor, saveEditorDraft } from "./api";
+import Editor from "./Editor";
+import { formatEta } from "./ExportDialog";
+
+const clip: Clip = {
+  id: 7,
+  path: "D:\\Clips\\Run\\Run 2026-12-12 20-15-00.mp4",
+  gameId: "steam:1",
+  gameName: "Ember Run",
+  name: "Run 2026-12-12 20-15-00",
+  createdAt: 1_765_570_500,
+  durationMs: 30_000,
+  sizeBytes: 1_000,
+  thumbnailPath: null,
+  tags: ["boss", "clutch"],
+  tracks: [
+    { index: 1, label: "Game", inMix: true },
+    { index: 2, label: "Microphone", inMix: true },
+  ],
+};
+
+const media: EditorMedia = {
+  clipId: 7,
+  durationS: 30,
+  width: 1920,
+  height: 1080,
+  fps: 30,
+  videoPath: clip.path,
+  tracks: [
+    { index: 1, label: "Game", audioPath: "C:\\cache\\7\\track1.m4a", peaks: [] },
+    { index: 2, label: "Microphone", audioPath: "C:\\cache\\7\\track2.m4a", peaks: [] },
+  ],
+  filmstrip: null,
+  project: {
+    version: 1,
+    clipId: 7,
+    segments: [{ id: "a", start: 0, end: 20, speed: 1 }],
+    zoom: [],
+    audio: [
+      { index: 1, included: true, gainDb: 0 },
+      { index: 2, included: false, gainDb: 0 },
+    ],
+  },
+};
+
+let progress: ((p: EditorExportProgress) => void) | null = null;
+
+async function openDialog(onExported = vi.fn()) {
+  render(<Editor clip={clip} onClose={() => {}} onExported={onExported} />);
+  await screen.findByRole("group", { name: "Playback" });
+  await userEvent.click(screen.getByRole("button", { name: "Export" }));
+  return { dialog: screen.getByRole("dialog", { name: "Export the edit" }), onExported };
+}
+const nameField = (d: HTMLElement) => within(d).getByRole("textbox", { name: "Name" });
+
+describe("Export dialog", () => {
+  beforeEach(() => {
+    vi.mocked(openEditor).mockReset().mockResolvedValue(media);
+    vi.mocked(closeEditor).mockReset().mockResolvedValue(undefined);
+    vi.mocked(saveEditorDraft).mockReset().mockResolvedValue(undefined);
+    vi.mocked(exportEdit).mockReset();
+    vi.mocked(cancelEditorExport).mockReset().mockResolvedValue(undefined);
+    vi.mocked(onEditorExportProgress)
+      .mockReset()
+      .mockImplementation(async (h) => {
+        progress = h;
+        return () => {
+          progress = null;
+        };
+      });
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+    vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("proposes a name, switches it when replacing (unless typed), and summarises the result", async () => {
+    const { dialog } = await openDialog();
+    expect(nameField(dialog)).toHaveValue("Run 2026-12-12 20-15-00 (edited)");
+    expect(nameField(dialog)).toHaveFocus();
+    expect(dialog).toHaveTextContent("New length0:20.00 (was 0:30.00)");
+    expect(dialog).toHaveTextContent("AudioGame");
+    expect(dialog).toHaveTextContent("Kept: boss, clutch");
+    const replace = within(dialog).getByRole("switch", { name: "Replace the original clip" });
+    await userEvent.click(replace);
+    expect(nameField(dialog)).toHaveValue("Run 2026-12-12 20-15-00");
+    expect(dialog).toHaveTextContent("moved to the Recycle Bin once the export has succeeded");
+    expect(within(dialog).getByRole("button", { name: "Export and replace" })).toBeEnabled();
+    await userEvent.click(replace);
+    expect(nameField(dialog)).toHaveValue("Run 2026-12-12 20-15-00 (edited)");
+    await userEvent.clear(nameField(dialog));
+    await userEvent.type(nameField(dialog), "Best bit");
+    await userEvent.click(replace);
+    expect(nameField(dialog)).toHaveValue("Best bit");
+  });
+
+  it("needs a name", async () => {
+    const { dialog } = await openDialog();
+    await userEvent.clear(nameField(dialog));
+    expect(within(dialog).getByRole("alert")).toHaveTextContent("Enter a name for the clip.");
+    expect(within(dialog).getByRole("button", { name: "Export" })).toBeDisabled();
+    fireEvent.submit(nameField(dialog).closest("form")!);
+    expect(exportEdit).not.toHaveBeenCalled();
+  });
+
+  it("keeps the editor's shortcuts off while open, and Escape closes it", async () => {
+    const { dialog } = await openDialog();
+    fireEvent.keyDown(document, { key: "End" });
+    expect(screen.getByTestId("editor-time")).toHaveTextContent("0:00.00");
+    fireEvent.keyDown(nameField(dialog), { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Export the edit" })).not.toBeInTheDocument();
+    fireEvent.keyDown(document, { key: "End" });
+    expect(screen.getByTestId("editor-time")).toHaveTextContent("0:20.00");
+  });
+
+  it("exports with progress and hands over the result", async () => {
+    let finish!: (c: Clip) => void;
+    vi.mocked(exportEdit).mockReturnValue(new Promise((r) => (finish = r)));
+    const { dialog, onExported } = await openDialog();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Export" }));
+    expect(exportEdit).toHaveBeenCalledWith(expect.objectContaining({ clipId: 7 }), "Run 2026-12-12 20-15-00 (edited)", false);
+    expect(nameField(dialog)).toBeDisabled();
+    expect(within(dialog).getByRole("status")).toHaveTextContent("Starting");
+    act(() => progress?.({ clipId: 7, fraction: 0.42, etaS: 11.2 }));
+    act(() => progress?.({ clipId: 99, fraction: 0.9, etaS: 1 })); // another clip's: ignored
+    expect(within(dialog).getByRole("progressbar")).toHaveAttribute("aria-valuenow", "42");
+    expect(within(dialog).getByRole("status")).toHaveTextContent("42% · about 12 s left");
+    const result = { ...clip, id: 8, name: "Run 2026-12-12 20-15-00 (edited)" };
+    await act(async () => finish(result));
+    expect(onExported).toHaveBeenCalledWith(result, { replaced: false });
+  });
+
+  it("shows a failure inline and leaves the project as it was", async () => {
+    vi.mocked(exportEdit).mockRejectedValue({ kind: "ffmpeg", message: "The encoder could not start." });
+    const { dialog, onExported } = await openDialog();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Export" }));
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert).toHaveTextContent("The export failed");
+    expect(alert).toHaveTextContent("The encoder could not start.");
+    expect(nameField(dialog)).toBeEnabled();
+    expect(onExported).not.toHaveBeenCalled();
+    expect(screen.getByText("/ 0:20.00")).toBeInTheDocument();
+  });
+
+  it("says plainly when another export is running", async () => {
+    vi.mocked(exportEdit).mockRejectedValue({ kind: "invalidInput", message: "Another export is still in progress." });
+    const { dialog } = await openDialog();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Export" }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("Another export is running");
+  });
+
+  it("cancels: asks the backend, then says nothing changed", async () => {
+    let fail!: (e: unknown) => void;
+    vi.mocked(exportEdit).mockReturnValue(new Promise((_, r) => (fail = r)));
+    const { dialog } = await openDialog();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Export" }));
+    await userEvent.click(within(dialog).getByRole("button", { name: "Cancel export" }));
+    expect(cancelEditorExport).toHaveBeenCalled();
+    expect(within(dialog).getByRole("status")).toHaveTextContent("Cancelling");
+    await act(async () => fail({ kind: "invalidInput", message: "the export was cancelled" }));
+    await waitFor(() => expect(within(dialog).getByRole("status")).toHaveTextContent("Export cancelled. Nothing was changed."));
+    expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("exports replacing the original with that choice", async () => {
+    vi.mocked(exportEdit).mockResolvedValue({ ...clip, durationMs: 20_000 });
+    const { dialog, onExported } = await openDialog();
+    await userEvent.click(within(dialog).getByRole("switch", { name: "Replace the original clip" }));
+    await userEvent.click(within(dialog).getByRole("button", { name: "Export and replace" }));
+    expect(exportEdit).toHaveBeenCalledWith(expect.anything(), "Run 2026-12-12 20-15-00", true);
+    await waitFor(() => expect(onExported).toHaveBeenCalledWith(expect.objectContaining({ id: 7 }), { replaced: true }));
+  });
+
+  it("says a draft was restored; Discard changes there asks first", async () => {
+    render(<Editor clip={clip} onClose={() => {}} />);
+    await screen.findByRole("group", { name: "Playback" });
+    const notice = screen.getByText("Draft restored").closest("[role=status]") as HTMLElement;
+    await userEvent.click(within(notice).getByRole("button", { name: "Discard changes" }));
+    const confirm = screen.getByRole("alertdialog", { name: "Discard your changes?" });
+    await userEvent.click(within(confirm).getByRole("button", { name: "Keep editing" }));
+    expect(screen.getByText("/ 0:20.00")).toBeInTheDocument();
+    await userEvent.click(within(notice).getByRole("button", { name: "Discard changes" }));
+    await userEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Discard changes" }));
+    expect(screen.getByText("/ 0:30.00")).toBeInTheDocument();
+    expect(screen.queryByText("Draft restored")).not.toBeInTheDocument();
+  });
+
+  it("formats the time left", () => {
+    expect(formatEta(null)).toBeNull();
+    expect(formatEta(0.4)).toBe("almost done");
+    expect(formatEta(42.1)).toBe("about 43 s left");
+    expect(formatEta(185)).toBe("about 3 min left");
+  });
+});

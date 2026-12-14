@@ -25,10 +25,27 @@ vi.mock("../api", () => ({
 
 // The Editor itself is tested in src/editor; here only how the Library opens and closes it.
 vi.mock("../editor/Editor", () => ({
-  default: ({ clip, onClose }: { clip: Clip; onClose: (r: { draftKept: boolean }) => void }) => (
+  default: ({
+    clip,
+    onClose,
+    onExported,
+  }: {
+    clip: Clip;
+    onClose: (r: { draftKept: boolean; saveError?: string }) => void;
+    onExported?: (c: Clip, r: { replaced: boolean }) => void;
+  }) => (
     <div role="region" aria-label={`Editing ${clip.name}`}>
       <button type="button" onClick={() => onClose({ draftKept: true })}>
         Back
+      </button>
+      <button type="button" onClick={() => onClose({ draftKept: false, saveError: "disk full" })}>
+        Leave without saving
+      </button>
+      <button type="button" onClick={() => onExported?.({ ...clip, id: 900, name: `${clip.name} (edited)` }, { replaced: false })}>
+        Export as new
+      </button>
+      <button type="button" onClick={() => onExported?.({ ...clip, name: "Renamed", durationMs: 5000 }, { replaced: true })}>
+        Export and replace
       </button>
     </div>
   ),
@@ -374,6 +391,50 @@ describe("Library", () => {
     await user.click(screen.getByRole("button", { name: "More actions for Warthog" }));
     await user.click(screen.getByRole("menuitem", { name: "Edit" }));
     expect(screen.getByRole("region", { name: "Editing Warthog" })).toBeInTheDocument();
+  });
+
+  it("says the edit is kept as a draft with a toast when leaving the Editor", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.click(screen.getByRole("button", { name: "More actions for Chase" }));
+    await user.click(screen.getByRole("menuitem", { name: "Edit" }));
+    await user.click(screen.getByRole("button", { name: "Back" }));
+    expect(screen.getByText("Edit saved as a draft")).toBeInTheDocument();
+  });
+
+  it("says plainly when the edit could not be kept as a draft", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.click(screen.getByRole("button", { name: "More actions for Chase" }));
+    await user.click(screen.getByRole("menuitem", { name: "Edit" }));
+    await user.click(screen.getByRole("button", { name: "Leave without saving" }));
+    const dialog = screen.getByRole("dialog", { name: "Chase" });
+    expect(within(dialog).getByRole("status")).toHaveTextContent("Your edit could not be saved as a draft: disk full");
+  });
+
+  it("after an export as a new clip: toast, the new clip is listed and opens in the Player", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.click(screen.getByRole("button", { name: "More actions for Chase" }));
+    await user.click(screen.getByRole("menuitem", { name: "Edit" }));
+    await user.click(screen.getByRole("button", { name: "Export as new" }));
+    expect(screen.queryByRole("region", { name: /Editing/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "Chase (edited)" })).toBeInTheDocument();
+    expect(screen.getByRole("article", { name: "Chase (edited)" })).toBeInTheDocument();
+    expect(screen.getByRole("article", { name: "Chase" })).toBeInTheDocument();
+    expect(screen.getByText("Edited clip saved")).toBeInTheDocument();
+  });
+
+  it("after a replacing export: the clip is updated in place and opens in the Player", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.click(screen.getByRole("button", { name: "More actions for Chase" }));
+    await user.click(screen.getByRole("menuitem", { name: "Edit" }));
+    await user.click(screen.getByRole("button", { name: "Export and replace" }));
+    expect(screen.getByRole("dialog", { name: "Renamed" })).toBeInTheDocument();
+    expect(screen.queryByRole("article", { name: "Chase" })).not.toBeInTheDocument();
+    expect(screen.getByRole("article", { name: "Renamed" })).toBeInTheDocument();
+    expect(screen.getByText("Clip replaced")).toBeInTheDocument();
   });
 
   // ---- the clip menu ----
