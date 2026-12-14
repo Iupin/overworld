@@ -9,6 +9,7 @@
 //! accepted only for F1-F24, so a bare letter can
 //! never hijack typing in every program. Matching is case-insensitive and tolerates spaces.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use tauri::{AppHandle, Manager, Runtime};
@@ -17,17 +18,23 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcut, GlobalShortcutExt, Modi
 use crate::applog;
 use crate::error::{AppError, Result};
 
-/// The app's save hotkey and whether it is suspended (while the UI records a new one).
+/// The app's save hotkey and whether it is suspended (while the UI records a new one), and
+/// the epoch of suspensions: bumped by every safety-net resume (page load, hide, focus
+/// loss), so a suspend asked for before one of those is ignored when it lands after it.
 /// Managed by [`crate::app`].
 #[derive(Default)]
-pub struct CurrentHotkey(Mutex<Held>);
+pub struct CurrentHotkey {
+    held: Mutex<Held>,
+    epoch: AtomicU64,
+}
 
 /// What registers shortcuts with the system: the global-shortcut plugin in the app, a fake
 /// in tests.
 pub(crate) trait Registrar {
     /// False if the system refuses (another program holds the combination).
     fn register(&self, shortcut: Shortcut) -> bool;
-    fn unregister(&self, shortcut: Shortcut);
+    /// False if the shortcut could not be released (it may still be registered).
+    fn unregister(&self, shortcut: Shortcut) -> bool;
     fn is_registered(&self, shortcut: Shortcut) -> bool;
 }
 
@@ -36,10 +43,8 @@ impl<R: Runtime> Registrar for GlobalShortcut<R> {
         GlobalShortcut::register(self, shortcut).is_ok()
     }
 
-    fn unregister(&self, shortcut: Shortcut) {
-        // Failing to release a key leaves it registered but harmless: presses still only
-        // save a clip.
-        let _ = GlobalShortcut::unregister(self, shortcut);
+    fn unregister(&self, shortcut: Shortcut) -> bool {
+        GlobalShortcut::unregister(self, shortcut).is_ok()
     }
 
     fn is_registered(&self, shortcut: Shortcut) -> bool {
@@ -67,8 +72,9 @@ impl Held {
             return Err(AppError::HotkeyTaken(text.trim().to_string()));
         }
         if let Some(previous) = previous {
-            if previous != shortcut && !self.suspended {
-                sys.unregister(previous);
+            if previous != shortcut && !self.suspended && !sys.unregister(previous) {
+                // Still registered: presses of it keep saving a clip, nothing worse.
+                applog::warn("the previous save hotkey could not be released");
             }
         }
         self.current = Some((shortcut, text.trim().to_string()));
@@ -77,12 +83,25 @@ impl Held {
     }
 
     /// Unregisters the hotkey and remembers it, so [`Held::resume`] can register it again.
-    /// Nothing to do without a hotkey or when already suspended.
-    fn suspend(&mut self, sys: &dyn Registrar) {
-        if let (Some((shortcut, _)), false) = (&self.current, self.suspended) {
-            sys.unregister(*shortcut);
+    /// Nothing to do without a hotkey, when already suspended, or when the request is stale
+    /// (`since`, the epoch it was asked in, is older than `now`: a safety-net resume came in
+    /// between, and the page that asked is gone or has stopped recording). The hotkey counts
+    /// as suspended only if releasing it succeeded; otherwise it stays registered and
+    /// active, and the result says so.
+    fn suspend(&mut self, sys: &dyn Registrar, since: u64, now: u64) -> Result<()> {
+        if since != now {
+            return Ok(());
+        }
+        if let (Some((shortcut, text)), false) = (&self.current, self.suspended) {
+            if !sys.unregister(*shortcut) {
+                return Err(AppError::InvalidInput(format!(
+                    "the save hotkey {text} could not be paused, so pressing it saves a clip \
+                     instead of being recorded"
+                )));
+            }
             self.suspended = true;
         }
+        Ok(())
     }
 
     /// Registers the suspended hotkey again. Nothing to do when not suspended. If another
@@ -153,8 +172,16 @@ fn with_held<T>(app: &AppHandle, f: impl FnOnce(&mut Held, &dyn Registrar) -> T)
     let state = app
         .try_state::<CurrentHotkey>()
         .ok_or_else(|| AppError::InvalidInput("hotkeys are not available yet".into()))?;
-    let mut held = state.0.lock().unwrap_or_else(|p| p.into_inner());
+    let mut held = state.held.lock().unwrap_or_else(|p| p.into_inner());
     Ok(f(&mut held, app.global_shortcut()))
+}
+
+/// The current suspension epoch. A command that suspends should read it when the request
+/// arrives and pass it to [`suspend_since`], so a safety-net resume that happens before the
+/// suspension runs makes it stale.
+pub fn epoch(app: &AppHandle) -> u64 {
+    app.try_state::<CurrentHotkey>()
+        .map_or(0, |s| s.epoch.load(Ordering::SeqCst))
 }
 
 /// Registers `s` as the app's hotkey and then unregisters the previous one. If `s` cannot
@@ -172,9 +199,16 @@ pub fn register(app: &AppHandle, s: &str) -> Result<()> {
 
 /// Unregisters the save hotkey while the UI records a new one, so pressing it neither
 /// saves a clip nor is swallowed before the window sees it. [`resume`] (or a successful
-/// [`register`]) ends the suspension.
+/// [`register`]) ends the suspension. Reads the epoch on entry: see [`suspend_since`] for
+/// a request whose epoch was read when it arrived.
 pub fn suspend(app: &AppHandle) -> Result<()> {
-    with_held(app, |held, sys| held.suspend(sys))
+    suspend_since(app, epoch(app))
+}
+
+/// [`suspend`], ignored if a safety-net resume ([`resume_detached`]) has happened since
+/// epoch `since` was read.
+pub fn suspend_since(app: &AppHandle, since: u64) -> Result<()> {
+    with_held(app, |held, sys| held.suspend(sys, since, epoch(app)))?
 }
 
 /// Registers the suspended save hotkey again; nothing to do when it is not suspended.
@@ -184,7 +218,12 @@ pub fn resume(app: &AppHandle) -> Result<()> {
 
 /// [`resume`] on a thread of its own, for event handlers on the main thread (which must
 /// not wait for the hotkey state: a command may hold it while waiting for the main thread).
+/// First bumps the epoch, at once and without the lock, so any suspension asked for before
+/// this event is either undone by this resume (if it got the lock first) or ignored.
 pub fn resume_detached(app: &AppHandle) {
+    if let Some(state) = app.try_state::<CurrentHotkey>() {
+        state.epoch.fetch_add(1, Ordering::SeqCst);
+    }
     let app = app.clone();
     let spawned = std::thread::Builder::new()
         .name("overworld-hotkey-resume".into())
@@ -520,6 +559,8 @@ mod tests {
     struct FakeSystem {
         ours: RefCell<Vec<Shortcut>>,
         others: RefCell<Vec<Shortcut>>,
+        /// Ours, but the system refuses to release them.
+        stuck: RefCell<Vec<Shortcut>>,
     }
 
     impl Registrar for FakeSystem {
@@ -532,8 +573,12 @@ mod tests {
             !taken
         }
 
-        fn unregister(&self, shortcut: Shortcut) {
+        fn unregister(&self, shortcut: Shortcut) -> bool {
+            if self.stuck.borrow().contains(&shortcut) {
+                return false;
+            }
             self.ours.borrow_mut().retain(|s| *s != shortcut);
+            true
         }
 
         fn is_registered(&self, shortcut: Shortcut) -> bool {
@@ -557,9 +602,9 @@ mod tests {
     fn suspend_unregisters_and_resume_registers_again() {
         let sys = FakeSystem::default();
         let mut held = held_with(&sys, "Ctrl+Shift+F8");
-        held.suspend(&sys);
+        held.suspend(&sys, 0, 0).unwrap();
         assert!(sys.ours().is_empty(), "suspended hotkey must not be registered");
-        held.suspend(&sys); // idempotent
+        held.suspend(&sys, 0, 0).unwrap(); // idempotent
         held.resume(&sys).unwrap();
         assert_eq!(sys.ours(), vec![ok("Ctrl+Shift+F8")]);
         held.resume(&sys).unwrap(); // nothing to do: no double registration
@@ -570,7 +615,7 @@ mod tests {
     fn suspend_and_resume_without_a_hotkey_do_nothing() {
         let sys = FakeSystem::default();
         let mut held = Held::default();
-        held.suspend(&sys);
+        held.suspend(&sys, 0, 0).unwrap();
         held.resume(&sys).unwrap();
         assert!(sys.ours().is_empty());
     }
@@ -579,7 +624,7 @@ mod tests {
     fn registering_while_suspended_takes_the_new_key_and_ends_the_suspension() {
         let sys = FakeSystem::default();
         let mut held = held_with(&sys, "Ctrl+Shift+F8");
-        held.suspend(&sys);
+        held.suspend(&sys, 0, 0).unwrap();
         held.register(&sys, ok("Alt+F9"), "Alt+F9").unwrap();
         assert_eq!(sys.ours(), vec![ok("Alt+F9")]);
         // The capture's closing resume is then a no-op: the old key does not come back.
@@ -591,7 +636,7 @@ mod tests {
     fn registering_the_same_key_while_suspended_registers_it_again() {
         let sys = FakeSystem::default();
         let mut held = held_with(&sys, "Ctrl+Shift+F8");
-        held.suspend(&sys);
+        held.suspend(&sys, 0, 0).unwrap();
         held
             .register(&sys, ok("Ctrl+Shift+F8"), "Ctrl+Shift+F8")
             .unwrap();
@@ -603,7 +648,7 @@ mod tests {
         let sys = FakeSystem::default();
         sys.others.borrow_mut().push(ok("Alt+F10"));
         let mut held = held_with(&sys, "Ctrl+Shift+F8");
-        held.suspend(&sys);
+        held.suspend(&sys, 0, 0).unwrap();
         let refused = held.register(&sys, ok("Alt+F10"), "Alt+F10");
         assert!(matches!(refused, Err(AppError::HotkeyTaken(ref k)) if k == "Alt+F10"));
         assert!(sys.ours().is_empty(), "the refused key is not ours");
@@ -637,7 +682,7 @@ mod tests {
     fn resume_reports_a_key_taken_meanwhile_and_retries_later() {
         let sys = FakeSystem::default();
         let mut held = held_with(&sys, "Ctrl+Shift+F8");
-        held.suspend(&sys);
+        held.suspend(&sys, 0, 0).unwrap();
         sys.others.borrow_mut().push(ok("Ctrl+Shift+F8"));
         assert!(matches!(
             held.resume(&sys),
@@ -646,6 +691,42 @@ mod tests {
         sys.others.borrow_mut().clear();
         held.resume(&sys).unwrap();
         assert_eq!(sys.ours(), vec![ok("Ctrl+Shift+F8")]);
+    }
+
+    #[test]
+    fn a_failed_release_is_not_a_suspension() {
+        let sys = FakeSystem::default();
+        let mut held = held_with(&sys, "Ctrl+Shift+F8");
+        sys.stuck.borrow_mut().push(ok("Ctrl+Shift+F8"));
+        assert!(matches!(
+            held.suspend(&sys, 0, 0),
+            Err(AppError::InvalidInput(ref m)) if m.contains("could not be paused")
+        ));
+        // Still active and not suspended: resume has nothing to do and reports no error.
+        held.resume(&sys).unwrap();
+        assert_eq!(sys.ours(), vec![ok("Ctrl+Shift+F8")]);
+    }
+
+    #[test]
+    fn after_a_failed_release_a_new_key_still_releases_the_old_one() {
+        let sys = FakeSystem::default();
+        let mut held = held_with(&sys, "Ctrl+Shift+F8");
+        sys.stuck.borrow_mut().push(ok("Ctrl+Shift+F8"));
+        let _ = held.suspend(&sys, 0, 0);
+        sys.stuck.borrow_mut().clear();
+        held.register(&sys, ok("Alt+F9"), "Alt+F9").unwrap();
+        assert_eq!(sys.ours(), vec![ok("Alt+F9")], "never both keys registered");
+    }
+
+    #[test]
+    fn a_stale_suspend_is_ignored() {
+        let sys = FakeSystem::default();
+        let mut held = held_with(&sys, "Ctrl+Shift+F8");
+        // Asked in epoch 3; a page load (epoch 4) came before it ran.
+        held.suspend(&sys, 3, 4).unwrap();
+        assert_eq!(sys.ours(), vec![ok("Ctrl+Shift+F8")], "hotkey stays on");
+        held.suspend(&sys, 4, 4).unwrap();
+        assert!(sys.ours().is_empty());
     }
 
     #[test]
