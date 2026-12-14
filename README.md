@@ -251,6 +251,11 @@ used until you choose.
   so; the choice is kept, and that screen is recorded again once it is back (checked every
   few seconds).
 - **Don't record this** is not offered while the whole desktop is recorded.
+- **If the desktop recording fails** (the header shows the error), Overworld starts it again
+  by itself: at once, then further apart while it keeps failing, and also when a game closes.
+- **Update now and a change of FFmpeg** do not wait for the desktop recording unless a game
+  is detected: the recording stops for the moment FFmpeg is replaced (an update closes
+  Overworld anyway) and starts again afterwards.
 
 ### Adding a game by hand
 
@@ -496,6 +501,8 @@ The round button with a down arrow at the bottom left of the window is the updat
 - **Never during a game.** If a game is being recorded, a clip is being saved, an export is
   running or the clips folder is being moved, the update waits ("Will install when recording
   stops") and installs as soon as that is over. Pressing the button tries again at once.
+  With **Whole desktop** on, the desktop recording alone does not hold the update back (it
+  would never end); a game detected while it records does.
 - **What's new.** After an update, a "What's new in X" window shows that version's notes once.
   About has **What's new in this version** to read them again.
 

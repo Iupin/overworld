@@ -1950,7 +1950,8 @@ and then downloaded and installed; that dialog is gone.
   in plain words with a retry.
 - **The gate.** The install never starts while a game is being recorded (`Buffering` or
   `Paused`), a clip is being saved, an editor export runs, or (added) the clips folder is being
-  moved; the button then says e.g. "Will install when recording stops". The flow re-checks every
+  moved; the button then says e.g. "Will install when recording stops". (1.1.0: a desktop
+  recording counts only while a game is detected; see "Desktop capture".) The flow re-checks every
   3 s and installs at the first safe moment; pressing the button tries at once. The gate is
   checked right before the installer starts; the plugin's `on_before_exit` then stops the
   microphone test, the watcher and any recording.
@@ -2388,6 +2389,24 @@ Design: `docs/superpowers/specs/2026-12-14-desktop-trim-screenshot-design.md`, s
   status gives way to the desktop recording while the setting is on.
 - **The theme** while the whole desktop is recorded without a game is chosen as with no game
   (the sidebar's game, else the default): the UI's theme lock ignores the Desktop entry.
+- **Update now and an FFmpeg switch (fix round, lead's ruling).** With Whole desktop on, the
+  recording never ends, so "wait until recording stops" would wait forever. A desktop
+  recording without a detected game is therefore not busy for the updater's gate or the
+  FFmpeg replace gate (`Engine::records_a_game`); a detected game while the desktop is
+  recorded still blocks both, as does game-window recording, a save, an export, a trim, a
+  remix, a move, a rescan or an import. The desktop session is stopped cleanly right before
+  the exe is replaced (`Host::release_for_replace` → `Engine::hold_desktop`, which also keeps
+  the screen check, a game stop and a reviving from starting it meanwhile) and started again
+  afterwards (`Engine::encoder_changed` after the new encoder probe; `release_desktop` when
+  the replace fails, the spawn of the probe fails, or the download fails or is cancelled
+  before the replace). An update install stops it through `on_before_exit` → `shutdown`.
+- **A desktop recording that fails at runtime comes back.** The recorder's supervisor gives
+  up after its own retries (`Failed`); the 5 s screen check (and a game stopping) then starts
+  it again with a backoff (`engine/revive.rs`): three quick tries at consecutive checks, then
+  waits that double from 6 checks to at most 60 (5 minutes). After 12 checks (1 minute) of
+  running the count resets. The header shows the failed state meanwhile; only the first
+  failure of a series is reported as "recording stopped" (a toast), later ones are logged.
+  Nothing is started while the switch is off or before setup is complete.
 
 ### Deferred / known limits
 
@@ -2397,9 +2416,9 @@ Design: `docs/superpowers/specs/2026-12-14-desktop-trim-screenshot-design.md`, s
   `-filter_hw_device` per adapter, with the encoder on the same device; not done in this round.
 - **HDR screens** record 8-bit SDR (ddagrab's default `bgra`); not checked by eye.
 - **Protected content** is black (Desktop Duplication cannot read it).
-- **The update install and an FFmpeg switch** wait while the desktop is recorded, as during
-  a game; with Whole desktop on that is all the time, so the user switches it off or waits for
-  the install prompt's own handling.
+- **The FFmpeg re-probe after a driver change while recording (review M10)** is not added:
+  the probe needs the encoder free and the desktop is recorded all the time with the switch
+  on; a stale encoder choice still falls back as before. Left for a later round.
 - **Applications chosen under Audio** get no separate tracks in desktop mode (system sound
   includes them); the banner says so. A per-app track alongside the desktop sound is possible
   later (Windows 11 process loopback) but would record those apps twice in the mix.
@@ -2425,9 +2444,18 @@ Design: `docs/superpowers/specs/2026-12-14-desktop-trim-screenshot-design.md`, s
 - **Checked before it replaces anything.** The temporary file (`.overworld-trim-<pid>-<n>.tmp.mp4`
   in the clip's folder, swept at startup and ignored by rescans) must probe, have video, be
   longer than 0 and within 2 s of the selected span, and keep the audio track titles. Then
-  `rename` replaces the clip (atomic on the same volume), retried for up to 2 s while another
-  program holds the file. The original's creation time is copied to the new file, so the
-  date on disk does not jump; the modified time changes.
+  the temporary file is written to disk (`FlushFileBuffers` through `sync_all`, after its
+  creation time is set to the original's, so the date on disk does not jump; the modified time
+  changes), and only then replaces the clip with `MoveFileExW(MOVEFILE_REPLACE_EXISTING |
+  MOVEFILE_WRITE_THROUGH)` (atomic on the same volume; returns once the rename is on disk),
+  retried for up to 2 s while another program holds the file. A flush that fails leaves the
+  clip untouched. After a power loss the clip is therefore either the old file or the whole
+  trimmed one, never a renamed file whose data was still in the cache (as far as NTFS
+  guarantees; not tested with a real power cut).
+- **Trimmed, but the library row not updated.** If the file was replaced but the row update
+  fails, the error says so (`[trim-library] The clip was trimmed, but …`), and the player shows
+  the clip as trimmed (reloads the file, handles at the ends) instead of "Could not trim". A
+  rescan corrects the length and size.
 - **The same busy rules as a mix change.** The trim takes the library's rescan/move lock
   (waiting up to 2 s, then "The library is busy…"), so the update install waits for it too;
   it is refused while the clip is exported or clips are moved.
@@ -2504,8 +2532,25 @@ Design: `docs/superpowers/specs/2026-12-14-desktop-trim-screenshot-design.md`, s
   HDR screen it is not converted with the SDR white level.
 - **A window that changes its client area while captured** (a resize at that moment) may be
   cropped to the old size; the whole frame is kept when the rectangles do not fit.
-- **Dropped presses** give no feedback besides the log (a burst of presses during a slow
-  write); each press that is served gets its own sound and card.
+- **Dropped presses** (a burst during a slow write) show "Screenshot not saved: the
+  screenshots before it are still being saved…" in the app (no sound or card); each press that
+  is served gets its own sound and card.
+- **A key that is no current hotkey (review M8).** Before 1.1.0 any registered key saved a
+  clip, so an old clip key that Windows would not release still saved. Now a key is matched
+  against the current hotkeys and an unknown one is only logged. Kept on purpose: with two
+  hotkeys an unknown key cannot be told apart (it may be the old screenshot key), and a key the
+  user replaced should not act any more; the failed release is logged when it happens.
+- **A move and a screenshot.** A screenshot reads the clips folder and whether a move runs
+  inside `MoveFence`; a move waits at that fence after marking itself as running, so a
+  screenshot being written into the old folder is copied by the move and later ones are
+  refused until it ends.
+- **The Direct3D device** is made again only when it was lost (`GetDeviceRemovedReason`); a
+  failed capture of a minimised window keeps it.
+- **Real game names** in older test fixtures (detection, Steam manifests, library, game rail,
+  Settings tests) are not replaced in this round; the 1.1.0 tests (screenshot, clips-folder
+  move, Player, Toasts, App) use invented names.
+- **The busy message during an audio change (review M11)** is not changed: it already names
+  the audio change, and the Player can no longer overlap a trim with one.
 - **Screenshots are not shown in the app** (no gallery); Show in folder opens Explorer.
 
 ## Import from Medal (2026-12-14)
