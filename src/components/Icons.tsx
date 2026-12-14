@@ -120,6 +120,13 @@ export const GamepadIcon = ({ size }: IconProps) => (
   </Svg>
 );
 
+export const MonitorIcon = ({ size }: IconProps) => (
+  <Svg size={size}>
+    <rect x="3" y="4.5" width="18" height="12" rx="2" />
+    <path d="M9 20h6M12 16.5V20" />
+  </Svg>
+);
+
 export const SpeakerIcon = ({ size }: IconProps) => (
   <Svg size={size}>
     <path d="M4.5 9.5h3l4.5-4v13l-4.5-4h-3z" />

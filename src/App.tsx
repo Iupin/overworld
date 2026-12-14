@@ -23,6 +23,7 @@ import Toasts, { type SavedToast } from "./components/Toasts";
 import TooltipLayer from "./components/TooltipLayer";
 import UpdateButton from "./components/UpdateButton";
 import WhatsNew from "./components/WhatsNew";
+import { recordedGameId as gameOf } from "./lib/desktop";
 import { errorMessage } from "./lib/errors";
 import { rememberThemeArt } from "./lib/gameArt";
 import { keepListening } from "./lib/listeners";
@@ -48,7 +49,6 @@ const NAV: { view: View; label: string; icon: ReactNode }[] = [
 /** How long a starting game's theme may take before the default theme stands in. */
 const THEME_STAND_IN_MS = 400;
 
-const gameOf = (s: RecorderStatus) => (s.state === "buffering" || s.state === "paused" ? s.game.id : null);
 
 export default function App() {
   const [settings, setSettings] = useState<AppSettings | null>(null);

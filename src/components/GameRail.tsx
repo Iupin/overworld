@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { listGames, onClipSaved, onLibraryChanged } from "../api";
 import { keepListening } from "../lib/listeners";
+import { isDesktopGame } from "../lib/desktop";
 import { requestGameArt } from "../lib/gameArt";
 import type { GameCount } from "../types";
 import GameIcon from "./GameIcon";
@@ -31,7 +32,7 @@ export default function GameRail({ selected, onSelect, reloadKey }: Props) {
         if (seq !== loadSeq.current) return;
         setGames(g);
         // Artwork that was missing may have been fetched meanwhile (a game seen since).
-        for (const game of g) requestGameArt(game.gameId, true);
+        for (const game of g) if (!isDesktopGame(game.gameId)) requestGameArt(game.gameId, true);
       })
       // The counts are a convenience; on failure the last list stays.
       .catch(() => {});

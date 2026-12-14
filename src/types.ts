@@ -61,6 +61,29 @@ export interface Settings {
   /** The user's own ffmpeg.exe, used in place; null/absent = the standard download. Changed
    *  only through the FFmpeg commands (src/lib/ffmpeg.ts). */
   ffmpegCustomPath?: string | null;
+  /** Record a whole screen whenever Overworld can record, game or no game. Absent = false. */
+  desktopCapture?: boolean;
+  /** The screen desktop capture records (a `Monitor.id`); null/absent = the primary screen.
+   *  Kept while that screen is unplugged. */
+  desktopMonitor?: string | null;
+}
+
+/** A screen desktop capture can record (`listMonitors`). */
+export interface Monitor {
+  /** Stable identifier: the display's device name. */
+  id: string;
+  /** "Display N". */
+  name: string;
+  /** Native size in pixels. */
+  width: number;
+  height: number;
+  primary: boolean;
+}
+
+/** What a desktop-capture recording adds to its "buffering" status. */
+export interface DesktopStatus {
+  /** The chosen screen is not connected: the primary screen is recorded instead. */
+  monitorMissing: boolean;
 }
 
 export interface AudioSettings {
@@ -168,6 +191,9 @@ export type RecorderStatus =
       micLive: boolean;
       /** Display names of sources that failed. */
       missingAudio: string[];
+      /** Set while a whole screen is recorded; `game` is then the detected game, or the
+       *  "Desktop" entry (id "desktop") when none is. */
+      desktop?: DesktopStatus | null;
     }
   | { state: "paused"; game: Game }
   | { state: "failed"; message: string };

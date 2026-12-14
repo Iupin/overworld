@@ -72,6 +72,7 @@ pub fn run() {
             commands::ignore_current_game,
             commands::move_clips_dir,
             commands::pick_folder,
+            commands::list_monitors,
             commands::get_status,
             commands::get_theme,
             commands::save_clip_now,

@@ -523,6 +523,51 @@ html[data-hero-layer="b"] .ow-hero-art > span[data-layer="b"] {
   flex: none;
 }
 
+/* "Whole desktop" and its screen picker, under Save clip. */
+.ow-desktop {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: var(--ow-space-2);
+  max-width: 440px;
+}
+.ow-desktop-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ow-space-2);
+  font-size: var(--ow-fs-sm);
+  font-weight: 600;
+  color: var(--ow-text-muted);
+  cursor: pointer;
+  user-select: none;
+}
+.ow-desktop-switch:has(:checked) {
+  color: var(--ow-text);
+}
+.ow-desktop-switch:has(:disabled) {
+  cursor: not-allowed;
+}
+.ow-desktop-screen {
+  width: auto;
+  max-width: 280px;
+  height: 30px;
+  background-color: color-mix(in srgb, var(--ow-surface) 78%, transparent);
+}
+.ow-desktop-error {
+  flex-basis: 100%;
+  margin: 0;
+  text-align: right;
+  font-size: var(--ow-fs-xs);
+}
+
+/* The Desktop library entry: a screen on the theme's colours instead of a game's. */
+.ow-desktop-icon {
+  background: color-mix(in srgb, var(--ow-accent) 24%, var(--ow-glass-solid));
+  color: var(--ow-text);
+  text-shadow: none;
+}
+
 .ow-save {
   height: 44px;
   padding: 0 var(--ow-space-3) 0 var(--ow-space-4);

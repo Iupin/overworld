@@ -12,6 +12,7 @@ import type {
   GameCount,
   MicLevel,
   MicTestEnded,
+  Monitor,
   RecorderStatus,
   Settings,
   Theme,
@@ -54,6 +55,9 @@ export const moveClipsDir = (newDir: string, moveFiles: boolean) =>
 export const pickFolder = () => invoke<string | null>("pick_folder");
 
 export const getStatus = () => invoke<RecorderStatus>("get_status");
+
+/** The screens desktop capture can record, for the screen picker. */
+export const listMonitors = () => invoke<Monitor[]>("list_monitors");
 
 export const getTheme = (gameId: string | null) => invoke<Theme>("get_theme", { gameId });
 

@@ -96,6 +96,17 @@ describe("GameRail", () => {
     expect(within(halo).getByText("HA")).toBeInTheDocument();
   });
 
+  it("shows the Desktop entry with a screen icon and asks for no artwork for it", async () => {
+    vi.mocked(listGames).mockResolvedValue([...games, { gameId: "desktop", gameName: "Desktop", clips: 3 }]);
+    render(<GameRail selected={null} onSelect={() => {}} reloadKey={0} />);
+    const desktop = await screen.findByRole("button", { name: "Desktop 3" });
+    expect(desktop.querySelector(".ow-desktop-icon svg")).not.toBeNull();
+    expect(desktop.querySelector("img")).toBeNull();
+    expect(within(desktop).queryByText("DE")).not.toBeInTheDocument();
+    await vi.waitFor(() => expect(getTheme).toHaveBeenCalledWith("steam:1145360"));
+    expect(getTheme).not.toHaveBeenCalledWith("desktop");
+  });
+
   it("marks the selected game and reports selections", async () => {
     const onSelect = vi.fn();
     const user = userEvent.setup();
