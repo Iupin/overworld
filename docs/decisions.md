@@ -3026,7 +3026,73 @@ clip's mix is brought to −23 LUFS integrated with one gain, in the background 
 - No batch "normalise all"; no user-selectable target; separate tracks are not normalised.
 - The 2-minute case is dominated by reading and writing the whole file; a clip saved right
   after another waits its turn (seconds), which is invisible except in the Player's state.
-- With real games: NOT RUN — owner rows L1–L7 in the manual checklist.
+- With real games: NOT RUN — owner rows L1–L9 in the manual checklist.
+
+### Review fixes (2026-12-14, review-audio I4–I7, M4, M5, M9, M10)
+
+- **I4, a clip held open.** Before measuring or writing, the job opens the clip for deletion,
+  sharing everything (`job::replaceable`): Windows refuses exactly when another program has it
+  open without allowing a rename or delete, which is what makes the replace fail. It waits up
+  to 2 s for a player that was just told to let go. Refused: the job waits without work. A
+  verified, flushed result whose replace was refused (opened meanwhile) is kept (`job::Kept`)
+  and the next try only replaces it, if the clip's path, mix and size/modified time are
+  unchanged; it is removed when the job is dropped, at shutdown, or by the start-up sweep.
+- **Bounded retries.** Waits for something in the app (a move, its export, the player) cost
+  nothing, end with a nudge and are not counted. Every other wait (in use, no room, changed
+  meanwhile, library busy, FFmpeg missing) counts: at most **6 tries**, 30 s, 2, 5, 15 and
+  40 minutes apart (62.5 minutes), then the job is dropped with one log line; the clip stays
+  "Not normalised" and the action stays offered. A nudge does not hurry a counted wait (that
+  is what bounds it in time); asking again from the action does.
+- **I5, disk space.** Free space on the clip's drive must be at least the clip's size plus
+  **2 GiB** (`job::SPACE_MARGIN`), fixed and generous so the recorder's buffer and further
+  saves on the same drive keep their room (2 GiB is several minutes of the buffer at the
+  highest bitrate). Checked before measuring, so a full drive does no work at all (a clip
+  already on target is then also left "Not normalised" until there is room: accepted). The
+  Editor export checks the same before its normalising step and keeps the edit as rendered
+  when there is no room.
+- **I6, the Editor export.** Done the minimum way: the normalising step runs at normal
+  priority and is the export's last, labelled phase (the bar's last 15 %, "Normalising the
+  loudness… x %"). Putting the gain into the render itself was not done: it needs the edit's
+  audio graph measured before the render (a second graph builder over trims, gains and
+  fades), a larger change than this fix; with the cheaper job below the phase takes seconds.
+- **I7, the Player.** The `queued` event after a wait and a `dropped` after giving up carry the
+  user's message (`ClipLoudnessEvent.message`, its shape unchanged). The Player's wait ends on
+  them, plays the clip again, unlocks trim and the mix, and shows the reason; it also ends
+  after 5 minutes without an answer. A wait takes back the Player's release, so the job then
+  waits until the Player closes. A request from the clip menu shows the reason as a toast.
+- **Job cost (M10).** Measured on the 120 s 1080p60 3-track clip (304 MB), just written (as
+  after a save; the test copies it first), on this PC, which was also running another
+  engineer's tests (numbers vary a lot):
+  - before, the job's own steps: probe 1.7 s, measure 2.6 s, write with `+faststart` at very
+    low I/O priority 22.9 s, probe 0.3 s, measure the result 1.6 s, replace 0.1 s: 29.1 s
+    (another run 44.7 s);
+  - the cause: very low I/O priority while Windows writes back the just-written clip (and,
+    in the app, the buffer); the same steps at normal priority take 1–4 s each. Repeated
+    writes at low priority: `+faststart` 7.0–110.8 s, index in reserved room 2.5–30.9 s; at
+    normal priority all three variants 3.6–5.0 s (the second rewrite is cheap from the cache);
+  - after, low priority: probe 0.3, measure 1.7, write 2.7, probe 0.2, two 6-second windows
+    0.4 + 0.4, flush 0.0, replace 0.1: **5.8 s**; normal priority: **8.3 s** in the same run
+    (noise). The changes: low priority only while recording; one write, with the index in
+    room reserved at the front (`-moov_size`, the original's index plus a quarter, at least
+    64 KiB; if FFmpeg says it is too small, written again with `+faststart`), so the moov is
+    still before the media for the player, the hover preview and the Editor; the second full
+    measuring pass replaced by a 6-second window of the original and of the result when the
+    result is predictable (one gain, no limiter, a clip of 12 s or more, a window that is not
+    near silence): the difference must be the gain ±1 LU, and the stored "after" is the
+    measured loudness plus the gain. With the limiter, short clips or a quiet middle the whole
+    result is measured as before. The clip is still replaced only in the final swap.
+- **M4.** The result is flushed before the library gate is taken; under the gate only the
+  checks and the rename.
+- **M5.** A save's job is skipped (dropped) when it starts after the setting was turned off;
+  jobs the user asked for run regardless.
+- **M9.** The real game name in `library/loudness_tests.rs` is gone (paths derive from the
+  helper's own folder).
+- **Skipped:** M6 (remix cost under the gate; it now also gets the cheaper write and check,
+  not measured separately); M7 (an imported file's data, timecode or cover-art streams: Medal
+  clips carry only video and one audio track; mapping unknown streams can make the write fail
+  where it works today, and refusing would withhold the action; left as it is); M8 (no new
+  tests for `host.rs`'s busy logic or the `app.rs` hold/pause wiring: they need a Tauri app);
+  M1–M3 belong to part A (live capture), fixed separately.
 
 ## The in-game card over full-screen games (2026-12-14)
 

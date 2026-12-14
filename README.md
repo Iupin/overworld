@@ -412,13 +412,24 @@ clip's mix is brought to the same loudness in the background, a few seconds afte
   source tracks are copied bit for bit, so switching tracks off and on later still works. The
   file keeps its name, its creation time and its place in the library.
 - The save itself is unchanged: the sound, the "Clip saved" card and the clip in the library
-  come as before. Normalising runs afterwards, one clip at a time, with FFmpeg at low CPU, I/O
-  and memory priority. Short test clips took 1 to 2 seconds; a 2-minute 1080p60 clip (300 MB)
-  took about 35 seconds on the development PC, most of it reading and writing the file.
-- A clip open in the player or the Editor waits until it is closed. A clip open in another
-  program (Windows refuses to replace it) is tried again later, with growing pauses. A trim,
-  a track switch, a rename, a delete, an Editor export or a move of the clips folder stops
-  the job on that clip; it is done again afterwards. Quitting stops it: the clip stays as it
+  come as before. Normalising runs afterwards, one clip at a time: one measuring pass, one
+  write (with the file's index already at the front), and a check of 6 seconds of the result.
+  While a game is being recorded FFmpeg runs at low CPU, I/O and memory priority (the buffer
+  and the game come first); otherwise at normal priority. Short test clips take 1 to 2
+  seconds; a 2-minute 1080p60 clip (300 MB) about 6 to 9 seconds on the development PC (35 to
+  45 seconds before 2026-12-14's fixes). At low priority, while the disk is busy writing, it
+  can take longer.
+- Before any work the job checks that the clip can be replaced now and that its drive has
+  room for the copy: the clip's size plus **2 GB** to spare (for the recording buffer and
+  further saves, if they share the drive). A clip open in another program, or a drive that is
+  too full, waits without anything being written, and is tried again up to **6 times over
+  about an hour** (after 30 s, 2, 5, 15 and 40 minutes). Then it is left "Not normalised", the
+  **Normalise** action stays offered, and the log says why, once. A finished result that
+  could not be put in place because another program opened the clip meanwhile is kept, and
+  only the replace is tried again. A clip open in the player or the Editor waits until it is
+  closed. Turning the setting off stops saved clips that are still waiting. A trim, a track
+  switch, a rename, a delete, an Editor export or a move of the clips folder stops the job on
+  that clip; it is done again afterwards. Quitting stops it: the clip stays as it
   was saved, and a leftover temporary file (`.overworld-loudness-….tmp.mp4`) is removed at the
   next start.
 
@@ -426,8 +437,12 @@ The player's details show **Loudness**: before and after (`−31.2 LUFS → −2
 change needed`, `Nearly silent`, `No sound`, or `Not normalised` for clips saved before this
 version or with the setting off. A **Normalise** button there, and **Normalise loudness** in a
 clip's menu, normalise one clip on request (also with the setting off). Clips imported from
-Medal have their one audio track normalised the same way. The Editor's exports are normalised
-as part of the export when the setting is on.
+Medal have their one audio track normalised the same way. If the clip is in use by another
+program, or its drive is too full, the player says so ("This clip is in use; it will be
+normalised later.") and plays the clip as it is; a clip menu's request says it in a toast. The
+player never waits longer than 5 minutes for the job (it goes on in the background). The
+Editor's exports are normalised as part of the export when the setting is on, at normal
+priority: the export's progress bar ends with "Normalising the loudness… x %".
 
 ### Trimming a clip
 
