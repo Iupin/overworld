@@ -89,6 +89,12 @@ export function summaryView(s: ImportSummary): SummaryView {
   if (s.alreadyImported > 0) lines.push(`${s.alreadyImported} already imported.`);
   if (s.skipped.length > 0) lines.push(`${s.skipped.length} skipped:`);
   if (s.failed.length > 0) lines.push(`${s.failed.length} failed:`);
+  // After an internal stop (not a cancel) the clips never tried still need a line of their own,
+  // so the lines add up to the total.
+  if (!s.cancelled && s.notStarted > 0)
+    lines.push(
+      `${clips(s.notStarted)} ${s.notStarted === 1 ? "was" : "were"} not tried. Run the import again to bring ${s.notStarted === 1 ? "it" : "them"} in.`,
+    );
   const missing = missingLine(s.missing);
   if (missing) lines.push(missing);
   const cloud = cloudOnlyLine(s.cloudOnly);

@@ -419,6 +419,28 @@ fn leftover(folder: &Path, name: &str, c: &Candidate) -> Option<PathBuf> {
         })
 }
 
+/// The first free `folder\name[ (n)].mp4`: no file and no library row has it (a row whose file
+/// is gone would make the insert fail on every run). The first failed library check ends the
+/// search with its error, so a database that keeps failing cannot keep the search (and the
+/// locks its caller holds) going forever.
+fn free_dest(folder: &Path, name: &str, in_library: impl Fn(&Path) -> Result<bool>) -> Result<PathBuf> {
+    let failed = Cell::new(None);
+    let dest = unique_path(folder, name, "mp4", |p| {
+        p.exists()
+            || match in_library(p) {
+                Ok(taken) => taken,
+                Err(e) => {
+                    failed.set(Some(e));
+                    false
+                }
+            }
+    });
+    match failed.into_inner() {
+        Some(e) => Err(e),
+        None => Ok(dest),
+    }
+}
+
 fn new_clip(c: &Candidate, game: &Game, path: PathBuf, name: String, created: i64, duration_ms: i64) -> NewClip {
     NewClip {
         path,
@@ -485,9 +507,9 @@ fn import_one(
     let clip = {
         let _gate = library_gate.lock().unwrap_or_else(|p| p.into_inner());
         let _names = crate::recorder::save::NAME_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        // A name is free when no file and no library row has it (a row whose file is gone
-        // would make the insert fail on every run).
-        let dest = unique_path(&folder, &name, "mp4", |p| p.exists() || env.library.has_clip_at(p).unwrap_or(true));
+        // A failed library check fails this clip; the temporary copy is removed on return.
+        let dest = free_dest(&folder, &name, |p| env.library.has_clip_at(p))
+            .map_err(|e| Outcome::Failed(format!("It could not be added to the library ({e}).")))?;
         if dest.as_os_str().len() > MAX_DEST_PATH {
             return Err(Outcome::Skipped(LONG_PATH_REASON.into()));
         }

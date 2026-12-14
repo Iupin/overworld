@@ -2,7 +2,8 @@
 //! forward slashes, a trailing separator, `\\?\`, `..`, 8.3 short names, junctions, links,
 //! `subst` and mapped drives. Both are resolved to their final path and compared component by
 //! component (ignoring case); as a backstop, each folder's identity (volume serial number and
-//! file id) is looked for among the other's ancestors.
+//! file id) is looked for among the other's ancestors. A file id of 0 (some network shares)
+//! is not an identity, so there only the paths decide.
 
 use std::path::{Component, Path, PathBuf, Prefix};
 
@@ -56,9 +57,9 @@ fn within(inner: &Path, outer: &Path) -> bool {
     o.len() <= i.len() && i[..o.len()] == o[..]
 }
 
-/// A folder's identity: volume serial number and file id. Opened with no access rights, only
-/// to ask (no data is read; every kind of sharing allowed).
-fn identity(dir: &Path) -> Option<(u32, u64)> {
+/// A folder's identity as Windows reports it: volume serial number and file id. Opened with
+/// no access rights, only to ask (no data is read; every kind of sharing allowed).
+fn raw_identity(dir: &Path) -> Option<(u32, u64)> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
@@ -75,17 +76,35 @@ fn identity(dir: &Path) -> Option<(u32, u64)> {
     Some((info.dwVolumeSerialNumber, (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)))
 }
 
+/// An identity that can tell folders apart. Some network shares and redirectors give every
+/// folder the file id 0 (or all ones, "no id"), so two unrelated folders there would look the
+/// same: such an id counts as unknown, and only the resolved paths decide.
+fn known(id: (u32, u64)) -> Option<(u32, u64)> {
+    (id.1 != 0 && id.1 != u64::MAX).then_some(id)
+}
+
 /// Whether `inner` is `outer` or inside it by identity: `outer`'s id among the ancestors of
-/// `inner`'s resolved path (itself included). Only folders that exist can be compared.
+/// `inner`'s resolved path (itself included). Only folders that exist and have a known id
+/// can be compared. `raw` asks Windows for an identity ([`raw_identity`]).
+fn within_by_identity_with(inner: &Path, outer: &Path, raw: impl Fn(&Path) -> Option<(u32, u64)>) -> bool {
+    let id = |p: &Path| raw(p).and_then(known);
+    let Some(target) = id(outer) else { return false };
+    resolve(inner).ancestors().filter_map(id).any(|i| i == target)
+}
+
+#[cfg(test)]
 fn within_by_identity(inner: &Path, outer: &Path) -> bool {
-    let Some(target) = identity(outer) else { return false };
-    resolve(inner).ancestors().filter_map(identity).any(|id| id == target)
+    within_by_identity_with(inner, outer, raw_identity)
 }
 
 /// Whether the two folders are the same, or one is inside the other.
 pub fn overlap(a: &Path, b: &Path) -> bool {
+    overlap_with(a, b, raw_identity)
+}
+
+fn overlap_with(a: &Path, b: &Path, raw: impl Fn(&Path) -> Option<(u32, u64)> + Copy) -> bool {
     let (ra, rb) = (resolve(a), resolve(b));
-    within(&ra, &rb) || within(&rb, &ra) || within_by_identity(a, b) || within_by_identity(b, a)
+    within(&ra, &rb) || within(&rb, &ra) || within_by_identity_with(a, b, raw) || within_by_identity_with(b, a, raw)
 }
 
 #[cfg(test)]
@@ -110,6 +129,20 @@ mod tests {
         fs::create_dir_all(medal.join("Clips")).unwrap();
         fs::create_dir_all(&clips).unwrap();
         Dirs { _tmp: tmp, root, medal, clips }
+    }
+
+    #[test]
+    fn a_zero_or_unavailable_file_id_is_unknown_so_only_the_paths_decide() {
+        assert_eq!(known((7, 0)), None);
+        assert_eq!(known((7, u64::MAX)), None);
+        assert_eq!(known((7, 42)), Some((7, 42)));
+        let d = dirs();
+        // A network share whose server gives every folder the file id 0.
+        let zero = |_: &Path| Some((7u32, 0u64));
+        assert!(!overlap_with(&d.medal, &d.clips, zero), "unrelated folders on such a share are not refused");
+        assert!(overlap_with(&d.medal.join("Clips"), &d.medal, zero), "the paths still decide");
+        // What the zero would have meant if it were taken as a real id.
+        assert!(within_by_identity_with(&d.clips, &d.medal, |_| Some((7u32, 42u64))));
     }
 
     fn text(p: &Path) -> String {

@@ -103,6 +103,24 @@ describe("summary", () => {
     expect(v.lines[0]).toBe("Cancelled: 7 clips were not imported. Run the import again to bring them in.");
   });
 
+  it("says how many clips were never tried after an internal stop, so the lines add up", () => {
+    const v = summaryView(
+      summary({
+        total: 3,
+        imported: 1,
+        alreadyImported: 0,
+        failed: [{ file: "c.mp4", reason: "something went wrong inside Overworld" }],
+        notStarted: 1,
+      }),
+    );
+    expect(v.headline).toBe("Imported 1 of 3 clips");
+    expect(v.lines).toEqual(["1 failed:", "1 clip was not tried. Run the import again to bring it in."]);
+    expect(summaryView(summary({ notStarted: 2 })).lines).toContain(
+      "2 clips were not tried. Run the import again to bring them in.",
+    );
+    expect(summaryView(summary({ cancelled: true, notStarted: 2 })).lines.some((l) => l.includes("not tried"))).toBe(false);
+  });
+
   it("uses the singular for one", () => {
     expect(summaryView(summary({ imported: 1, total: 1, alreadyImported: 0 })).headline).toBe("Imported 1 of 1 clip");
   });

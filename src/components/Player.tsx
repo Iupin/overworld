@@ -281,8 +281,8 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
   // A rewrite of the file runs (or the clip is going): nothing else may start one.
   const locked = mixBusy || trimming || deleting;
   // The latest handles and lock, for a trim that starts after an await (the draft check).
-  const live = useRef({ selection, locked });
-  live.current = { selection, locked };
+  const live = useRef({ selection, locked, mixBusy });
+  live.current = { selection, locked, mixBusy };
 
   function togglePlayback() {
     const video = videoRef.current;
@@ -313,8 +313,15 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
 
   async function runTrim() {
     // As they are now: the handles may have moved while the draft was checked.
-    const { selection: cut, locked: busy } = live.current;
-    if (busy) return;
+    const { selection: cut, locked: busy, mixBusy: mixing } = live.current;
+    if (busy) {
+      // An audio change started while the draft was checked: say why nothing happens.
+      if (mixing) {
+        setConfirmingTrim(false);
+        setError({ kind: "trim", message: "an audio change started first. Press Trim again when it has finished." });
+      }
+      return;
+    }
     setConfirmingTrim(false);
     setTrimming(true);
     setError(null);

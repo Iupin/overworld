@@ -815,3 +815,22 @@ fn a_copy_left_by_a_crash_before_it_was_recorded_is_taken_over_not_copied_again(
     assert_eq!(dest.files().iter().filter(|f| f.ends_with(".mp4")).count(), 1);
     assert_eq!(dest.import(&medal).already_imported, 1);
 }
+
+#[test]
+fn a_failing_library_check_fails_the_name_search_at_once_instead_of_spinning() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = Cell::new(0u32);
+    let failing = |_: &Path| -> Result<bool> {
+        calls.set(calls.get() + 1);
+        Err(AppError::Io(std::io::Error::other("disk I/O error")))
+    };
+    let err = free_dest(dir.path(), "Ember Run 2026-12-01 12-00-00", failing).unwrap_err();
+    assert!(err.to_string().contains("disk I/O error"), "{err}");
+    assert_eq!(calls.get(), 1, "the search stops at the first failed check");
+
+    // A working check: a name a row holds (file gone) and a name a file holds are both taken.
+    fs::write(dir.path().join("Clip.mp4"), b"x").unwrap();
+    let row = dir.path().join("Clip (2).mp4");
+    let found = free_dest(dir.path(), "Clip", |p| Ok(p == row)).unwrap();
+    assert_eq!(found, dir.path().join("Clip (3).mp4"));
+}

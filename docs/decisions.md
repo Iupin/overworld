@@ -2423,6 +2423,11 @@ Design: `docs/superpowers/specs/2026-12-14-desktop-trim-screenshot-design.md`, s
   includes them); the banner says so. A per-app track alongside the desktop sound is possible
   later (Windows 11 process loopback) but would record those apps twice in the mix.
 - Region or single-window capture, several screens at once: non-goals of the design.
+- **A save in the moment before an FFmpeg replace (review N-m1).** The gate is checked a moment
+  before the desktop recording is stopped for the replace; a clip saved in that window (under a
+  second, only while a game Overworld did not detect is played) can fail. Left for a later round.
+- **A spurious "recording restarted" notice (review N-m6)** can appear when desktop capture is
+  switched on at the very moment of the 5 s screen check; it is cosmetic. Left for a later round.
 
 ## Quick trim (2026-12-14)
 
@@ -2477,6 +2482,9 @@ Design: `docs/superpowers/specs/2026-12-14-desktop-trim-screenshot-design.md`, s
 - **The export of the same clip** is refused by the backend (`refuse_if_exporting`) only when
   the export started first; the Editor cannot be opened during a trim, so the reverse order
   cannot happen through the UI.
+- **A clip another program keeps open for long (review N-m2).** The replace uses `MoveFileExW`
+  (for its write-through), which cannot replace a file another program holds open even with
+  delete sharing; after 2 s of retries such a trim says the clip is in use. Accepted for 1.1.0.
 
 ## Screenshot hotkey (2026-12-14)
 
@@ -2632,6 +2640,12 @@ Design: `docs/superpowers/specs/2026-12-14-desktop-trim-screenshot-design.md`, s
 - **The FFmpeg test's HEVC clip** needs a working HEVC encoder in the bundled build; the
   software one (`libkvazaar`) crashed on the agent's PC and `hevc_mf` failed, so the test
   falls back to the hardware encoders, else a second H.264 clip.
+- **Only the folder the user picked is checked for overlap (review N-m8)**, not Medal's own
+  capture folder around it, so a clips folder beside the picked folder inside Medal's capture
+  folder is allowed. Left for a later round.
+- **A crash after a clip was added counts it as failed (review N-m9)** (for example while its
+  thumbnail is made); it is in the library, and the next import lists it as already imported.
+  Left for a later round.
 
 ### Review fixes (2026-12-14, review 110-b)
 
@@ -2677,10 +2691,24 @@ Design: `docs/superpowers/specs/2026-12-14-desktop-trim-screenshot-design.md`, s
   meanwhile until it is closed. A progress subscription that fails no longer leaves the dialog
   stuck. (A window reload loses this; the import itself still finishes.)
 - **Thumbnail fill**: a request while it runs makes it go round once more; a file modified in
-  the last minute is left (not marked as tried) and the fill comes back after a minute.
+  the last minute is left (not marked as tried) and the fill comes back after a minute. A file
+  dated more than a minute in the future (clock skew) counts as finished, so the fill does not
+  wait for it forever.
 - **Limits on what is read**: `settings.json` 1 MiB, `clips.json`/`game.json` 64 MiB, a store
   reply 1 MiB; clip times outside 2010–2100 are ignored (the file name's or file's time is used).
 - **Origin on rescan**: a re-found file gets the Medal origin only if its size matches the
   record; a clip the user deleted no longer names a place in its record. An orphan record's
   path is not moved by a later clips-folder move (the size check keeps a wrong match unlikely).
 
+### Last fixes before 1.1.0 (review 110 fix rounds)
+
+- **The import summary** has a line for clips never tried after an internal stop ("N were not
+  tried. Run the import again…"), so its lines add up to the total.
+- **A failing library during the import's name search** fails that clip ("could not be added to
+  the library") at the first failed check, instead of searching for a free name forever while
+  holding the library's locks.
+- **A file id of 0 or "none"** (some network shares) is not used as a folder's identity, so
+  only the resolved paths decide whether Medal's folder and the clips folder overlap.
+- **A Trim press during an audio change** (the change started while the Editor draft was
+  checked) shows "Could not trim the clip: an audio change started first…" instead of doing
+  nothing.

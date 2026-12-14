@@ -29,7 +29,7 @@ pub fn fill_missing(
     let mut filled = Filled::default();
     for clip in library.clips_missing_media()? {
         let Ok(meta) = std::fs::metadata(&clip.path) else { continue };
-        let settled = meta.modified().is_ok_and(|m| now.duration_since(m).is_ok_and(|age| age >= SETTLE));
+        let settled = meta.modified().is_ok_and(|m| settled_at(m, now));
         if !meta.is_file() || tried.contains(&clip.id) {
             continue;
         }
@@ -49,6 +49,17 @@ pub fn fill_missing(
         }
     }
     Ok(filled)
+}
+
+/// Whether a file modified at `modified` is done being written at `now`: it was modified at
+/// least [`SETTLE`] before `now`, or more than [`SETTLE`] after it. A date in the future (clock
+/// skew, or a copy that kept a future date) never comes closer by waiting, so waiting for it
+/// would go on forever.
+fn settled_at(modified: SystemTime, now: SystemTime) -> bool {
+    match now.duration_since(modified) {
+        Ok(age) => age >= SETTLE,
+        Err(ahead) => ahead.duration() > SETTLE,
+    }
 }
 
 /// What a [`fill_missing`] round did.
@@ -202,4 +213,25 @@ mod tests {
         assert_eq!(calls, 1);
     }
 
+    #[test]
+    fn a_file_dated_in_the_future_is_filled_and_not_waited_for_forever() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        fs::create_dir_all(dir.path().join("G")).unwrap();
+        let file = dir.path().join("G").join("a.mp4");
+        fs::write(&file, b"x").unwrap();
+        // Clock skew, or a copy that kept a future date.
+        let now = SystemTime::now();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(now + std::time::Duration::from_secs(3 * 3600))
+            .unwrap();
+        lib.rescan(dir.path(), |_| Some(1000)).unwrap();
+        let mut tried = HashSet::new();
+        let thumb = dir.path().join("a.jpg");
+        let filled = fill_missing(&lib, &mut tried, now, |_, _| Some((FileProbe::default(), Some(thumb.clone())))).unwrap();
+        assert_eq!(filled, Filled { changed: 1, waiting: 0 });
+    }
 }

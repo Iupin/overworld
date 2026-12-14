@@ -951,6 +951,23 @@ describe("Player", () => {
       expect(screen.queryByRole("button", { name: /^Trim to / })).toBeNull();
     });
 
+    it("says so when an audio change started during the draft check, instead of dropping the press", async () => {
+      const draft = deferred<boolean>();
+      vi.mocked(editorHasDraft).mockReturnValue(draft.promise);
+      vi.mocked(setClipMix).mockReturnValue(new Promise(() => {}));
+      const user = userEvent.setup();
+      render(<Harness />);
+      await selectFourToSixteen(user);
+      await user.click(trimButton());
+      // An audio switch is pressed while the check runs.
+      await user.click(screen.getByRole("checkbox", { name: "Microphone" }));
+      await act(async () => draft.resolve(false));
+      expect(trimClip).not.toHaveBeenCalled();
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Could not trim the clip: an audio change started first. Press Trim again when it has finished.",
+      );
+    });
+
     it("cannot trim while the mix is being updated", async () => {
       vi.mocked(setClipMix).mockReturnValue(new Promise(() => {}));
       const user = userEvent.setup();
