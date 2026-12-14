@@ -1,6 +1,7 @@
 //! Engine wiring with a fake recorder, a fake shell and a scripted theme fetch.
 
 use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::atomic::AtomicU32;
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -463,6 +464,42 @@ fn the_developer_switch_shows_in_the_status() {
     // Shown in the header, but no "Recording stopped" notification: nothing stopped.
     eventually("status shown", || !f.shell.statuses().is_empty());
     assert!(f.shell.stopped().is_empty(), "{:?}", f.shell.stopped());
+}
+
+#[test]
+fn without_ffmpeg_games_are_detected_but_nothing_records_until_it_arrives() {
+    let f = Fixture::new();
+    let reprobes = Arc::new(AtomicU32::new(0));
+    let counter = reprobes.clone();
+    f.engine.set_reprobe(Arc::new(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+        None
+    }));
+    f.engine.set_ffmpeg_missing(true);
+    let missing = RecorderStatus::Failed { message: FFMPEG_MISSING_MESSAGE.into() };
+    assert_eq!(f.engine.status(), missing);
+    // The game is seen and themed, nothing records, no encoder is probed.
+    f.engine.on_detect(started("steam:1", 7));
+    assert_eq!(f.engine.current_game().map(|g| g.id), Some("steam:1".into()));
+    eventually("theme shown", || f.shell.themes().contains(&Some("steam:1".into())));
+    assert_eq!(f.engine.status(), missing);
+    settle();
+    assert_eq!(reprobes.load(Ordering::SeqCst), 0, "no encoder probe without FFmpeg");
+    // A save says why, clearly.
+    match f.engine.check_can_save(&complete_settings()) {
+        Err(AppError::RecordingOff(m)) => assert_eq!(m, FFMPEG_MISSING_SAVE_MESSAGE),
+        other => panic!("{other:?}"),
+    }
+    // Shown in the header, but no "Recording stopped" notification: nothing stopped.
+    eventually("status shown", || f.shell.statuses().contains(&missing));
+    assert!(f.shell.stopped().is_empty(), "{:?}", f.shell.stopped());
+    // FFmpeg arrives (no restart): the running game is recorded once the encoder is chosen.
+    f.engine.set_ffmpeg_missing(false);
+    assert_eq!(f.engine.status(), RecorderStatus::Idle);
+    f.engine.set_recorder(FakeRecorder::default());
+    assert_eq!(f.calls(), ["start steam:1 pid 7 fps 60"]);
+    assert_eq!(f.engine.status(), buffering("steam:1"));
+    assert!(f.engine.check_can_save(&complete_settings()).is_ok());
 }
 
 #[test]

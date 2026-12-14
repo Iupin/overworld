@@ -34,7 +34,18 @@ import {
   suspendHotkey,
   updateSettings,
 } from "../api";
+vi.mock("@tauri-apps/plugin-shell", () => ({ open: vi.fn() }));
+vi.mock("../lib/ffmpeg", async (real) => ({
+  ...(await real<typeof import("../lib/ffmpeg")>()),
+  downloadFfmpeg: vi.fn(),
+  cancelFfmpeg: vi.fn(),
+  pickCustomFfmpeg: vi.fn(),
+  useManagedFfmpeg: vi.fn(),
+}));
 import Settings, { AUDIO_APPS_REFRESH_MS } from "./Settings";
+import { FfmpegProvider } from "../components/Ffmpeg";
+import { CUSTOM, MANAGED, ffmpegStatus } from "../components/Ffmpeg.fixtures";
+import { downloadFfmpeg, pickCustomFfmpeg, useManagedFfmpeg, type FfmpegStatus } from "../lib/ffmpeg";
 
 const base: AppSettings = {
   setupComplete: true,
@@ -53,11 +64,8 @@ const base: AppSettings = {
 
 const about = (legacyCapture: boolean): About => ({
   appVersion: "1.0.0",
-  ffmpegVersion: "9.0.1",
-  ffmpegLicense: "LGPL v2.1",
   appLicense: "MIT License",
   thirdPartyNotices: "Third-party notices for Overworld",
-  ffmpegSourceUrl: "https://ffmpeg.org/releases/ffmpeg-9.0.1.tar.xz",
   legacyCapture,
 });
 
@@ -561,7 +569,7 @@ describe("Settings", () => {
     expect(screen.getByRole("tab", { name: "Recording" })).toHaveFocus();
     await user.keyboard("{ArrowUp}");
     expect(screen.getByRole("tab", { name: "About" })).toHaveAttribute("aria-selected", "true");
-    expect(await screen.findByText("9.0.1")).toBeInTheDocument();
+    expect(await screen.findByText("1.0.0")).toBeInTheDocument();
   });
 
   it("stops refreshing the application list when Settings closes", async () => {
@@ -803,5 +811,66 @@ describe("Settings", () => {
     await user.click(screen.getByRole("radio", { name: "30 fps" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("settings.json is locked");
     expect(screen.getByRole("radio", { name: "60 fps" })).toBeChecked();
+  });
+});
+
+describe("Settings: FFmpeg", () => {
+  function renderWith(status: FfmpegStatus) {
+    return render(
+      <FfmpegProvider status={status} openDialog={() => {}}>
+        <Harness initial={base} />
+      </FfmpegProvider>,
+    );
+  }
+
+  beforeEach(() => {
+    vi.mocked(getAbout).mockReset().mockResolvedValue(about(false));
+    vi.mocked(listMicrophones).mockReset().mockResolvedValue([]);
+    vi.mocked(listAudioApps).mockReset().mockResolvedValue([]);
+    vi.mocked(downloadFfmpeg).mockReset().mockResolvedValue(ffmpegStatus(null));
+    vi.mocked(pickCustomFfmpeg).mockReset().mockResolvedValue(null);
+    vi.mocked(useManagedFfmpeg).mockReset().mockResolvedValue(ffmpegStatus(MANAGED));
+  });
+
+  it("shows the standard download and offers the user's own file, without downloading by itself", async () => {
+    const user = userEvent.setup();
+    renderWith(ffmpegStatus(MANAGED));
+    const group = screen.getByRole("group", { name: "FFmpeg" });
+    expect(group).toHaveTextContent(`Standard download: ${MANAGED.path}`);
+    expect(within(group).queryByRole("button", { name: "Download the standard build" })).toBeNull();
+    await user.click(within(group).getByRole("button", { name: "Use my own ffmpeg.exe…" }));
+    expect(pickCustomFfmpeg).toHaveBeenCalledTimes(1);
+    expect(downloadFfmpeg).not.toHaveBeenCalled();
+  });
+
+  it("with the user's own file, offers the standard build back", async () => {
+    const user = userEvent.setup();
+    renderWith(ffmpegStatus(CUSTOM));
+    const group = screen.getByRole("group", { name: "FFmpeg" });
+    expect(group).toHaveTextContent(`Your own file: ${CUSTOM.path}`);
+    await user.click(within(group).getByRole("button", { name: "Download the standard build" }));
+    expect(useManagedFfmpeg).toHaveBeenCalledTimes(1);
+  });
+
+  it("says why the user's own file is not used, with the download offered", async () => {
+    const notice = "Your own FFmpeg (D:\\Tools\\ffmpeg.exe) was not found. Recording and editing are off.";
+    const user = userEvent.setup();
+    renderWith(ffmpegStatus(null, { state: "idle" }, notice));
+    const group = screen.getByRole("group", { name: "FFmpeg" });
+    expect(group).toHaveTextContent("was not found");
+    expect(group).toHaveTextContent("FFmpeg is not installed. Recording and editing are off until it is.");
+    await user.click(within(group).getByRole("button", { name: "Download FFmpeg" }));
+    expect(downloadFfmpeg).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows a refused file's reason", async () => {
+    vi.mocked(pickCustomFfmpeg).mockRejectedValue({
+      kind: "ffmpeg",
+      message: "D:\\x.exe cannot be used: this FFmpeg lacks what Overworld needs: filter gfxcapture.",
+    });
+    const user = userEvent.setup();
+    renderWith(ffmpegStatus(MANAGED));
+    await user.click(screen.getByRole("button", { name: "Use my own ffmpeg.exe…" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("lacks what Overworld needs: filter gfxcapture");
   });
 });

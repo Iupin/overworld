@@ -33,6 +33,11 @@ mod tests;
 pub const NO_ENCODER_MESSAGE: &str = "No working video encoder";
 /// The header's status while the developer switch `OVERWORLD_NO_DETECTION` is set.
 pub const DETECTION_OFF_MESSAGE: &str = "Detection off (developer switch)";
+/// The header's status (and the tray tooltip's) while FFmpeg is not there.
+pub const FFMPEG_MISSING_MESSAGE: &str = "FFmpeg is needed to record";
+/// What a save gets while FFmpeg is not there.
+pub const FFMPEG_MISSING_SAVE_MESSAGE: &str =
+    "Clip not saved: FFmpeg is needed to record. Download it in Overworld's window.";
 
 /// What the engine tells the user interface. Implementations must return quickly and must
 /// not call back into the engine or the recorder.
@@ -121,6 +126,8 @@ pub struct Engine<R: Recording> {
     no_encoder: AtomicBool,
     /// Detection and recording are switched off for this run (developer switch).
     detection_off: AtomicBool,
+    /// FFmpeg is not there: games are detected, nothing is recorded, no encoder is probed.
+    ffmpeg_missing: AtomicBool,
     /// Probes the encoders again after none worked (see [`Engine::set_reprobe`]).
     reprobe: Mutex<Option<Reprobe<R>>>,
     /// A re-probe is running; another is not started.
@@ -191,6 +198,7 @@ impl<R: Recording> Engine<R> {
             recorder: OnceLock::new(),
             no_encoder: AtomicBool::new(false),
             detection_off: AtomicBool::new(false),
+            ffmpeg_missing: AtomicBool::new(false),
             reprobe: Mutex::new(None),
             probing: AtomicBool::new(false),
             lifecycle: Mutex::new(()),
@@ -259,6 +267,22 @@ impl<R: Recording> Engine<R> {
         self.publish(self.status());
     }
 
+    /// Whether the developer switch turned detection off for this run.
+    pub fn detection_is_off(&self) -> bool {
+        self.detection_off.load(Ordering::SeqCst)
+    }
+
+    /// Records whether FFmpeg is missing: while it is, the status says so (no "recording
+    /// stopped" report: nothing stopped), a save is refused with
+    /// [`FFMPEG_MISSING_SAVE_MESSAGE`], and no recording starts. FFmpeg arriving later is
+    /// handled by installing the recorder ([`Engine::set_recorder`]), which records a game
+    /// already running.
+    pub fn set_ffmpeg_missing(&self, missing: bool) {
+        if self.ffmpeg_missing.swap(missing, Ordering::SeqCst) != missing {
+            self.publish(self.status());
+        }
+    }
+
     /// Sets how the encoders are probed again while none works: at each game start, on a
     /// thread of its own and never two at once (so a first-launch antivirus scan of ffmpeg
     /// or a driver installed meanwhile does not need an app restart). When it finds one,
@@ -302,6 +326,11 @@ impl<R: Recording> Engine<R> {
                 message: DETECTION_OFF_MESSAGE.into(),
             };
         }
+        if self.ffmpeg_missing.load(Ordering::SeqCst) && self.recorder().is_none() {
+            return RecorderStatus::Failed {
+                message: FFMPEG_MISSING_MESSAGE.into(),
+            };
+        }
         if self.no_encoder.load(Ordering::SeqCst) {
             return RecorderStatus::Failed {
                 message: NO_ENCODER_MESSAGE.into(),
@@ -324,6 +353,9 @@ impl<R: Recording> Engine<R> {
     pub fn check_can_save(&self, settings: &Settings) -> Result<()> {
         if !settings.setup_complete {
             return Err(AppError::RecordingOff("Finish setup first".into()));
+        }
+        if self.ffmpeg_missing.load(Ordering::SeqCst) && self.recorder().is_none() {
+            return Err(AppError::RecordingOff(FFMPEG_MISSING_SAVE_MESSAGE.into()));
         }
         let game_current = self.current_game().is_some();
         if game_current && self.no_encoder.load(Ordering::SeqCst) {
@@ -408,6 +440,8 @@ impl<R: Recording> Engine<R> {
         ));
         if let Some(recorder) = self.recorder() {
             self.start_recording(recorder, game.clone(), target);
+        } else if self.ffmpeg_missing.load(Ordering::SeqCst) {
+            applog::info("not recording: FFmpeg is needed; recording starts once it is there");
         } else if self.no_encoder.load(Ordering::SeqCst) {
             self.reprobe_in_background();
         } else {
@@ -678,12 +712,16 @@ fn video_settings_changed(previous: &Settings, next: &Settings) -> bool {
 
 /// The reason of `status` if it is a failure that `last` was not (so a failure is reported
 /// once, not again while it lasts).
-/// The developer switch's status (see [`Engine::set_detection_off`]) is no failure: nothing
-/// stopped, so it is not reported.
+/// The developer switch's status (see [`Engine::set_detection_off`]) and a missing FFmpeg are
+/// no failures: nothing stopped, so they are not reported.
 fn newly_failed<'a>(last: Option<&RecorderStatus>, status: &'a RecorderStatus) -> Option<&'a str> {
     match (last, status) {
         (Some(RecorderStatus::Failed { .. }), _) => None,
-        (_, RecorderStatus::Failed { message }) if message == DETECTION_OFF_MESSAGE => None,
+        (_, RecorderStatus::Failed { message })
+            if message == DETECTION_OFF_MESSAGE || message == FFMPEG_MISSING_MESSAGE =>
+        {
+            None
+        }
         (_, RecorderStatus::Failed { message }) => Some(message),
         _ => None,
     }
@@ -692,7 +730,9 @@ fn newly_failed<'a>(last: Option<&RecorderStatus>, status: &'a RecorderStatus) -
 /// Logs a status change: every failure, and each change of state.
 fn log_status(last: Option<&RecorderStatus>, status: &RecorderStatus) {
     match status {
-        RecorderStatus::Failed { message } if message == DETECTION_OFF_MESSAGE => {
+        RecorderStatus::Failed { message }
+            if message == DETECTION_OFF_MESSAGE || message == FFMPEG_MISSING_MESSAGE =>
+        {
             applog::info(&format!("status: {message}"))
         }
         RecorderStatus::Failed { message } => applog::error(&format!("recorder failed: {message}")),
@@ -722,6 +762,8 @@ fn log_status(last: Option<&RecorderStatus>, status: &RecorderStatus) {
 #[derive(Clone)]
 pub struct RecorderInit {
     pub ffmpeg: PathBuf,
+    /// `ffmpeg -version`: part of the encoder cache's key, so another FFmpeg probes again.
+    pub ffmpeg_version: String,
     pub buffer_root: PathBuf,
     pub encoder_cache: PathBuf,
     pub app_version: String,
@@ -752,7 +794,7 @@ pub fn init_recorder(engine: &Arc<Engine<Recorder>>, init: RecorderInit) {
 /// Chooses the encoder and builds the recorder; `None` when no encoder works. Blocks.
 fn choose_recorder(engine: &Arc<Engine<Recorder>>, init: RecorderInit) -> Option<Recorder> {
     let driver = encoder::gpu_driver_version();
-    let key = encoder::cache_key(&driver, &init.app_version);
+    let key = encoder::cache_key(&driver, &format!("{} ffmpeg {}", init.app_version, init.ffmpeg_version));
     if driver.is_empty() {
         applog::warn("GPU driver version unknown: probing encoders without the cache");
     }

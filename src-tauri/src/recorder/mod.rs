@@ -1,4 +1,4 @@
-//! Rolling recording through the bundled ffmpeg, and saving the last N seconds as a clip.
+//! Rolling recording through FFmpeg, and saving the last N seconds as a clip.
 //!
 //! [`Recorder`] is the public API. A recording session runs on its own thread (see
 //! `supervisor.rs`); the public methods only send it commands or read a snapshot, so none
@@ -95,6 +95,9 @@ pub struct Recorder {
 
 struct Inner {
     deps: RecorderDeps,
+    /// The `ffmpeg.exe` new sessions and saves run: `deps.ffmpeg` until the user switches
+    /// to another one ([`Recorder::set_ffmpeg`]).
+    ffmpeg: Mutex<PathBuf>,
     source: RecordSource,
     audio: Arc<dyn AudioBackend>,
     on_status: Box<dyn Fn(RecorderStatus) + Send + Sync>,
@@ -166,6 +169,7 @@ impl Recorder {
         remove_stale_sessions(&deps.buffer_root);
         Recorder {
             inner: Arc::new(Inner {
+                ffmpeg: Mutex::new(deps.ffmpeg.clone()),
                 deps,
                 source,
                 audio,
@@ -222,6 +226,17 @@ impl Recorder {
         let result = self.start_session(game, target, settings, game_is_foreground);
         lock(&inner.state).restarting = false;
         result
+    }
+
+    /// Uses `ffmpeg` from the next session and save on (the user switched FFmpeg; the app
+    /// only switches while nothing records).
+    pub fn set_ffmpeg(&self, ffmpeg: &Path) {
+        *lock(&self.inner.ffmpeg) = ffmpeg.to_path_buf();
+    }
+
+    /// The `ffmpeg.exe` the next session runs.
+    pub fn ffmpeg(&self) -> PathBuf {
+        lock(&self.inner.ffmpeg).clone()
     }
 
     /// The encoder and rate-control mode the next session would record with (the CPU
@@ -312,7 +327,7 @@ impl Recorder {
         };
         let rate_control = self.next_rate_control();
         let cfg = SessionConfig {
-            ffmpeg: inner.deps.ffmpeg.clone(),
+            ffmpeg: lock(&inner.ffmpeg).clone(),
             encoder,
             capture_mode: inner.deps.modes.0.clone(),
             audio_mode: inner.deps.modes.1.clone(),
@@ -428,8 +443,9 @@ impl Recorder {
         let _guard = SaveGuard(&view);
         #[cfg(test)]
         let gate = self.take_save_gate();
+        let ffmpeg = lock(&self.inner.ffmpeg).clone();
         save::save(&save::SaveRequest {
-            ffmpeg: &self.inner.deps.ffmpeg,
+            ffmpeg: &ffmpeg,
             buffer: &buffer,
             labels: &labels,
             game_name: &game_name,

@@ -16,6 +16,8 @@ vi.mock("./api", () => ({
 
 import { closeEditor, discardEditorDraft, openEditor, saveEditorDraft } from "./api";
 import Editor from "./Editor";
+import { FfmpegProvider } from "../components/Ffmpeg";
+import { MANAGED, ffmpegStatus } from "../components/Ffmpeg.fixtures";
 
 const clip: Clip = {
   id: 7,
@@ -88,6 +90,23 @@ describe("Editor", () => {
     render(<Editor clip={clip} onClose={() => {}} />);
     expect(await screen.findByRole("alert")).toHaveTextContent("Could not open the clip for editing: no video stream");
     await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("group", { name: "Playback" })).toBeInTheDocument();
+    expect(openEditor).toHaveBeenCalledTimes(2);
+  });
+
+  it("says editing needs FFmpeg, offers it, and opens by itself once FFmpeg is there", async () => {
+    vi.mocked(openEditor).mockRejectedValueOnce({ kind: "ffmpegMissing", message: "FFmpeg is needed for this." });
+    const openDialog = vi.fn();
+    const view = (status = ffmpegStatus(null)) => (
+      <FfmpegProvider status={status} openDialog={openDialog}>
+        <Editor clip={clip} onClose={() => {}} />
+      </FfmpegProvider>
+    );
+    const { rerender } = render(view());
+    expect(await screen.findByRole("alert")).toHaveTextContent("Editing needs FFmpeg, which is not installed yet.");
+    await userEvent.click(screen.getByRole("button", { name: "Get FFmpeg" }));
+    expect(openDialog).toHaveBeenCalledTimes(1);
+    rerender(view(ffmpegStatus(MANAGED)));
     expect(await screen.findByRole("group", { name: "Playback" })).toBeInTheDocument();
     expect(openEditor).toHaveBeenCalledTimes(2);
   });

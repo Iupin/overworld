@@ -6,8 +6,10 @@
 // dialog unless the owner passes its own `onExport`.
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { FfmpegNeeded, useFfmpeg } from "../components/Ffmpeg";
 import { BackIcon, CloseIcon } from "../components/Icons";
 import { errorMessage } from "../lib/errors";
+import { isFfmpegMissing } from "../lib/ffmpeg";
 import type { Clip } from "../types";
 import { discardEditorDraft, openEditor } from "./api";
 import { ConfirmDialog } from "./Dialog";
@@ -63,6 +65,12 @@ export default function Editor({ clip, onClose, onExport, onExported }: EditorPr
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
+  // Opening was refused because FFmpeg is missing: it opens by itself once FFmpeg is there.
+  const [needsFfmpeg, setNeedsFfmpeg] = useState(false);
+  const ffmpegReady = useFfmpeg().ready;
+  useEffect(() => {
+    if (needsFfmpeg && ffmpegReady) setAttempt((n) => n + 1);
+  }, [needsFfmpeg, ffmpegReady]);
   const rootRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -72,6 +80,7 @@ export default function Editor({ clip, onClose, onExport, onExported }: EditorPr
   useEffect(() => {
     let cancelled = false;
     setError(null);
+    setNeedsFfmpeg(false);
     openEditor(clip.id).then(
       (media) => {
         // Left while preparing: free what was prepared (unless another editor holds it).
@@ -80,7 +89,11 @@ export default function Editor({ clip, onClose, onExport, onExported }: EditorPr
         const project = normalizeProject(draft, media);
         setLoaded({ media: info, store: createEditorStore(info, project), openedWithDraft: draft !== null });
       },
-      (e) => !cancelled && setError(errorMessage(e)),
+      (e) => {
+        if (cancelled) return;
+        setNeedsFfmpeg(isFfmpegMissing(e));
+        setError(errorMessage(e));
+      },
     );
     return () => {
       cancelled = true;
@@ -170,7 +183,11 @@ export default function Editor({ clip, onClose, onExport, onExported }: EditorPr
         <>
           <Header clip={clip} onBack={() => onClose({ draftKept: false })} />
           <div className="ow-editor-state">
-            {error ? (
+            {needsFfmpeg ? (
+              <div className="ow-editor-error" role="alert">
+                <FfmpegNeeded what="Editing" />
+              </div>
+            ) : error ? (
               <div className="ow-editor-error" role="alert">
                 <p className="ow-error">Could not open the clip for editing: {error}</p>
                 <button type="button" className="ow-button" onClick={() => setAttempt((n) => n + 1)}>

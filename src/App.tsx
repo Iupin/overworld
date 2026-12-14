@@ -14,6 +14,7 @@ import {
   onThemeChanged,
 } from "./api";
 import Backdrop from "./components/Backdrop";
+import { FfmpegBanner, FfmpegDialog, FfmpegProvider, useFfmpegStatus } from "./components/Ffmpeg";
 import GameRail from "./components/GameRail";
 import Hero from "./components/Hero";
 import { InfoIcon, LibraryIcon, SettingsIcon } from "./components/Icons";
@@ -27,6 +28,7 @@ import { rememberThemeArt } from "./lib/gameArt";
 import { keepListening } from "./lib/listeners";
 import { isDocumentHidden, onVisibilityChange, setWindowShown, windowShownReports } from "./lib/visibility";
 import { whatsNewAtStartup, whatsNewSeen, type ReleaseNotes } from "./lib/updates";
+import { takeFfmpegOffer } from "./lib/ffmpeg";
 import { readWindowShown } from "./lib/window";
 import { applyTheme } from "./theme";
 import type { RecorderStatus, Settings as AppSettings, Theme } from "./types";
@@ -77,6 +79,12 @@ export default function App() {
   // "What's new in X", shown once after an update (never before setup is complete).
   const [whatsNew, setWhatsNew] = useState<ReleaseNotes | null>(null);
   const setupComplete = settings?.setupComplete === true;
+  // FFmpeg: its status, and the dialog (an existing install's one-time offer, or opened from
+  // the banner or the header).
+  const ffmpeg = useFfmpegStatus();
+  const [ffmpegDialog, setFfmpegDialog] = useState(false);
+  const ffmpegOfferAsked = useRef(false);
+  const openFfmpegDialog = useCallback(() => setFfmpegDialog(true), []);
 
   const showTheme = useCallback((t: Theme) => {
     shownTheme.current = t;
@@ -233,6 +241,18 @@ export default function App() {
     };
   }, [setupComplete]);
 
+  // An install that was set up before FFmpeg was downloaded (an upgrade from a version that
+  // bundled it, or a deleted download): once, the dialog opens and the download starts.
+  const ffmpegKnownMissing = ffmpeg !== null && ffmpeg.job.state !== "checking" && ffmpeg.current === null;
+  useEffect(() => {
+    if (!setupComplete || !ffmpegKnownMissing || ffmpegOfferAsked.current) return;
+    ffmpegOfferAsked.current = true;
+    takeFfmpegOffer().then(
+      (show) => show && setFfmpegDialog(true),
+      () => {},
+    );
+  }, [setupComplete, ffmpegKnownMissing]);
+
   const closeWhatsNew = () => {
     if (whatsNew) void whatsNewSeen(whatsNew.version).catch(() => {});
     setWhatsNew(null);
@@ -250,7 +270,7 @@ export default function App() {
   } else if (!settings) {
     content = <main className="ow-centered" aria-busy="true" />;
   } else if (!settings.setupComplete) {
-    content = <Setup onComplete={setSettings} />;
+    content = <Setup onComplete={setSettings} ffmpeg={ffmpeg} />;
   } else {
     content = (
       <div className="ow-shell">
@@ -288,6 +308,7 @@ export default function App() {
             theme={theme}
             onSettingsChange={setSettings}
           />
+          <FfmpegBanner />
           <main className="ow-main">
             <div className="ow-view" key={view}>
               {view === "library" && <Library gameId={railGame} onLibraryMutated={reloadRail} />}
@@ -301,7 +322,7 @@ export default function App() {
   }
 
   return (
-    <>
+    <FfmpegProvider status={ffmpeg} openDialog={openFfmpegDialog}>
       <Backdrop />
       <div className="ow-window">
         <TitleBar />
@@ -316,7 +337,8 @@ export default function App() {
         onDismissSaveError={() => setSaveError(null)}
       />
       {whatsNew && <WhatsNew notes={whatsNew} onClose={closeWhatsNew} />}
+      {ffmpegDialog && ffmpeg && <FfmpegDialog status={ffmpeg} onClose={() => setFfmpegDialog(false)} />}
       <TooltipLayer />
-    </>
+    </FfmpegProvider>
   );
 }

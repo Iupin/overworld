@@ -1,17 +1,82 @@
-// About view: app and ffmpeg versions, Overworld's licence, third-party notices, ffmpeg
-// licence and source, privacy note. Also shown
-// as the last section of Settings (`embedded`: no page title of its own).
+// About view: the app's version, FFmpeg (which one, where from, its licence; it is not part
+// of Overworld), Overworld's licence, third-party notices, privacy note. Also shown as the
+// last section of Settings (`embedded`: no page title of its own).
 
 import { useEffect, useState } from "react";
 import { open as openExternal } from "@tauri-apps/plugin-shell";
 import { getAbout } from "../api";
+import { useFfmpeg } from "../components/Ffmpeg";
 import { AppMark } from "../components/Icons";
 import WhatsNew from "../components/WhatsNew";
 import { errorMessage } from "../lib/errors";
+import { kindLabel, type FfmpegStatus } from "../lib/ffmpeg";
 import { whatsNewCurrent, type ReleaseNotes } from "../lib/updates";
 import type { About as AboutInfo } from "../types";
 
+function Link({ href, children }: { href: string; children?: React.ReactNode }) {
+  return (
+    <a
+      href={href}
+      target="_blank"
+      rel="noreferrer"
+      onClick={(e) => {
+        // The webview does not open new windows; hand the link to the browser.
+        e.preventDefault();
+        void openExternal(href);
+      }}
+    >
+      {children ?? href}
+    </a>
+  );
+}
+
+/** Which FFmpeg is in use, where it came from, and its licence. */
+function FfmpegFacts({ status }: { status: FfmpegStatus | null }) {
+  const current = status?.current ?? null;
+  return (
+    <section className="ow-section" aria-labelledby="about-ffmpeg">
+      <h2 className="ow-section-title" id="about-ffmpeg">
+        FFmpeg
+      </h2>
+      <p className="ow-muted">
+        Overworld records and edits with FFmpeg, a separate open-source program. FFmpeg is licensed under the GNU
+        Lesser General Public License (LGPL) version 3 by its authors and is not part of Overworld. Overworld
+        downloads it on first start, or uses an ffmpeg.exe you choose.
+      </p>
+      <dl className="ow-facts ow-ffmpeg-facts">
+        <dt>Version</dt>
+        <dd>{current ? current.version : status?.job.state === "checking" || !status ? "Looking for FFmpeg…" : "Not installed"}</dd>
+        {current && (
+          <>
+            <dt>Source</dt>
+            <dd>{kindLabel(current.kind)}{current.kind === "managed" && !current.tested ? " (untested newer build)" : ""}</dd>
+            <dt>Location</dt>
+            <dd className="ow-path">{current.path}</dd>
+            {current.sourceUrl && (
+              <>
+                <dt>Downloaded from</dt>
+                <dd>
+                  <Link href={current.sourceUrl} />
+                </dd>
+              </>
+            )}
+          </>
+        )}
+        <dt>FFmpeg project</dt>
+        <dd>
+          <Link href={status?.facts.siteUrl ?? "https://ffmpeg.org/"} />
+        </dd>
+        <dt>Build publisher</dt>
+        <dd>
+          <Link href={status?.facts.publisherUrl ?? "https://github.com/FFmpeg-Builds/FFmpeg-Builds"} />
+        </dd>
+      </dl>
+    </section>
+  );
+}
+
 export default function About({ embedded = false }: { embedded?: boolean }) {
+  const ffmpeg = useFfmpeg();
   const [info, setInfo] = useState<AboutInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notes, setNotes] = useState<ReleaseNotes | null>(null);
@@ -63,23 +128,6 @@ export default function About({ embedded = false }: { embedded?: boolean }) {
           <dl className="ow-facts">
             <dt>Overworld</dt>
             <dd>{info.appVersion}</dd>
-            <dt>ffmpeg</dt>
-            <dd>{info.ffmpegVersion}</dd>
-            <dt>ffmpeg source</dt>
-            <dd>
-              <a
-                href={info.ffmpegSourceUrl}
-                target="_blank"
-                rel="noreferrer"
-                onClick={(e) => {
-                  // The webview does not open new windows; hand the link to the browser.
-                  e.preventDefault();
-                  void openExternal(info.ffmpegSourceUrl);
-                }}
-              >
-                {info.ffmpegSourceUrl}
-              </a>
-            </dd>
           </dl>
           <div className="ow-about-whats-new">
             <button
@@ -97,13 +145,14 @@ export default function About({ embedded = false }: { embedded?: boolean }) {
             )}
           </div>
           </section>
+          <FfmpegFacts status={ffmpeg.status} />
           <section className="ow-section" aria-labelledby="about-app-license">
             <h2 className="ow-section-title" id="about-app-license">
               Overworld licence
             </h2>
             <p className="ow-muted">
-              Overworld's own code is released under the MIT licence. The bundled ffmpeg is a separate program under
-              its own licence, below.
+              Overworld's own code is released under the MIT licence. FFmpeg is not part of Overworld and has its own
+              licence (see FFmpeg above).
             </p>
             <pre className="ow-license">{info.appLicense}</pre>
           </section>
@@ -131,12 +180,6 @@ export default function About({ embedded = false }: { embedded?: boolean }) {
               </pre>
             )}
           </section>
-          <section className="ow-section" aria-labelledby="about-license">
-            <h2 className="ow-section-title" id="about-license">
-              ffmpeg licence
-            </h2>
-            <pre className="ow-license">{info.ffmpegLicense}</pre>
-          </section>
         </>
       )}
       {notes && <WhatsNew notes={notes} onClose={() => setNotes(null)} />}
@@ -145,10 +188,12 @@ export default function About({ embedded = false }: { embedded?: boolean }) {
           Privacy
         </h2>
         <p>
-          The only network traffic is artwork lookups (game name or store id), update checks and
-          release notes. Update checks are plain downloads of the latest release's update file from
-          GitHub (every 6 hours while the app runs, and when you press the update button): they send
-          no account, settings or system details. No accounts, no telemetry.
+          Overworld contacts the internet only for: artwork lookups (game name or store id); update
+          checks and release notes from GitHub (shortly after start, every 6 hours while the app runs,
+          when the window is shown after a long time, and when you press the update button); and the
+          one-time FFmpeg download from GitHub (again only when you press Download or Retry). These
+          are plain downloads that send no account, settings or system details. No accounts, no
+          telemetry.
         </p>
       </section>
     </div>

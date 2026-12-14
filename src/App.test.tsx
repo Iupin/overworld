@@ -56,6 +56,18 @@ vi.mock("./lib/updates", () => ({
   whatsNewCurrent: vi.fn(),
 }));
 import { whatsNewAtStartup, whatsNewSeen } from "./lib/updates";
+vi.mock("./lib/ffmpeg", async (real) => ({
+  ...(await real<typeof import("./lib/ffmpeg")>()),
+  getFfmpegState: vi.fn(),
+  onFfmpegState: vi.fn(),
+  downloadFfmpeg: vi.fn(),
+  cancelFfmpeg: vi.fn(),
+  takeFfmpegOffer: vi.fn(),
+  pickCustomFfmpeg: vi.fn(),
+  useManagedFfmpeg: vi.fn(),
+}));
+import { downloadFfmpeg, getFfmpegState, onFfmpegState, takeFfmpegOffer, type FfmpegStatus } from "./lib/ffmpeg";
+import { MANAGED, ffmpegStatus } from "./components/Ffmpeg.fixtures";
 
 import {
   getAbout,
@@ -157,11 +169,22 @@ let windowShownHandler: ((shown: boolean) => void) | null = null;
 let saveFailedHandler: (f: { message: string }) => void;
 let restartedHandler: (() => void) | null = null;
 let themeHandler: (t: Theme) => void;
+let ffmpegHandler: ((s: FfmpegStatus) => void) | null = null;
 const unlistenStatus = vi.fn();
 const unlistenTheme = vi.fn();
 
 describe("App", () => {
   beforeEach(() => {
+    vi.mocked(getFfmpegState).mockReset().mockResolvedValue(ffmpegStatus(MANAGED));
+    ffmpegHandler = null;
+    vi.mocked(onFfmpegState)
+      .mockReset()
+      .mockImplementation(async (h) => {
+        ffmpegHandler = h;
+        return () => {};
+      });
+    vi.mocked(downloadFfmpeg).mockReset().mockResolvedValue(ffmpegStatus(null));
+    vi.mocked(takeFfmpegOffer).mockReset().mockResolvedValue(false);
     vi.mocked(getSettings).mockReset().mockResolvedValue(settings(true));
     vi.mocked(getStatus).mockReset().mockResolvedValue({ state: "idle" });
     vi.mocked(whatsNewAtStartup).mockReset().mockResolvedValue(null);
@@ -171,11 +194,8 @@ describe("App", () => {
     vi.mocked(listAudioApps).mockReset().mockResolvedValue([]);
     vi.mocked(getAbout).mockReset().mockResolvedValue({
       appVersion: "1.0.0",
-      ffmpegVersion: "9.0.1",
-      ffmpegLicense: "LGPL v2.1",
       appLicense: "MIT License",
       thirdPartyNotices: "Third-party notices for Overworld",
-      ffmpegSourceUrl: "https://ffmpeg.org/",
       legacyCapture: false,
     });
     vi.mocked(listClips).mockReset().mockResolvedValue([hadesClip, haloClip]);
@@ -232,7 +252,9 @@ describe("App", () => {
 
   it("renders Setup when setup is not complete", async () => {
     vi.mocked(getSettings).mockResolvedValue(settings(false));
+    const user = userEvent.setup();
     render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Continue" }));
     expect(await screen.findByRole("button", { name: "Finish" })).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Library" })).not.toBeInTheDocument();
   });
@@ -743,6 +765,7 @@ describe("App", () => {
     vi.mocked(completeSetup).mockResolvedValue(settings(true));
     const user = userEvent.setup();
     render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Continue" }));
     await screen.findByRole("option", { name: "No microphone" });
     await user.click(screen.getByRole("button", { name: "Browse" }));
     await screen.findByText("D:\\Clips");
@@ -775,7 +798,76 @@ describe("App", () => {
   it("does not ask for What's new before setup is complete", async () => {
     vi.mocked(getSettings).mockResolvedValue(settings(false));
     render(<App />);
-    await screen.findByRole("button", { name: "Finish" });
+    await screen.findByRole("button", { name: "Continue" });
     expect(whatsNewAtStartup).not.toHaveBeenCalled();
+  });
+
+  describe("without FFmpeg", () => {
+    const missing = ffmpegStatus(null);
+
+    it("shows a quiet banner that starts the download and opens its progress", async () => {
+      vi.mocked(getFfmpegState).mockResolvedValue(missing);
+      const user = userEvent.setup();
+      render(<App />);
+      const banner = await screen.findByRole("region", { name: "FFmpeg" });
+      expect(banner).toHaveTextContent("Recording, thumbnails and editing are off until it is.");
+      await user.click(within(banner).getByRole("button", { name: "Download FFmpeg" }));
+      expect(downloadFfmpeg).toHaveBeenCalledTimes(1);
+      const dialog = screen.getByRole("dialog", { name: "FFmpeg" });
+      act(() =>
+        ffmpegHandler!(
+          ffmpegStatus(null, { state: "downloading", downloaded: 1, total: 4, bytesPerSec: null, etaSecs: null, fallback: false }),
+        ),
+      );
+      expect(within(banner).getByText("Downloading FFmpeg — 25%")).toBeInTheDocument();
+      expect(within(dialog).getByRole("progressbar", { name: "FFmpeg download" })).toBeInTheDocument();
+      // A backdrop press does not close it; the button does, and the download goes on.
+      await user.click(within(dialog).getByRole("button", { name: "Continue in the background" }));
+      expect(screen.queryByRole("dialog", { name: "FFmpeg" })).toBeNull();
+      // FFmpeg arrives: the banner goes, without a restart.
+      act(() => ffmpegHandler!(ffmpegStatus(MANAGED)));
+      expect(screen.queryByRole("region", { name: "FFmpeg" })).toBeNull();
+    });
+
+    it("shows no banner while FFmpeg is there or still being looked for", async () => {
+      vi.mocked(getFfmpegState).mockResolvedValue(ffmpegStatus(null, { state: "checking" }));
+      render(<App />);
+      await screen.findByRole("heading", { name: "Library" });
+      expect(screen.queryByRole("region", { name: "FFmpeg" })).toBeNull();
+      expect(takeFfmpegOffer).not.toHaveBeenCalled();
+    });
+
+    it("an existing install shows the FFmpeg dialog once, as the backend says", async () => {
+      vi.mocked(getFfmpegState).mockResolvedValue(missing);
+      vi.mocked(takeFfmpegOffer).mockResolvedValue(true);
+      render(<App />);
+      const dialog = await screen.findByRole("dialog", { name: "FFmpeg" });
+      expect(dialog).toHaveTextContent(/separate open-source program/);
+      expect(takeFfmpegOffer).toHaveBeenCalledTimes(1);
+    });
+
+    it("no dialog when the offer was already made", async () => {
+      vi.mocked(getFfmpegState).mockResolvedValue(missing);
+      render(<App />);
+      await screen.findByRole("region", { name: "FFmpeg" });
+      await vi.waitFor(() => expect(takeFfmpegOffer).toHaveBeenCalledTimes(1));
+      expect(screen.queryByRole("dialog", { name: "FFmpeg" })).toBeNull();
+    });
+
+    it("the header says FFmpeg is needed, with a button that opens the download", async () => {
+      vi.mocked(getFfmpegState).mockResolvedValue(missing);
+      vi.mocked(getStatus).mockResolvedValue({ state: "failed", message: "FFmpeg is needed to record" });
+      const user = userEvent.setup();
+      render(<App />);
+      expect(await screen.findByText("FFmpeg is needed to record")).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Get FFmpeg" }));
+      expect(screen.getByRole("dialog", { name: "FFmpeg" })).toBeInTheDocument();
+    });
+
+    it("a clip without a thumbnail says the thumbnail needs FFmpeg", async () => {
+      vi.mocked(getFfmpegState).mockResolvedValue(missing);
+      render(<App />);
+      expect(await screen.findAllByText("Thumbnail needs FFmpeg")).toHaveLength(2);
+    });
   });
 });

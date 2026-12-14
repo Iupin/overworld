@@ -185,6 +185,53 @@ impl Library {
             .collect()
     }
 
+    /// Clips that lack a thumbnail or a duration (added by a rescan while FFmpeg was
+    /// missing, or whose thumbnail was never made), newest first.
+    pub fn clips_missing_media(&self) -> Result<Vec<Clip>> {
+        Ok(self
+            .list_clips()?
+            .into_iter()
+            .filter(|c| c.thumbnail_path.is_none() || c.duration_ms == 0)
+            .collect())
+    }
+
+    /// Fills in what clip `id` lacks and nothing else: the duration if it is 0, the source
+    /// tracks (from `track_titles`, all in the mix) if it has none, the thumbnail if it has
+    /// none. Returns whether anything changed.
+    pub fn fill_missing_media(
+        &self,
+        id: i64,
+        duration_ms: Option<i64>,
+        track_titles: &[String],
+        thumbnail: Option<&Path>,
+    ) -> Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut changed = tx.execute(
+            "UPDATE clips SET \
+             duration_ms = CASE WHEN duration_ms = 0 AND ?1 IS NOT NULL THEN ?1 ELSE duration_ms END, \
+             thumbnail_path = COALESCE(thumbnail_path, ?2) \
+             WHERE id = ?3 AND ((duration_ms = 0 AND ?1 IS NOT NULL) OR (thumbnail_path IS NULL AND ?2 IS NOT NULL))",
+            params![duration_ms, thumbnail.map(path_text), id],
+        )? > 0;
+        let has_tracks: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM clip_tracks WHERE clip_id = ?1)",
+            [id],
+            |r| r.get(0),
+        )?;
+        if !has_tracks {
+            for (label, index) in track_titles.iter().zip(1u32..) {
+                tx.execute(
+                    "INSERT INTO clip_tracks (clip_id, idx, label, in_mix) VALUES (?1, ?2, ?3, 1)",
+                    params![id, index, label],
+                )?;
+                changed = true;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     /// Games that have at least one clip, by name.
     pub fn list_games(&self) -> Result<Vec<GameCount>> {
         let conn = self.conn();
@@ -600,6 +647,36 @@ fn with_details(conn: &Connection, mut clip: Clip) -> Result<Clip> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn missing_media_is_filled_in_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let mut bare = new_clip(dir.path(), "bare", 1);
+        bare.duration_ms = 0;
+        bare.thumbnail_path = None;
+        bare.tracks = Vec::new();
+        let bare = lib.add_clip(bare).unwrap();
+        let mut full = new_clip(dir.path(), "full", 2);
+        full.thumbnail_path = Some(dir.path().join("full.jpg"));
+        let full = lib.add_clip(full).unwrap();
+        let missing: Vec<i64> = lib.clips_missing_media().unwrap().iter().map(|c| c.id).collect();
+        assert_eq!(missing, [bare.id]);
+
+        let thumb = dir.path().join("bare.jpg");
+        let titles = vec!["Game".to_string(), "Microphone".to_string()];
+        assert!(lib.fill_missing_media(bare.id, Some(12_000), &titles, Some(&thumb)).unwrap());
+        let filled = lib.get(bare.id).unwrap();
+        assert_eq!(filled.duration_ms, 12_000);
+        assert_eq!(filled.thumbnail_path, Some(thumb.clone()));
+        assert_eq!(filled.tracks.iter().map(|t| (t.index, t.label.as_str(), t.in_mix)).collect::<Vec<_>>(), [(1, "Game", true), (2, "Microphone", true)]);
+        assert!(lib.clips_missing_media().unwrap().is_empty());
+        // A second fill changes nothing; a full clip keeps its own values.
+        assert!(!lib.fill_missing_media(bare.id, Some(1), &titles, Some(&dir.path().join("x.jpg"))).unwrap());
+        assert!(!lib.fill_missing_media(full.id, Some(1), &[], Some(&dir.path().join("x.jpg"))).unwrap());
+        assert_eq!(lib.get(full.id).unwrap(), full);
+        assert_eq!(lib.get(bare.id).unwrap(), filled);
+    }
     use std::cell::RefCell;
     use std::fs;
 

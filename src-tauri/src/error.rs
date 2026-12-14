@@ -36,6 +36,10 @@ pub enum AppError {
     /// "The microphone is not connected.").
     #[error("{0}")]
     MicTest(String),
+    /// FFmpeg is not there (not downloaded yet, or the user's own file is gone); the message
+    /// says so and is shown as it is. The UI offers the download on this kind.
+    #[error("{0}")]
+    FfmpegMissing(String),
 }
 
 pub type Result<T> = std::result::Result<T, AppError>;
@@ -56,6 +60,7 @@ impl AppError {
             AppError::RecordingOff(_) => "recordingOff",
             AppError::SaveInProgress => "saveInProgress",
             AppError::MicTest(_) => "micTest",
+            AppError::FfmpegMissing(_) => "ffmpegMissing",
         }
     }
 }
@@ -113,6 +118,12 @@ mod tests {
     fn mic_test_error_serializes_its_message_as_it_is() {
         let value = serde_json::to_value(AppError::MicTest("Choose a microphone first.".into())).unwrap();
         assert_eq!(value, json!({ "kind": "micTest", "message": "Choose a microphone first." }));
+    }
+
+    #[test]
+    fn ffmpeg_missing_serializes_its_message_as_it_is() {
+        let value = serde_json::to_value(AppError::FfmpegMissing("FFmpeg is needed for this.".into())).unwrap();
+        assert_eq!(value, json!({ "kind": "ffmpegMissing", "message": "FFmpeg is needed for this." }));
     }
 
     #[test]

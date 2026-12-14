@@ -18,6 +18,7 @@ import { errorMessage } from "../lib/errors";
 import { formatDuration } from "../lib/filter";
 import type { Clip } from "../types";
 import ContextMenu, { type MenuItem } from "./ContextMenu";
+import { useFfmpeg } from "./Ffmpeg";
 import GameIcon from "./GameIcon";
 import { useHoverPreview } from "./useHoverPreview";
 import { FolderIcon, MoreIcon, PlayIcon, TagIcon, TextIcon, TrashIcon } from "./Icons";
@@ -52,6 +53,8 @@ export default function ClipCard({ clip, allTags, onOpen, onEdit, onChanged, onD
   const [error, setError] = useState<string | null>(null);
   const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null);
   const [thumbFailed, setThumbFailed] = useState(false);
+  // No thumbnail yet because FFmpeg is missing (made when it arrives).
+  const ffmpegReady = useFfmpeg().ready;
   const card = useRef<HTMLElement>(null);
   const preview = useHoverPreview(clip);
 
@@ -224,6 +227,7 @@ export default function ClipCard({ clip, allTags, onOpen, onEdit, onChanged, onD
         ) : (
           <span className="ow-thumb-fallback" aria-hidden="true">
             <PlayIcon size={36} />
+            {!clip.thumbnailPath && !ffmpegReady && <span className="ow-thumb-note">Thumbnail needs FFmpeg</span>}
           </span>
         )}
         {preview.video}

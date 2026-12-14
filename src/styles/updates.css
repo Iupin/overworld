@@ -327,3 +327,89 @@
 .ow-about-whats-new .ow-error {
   margin: 0;
 }
+
+/* FFmpeg: the panel (setup step, dialog, Settings), the banner and "needs FFmpeg". */
+.ow-ffmpeg-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ow-space-3);
+}
+.ow-ffmpeg-explainer {
+  margin: 0;
+  line-height: 1.5;
+}
+.ow-ffmpeg-explainer a,
+.ow-ffmpeg-facts a {
+  color: var(--ow-accent);
+}
+.ow-ffmpeg-state {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ow-space-2);
+}
+.ow-ffmpeg-state p {
+  margin: 0;
+}
+.ow-ffmpeg-state-line {
+  font-weight: 600;
+}
+.ow-ffmpeg-notice {
+  color: var(--ow-text-muted);
+  font-size: var(--ow-fs-sm);
+}
+.ow-ffmpeg-missing {
+  margin: 0;
+  padding-left: 1.3em;
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: var(--ow-fs-sm);
+}
+.ow-ffmpeg-actions,
+.ow-setup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ow-space-2);
+}
+.ow-setup-actions {
+  justify-content: flex-end;
+}
+.ow-setup-actions .ow-hint {
+  flex: 1 1 200px;
+}
+.ow-ffmpeg-dialog {
+  width: min(600px, 100%);
+}
+.ow-ffmpeg-banner {
+  display: flex;
+  align-items: center;
+  gap: var(--ow-space-3);
+  margin: 0 var(--ow-space-6) var(--ow-space-2);
+  padding: var(--ow-space-2) var(--ow-space-3);
+  border-radius: var(--ow-radius-md);
+  border: 1px solid var(--ow-hairline-strong);
+  background: var(--ow-glass);
+  font-size: var(--ow-fs-sm);
+}
+.ow-ffmpeg-banner-text {
+  flex: 1;
+  color: var(--ow-text-muted);
+}
+.ow-ffmpeg-needed {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--ow-space-2);
+  text-align: center;
+}
+.ow-ffmpeg-needed p {
+  margin: 0;
+}
+.ow-thumb-note {
+  position: absolute;
+  left: var(--ow-space-2);
+  right: var(--ow-space-2);
+  bottom: var(--ow-space-2);
+  color: var(--ow-text-muted);
+  font-size: var(--ow-fs-2xs);
+  text-align: center;
+}

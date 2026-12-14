@@ -5,6 +5,7 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
 import { ignoreCurrentGame, saveClipNow } from "../api";
 import { errorMessage } from "../lib/errors";
+import { useFfmpeg } from "./Ffmpeg";
 import type { RecorderStatus, Settings, Theme, VideoEncoder } from "../types";
 import { EyeOffIcon, MicIcon, RecordIcon } from "./Icons";
 
@@ -50,7 +51,12 @@ interface Props {
   onSettingsChange: (settings: Settings) => void;
 }
 
+/** The status the engine shows while FFmpeg is missing (engine::FFMPEG_MISSING_MESSAGE). */
+export const FFMPEG_MISSING_STATUS = "FFmpeg is needed to record";
+
 export default function Hero({ status, statusError, settings, theme, onSettingsChange }: Props) {
+  const ffmpeg = useFfmpeg();
+  const needsFfmpeg = status?.state === "failed" && status.message === FFMPEG_MISSING_STATUS;
   const buffering = status?.state === "buffering" ? status : null;
   const game = status?.state === "buffering" || status?.state === "paused" ? status.game : null;
   const [confirmIgnore, setConfirmIgnore] = useState(false);
@@ -160,6 +166,11 @@ export default function Hero({ status, statusError, settings, theme, onSettingsC
       </div>
 
       <div className="ow-hero-actions">
+        {needsFfmpeg && (
+          <button type="button" className="ow-button" onClick={ffmpeg.openDialog}>
+            Get FFmpeg
+          </button>
+        )}
         <span data-tip={saveTip}>
           <button
             type="button"

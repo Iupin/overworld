@@ -58,6 +58,9 @@ export interface Settings {
   /** Show the "Clip saved" card over the running game instead of a Windows notification.
    *  Absent = true. */
   ingameNotification?: boolean;
+  /** The user's own ffmpeg.exe, used in place; null/absent = the standard download. Changed
+   *  only through the FFmpeg commands (src/lib/ffmpeg.ts). */
+  ffmpegCustomPath?: string | null;
 }
 
 export interface AudioSettings {
@@ -171,9 +174,6 @@ export type RecorderStatus =
 
 export interface About {
   appVersion: string;
-  ffmpegVersion: string;
-  ffmpegLicense: string;
-  ffmpegSourceUrl: string;
   /** Overworld's own licence text (MIT). */
   appLicense: string;
   /** Licence notices of the third-party crates and npm packages compiled into the app. */

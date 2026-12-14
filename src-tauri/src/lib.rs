@@ -11,6 +11,7 @@ pub mod editor;
 pub mod encoder;
 pub mod engine;
 pub mod error;
+pub mod ffmpeg;
 pub mod hotkey;
 pub mod library;
 pub mod mic_session;
@@ -95,6 +96,12 @@ pub fn run() {
             commands::whats_new_startup,
             commands::whats_new_seen,
             commands::whats_new_current,
+            commands::ffmpeg_state,
+            commands::ffmpeg_download,
+            commands::ffmpeg_cancel,
+            commands::ffmpeg_offer,
+            commands::ffmpeg_pick_custom,
+            commands::ffmpeg_use_managed,
         ])
         .build(tauri::generate_context!());
     match built {

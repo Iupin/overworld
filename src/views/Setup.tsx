@@ -1,10 +1,13 @@
-// First-run setup view: clips folder, save hotkey, clip length, microphone.
+// First-run setup: step 1 gets FFmpeg (the download starts by itself; it can be finished
+// later), step 2 asks for the clips folder, save hotkey, clip length and microphone.
 
 import { useEffect, useState, type FormEvent } from "react";
 import { completeSetup, listMicrophones, pickFolder } from "../api";
+import { FfmpegPanel } from "../components/Ffmpeg";
 import { HotkeyInput } from "../components/HotkeyInput";
 import { AppMark } from "../components/Icons";
 import { errorMessage } from "../lib/errors";
+import { isRunning, type FfmpegStatus } from "../lib/ffmpeg";
 import type { AudioDevice, Settings } from "../types";
 
 // Not Alt+F10: NVIDIA's overlay holds it on most NVIDIA systems.
@@ -17,9 +20,62 @@ const NO_MIC = "";
 
 interface Props {
   onComplete: (settings: Settings) => void;
+  /** FFmpeg's status (null until known). */
+  ffmpeg: FfmpegStatus | null;
 }
 
-export default function Setup({ onComplete }: Props) {
+export default function Setup({ onComplete, ffmpeg }: Props) {
+  const [step, setStep] = useState<"ffmpeg" | "details">("ffmpeg");
+  if (step === "ffmpeg") {
+    return <FfmpegStep ffmpeg={ffmpeg} onNext={() => setStep("details")} />;
+  }
+  return <SetupDetails onComplete={onComplete} />;
+}
+
+/** Step 1: what FFmpeg is, and its download (started at once). */
+function FfmpegStep({ ffmpeg, onNext }: { ffmpeg: FfmpegStatus | null; onNext: () => void }) {
+  const ready = ffmpeg?.current != null;
+  const running = ffmpeg !== null && isRunning(ffmpeg.job);
+  return (
+    <main className="ow-setup">
+      <div className="ow-setup-card">
+        <div className="ow-setup-head">
+          <AppMark size={44} />
+          <h1 className="ow-setup-title">Welcome to Overworld</h1>
+          <p className="ow-muted">Step 1 of 2: FFmpeg</p>
+        </div>
+        {ffmpeg ? (
+          <FfmpegPanel status={ffmpeg} autoStart />
+        ) : (
+          <p className="ow-muted" role="status">
+            Looking for FFmpeg…
+          </p>
+        )}
+        <div className="ow-setup-actions">
+          {ready ? (
+            <button type="button" className="ow-button ow-button-primary" onClick={onNext}>
+              Continue
+            </button>
+          ) : (
+            <>
+              <span className="ow-hint">
+                {running
+                  ? "You can go on: the download continues in the background."
+                  : "Without FFmpeg you can browse your clips, but recording is off."}
+              </span>
+              <button type="button" className="ow-button" onClick={onNext}>
+                Finish later
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+    </main>
+  );
+}
+
+/** Step 2: clips folder, save hotkey, clip length, microphone. */
+function SetupDetails({ onComplete }: { onComplete: (settings: Settings) => void }) {
   const [clipsDir, setClipsDir] = useState<string | null>(null);
   const [hotkey, setHotkey] = useState(DEFAULT_HOTKEY);
   const [clipSeconds, setClipSeconds] = useState(String(DEFAULT_CLIP_SECONDS));
@@ -81,6 +137,7 @@ export default function Setup({ onComplete }: Props) {
         <div className="ow-setup-head">
           <AppMark size={44} />
           <h1 className="ow-setup-title">Welcome to Overworld</h1>
+          <p className="ow-muted">Step 2 of 2: your clips</p>
           <p>
             Overworld keeps the last moments of your game ready to save with one key. You can
             change all of this later in Settings.

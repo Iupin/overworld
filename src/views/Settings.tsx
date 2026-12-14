@@ -43,6 +43,7 @@ import type {
   Settings as AppSettings,
 } from "../types";
 import About from "./About";
+import { FfmpegPanel, useFfmpeg } from "../components/Ffmpeg";
 
 const MIN_CLIP_SECONDS = 15;
 const MAX_CLIP_SECONDS = 300;
@@ -572,6 +573,8 @@ export default function Settings({ settings, onChange, initialSection = "recordi
           </>
         )}
 
+        {section === "recording" && <FfmpegSetting />}
+
         {section === "audio" && (
           <AudioSection
             settings={settings}
@@ -761,6 +764,30 @@ export default function Settings({ settings, onChange, initialSection = "recordi
         )}
 
         {section === "about" && <About embedded />}
+      </div>
+    </div>
+  );
+}
+
+/** FFmpeg: which one is in use, the download, "Use my own ffmpeg.exe" and back to the standard build. */
+function FfmpegSetting() {
+  const { status } = useFfmpeg();
+  if (!status) return null;
+  return (
+    <div className="ow-card-group">
+      <div className="ow-setting-block" role="group" aria-labelledby="settings-ffmpeg-label">
+        <div className="ow-setting-text">
+          <span className="ow-setting-label" id="settings-ffmpeg-label">
+            FFmpeg
+          </span>
+          {status.current && (
+            <p className="ow-setting-desc">
+              {status.current.kind === "custom" ? "Your own file: " : "Standard download: "}
+              <span className="ow-path">{status.current.path}</span>
+            </p>
+          )}
+        </div>
+        <FfmpegPanel status={status} settings />
       </div>
     </div>
   );

@@ -173,6 +173,7 @@ fn e2e_watcher_engine_recorder_save_and_stop_with_a_real_window() {
         &engine,
         RecorderInit {
             ffmpeg: ffmpeg_exe(),
+            ffmpeg_version: "e2e".into(),
             buffer_root: root.path().join("buffer"),
             encoder_cache: root.path().join("encoder.json"),
             app_version: "e2e".into(),

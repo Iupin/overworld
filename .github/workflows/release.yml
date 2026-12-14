@@ -71,7 +71,9 @@ jobs:
             throw "Tag $env:TAG does not match the version $version in src-tauri/tauri.conf.json."
           }
 
-      - name: Fetch the pinned ffmpeg
+      # For the tests only: the installer ships no FFmpeg (the app downloads it on first start),
+      # and tauri.conf.json bundles nothing from src-tauri/binaries.
+      - name: Fetch FFmpeg for the tests
         shell: pwsh
         run: ./scripts/fetch-ffmpeg.ps1
 

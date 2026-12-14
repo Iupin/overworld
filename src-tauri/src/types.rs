@@ -120,6 +120,9 @@ pub struct Settings {
     /// of a Windows notification while a game is running (default true; absent in files
     /// from older versions).
     pub ingame_notification: bool,
+    /// The user's own `ffmpeg.exe`, used in place; `None` = the standard download in the
+    /// data folder. Changed only through the FFmpeg commands.
+    pub ffmpeg_custom_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -286,9 +289,6 @@ pub enum RecorderStatus {
 #[serde(rename_all = "camelCase")]
 pub struct About {
     pub app_version: String,
-    pub ffmpeg_version: String,
-    pub ffmpeg_license: String,
-    pub ffmpeg_source_url: String,
     /// Overworld's own licence text (MIT, the repository's LICENSE file).
     pub app_license: String,
     /// Licence notices of the third-party crates and npm packages compiled into the app

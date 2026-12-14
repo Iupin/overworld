@@ -320,7 +320,7 @@ fn last_lines(text: &str) -> String {
 }
 
 /// `<thumbs_dir>\<clip stem>.jpg` (made unique); `None` if it cannot be made.
-fn thumbnail(ffmpeg: &Path, clip: &Path, thumbs_dir: &Path, duration_ms: i64) -> Option<PathBuf> {
+pub fn thumbnail(ffmpeg: &Path, clip: &Path, thumbs_dir: &Path, duration_ms: i64) -> Option<PathBuf> {
     std::fs::create_dir_all(thumbs_dir).ok()?;
     let stem = clip.file_stem()?.to_str()?;
     let jpg = unique_path(thumbs_dir, stem, "jpg", |p| p.exists());

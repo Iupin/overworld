@@ -298,6 +298,7 @@ mod tests {
             },
             save_sound: true,
             ingame_notification: true,
+            ffmpeg_custom_path: None,
         }
     }
 

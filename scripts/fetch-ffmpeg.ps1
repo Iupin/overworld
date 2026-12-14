@@ -1,13 +1,16 @@
 ﻿<#
 .SYNOPSIS
-  Fetches the pinned ffmpeg build used as Overworld's Tauri sidecar, and its licence text.
+  DEVELOPER AND TEST CONVENIENCE ONLY: fetches the pinned FFmpeg build for `cargo test`
+  and for debug runs with OVERWORLD_FFMPEG_DEV=1.
 
 .DESCRIPTION
-  Downloads the pinned BtbN FFmpeg-Builds LGPL release asset, verifies the archive's
-  SHA-256, extracts from that verified archive:
-    - bin/ffmpeg.exe  -> src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe
-    - LICENSE.txt     -> src-tauri/resources/FFMPEG-LICENSE.txt
-  and verifies each extracted file's SHA-256 before putting it in place.
+  Overworld does not ship FFmpeg: the installed app downloads the same pinned build on
+  first start (src-tauri/src/ffmpeg/source.rs holds the same address and hashes). This
+  script only gives developers and the test suite a local copy:
+    - bin/ffmpeg.exe  -> src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe (git-ignored,
+      not referenced by tauri.conf.json, so never bundled)
+  It downloads the pinned FFmpeg-Builds LGPL release asset, verifies the archive's SHA-256,
+  extracts ffmpeg.exe and verifies its SHA-256 before putting it in place.
 
   If the primary URL fails (download error or hash mismatch) and $MirrorUrl is set, the
   mirror is tried with the same hash check.
@@ -39,8 +42,6 @@ $ZipSha256 = 'B6542FBB6D391BAB3C52F77210E2403B3804B90241C3099F8497D8F4CA772536'
 $ArchiveRoot = 'ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-9.1'
 $ExeEntry  = "$ArchiveRoot/bin/ffmpeg.exe"
 $ExeSha256 = '4924D3C588793824472614CAA2F081BDF59C76BCEC7FD9F2943B5A70858F6722'
-$LicenseEntry  = "$ArchiveRoot/LICENSE.txt"
-$LicenseSha256 = 'DA7EABB7BAFDF7D3AE5E9F223AA5BDC1EECE45AC569DC21B3B037520B4464768'
 
 $repoRoot  = Split-Path -Parent $PSScriptRoot
 $files = @(
@@ -48,11 +49,6 @@ $files = @(
         Entry  = $ExeEntry
         Sha256 = $ExeSha256
         Target = Join-Path $repoRoot 'src-tauri\binaries\ffmpeg-x86_64-pc-windows-msvc.exe'
-    },
-    [pscustomobject]@{
-        Entry  = $LicenseEntry
-        Sha256 = $LicenseSha256
-        Target = Join-Path $repoRoot 'src-tauri\resources\FFMPEG-LICENSE.txt'
     }
 )
 
@@ -71,7 +67,7 @@ foreach ($f in $files) {
     $needed += $f
 }
 if ($needed.Count -eq 0) {
-    Write-Host "ffmpeg $Version and its licence are present."
+    Write-Host "ffmpeg $Version is present."
     exit 0
 }
 
@@ -133,7 +129,7 @@ try {
         Move-Item -LiteralPath $x.Temp -Destination $x.Target -Force
         Write-Host "Installed $($x.Target)"
     }
-    Write-Host "ffmpeg $Version and its licence are in place."
+    Write-Host "ffmpeg $Version is in place (for development and tests only)."
 }
 finally {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue

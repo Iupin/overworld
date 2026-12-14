@@ -37,6 +37,11 @@ chrono = "0.4"
 semver = "1"
 trash = "5"
 nnnoiseless = { version = "0.5.2", default-features = false }
+# The FFmpeg download (see src/ffmpeg): the archive's SHA-256, and reading `bin/ffmpeg.exe`
+# out of the zip. Both crates were already in the tree through tauri-plugin-updater; only
+# zip's deflate reader (on the flate2 already in the tree) is added.
+sha2 = "0.11"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 # Pinned to the windows-rs line that `wasapi` 0.28 uses, so COM/WASAPI types can be
 # passed between the two crates without conversion.

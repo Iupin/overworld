@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 use tauri::AppHandle;
 
+use crate::ffmpeg;
 use crate::app::{self, blocking};
 use crate::audio;
 use crate::editor::media::EditorMedia;
@@ -252,6 +253,44 @@ pub async fn whats_new_seen(app: AppHandle, version: String) -> Result<()> {
 #[tauri::command]
 pub async fn whats_new_current(app: AppHandle) -> Result<Notes> {
     updater::whats_new_current(&app).await
+}
+
+// ---- FFmpeg (src/lib/ffmpeg.ts) ----
+
+/// FFmpeg's status (also sent as the `ffmpeg-state` event).
+#[tauri::command]
+pub async fn ffmpeg_state(app: AppHandle) -> Result<ffmpeg::FfmpegStatus> {
+    ffmpeg::status(&app)
+}
+
+/// Downloads the standard build (also Retry); progress arrives as events.
+#[tauri::command]
+pub async fn ffmpeg_download(app: AppHandle) -> Result<ffmpeg::FfmpegStatus> {
+    ffmpeg::download(&app)
+}
+
+/// Cancels a running download.
+#[tauri::command]
+pub async fn ffmpeg_cancel(app: AppHandle) -> Result<()> {
+    ffmpeg::cancel(&app)
+}
+
+/// Whether to show the existing-install dialog (true once; the download then starts).
+#[tauri::command]
+pub async fn ffmpeg_offer(app: AppHandle) -> Result<bool> {
+    ffmpeg::take_offer(&app)
+}
+
+/// "Use my own ffmpeg.exe": picks and checks a file; `null` if the dialog was closed.
+#[tauri::command]
+pub async fn ffmpeg_pick_custom(app: AppHandle) -> Result<Option<ffmpeg::FfmpegStatus>> {
+    ffmpeg::pick_custom(&app).await
+}
+
+/// "Download the standard build": back to the downloaded one (downloading it if needed).
+#[tauri::command]
+pub async fn ffmpeg_use_managed(app: AppHandle) -> Result<ffmpeg::FfmpegStatus> {
+    ffmpeg::use_managed(&app).await
 }
 
 /// Stops the microphone test; does nothing if none runs.

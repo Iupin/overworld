@@ -36,6 +36,7 @@ impl Default for Settings {
             audio: AudioSettings::default(),
             save_sound: true,
             ingame_notification: true,
+            ffmpeg_custom_path: None,
         }
     }
 }
