@@ -1,0 +1,638 @@
+//! The export command: a pure function from a validated edit, the clip's facts and the
+//! encoder choice to the complete ffmpeg argument list and filter graph.
+//!
+//! Pipeline (one input, one filter graph, re-encoded so every cut is frame-accurate):
+//! - video: `fps=F` (a constant frame grid, so a cut picks whole frames and the zoom's
+//!   input time is exact), then per segment `trim` on half-frame bounds, the zoom (only
+//!   where it zooms in), `settb=AVTB,setpts=(PTS-STARTPTS)/speed`; `concat`; `fps=F` again
+//!   (speed changes thin out or spread frames), `format=nv12`;
+//! - audio: per included track `aresample=async=1:first_pts=0` (the track starts at clip
+//!   time 0, gaps filled), per segment `atrim` on the same frame-snapped bounds,
+//!   `asetpts=PTS-STARTPTS` and an `atempo` chain (pitch kept); `concat`; the track's gain;
+//!   the Mix from the included tracks with the recorder's recipe (`amix normalize=0` and
+//!   `alimiter`, a single track copied with `anull`).
+//!
+//! The zoom is `zoompan` with one output frame per input frame, placed after `trim` and
+//! before `setpts`, where its input time `it` is still SOURCE time: the keyframes (source
+//! time) become piecewise-linear expressions of `it` directly, whatever the speed. zoompan
+//! numbers its output frames from 0, which the following `setpts` expects.
+
+use std::path::Path;
+
+use super::model::{zoom_at, EditProject, EditSegment, ZoomKeyframe, MIN_SCALE};
+use super::probe::{Fps, MediaFacts};
+use crate::encoder::RateControl;
+use crate::recorder::command::{bitrate_kbps, codec_args, quality_level, MAX_BITRATE_KBPS};
+use crate::types::{BitratePreset, VideoEncoder};
+
+/// The encoder the export uses: the recorder's, in its rate-control mode, at the user's
+/// quality setting.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EncoderChoice {
+    pub encoder: VideoEncoder,
+    pub rate_control: RateControl,
+    pub bitrate: BitratePreset,
+}
+
+/// One included track of the result, in output order (after the Mix).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutputTrack {
+    /// The source track's index in the original clip.
+    pub source_index: u32,
+    pub label: String,
+}
+
+/// A complete export command.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExportCommand {
+    /// The filter graph, written to the file the arguments name.
+    pub graph: String,
+    /// ffmpeg arguments, without the program.
+    pub args: Vec<String>,
+    /// Length of the result in seconds, after snapping cuts to whole source frames.
+    pub expected_s: f64,
+    /// Width and height of the result (the source's, rounded down to even numbers).
+    pub size: (u32, u32),
+    pub tracks: Vec<OutputTrack>,
+}
+
+/// A segment's cut on the source's frame grid: frames `first..end` (end exclusive).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Cut {
+    first: i64,
+    end: i64,
+    speed: f64,
+}
+
+/// Snaps a segment to whole frames: the frames whose start lies in `start..end`, at least
+/// one.
+fn cut(s: &EditSegment, fps: Fps) -> Cut {
+    let f = fps.as_f64();
+    let first = (s.start * f).round() as i64;
+    let end = ((s.end * f).round() as i64).max(first + 1);
+    Cut {
+        first,
+        end,
+        speed: s.speed,
+    }
+}
+
+/// Length of the result of `segments` after snapping to whole frames of `fps`.
+pub fn snapped_length(segments: &[EditSegment], fps: Fps) -> f64 {
+    let f = fps.as_f64();
+    segments
+        .iter()
+        .map(|s| {
+            let c = cut(s, fps);
+            (c.end - c.first) as f64 / f / c.speed
+        })
+        .sum()
+}
+
+/// Builds the export of the validated `project` of `clip` into `out`; the arguments read
+/// the graph from `graph_file` (written by the caller), which keeps long graphs off the
+/// command line.
+pub fn build(
+    project: &EditProject,
+    facts: &MediaFacts,
+    encoder: &EncoderChoice,
+    clip: &Path,
+    graph_file: &Path,
+    out: &Path,
+) -> ExportCommand {
+    let fps = facts.fps;
+    let f = fps.as_f64();
+    let (w, h) = (facts.width & !1, facts.height & !1);
+    let cuts: Vec<Cut> = project.segments.iter().map(|s| cut(s, fps)).collect();
+    let n = cuts.len();
+    let tracks: Vec<(usize, OutputTrack, f64)> = project
+        .audio
+        .iter()
+        .filter(|a| a.included)
+        .filter_map(|a| {
+            let t = facts.tracks.iter().find(|t| t.index == a.index)?;
+            Some((
+                t.stream,
+                OutputTrack {
+                    source_index: a.index,
+                    label: t.label.clone(),
+                },
+                a.gain_db,
+            ))
+        })
+        .collect();
+
+    let mut chains: Vec<String> = Vec::new();
+
+    // Video source: a constant frame grid (and even size), split per segment.
+    let mut base = format!("[0:v:0]fps={}", fps.arg());
+    if (w, h) != (facts.width, facts.height) {
+        base.push_str(&format!(",crop={w}:{h}:0:0"));
+    }
+    chains.push(split(&base, "split", "v", n));
+    for (i, c) in cuts.iter().enumerate() {
+        let mut chain = format!("[v{i}]trim=");
+        if c.first > 0 {
+            chain.push_str(&format!("start={}:", num((c.first as f64 - 0.5) / f)));
+        }
+        chain.push_str(&format!("end={}", num((c.end as f64 - 0.5) / f)));
+        let (s0, s1) = (c.first as f64 / f, c.end as f64 / f);
+        if let Some(zoom) = zoompan(&project.zoom, s0, s1, w, h, fps) {
+            chain.push(',');
+            chain.push_str(&zoom);
+        }
+        chain.push_str(&format!(
+            ",settb=AVTB,setpts=(PTS-STARTPTS)/{}[sv{i}]",
+            num(c.speed)
+        ));
+        chains.push(chain);
+    }
+
+    // Audio: each included track, cut like the video.
+    for (k, (stream, _, _)) in tracks.iter().enumerate() {
+        let base = format!("[0:a:{stream}]aresample=async=1:first_pts=0");
+        chains.push(split(&base, "asplit", &format!("a{k}_"), n));
+        for (i, c) in cuts.iter().enumerate() {
+            let mut chain = format!(
+                "[a{k}_{i}]atrim=start={}:end={},asetpts=PTS-STARTPTS",
+                num(c.first as f64 / f),
+                num(c.end as f64 / f)
+            );
+            for factor in atempo_chain(c.speed) {
+                chain.push_str(&format!(",atempo={}", num(factor)));
+            }
+            chain.push_str(&format!("[sa{i}_{k}]"));
+            chains.push(chain);
+        }
+    }
+
+    // Concatenation, constant frame rate again, encoder pixel format.
+    let mut concat = String::new();
+    for i in 0..n {
+        concat.push_str(&format!("[sv{i}]"));
+        for k in 0..tracks.len() {
+            concat.push_str(&format!("[sa{i}_{k}]"));
+        }
+    }
+    concat.push_str(&format!("concat=n={n}:v=1:a={}[vc]", tracks.len()));
+    for k in 0..tracks.len() {
+        concat.push_str(&format!("[c{k}]"));
+    }
+    chains.push(concat);
+    chains.push(format!("[vc]fps={},format=nv12[vout]", fps.arg()));
+
+    // Gains, the separate tracks and the Mix.
+    if !tracks.is_empty() {
+        for (k, (_, _, gain)) in tracks.iter().enumerate() {
+            let volume = if *gain == 0.0 {
+                String::new()
+            } else {
+                format!("volume={}dB,", num(*gain))
+            };
+            chains.push(format!("[c{k}]{volume}asplit=2[m{k}][t{k}]"));
+        }
+        let pads: String = (0..tracks.len()).map(|k| format!("[m{k}]")).collect();
+        chains.push(if tracks.len() == 1 {
+            format!("{pads}anull[mix]")
+        } else {
+            format!(
+                "{pads}amix=inputs={}:normalize=0:duration=longest,alimiter=limit=0.97:level=0:latency=1[mix]",
+                tracks.len()
+            )
+        });
+    }
+    let graph = chains.join(";\n");
+
+    let mut args = strings(&[
+        "-hide_banner",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-y",
+        "-progress",
+        "pipe:1",
+        "-nostats",
+        "-stats_period",
+        "0.2",
+        "-i",
+    ]);
+    args.push(path_arg(clip));
+    args.push("-/filter_complex".into());
+    args.push(path_arg(graph_file));
+    args.extend(strings(&["-map", "[vout]"]));
+    let gop_fps = fps.rounded();
+    let cap = bitrate_kbps(encoder.bitrate.clone(), w, h, gop_fps).min(MAX_BITRATE_KBPS);
+    args.extend(codec_args(
+        &encoder.encoder,
+        gop_fps,
+        cap,
+        quality_level(encoder.bitrate.clone()),
+        encoder.rate_control,
+    ));
+    if !tracks.is_empty() {
+        args.extend(strings(&["-map", "[mix]"]));
+        for k in 0..tracks.len() {
+            args.push("-map".into());
+            args.push(format!("[t{k}]"));
+        }
+        args.extend(strings(&[
+            "-c:a",
+            "aac",
+            "-b:a",
+            "160k",
+            "-b:a:0",
+            "192k",
+            "-metadata:s:a:0",
+            "handler_name=Mix",
+            "-disposition:a:0",
+            "default",
+        ]));
+        for (k, (_, track, _)) in tracks.iter().enumerate() {
+            args.push(format!("-metadata:s:a:{}", k + 1));
+            args.push(format!("handler_name={}", track.label));
+            args.push(format!("-disposition:a:{}", k + 1));
+            args.push("0".into());
+        }
+    }
+    args.extend(strings(&[
+        "-max_muxing_queue_size",
+        "4096",
+        "-movflags",
+        "+faststart",
+    ]));
+    args.push(path_arg(out));
+
+    ExportCommand {
+        graph,
+        args,
+        expected_s: snapped_length(&project.segments, fps),
+        size: (w, h),
+        tracks: tracks.into_iter().map(|(_, t, _)| t).collect(),
+    }
+}
+
+/// `<base>,split=n[<p>0][<p>1]...`, or `<base>[<p>0]` for one output.
+fn split(base: &str, filter: &str, prefix: &str, n: usize) -> String {
+    let outs: String = (0..n).map(|i| format!("[{prefix}{i}]")).collect();
+    if n == 1 {
+        format!("{base}{outs}")
+    } else {
+        format!("{base},{filter}={n}{outs}")
+    }
+}
+
+/// `atempo` factors whose product is `speed`, each within 0.5..=2 (none for 1x).
+pub fn atempo_chain(speed: f64) -> Vec<f64> {
+    let mut rest = speed;
+    let mut factors = Vec::new();
+    while rest > 2.0 + 1e-9 {
+        factors.push(2.0);
+        rest /= 2.0;
+    }
+    while rest < 0.5 - 1e-9 {
+        factors.push(0.5);
+        rest /= 0.5;
+    }
+    if (rest - 1.0).abs() > 1e-9 {
+        factors.push(rest);
+    }
+    factors
+}
+
+/// The zoom of the source range `s0..s1` as a `zoompan` filter, or `None` when it does not
+/// zoom in anywhere in that range (no cost for unzoomed segments).
+fn zoompan(keys: &[ZoomKeyframe], s0: f64, s1: f64, w: u32, h: u32, fps: Fps) -> Option<String> {
+    if keys.is_empty() {
+        return None;
+    }
+    // The keyframes that shape s0..s1: from the last at or before s0 to the first at or
+    // after s1. The scale's maximum over the range is at one of them or at an end.
+    let lo = keys.iter().rposition(|k| k.t <= s0).unwrap_or(0);
+    let hi = keys
+        .iter()
+        .position(|k| k.t >= s1)
+        .unwrap_or(keys.len() - 1)
+        .max(lo);
+    let used = &keys[lo..=hi];
+    let zooms = used
+        .iter()
+        .filter(|k| k.t > s0 && k.t < s1)
+        .map(|k| k.scale)
+        .chain([zoom_at(keys, s0).scale, zoom_at(keys, s1).scale]);
+    if zooms.fold(MIN_SCALE, f64::max) <= MIN_SCALE + 1e-9 {
+        return None;
+    }
+    let curve = |value: fn(&ZoomKeyframe) -> f64| {
+        piecewise(&used.iter().map(|k| (k.t, value(k))).collect::<Vec<_>>())
+    };
+    let z = curve(|k| k.scale);
+    let x = format!("max(0,min(iw-iw/zoom,({})*iw-iw/zoom/2))", curve(|k| k.cx));
+    let y = format!("max(0,min(ih-ih/zoom,({})*ih-ih/zoom/2))", curve(|k| k.cy));
+    Some(format!(
+        "zoompan=z='{z}':x='{x}':y='{y}':d=1:s={w}x{h}:fps={}",
+        fps.arg()
+    ))
+}
+
+/// A piecewise-linear function of `it` through `points` (sorted by time): the first value
+/// before the first point, the last after the last, linear in between; of two points at the
+/// same time the later applies from that time (as `model::zoom_at`).
+fn piecewise(points: &[(f64, f64)]) -> String {
+    let Some(&(_, v_last)) = points.last() else {
+        return "1".into();
+    };
+    let mut expr = num(v_last);
+    for pair in points.windows(2).rev() {
+        let ((t0, v0), (t1, v1)) = (pair[0], pair[1]);
+        if t1 - t0 < 1e-9 {
+            continue;
+        }
+        let piece = if (v1 - v0).abs() < 1e-12 {
+            num(v0)
+        } else {
+            format!("{}+({})*(it-{})/{}", num(v0), num(v1 - v0), num(t0), num(t1 - t0))
+        };
+        expr = format!("if(lt(it,{}),{piece},{expr})", num(t1));
+    }
+    let (t0, v0) = points[0];
+    if points.len() > 1 {
+        expr = format!("if(lt(it,{}),{},{expr})", num(t0), num(v0));
+    }
+    expr
+}
+
+/// A number with up to 6 decimals and no trailing zeros.
+fn num(x: f64) -> String {
+    let s = format!("{x:.6}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" || s.is_empty() {
+        "0".into()
+    } else {
+        s.to_string()
+    }
+}
+
+fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| s.to_string()).collect()
+}
+
+fn path_arg(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::model::tests::{key, project, seg, track};
+    use crate::editor::probe::SourceTrack;
+
+    fn facts(w: u32, h: u32) -> MediaFacts {
+        MediaFacts {
+            duration_s: 30.0,
+            width: w,
+            height: h,
+            fps: Fps { num: 60, den: 1 },
+            tracks: vec![
+                SourceTrack { index: 1, stream: 1, label: "Game".into() },
+                SourceTrack { index: 2, stream: 2, label: "Microphone".into() },
+                SourceTrack { index: 3, stream: 3, label: "Voice chat".into() },
+            ],
+        }
+    }
+
+    fn nvenc() -> EncoderChoice {
+        EncoderChoice {
+            encoder: VideoEncoder::Nvenc,
+            rate_control: RateControl::Quality,
+            bitrate: BitratePreset::Medium,
+        }
+    }
+
+    fn build_for(p: &EditProject, f: &MediaFacts) -> ExportCommand {
+        build(
+            p,
+            f,
+            &nvenc(),
+            Path::new(r"C:\Clips\Game\a.mp4"),
+            Path::new(r"C:\Data\editor-cache\export.txt"),
+            Path::new(r"C:\Clips\Game\.overworld-edit-1-0.tmp.mp4"),
+        )
+    }
+
+    fn representative() -> EditProject {
+        let mut p = project(vec![seg(0.0, 2.0, 1.0), seg(3.0, 5.0, 2.0)]);
+        p.audio = vec![track(1, true, 0.0), track(2, true, -6.0), track(3, false, 0.0)];
+        p
+    }
+
+    #[test]
+    fn representative_graph_is_exactly_this() {
+        let cmd = build_for(&representative(), &facts(1920, 1080));
+        let expected = [
+            "[0:v:0]fps=60,split=2[v0][v1]",
+            "[v0]trim=end=1.991667,settb=AVTB,setpts=(PTS-STARTPTS)/1[sv0]",
+            "[v1]trim=start=2.991667:end=4.991667,settb=AVTB,setpts=(PTS-STARTPTS)/2[sv1]",
+            "[0:a:1]aresample=async=1:first_pts=0,asplit=2[a0_0][a0_1]",
+            "[a0_0]atrim=start=0:end=2,asetpts=PTS-STARTPTS[sa0_0]",
+            "[a0_1]atrim=start=3:end=5,asetpts=PTS-STARTPTS,atempo=2[sa1_0]",
+            "[0:a:2]aresample=async=1:first_pts=0,asplit=2[a1_0][a1_1]",
+            "[a1_0]atrim=start=0:end=2,asetpts=PTS-STARTPTS[sa0_1]",
+            "[a1_1]atrim=start=3:end=5,asetpts=PTS-STARTPTS,atempo=2[sa1_1]",
+            "[sv0][sa0_0][sa0_1][sv1][sa1_0][sa1_1]concat=n=2:v=1:a=2[vc][c0][c1]",
+            "[vc]fps=60,format=nv12[vout]",
+            "[c0]asplit=2[m0][t0]",
+            "[c1]volume=-6dB,asplit=2[m1][t1]",
+            "[m0][m1]amix=inputs=2:normalize=0:duration=longest,alimiter=limit=0.97:level=0:latency=1[mix]",
+        ]
+        .join(";\n");
+        assert_eq!(cmd.graph, expected);
+        assert_eq!(cmd.expected_s, 3.0);
+        assert_eq!(cmd.size, (1920, 1080));
+        assert_eq!(
+            cmd.tracks,
+            vec![
+                OutputTrack { source_index: 1, label: "Game".into() },
+                OutputTrack { source_index: 2, label: "Microphone".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn arguments_map_video_mix_then_tracks_with_titles() {
+        let cmd = build_for(&representative(), &facts(1920, 1080));
+        let a = cmd.args.join(" ");
+        assert!(a.starts_with(
+            "-hide_banner -nostdin -loglevel error -y -progress pipe:1 -nostats -stats_period 0.2 \
+             -i C:\\Clips\\Game\\a.mp4 -/filter_complex C:\\Data\\editor-cache\\export.txt -map [vout] \
+             -c:v h264_nvenc -preset p4 -tune hq -rc vbr -cq 28 -b:v 0 -maxrate 20000k -bufsize 40000k \
+             -g 60 -forced-idr 1 -map [mix] -map [t0] -map [t1] -c:a aac -b:a 160k -b:a:0 192k \
+             -metadata:s:a:0 handler_name=Mix -disposition:a:0 default"
+        ), "{a}");
+        assert!(a.contains(
+            "-metadata:s:a:1 handler_name=Game -disposition:a:1 0 \
+             -metadata:s:a:2 handler_name=Microphone -disposition:a:2 0"
+        ));
+        assert!(a.ends_with("-movflags +faststart C:\\Clips\\Game\\.overworld-edit-1-0.tmp.mp4"));
+        // The omitted track is nowhere.
+        assert!(!cmd.graph.contains("0:a:3") && !a.contains("Voice chat"));
+    }
+
+    #[test]
+    fn the_cpu_encoder_and_quality_presets_follow_the_choice() {
+        let enc = EncoderChoice {
+            encoder: VideoEncoder::Cpu,
+            rate_control: RateControl::Constant,
+            bitrate: BitratePreset::High,
+        };
+        let cmd = build(
+            &representative(),
+            &facts(1280, 720),
+            &enc,
+            Path::new("a.mp4"),
+            Path::new("g.txt"),
+            Path::new("o.mp4"),
+        );
+        let a = cmd.args.join(" ");
+        // High at 1280x720@60: 35000 * 0.444 = 15556k.
+        assert!(a.contains("-c:v h264_mf -hw_encoding 0 -b:v 15556k -g 60"), "{a}");
+    }
+
+    #[test]
+    fn one_track_mix_is_a_copy_and_no_tracks_is_video_only() {
+        let mut p = representative();
+        p.audio = vec![track(1, false, 0.0), track(2, true, 6.0), track(3, false, 0.0)];
+        let cmd = build_for(&p, &facts(1920, 1080));
+        assert!(cmd.graph.ends_with("[c0]volume=6dB,asplit=2[m0][t0];\n[m0]anull[mix]"));
+        assert!(cmd.graph.contains("[0:a:2]aresample"));
+        assert!(cmd.args.join(" ").contains("handler_name=Microphone"));
+
+        p.audio = vec![track(1, false, 0.0), track(2, false, 0.0), track(3, false, 0.0)];
+        let cmd = build_for(&p, &facts(1920, 1080));
+        assert!(cmd.graph.contains("concat=n=2:v=1:a=0[vc]"));
+        assert!(!cmd.graph.contains("0:a:"));
+        assert!(!cmd.args.iter().any(|a| a == "[mix]" || a == "-c:a"));
+        assert!(cmd.tracks.is_empty());
+    }
+
+    #[test]
+    fn a_single_segment_needs_no_split() {
+        let mut p = project(vec![seg(1.0, 4.0, 0.25)]);
+        p.audio = vec![track(1, true, 0.0)];
+        let mut f = facts(1920, 1080);
+        f.tracks.truncate(1);
+        let cmd = build_for(&p, &f);
+        assert!(cmd.graph.starts_with(
+            "[0:v:0]fps=60[v0];\n[v0]trim=start=0.991667:end=3.991667,settb=AVTB,setpts=(PTS-STARTPTS)/0.25[sv0]"
+        ), "{}", cmd.graph);
+        assert!(cmd.graph.contains(
+            "[0:a:1]aresample=async=1:first_pts=0[a0_0];\n[a0_0]atrim=start=1:end=4,asetpts=PTS-STARTPTS,atempo=0.5,atempo=0.5[sa0_0]"
+        ));
+        assert_eq!(cmd.expected_s, 12.0);
+    }
+
+    #[test]
+    fn atempo_chains_stay_within_half_and_double() {
+        assert_eq!(atempo_chain(1.0), Vec::<f64>::new());
+        assert_eq!(atempo_chain(0.25), vec![0.5, 0.5]);
+        assert_eq!(atempo_chain(0.5), vec![0.5]);
+        assert_eq!(atempo_chain(0.3), vec![0.5, 0.6]);
+        assert_eq!(atempo_chain(2.0), vec![2.0]);
+        assert_eq!(atempo_chain(3.0), vec![2.0, 1.5]);
+        assert_eq!(atempo_chain(4.0), vec![2.0, 2.0]);
+        for s in [0.25, 0.3, 0.7, 1.3, 2.5, 3.9, 4.0] {
+            let c = atempo_chain(s);
+            assert!(c.iter().all(|f| (0.5..=2.0).contains(f)), "{s}: {c:?}");
+            assert!((c.iter().product::<f64>() - s).abs() < 1e-12, "{s}");
+        }
+    }
+
+    #[test]
+    fn cuts_snap_to_whole_frames() {
+        // 1.004 s and 2.009 s at 60 fps: frames 60..121 (1.0 s to 2.0167 s).
+        let p = project(vec![seg(1.004, 2.009, 1.0)]);
+        let cmd = build_for(&p, &facts(1920, 1080));
+        assert!(cmd.graph.contains("trim=start=0.991667:end=2.008333"));
+        assert!(cmd.graph.contains("atrim=start=1:end=2.016667"));
+        assert!((cmd.expected_s - 61.0 / 60.0).abs() < 1e-12);
+        // NTSC rate.
+        let mut f = facts(1920, 1080);
+        f.fps = Fps { num: 30000, den: 1001 };
+        let cmd = build_for(&project(vec![seg(0.0, 1.001, 1.0)]), &f);
+        assert!(cmd.graph.starts_with("[0:v:0]fps=30000/1001"));
+        assert!((cmd.expected_s - 1.001).abs() < 1e-9);
+    }
+
+    #[test]
+    fn odd_sizes_are_cropped_to_even() {
+        let cmd = build_for(&representative(), &facts(1281, 721));
+        assert!(cmd.graph.starts_with("[0:v:0]fps=60,crop=1280:720:0:0,split=2"));
+        assert_eq!(cmd.size, (1280, 720));
+    }
+
+    #[test]
+    fn no_zoom_costs_nothing() {
+        let mut p = representative();
+        assert!(!build_for(&p, &facts(1920, 1080)).graph.contains("zoompan"));
+        p.zoom = vec![key(1.0, 1.0, 0.3, 0.3), key(4.0, 1.0, 0.6, 0.6)];
+        assert!(!build_for(&p, &facts(1920, 1080)).graph.contains("zoompan"));
+    }
+
+    #[test]
+    fn a_static_zoom_is_constant_expressions() {
+        let mut p = project(vec![seg(0.0, 2.0, 1.0)]);
+        p.audio = vec![];
+        p.zoom = vec![key(0.0, 2.0, 0.5, 0.5)];
+        let mut f = facts(1920, 1080);
+        f.tracks.clear();
+        let g = build_for(&p, &f).graph;
+        assert!(g.contains(
+            "[v0]trim=end=1.991667,zoompan=z='2':x='max(0,min(iw-iw/zoom,(0.5)*iw-iw/zoom/2))':\
+             y='max(0,min(ih-ih/zoom,(0.5)*ih-ih/zoom/2))':d=1:s=1920x1080:fps=60,settb=AVTB,\
+             setpts=(PTS-STARTPTS)/1[sv0]"
+        ), "{g}");
+    }
+
+    #[test]
+    fn keyframed_zoom_is_piecewise_linear_in_source_time_per_segment() {
+        let mut p = project(vec![seg(0.0, 2.0, 1.0), seg(6.0, 10.0, 2.0)]);
+        p.audio = vec![];
+        p.zoom = vec![
+            key(1.0, 1.0, 0.5, 0.5),
+            key(3.0, 2.0, 0.25, 0.75),
+            key(7.0, 3.0, 0.5, 0.5),
+            key(20.0, 1.0, 0.5, 0.5),
+        ];
+        let mut f = facts(1920, 1080);
+        f.tracks.clear();
+        let g = build_for(&p, &f).graph;
+        // Segment 0 (0..2 s) uses keyframes 1 s and 3 s only.
+        assert!(g.contains(
+            "zoompan=z='if(lt(it,1),1,if(lt(it,3),1+(1)*(it-1)/2,2))'"
+        ), "{g}");
+        assert!(g.contains("(if(lt(it,1),0.5,if(lt(it,3),0.5+(-0.25)*(it-1)/2,0.25)))*iw"));
+        // Segment 1 (6..10 s at 2x) uses 3 s, 7 s and 20 s, still in source time.
+        assert!(g.contains(
+            "zoompan=z='if(lt(it,3),2,if(lt(it,7),2+(1)*(it-3)/4,if(lt(it,20),3+(-2)*(it-7)/13,1)))'"
+        ), "{g}");
+        assert!(g.contains("setpts=(PTS-STARTPTS)/2[sv1]"));
+    }
+
+    #[test]
+    fn piecewise_matches_the_model_at_duplicate_times() {
+        // Two keyframes at 1 s: the later applies from 1 s.
+        assert_eq!(
+            piecewise(&[(1.0, 1.0), (1.0, 2.0), (3.0, 2.0)]),
+            "if(lt(it,1),1,if(lt(it,3),2,2))"
+        );
+        assert_eq!(piecewise(&[(5.0, 2.5)]), "2.5");
+    }
+
+    #[test]
+    fn numbers_are_short() {
+        assert_eq!(num(2.0), "2");
+        assert_eq!(num(-6.0), "-6");
+        assert_eq!(num(1.0 / 60.0), "0.016667");
+        assert_eq!(num(-0.0000001), "0");
+        assert_eq!(num(0.25), "0.25");
+    }
+}
