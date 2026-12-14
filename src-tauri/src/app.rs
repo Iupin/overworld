@@ -2183,6 +2183,7 @@ mod tests {
             audio: true,
             mic_live: false,
             missing_audio: vec![],
+            desktop: None,
         };
         assert_eq!(tooltip_for(&buffering), "Overworld — buffering Hades");
     }

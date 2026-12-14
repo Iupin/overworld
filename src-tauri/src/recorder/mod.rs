@@ -27,8 +27,8 @@ pub use save::{next_backoff, remix_clip};
 use crate::encoder::RateControl;
 use crate::error::{AppError, Result};
 use crate::types::{
-    AudioMode, AudioSettings, CaptureMode, CaptureTarget, ClipTrack, Game, RecorderStatus,
-    Settings, VideoEncoder,
+    AudioMode, AudioSettings, CaptureMode, CaptureTarget, ClipTrack, DesktopStatus, Game,
+    RecorderStatus, Settings, VideoEncoder,
 };
 use audio_source::{AudioBackend, WasapiAudio};
 use folder::{delete_in_background, remove_dir_patiently};
@@ -251,6 +251,30 @@ impl Recorder {
         settings: &Settings,
         game_is_foreground: bool,
     ) -> Result<()> {
+        self.replace_session(game, target, settings, game_is_foreground, None)
+    }
+
+    /// Starts (or restarts) desktop capture: the screen `target.monitor_index` at native
+    /// size with the pointer, system sound (plus the microphone), whatever the capture modes
+    /// of this Windows build. The session's game is [`crate::desktop::desktop_game`]; a save
+    /// names the game it files the clip under (see [`Recorder::save_clip_as`]).
+    pub fn start_desktop(
+        &self,
+        target: CaptureTarget,
+        desktop: DesktopStatus,
+        settings: &Settings,
+    ) -> Result<()> {
+        self.replace_session(crate::desktop::desktop_game(), target, settings, true, Some(desktop))
+    }
+
+    fn replace_session(
+        &self,
+        game: Game,
+        target: CaptureTarget,
+        settings: &Settings,
+        game_is_foreground: bool,
+        desktop: Option<DesktopStatus>,
+    ) -> Result<()> {
         let inner = &self.inner;
         let _control = lock(&inner.control);
         // The live encoder must not compete with a probe for an encoder session.
@@ -264,7 +288,7 @@ impl Recorder {
         if let Some(old) = old {
             end_session(old);
         }
-        let result = self.start_session(game, target, settings, game_is_foreground);
+        let result = self.start_session(game, target, settings, game_is_foreground, desktop);
         lock(&inner.state).restarting = false;
         result
     }
@@ -384,6 +408,7 @@ impl Recorder {
         target: CaptureTarget,
         settings: &Settings,
         game_is_foreground: bool,
+        desktop: Option<DesktopStatus>,
     ) -> Result<()> {
         let inner = &self.inner;
         let ready = match &*lock(&inner.setup) {
@@ -410,11 +435,16 @@ impl Recorder {
             setup.encoder.clone()
         };
         let rate_control = self.rate_control_after(setup.rate_control);
+        let (capture_mode, audio_mode) = if desktop.is_some() {
+            (CaptureMode::Monitor, AudioMode::System)
+        } else {
+            inner.deps.modes.clone()
+        };
         let cfg = SessionConfig {
             ffmpeg: setup.ffmpeg.clone(),
             encoder,
-            capture_mode: inner.deps.modes.0.clone(),
-            audio_mode: inner.deps.modes.1.clone(),
+            capture_mode,
+            audio_mode,
             source: inner.source.clone(),
             audio: inner.audio.clone(),
             game,
@@ -426,6 +456,7 @@ impl Recorder {
             constant_fallback: inner.constant_fallback.clone(),
             quality_proven: inner.quality_proven.clone(),
             start_in_background: !game_is_foreground,
+            desktop,
         };
         let started = Session::start(cfg, tx.clone()).and_then(|(session, view)| {
             let status = session.status();
@@ -510,6 +541,18 @@ impl Recorder {
     /// the recording is stopped or replaced meanwhile. What housekeeping keeps is set by
     /// `start` and [`Recorder::set_clip_seconds`], not by this call.
     pub fn save_clip(&self, settings: &Settings, thumbs_dir: &Path) -> Result<SavedClip> {
+        self.save_clip_as(settings, thumbs_dir, None)
+    }
+
+    /// [`Recorder::save_clip`], filed under `game_name` (its folder and file name) instead
+    /// of the session's game when given: desktop capture files a clip under the game
+    /// detected at the moment of the save.
+    pub fn save_clip_as(
+        &self,
+        settings: &Settings,
+        thumbs_dir: &Path,
+        game_name: Option<&str>,
+    ) -> Result<SavedClip> {
         let view = {
             let state = lock(&self.inner.state);
             state
@@ -523,8 +566,9 @@ impl Recorder {
             RecorderStatus::Failed { message } => Some(message),
             _ => None,
         };
-        let (buffer, labels, game_name) = register_save(&view)?;
+        let (buffer, labels, session_game) = register_save(&view)?;
         let _guard = SaveGuard(&view);
+        let game_name = game_name.map_or(session_game, str::to_string);
         #[cfg(test)]
         let gate = self.take_save_gate();
         let ffmpeg = self.ffmpeg();

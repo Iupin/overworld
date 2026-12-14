@@ -27,8 +27,8 @@ use crate::audio::{self, slot_labels, SourceReport};
 use crate::encoder::{has_quality_mode, is_encoder_rejection, RateControl};
 use crate::error::{AppError, Result};
 use crate::types::{
-    AudioMode, AudioSettings, CaptureMode, CaptureTarget, Game, RecorderStatus, Settings,
-    VideoEncoder,
+    AudioMode, AudioSettings, CaptureMode, CaptureTarget, DesktopStatus, Game, RecorderStatus,
+    Settings, VideoEncoder,
 };
 
 /// A window-capture run that exits sooner than this counts as an early exit; two in a row
@@ -173,6 +173,9 @@ pub(crate) struct SessionConfig {
     pub quality_proven: Arc<AtomicBool>,
     /// Start with video paused (Monitor capture only): the game is not in the foreground.
     pub start_in_background: bool,
+    /// Set for desktop capture: a whole screen in Monitor mode with system audio and the
+    /// pointer, never paused for a game in the background; reported in `Buffering`.
+    pub desktop: Option<DesktopStatus>,
 }
 
 struct VideoRun {
@@ -245,7 +248,9 @@ impl Session {
             #[cfg(test)]
             audio_gave_up: false,
         }));
-        let paused = cfg.start_in_background && cfg.capture_mode == CaptureMode::Monitor;
+        let paused = cfg.start_in_background
+            && cfg.capture_mode == CaptureMode::Monitor
+            && cfg.desktop.is_none();
         let mut session = Session {
             mode: cfg.capture_mode.clone(),
             cfg,
@@ -311,6 +316,7 @@ impl Session {
                 } else {
                     Vec::new()
                 },
+                desktop: self.cfg.desktop.clone(),
             }
         }
     }
@@ -370,7 +376,8 @@ impl Session {
     }
 
     fn set_foreground(&mut self, foreground: bool) {
-        if self.mode != CaptureMode::Monitor || self.failed.is_some() {
+        // Desktop capture records the screen whatever is in front.
+        if self.mode != CaptureMode::Monitor || self.failed.is_some() || self.cfg.desktop.is_some() {
             return;
         }
         if !foreground && !self.paused {
@@ -680,6 +687,7 @@ impl Session {
             epoch: self.epoch,
             buffer_dir: self.dir.clone(),
             start_number,
+            pointer: self.cfg.desktop.is_some(),
         };
         let mut args = video_args(&spec);
         set_segment_list(&mut args, &self.dir.join(video_list_name(start_number)));
@@ -1087,6 +1095,7 @@ mod tests {
             epoch: 1_797_000_000,
             buffer_dir: PathBuf::from(r"C:\b"),
             start_number: 4,
+            pointer: false,
         };
         let args = test_source_args(video_args(&spec), 30, TestCodec::Works);
         let joined = args.join(" ");

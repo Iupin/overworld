@@ -542,6 +542,53 @@ pub fn monitor_size(output_index: u32) -> Option<(u32, u32)> {
     None
 }
 
+/// The screens desktop capture can record: the outputs of the first graphics adapter (the
+/// one `ddagrab` opens by default, so only its output indices are reachable), in output
+/// order, named "Display N" in that order. Screens on another adapter are not listed.
+pub fn list_screens() -> Vec<crate::desktop::Screen> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+
+    let mut screens = Vec::new();
+    // SAFETY: DXGI enumeration and a monitor query on the handle DXGI returned; each
+    // failure skips that output or ends the loop.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return screens;
+        };
+        let Ok(adapter) = factory.EnumAdapters1(0) else {
+            return screens;
+        };
+        let mut output_index = 0;
+        while let Ok(output) = adapter.EnumOutputs(output_index) {
+            if let Ok(desc) = output.GetDesc() {
+                let r = desc.DesktopCoordinates;
+                let size = (u32::try_from(r.right - r.left), u32::try_from(r.bottom - r.top));
+                let len = desc.DeviceName.iter().position(|c| *c == 0).unwrap_or(desc.DeviceName.len());
+                let id = String::from_utf16_lossy(&desc.DeviceName[..len]);
+                let mut info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                let primary = GetMonitorInfoW(desc.Monitor, &mut info).as_bool()
+                    && info.dwFlags & MONITORINFOF_PRIMARY != 0;
+                if let (Ok(width), Ok(height)) = size {
+                    if width > 0 && height > 0 && !id.is_empty() {
+                        let name = crate::desktop::display_name(screens.len());
+                        screens.push(crate::desktop::Screen {
+                            monitor: crate::types::Monitor { id, name, width, height, primary },
+                            output_index,
+                        });
+                    }
+                }
+            }
+            output_index += 1;
+        }
+    }
+    screens
+}
+
 #[cfg(test)]
 mod monitor_size_tests {
     #[test]
@@ -551,6 +598,18 @@ mod monitor_size_tests {
         println!("output 0: {size:?}");
         assert!(size.is_some_and(|(w, h)| w >= 640 && h >= 480));
         assert_eq!(super::monitor_size(99), None);
+    }
+
+    #[test]
+    fn listed_screens_have_a_size_and_at_most_one_primary() {
+        let screens = super::list_screens();
+        assert!(screens.iter().filter(|s| s.monitor.primary).count() <= 1);
+        for (position, screen) in screens.iter().enumerate() {
+            assert!(screen.monitor.width > 0 && screen.monitor.height > 0);
+            assert!(screen.monitor.id.starts_with(r"\\.\"), "{}", screen.monitor.id);
+            assert_eq!(screen.monitor.name, format!("Display {}", position + 1));
+            assert_eq!(super::monitor_size(screen.output_index), Some((screen.monitor.width, screen.monitor.height)));
+        }
     }
 }
 

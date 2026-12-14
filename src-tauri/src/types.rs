@@ -123,6 +123,34 @@ pub struct Settings {
     /// The user's own `ffmpeg.exe`, used in place; `None` = the standard download in the
     /// data folder. Changed only through the FFmpeg commands.
     pub ffmpeg_custom_path: Option<PathBuf>,
+    /// Record a whole screen whenever Overworld can record, game or no game, instead of a
+    /// game's window only while it runs (default off; absent in files from older versions).
+    pub desktop_capture: bool,
+    /// The screen desktop capture records: a [`Monitor::id`]; `None` = the primary screen.
+    /// Kept while that screen is unplugged (the primary is recorded meanwhile).
+    pub desktop_monitor: Option<String>,
+}
+
+/// A screen desktop capture can record (returned by `list_monitors`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Monitor {
+    /// Stable identifier: the display's device name, e.g. `\\.\DISPLAY1`.
+    pub id: String,
+    /// For the user: "Display N", N counting from 1 in the order the screens are listed.
+    pub name: String,
+    /// Native size in pixels, rotation applied.
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+/// What a desktop-capture recording adds to its `Buffering` status.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopStatus {
+    /// The chosen screen is not connected: the primary screen is recorded instead.
+    pub monitor_missing: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -275,6 +303,10 @@ pub enum RecorderStatus {
         mic_live: bool,
         /// Display names of sources that failed.
         missing_audio: Vec<String>,
+        /// Set while a whole screen is recorded (desktop capture), `None` for a game's
+        /// window. `game` is then the detected game, or the "Desktop" entry when none is.
+        #[serde(default)]
+        desktop: Option<DesktopStatus>,
     },
     Paused {
         game: Game,
@@ -404,6 +436,7 @@ mod tests {
             audio: true,
             mic_live: false,
             missing_audio: vec!["Microphone".into()],
+            desktop: None,
         };
         let value = serde_json::to_value(&status).unwrap();
         assert_eq!(value["state"], json!("buffering"));

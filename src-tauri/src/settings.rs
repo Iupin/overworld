@@ -37,6 +37,8 @@ impl Default for Settings {
             save_sound: true,
             ingame_notification: true,
             ffmpeg_custom_path: None,
+            desktop_capture: false,
+            desktop_monitor: None,
         }
     }
 }
@@ -357,6 +359,46 @@ mod tests {
         assert_eq!(load(&file), expected);
         assert!(file.exists());
         assert!(!dir.path().join("settings.json.bad").exists());
+    }
+
+    #[test]
+    fn desktop_capture_is_off_and_on_the_primary_screen_by_default() {
+        let s = Settings::default();
+        assert!(!s.desktop_capture);
+        assert_eq!(s.desktop_monitor, None);
+    }
+
+    #[test]
+    fn a_file_without_the_desktop_fields_loads_with_desktop_capture_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = settings_file(&dir);
+        let mut value = serde_json::to_value(Settings::default()).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.remove("desktopCapture");
+        object.remove("desktopMonitor");
+        value["clipSeconds"] = serde_json::json!(60);
+        fs::write(&file, value.to_string()).unwrap();
+        let s = load(&file);
+        assert_eq!(s.clip_seconds, 60);
+        assert!(!s.desktop_capture);
+        assert_eq!(s.desktop_monitor, None);
+        assert!(!dir.path().join("settings.json.bad").exists());
+    }
+
+    #[test]
+    fn desktop_settings_round_trip_with_the_names_the_ui_uses() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = settings_file(&dir);
+        let s = Settings {
+            desktop_capture: true,
+            desktop_monitor: Some(r"\\.\DISPLAY2".into()),
+            ..Settings::default()
+        };
+        let value = serde_json::to_value(&s).unwrap();
+        assert_eq!(value["desktopCapture"], serde_json::json!(true));
+        assert_eq!(value["desktopMonitor"], serde_json::json!(r"\\.\DISPLAY2"));
+        save(&file, &s).unwrap();
+        assert_eq!(load(&file), s);
     }
 
     #[test]

@@ -42,6 +42,7 @@ fn buffering(id: &str) -> RecorderStatus {
         audio: true,
         mic_live: false,
         missing_audio: vec![],
+        desktop: None,
     }
 }
 

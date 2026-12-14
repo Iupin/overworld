@@ -19,6 +19,9 @@ pub struct VideoSpec {
     pub epoch: u64,
     pub buffer_dir: PathBuf,
     pub start_number: u64,
+    /// Draw the mouse pointer (desktop capture, Monitor mode only); a game's window and a
+    /// game's monitor are recorded without it.
+    pub pointer: bool,
 }
 
 /// One audio process (research Decisions (c)).
@@ -100,8 +103,9 @@ pub fn video_args(spec: &VideoSpec) -> Vec<String> {
         }
         CaptureMode::Monitor => (
             format!(
-                "ddagrab=output_idx={}:framerate={fps}:draw_mouse=0",
-                spec.target.monitor_index
+                "ddagrab=output_idx={}:framerate={fps}:draw_mouse={}",
+                spec.target.monitor_index,
+                u8::from(spec.pointer)
             ),
             (w, h),
         ),
@@ -544,6 +548,7 @@ mod tests {
             epoch: EPOCH,
             buffer_dir: PathBuf::from(r"C:\Users\Ünï Name\AppData\Local\Overworld\buffer"),
             start_number: 1000,
+            pointer: false,
         }
     }
 
@@ -902,6 +907,20 @@ mod tests {
         assert_eq!(after(&args, "-b:v"), "0");
         assert_eq!(after(&args, "-maxrate"), "60000k");
         assert_eq!(after(&args, "-bufsize"), "120000k");
+    }
+
+    #[test]
+    fn desktop_capture_draws_the_pointer_at_native_size() {
+        let mut spec = video_spec(CaptureMode::Monitor, Nvenc, 2560, 1440);
+        spec.pointer = true;
+        spec.max_height = 720;
+        let args = video_args(&spec);
+        assert_eq!(after(&args, "-i"), "ddagrab=output_idx=1:framerate=60:draw_mouse=1");
+        // Native size: the maximum height does not apply; the bitrate follows the screen.
+        assert_eq!(after(&args, "-maxrate"), "35556k");
+        // A game's window never shows the pointer.
+        spec.mode = CaptureMode::Window;
+        assert!(after(&video_args(&spec), "-i").contains("capture_cursor=0"));
     }
 
     #[test]

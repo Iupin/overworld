@@ -6,6 +6,7 @@ pub mod audio;
 pub mod chime;
 pub mod clips_move;
 pub mod commands;
+pub mod desktop;
 pub mod detect;
 pub mod editor;
 pub mod encoder;
