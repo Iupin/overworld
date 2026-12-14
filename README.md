@@ -292,9 +292,11 @@ length). If the recording holds less than N seconds, what exists is saved.
   colours, for about four seconds (a failed save shows "Clip not saved" and why). It never
   takes the focus from the game, lets clicks through, and is not recorded in clips (Windows
   excludes it from capture; where Windows cannot, on Windows 10 before version 2004, the card
-  is not used and you get the notification instead). It shows over windowed and borderless
-  games; over exclusive full screen you get the notification instead. Turn it off in
-  Settings, **Recording**, "Show a notification over the game when a clip is saved".
+  is not used and you get the notification instead). It shows over windowed, borderless and
+  most full-screen games (Windows usually composites "full screen" today). In true exclusive
+  full screen it may not be seen: use borderless or windowed full screen in the game's video
+  settings to see it; otherwise the sound is your feedback. Turn it off in Settings,
+  **Recording**, "Show a notification over the game when a clip is saved".
 - **A notification** ("Clip saved — <game>", or why it failed), without a sound of its own,
   appears instead when no game is running or the card is turned off. Windows may hold it back
   while a game is in full screen.
@@ -731,10 +733,13 @@ to.
   only after the recording has stopped because of an error.)
 - **The save sounds follow the system-sounds volume.** If system sounds are muted in the
   Windows volume mixer, the save is silent.
-- **The in-game card does not show over exclusive full screen.** It is a separate window of
-  Overworld's own (nothing is added to the game), so it is only used over windowed and
-  borderless games. In exclusive full screen you hear the sound and get a Windows
-  notification, which Windows shows once the game leaves full screen.
+- **The in-game card may not be seen over true exclusive full screen.** It is a separate,
+  always-on-top window of Overworld's own (nothing is added to the game, and it never takes
+  the focus), so it shows over windowed, borderless and composited full-screen games. A game
+  that really owns the screen in exclusive full screen draws over it; there the save sound is
+  the feedback (Windows also holds back its notifications then). To see the card, set the
+  game to borderless or windowed full screen. If a game behaves oddly when the card appears,
+  turn the card off in Settings: saves then get a Windows notification.
 - **The in-game card costs some memory.** Its window is created at startup and kept hidden;
   it uses no processor time while hidden, but its page keeps a second WebView2 process
   (tens of MB) resident.

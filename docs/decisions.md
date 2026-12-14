@@ -1541,6 +1541,7 @@ round (tag filter, player background click).
     (fix round 2).
   - *Exclusive full screen:* `SHQueryUserNotificationState() == QUNS_RUNNING_D3D_FULL_SCREEN`
     routes to the toast (Windows queues it), so no window of ours is put over such a game.
+    *(Reversed on 2026-12-14: see "The in-game card over full-screen games".)*
   - *Capture exclusion is required:* after creation the window's display affinity is read
     back; unless it is `WDA_EXCLUDEFROMCAPTURE` (Windows 10 before 2004) the card is never
     used, so it cannot end up in a clip.
@@ -2868,3 +2869,40 @@ Review fixes (review of 50d8924) folded in below.
 - **Not seen on real edits**: the owner's `Edits` folder was empty; the rules were checked
   on the real clip names (same naming) and on Medal's one list entry for an edit (counts in
   the implementer report).
+
+## The in-game card over full-screen games (2026-12-14)
+
+**Decision (the owner's; reverses "no window of ours over exclusive full screen", see the
+in-game card's fix round 1 above).** When `SHQueryUserNotificationState()` reports
+`QUNS_RUNNING_D3D_FULL_SCREEN`, a save or screenshot now gets the in-game card like any other
+game; `notice::route` no longer looks at that state. The Windows notification is sent only
+when the card could not be shown at all (setting off, no game, window not usable, the page did
+not confirm the card in time), never in addition to it. The rule "card only while a game is
+detected" is unchanged.
+
+**Why.** Windows suppresses its own notifications in exactly that state, so the old fallback
+showed nothing while the game ran. And Windows reports that state also for games whose "full
+screen" is composited (full-screen optimisations, flip model), where a topmost window is
+visible over the game; routing them to the notification hid feedback that would have shown.
+
+**How the game is kept safe.** Nothing touches the game: its window handle is only used to
+ask which monitor it is on. Our window never activates: created with `focused(false)` and
+`focusable(false)` (tao adds `WS_EX_NOACTIVATE` and shows with `SW_SHOWNOACTIVATE`), we add
+`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` again before each show, and show it only with
+`SetWindowPos(HWND_TOPMOST, …, SWP_NOACTIVATE | SWP_SHOWWINDOW)`; it is hidden with `SW_HIDE`
+(a window that never was active hands no activation on). It is click-through, and its page
+has no window permissions. So the game keeps the focus and is not minimised by an activation
+change.
+
+**Log.** The per-save and per-screenshot info line now ends with where the feedback went and
+the state Windows reported, e.g. `notice: in-game card (Windows state: d3d-fullscreen)` (names:
+`not-present`, `busy`, `d3d-fullscreen`, `presentation`, `accepts`, `quiet-time`, `app`,
+`unknown`).
+
+**Cost if wrong.** In true exclusive full screen the card is drawn under the game and not
+seen; the sound is then the only immediate feedback (the notification would have been held
+back by Windows anyway). An unusual game might react to a topmost window appearing over it
+(e.g. drop out of exclusive mode). Either way the Settings switch "Show a notification over
+the game when a clip is saved" turns the card off, and saves get the Windows notification as
+before. Not yet checked with a real full-screen game (owner rows N6, N6b, N6c in the manual
+checklist).

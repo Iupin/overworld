@@ -12,9 +12,12 @@
 //! - is excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`), so it never appears in
 //!   clips, also with monitor capture. Where Windows cannot exclude it (Windows 10 before
 //!   version 2004) the card is never shown;
-//! - is used for windowed and borderless games only: over exclusive full screen
-//!   (`SHQueryUserNotificationState` reports a Direct3D full-screen app) the save gets the
-//!   Windows notification instead, which Windows queues until the game leaves full screen.
+//! - is also used when `SHQueryUserNotificationState` reports a Direct3D full-screen app:
+//!   Windows reports that for composited ("optimised") full screen too, where a topmost
+//!   window is visible, and suppresses its own notifications then, so a Windows notification
+//!   would show nothing. In true exclusive full screen the card is not seen (the sound is the
+//!   feedback). Showing it never activates, focuses, moves or resizes the game: nothing but
+//!   our own window is touched.
 //!
 //! The Windows notification is only left out when the card really shows: the page reports
 //! once that it listens (`notice-ready`, reset whenever the page loads again), and each card
@@ -69,11 +72,12 @@ pub enum Route {
     Toast,
 }
 
-/// The card is used when the setting is on, a game is running, the card can be shown (see
-/// [`NoticeState::usable`]) and no game runs in exclusive full screen; otherwise a Windows
-/// notification.
-pub fn route(setting_on: bool, game_running: bool, window_ready: bool, exclusive_fullscreen: bool) -> Route {
-    if setting_on && game_running && window_ready && !exclusive_fullscreen {
+/// The card is used when the setting is on, a game is running and the card can be shown (see
+/// [`NoticeState::usable`]); otherwise a Windows notification. What Windows reports about
+/// full screen does not change this: Windows suppresses notifications over a full-screen
+/// game, so the card is the only visible feedback there (see `docs/decisions.md`).
+pub fn route(setting_on: bool, game_running: bool, window_ready: bool) -> Route {
+    if setting_on && game_running && window_ready {
         Route::InGame
     } else {
         Route::Toast
@@ -189,10 +193,25 @@ fn excluded_from_capture(affinity: u32) -> bool {
     affinity == 0x11
 }
 
-/// Whether a game runs in exclusive full screen now, where a window of ours must not be put
-/// over it (see `SHQueryUserNotificationState`).
-pub fn exclusive_fullscreen() -> bool {
-    win32::exclusive_fullscreen()
+/// A short log name for a `SHQueryUserNotificationState` result (`None`: the query failed).
+fn notification_state_name(raw: Option<i32>) -> &'static str {
+    match raw {
+        Some(1) => "not-present",
+        Some(2) => "busy",
+        Some(3) => "d3d-fullscreen",
+        Some(4) => "presentation",
+        Some(5) => "accepts",
+        Some(6) => "quiet-time",
+        Some(7) => "app",
+        _ => "unknown",
+    }
+}
+
+/// What Windows reports now about showing notifications (`SHQueryUserNotificationState`),
+/// as a short name for the log, e.g. `d3d-fullscreen` while a full-screen game runs (then
+/// Windows suppresses its notifications). Only logged; it does not decide the route.
+pub fn notification_state() -> &'static str {
+    notification_state_name(win32::notification_state())
 }
 
 /// Creates the hidden notification window. Logged and skipped on failure (saves then fall
@@ -396,7 +415,7 @@ mod win32 {
     };
     use windows::Win32::Foundation::COLORREF;
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-    use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
+    use windows::Win32::UI::Shell::SHQueryUserNotificationState;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowDisplayAffinity, GetWindowLongPtrW, IsWindow, SetLayeredWindowAttributes,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_TOPMOST, LWA_ALPHA,
@@ -447,10 +466,10 @@ mod win32 {
         affinity
     }
 
-    /// Whether Windows reports a Direct3D exclusive full-screen app.
-    pub fn exclusive_fullscreen() -> bool {
+    /// The raw `QUERY_USER_NOTIFICATION_STATE` value, `None` if the query failed.
+    pub fn notification_state() -> Option<i32> {
         // SAFETY: a read-only shell query.
-        unsafe { SHQueryUserNotificationState() }.is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN)
+        unsafe { SHQueryUserNotificationState() }.ok().map(|state| state.0)
     }
 
     /// The monitor `game` is on, else the primary monitor.
@@ -525,15 +544,29 @@ mod tests {
 
     #[test]
     fn the_card_is_used_only_with_the_setting_a_game_and_the_window() {
-        assert_eq!(route(true, true, true, false), Route::InGame);
-        assert_eq!(route(false, true, true, false), Route::Toast);
-        assert_eq!(route(true, false, true, false), Route::Toast);
-        assert_eq!(route(true, true, false, false), Route::Toast);
+        assert_eq!(route(true, true, true), Route::InGame);
+        assert_eq!(route(false, true, true), Route::Toast);
+        assert_eq!(route(true, false, true), Route::Toast);
+        assert_eq!(route(true, true, false), Route::Toast);
     }
 
     #[test]
-    fn exclusive_full_screen_gets_the_windows_notification() {
-        assert_eq!(route(true, true, true, true), Route::Toast);
+    fn windows_notification_states_have_short_log_names() {
+        assert_eq!(notification_state_name(Some(3)), "d3d-fullscreen");
+        assert_eq!(notification_state_name(Some(2)), "busy");
+        assert_eq!(notification_state_name(Some(5)), "accepts");
+        assert_eq!(notification_state_name(Some(1)), "not-present");
+        assert_eq!(notification_state_name(Some(4)), "presentation");
+        assert_eq!(notification_state_name(Some(6)), "quiet-time");
+        assert_eq!(notification_state_name(Some(7)), "app");
+        assert_eq!(notification_state_name(Some(42)), "unknown");
+        assert_eq!(notification_state_name(None), "unknown", "the query failed");
+    }
+
+    #[test]
+    fn the_notification_state_can_be_read_here() {
+        // Whatever this machine reports, it has a name (the query is read-only).
+        assert!(!notification_state().is_empty());
     }
 
     #[test]
@@ -584,7 +617,7 @@ mod tests {
         // A late confirmation for the abandoned card changes nothing.
         state.acknowledge(second);
         assert!(second_rx.try_recv().is_err(), "nobody waits for card 2 any more");
-        assert_eq!(route(true, true, state.usable(), false), Route::InGame, "the next save may use the card again");
+        assert_eq!(route(true, true, state.usable()), Route::InGame,"the next save may use the card again");
     }
 
     #[test]

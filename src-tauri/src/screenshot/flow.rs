@@ -204,7 +204,7 @@ fn finish(app: &AppHandle, press: Press, frame: Result<Frame>) {
         Ok(_) => "screenshot saved".to_string(),
         Err(e) => format!("screenshot not saved ({e})"),
     };
-    applog::info(&crate::app::feedback_log(&outcome, sound, shown_in_game));
+    applog::info(&crate::app::feedback_log(&outcome, sound, shown_in_game, notice::notification_state()));
     match result {
         Ok(path) => {
             let _ = app.emit(

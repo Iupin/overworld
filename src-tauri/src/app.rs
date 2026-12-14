@@ -1018,7 +1018,7 @@ pub fn save_clip_flow(app: &AppHandle) -> Result<Clip> {
         };
         notice::show(app, notice, context.hwnd)
     });
-    applog::info(&feedback_log(&save_outcome(&result), sound, shown_in_game));
+    applog::info(&feedback_log(&save_outcome(&result), sound, shown_in_game, notice::notification_state()));
     match result {
         Ok(clip) => {
             let _ = app.emit(events::CLIP_SAVED, &clip);
@@ -1058,12 +1058,7 @@ pub(crate) struct InGameContext {
 /// card (see [`notice::route`]); `None` for a Windows notification.
 pub(crate) fn in_game_context(app: &AppHandle, state: &AppState) -> Option<InGameContext> {
     let game = state.engine.current_game();
-    let route = notice::route(
-        state.settings().ingame_notification,
-        game.is_some(),
-        notice::ready(app),
-        notice::exclusive_fullscreen(),
-    );
+    let route = notice::route(state.settings().ingame_notification, game.is_some(), notice::ready(app));
     let game = game.filter(|_| route == Route::InGame)?;
     let live = app.try_state::<LiveTheme>().and_then(|live| lock(&live.0).clone());
     Some(InGameContext {
@@ -1087,15 +1082,16 @@ pub(crate) enum SoundOutcome {
 }
 
 /// The info line logged for each save and screenshot: its outcome, what happened to its
-/// sound, and whether the in-game card showed (else a Windows notification was sent).
-pub(crate) fn feedback_log(outcome: &str, sound: SoundOutcome, card_shown: bool) -> String {
+/// sound, whether the in-game card showed (else a Windows notification was sent), and the
+/// notification state Windows reported (see [`notice::notification_state`]).
+pub(crate) fn feedback_log(outcome: &str, sound: SoundOutcome, card_shown: bool, windows_state: &str) -> String {
     let sound = match sound {
         SoundOutcome::Off => "off",
         SoundOutcome::Started => "started (Windows system sounds)",
         SoundOutcome::Refused => "refused by Windows",
     };
     let shown = if card_shown { "in-game card" } else { "Windows notification" };
-    format!("{outcome}; sound: {sound}; notice: {shown}")
+    format!("{outcome}; sound: {sound}; notice: {shown} (Windows state: {windows_state})")
 }
 
 /// Plays a save's or screenshot's sound, if any (`PlaySoundW`, in the System Sounds session
@@ -2670,14 +2666,18 @@ mod tests {
     #[test]
     fn each_save_logs_its_outcome_and_what_happened_to_its_sound() {
         let failed: std::result::Result<Clip, SaveFailure> = Err(SaveFailure::NotSaved(AppError::NotRecording));
-        let line = feedback_log(&save_outcome(&failed), SoundOutcome::Started, false);
+        let line = feedback_log(&save_outcome(&failed), SoundOutcome::Started, false, "busy");
         assert!(line.starts_with("clip not saved ("), "{line}");
-        assert!(line.ends_with("; sound: started (Windows system sounds); notice: Windows notification"), "{line}");
-        assert_eq!(
-            feedback_log("screenshot saved", SoundOutcome::Off, true),
-            "screenshot saved; sound: off; notice: in-game card"
+        assert!(
+            line.ends_with("; sound: started (Windows system sounds); notice: Windows notification (Windows state: busy)"),
+            "{line}"
         );
-        assert!(feedback_log("x", SoundOutcome::Refused, true).contains("sound: refused by Windows"));
+        // Over a full-screen game the card is still used; the log says what Windows reported.
+        assert_eq!(
+            feedback_log("screenshot saved", SoundOutcome::Off, true, "d3d-fullscreen"),
+            "screenshot saved; sound: off; notice: in-game card (Windows state: d3d-fullscreen)"
+        );
+        assert!(feedback_log("x", SoundOutcome::Refused, true, "accepts").contains("sound: refused by Windows"));
         assert_eq!(play_feedback_sound(None), SoundOutcome::Off, "sounds off: nothing is played");
     }
 
