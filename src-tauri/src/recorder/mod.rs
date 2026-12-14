@@ -64,12 +64,24 @@ pub struct EncoderSetup {
     pub quality_reprobe: Option<QualityReprobe>,
     /// Writes a choice to the encoder cache of this FFmpeg and graphics driver: called when a
     /// session stepped to another path (or the CPU encoder) after the chosen one encoded
-    /// nothing, and that step has proved itself.
+    /// nothing, and that step has recorded (see `supervisor::persist_step`).
     pub remember: Option<RememberChoice>,
 }
 
-/// See [`EncoderSetup::remember`]. Must return quickly (it writes a small file).
-pub type RememberChoice = Arc<dyn Fn(&Choice) + Send + Sync>;
+/// See [`EncoderSetup::remember`].
+#[derive(Clone)]
+pub struct RememberChoice {
+    /// Writes a choice to the encoder cache. Must return quickly (it writes a small file).
+    pub write: Arc<dyn Fn(&Choice) + Send + Sync>,
+    /// The capture-independent probe encode of a choice (`encoder::probe_with_reason`):
+    /// before a step to the CPU encoder is written, the hardware encoder's own download path
+    /// is probed, and the step is written only if that fails too. Blocks up to the probe's
+    /// timeout; run off the session thread.
+    pub probe: ProbeChoice,
+}
+
+/// See [`RememberChoice::probe`]: `Err` holds the failure reason.
+pub type ProbeChoice = Arc<dyn Fn(&Choice) -> std::result::Result<(), String> + Send + Sync>;
 
 /// An encoder and path a session stepped to and proved in this app run.
 pub type Stepped = (VideoEncoder, InputPath);
@@ -141,6 +153,10 @@ pub enum RecordSource {
     /// any other (tests only).
     #[cfg(test)]
     LavfiOnlyDownload,
+    /// As `Lavfi`, but a hardware encoder records about 1 s of frames, then its run ends
+    /// (tests only): a failure after frames, as in a driver reset while recording.
+    #[cfg(test)]
+    LavfiEndsAfterFrames,
 }
 
 pub struct Recorder {

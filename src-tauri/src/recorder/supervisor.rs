@@ -25,7 +25,8 @@ use super::save::next_backoff;
 use super::{RecordSource, RememberChoice, Stepped};
 use crate::audio::{self, slot_labels, SourceReport};
 use crate::encoder::{
-    ffmpeg_name, has_quality_mode, is_encoder_rejection, next_step, Choice, InputPath, RateControl,
+    ffmpeg_name, has_quality_mode, is_encoder_rejection, is_transient_failure, next_step, Choice,
+    InputPath, RateControl,
 };
 use crate::error::{AppError, Result};
 use crate::types::{
@@ -37,9 +38,10 @@ use crate::types::{
 /// switch the session to Monitor capture.
 const EARLY_EXIT: Duration = Duration::from_secs(3);
 const EARLY_EXITS_FOR_FALLBACK: u32 = 2;
-/// A video run that lasts this long after a fallback (to the CPU encoder after the hardware
-/// one kept failing, or to constant bitrate after the quality mode was rejected) proves it:
-/// the recorder then keeps that fallback for the rest of the app run.
+/// A video run that lasts this long after a fallback (to constant bitrate after the quality
+/// mode was rejected) proves it: the recorder then keeps that fallback for the rest of the app
+/// run. A step to another path or encoder must also have closed a segment (see
+/// [`Session::step_recorded`]).
 const FALLBACK_PROVEN: Duration = Duration::from_secs(3);
 /// A hardware-encoder video run that ends sooner than this having encoded nothing failed in
 /// the encoder or its input path, not in the capture (see [`pipeline_failed`]).
@@ -172,7 +174,7 @@ pub(crate) struct SessionConfig {
     /// [`Session::step_down`] and [`Session::fall_back_to_cpu`]).
     pub stepped: Arc<Mutex<Option<Stepped>>>,
     /// Writes a step that proved itself after zero-frame failures to the encoder cache, so
-    /// later app starts begin with it (see [`StepTrial::Remember`]).
+    /// later app starts begin with it (see [`persist_step`]).
     pub remember: Option<RememberChoice>,
     /// How the hardware encoder controls the bitrate in this session.
     pub rate_control: RateControl,
@@ -194,6 +196,8 @@ pub(crate) struct SessionConfig {
 
 struct VideoRun {
     child: FfmpegChild,
+    /// This run's segment list: a line per closed segment.
+    list: PathBuf,
 }
 
 struct AudioRun {
@@ -231,11 +235,17 @@ pub(crate) struct Session {
     lists_size: u64,
     /// Slot labels of the audio segments in the current epoch (`None`: none recorded).
     epoch_audio_layout: Option<Vec<String>>,
-    /// The session switched to another path or to the CPU encoder, and the new run has not
-    /// yet lasted [`FALLBACK_PROVEN`].
+    /// The session switched to another path or to the CPU encoder, and that has not yet
+    /// recorded (see [`Session::step_recorded`]).
     step_trial: Option<StepTrial>,
     /// Video runs in a row that failed in the encoder or its path (see [`pipeline_failed`]).
     pipeline_failures: u32,
+    /// The rate control the session began with: a step to another path records in it again
+    /// (see [`step_mode`]).
+    start_mode: RateControl,
+    /// The session stepped to another path after runs that encoded nothing: from then on an
+    /// encoder-open error is the path's failure, not a rejection of the quality mode.
+    stepping: bool,
     /// The session switched to constant bitrate after the quality mode was rejected, and
     /// the constant-bitrate run has not yet lasted [`FALLBACK_PROVEN`].
     constant_trial: bool,
@@ -269,6 +279,8 @@ impl Session {
             && cfg.desktop.is_none();
         let mut session = Session {
             mode: cfg.capture_mode.clone(),
+            start_mode: cfg.rate_control,
+            stepping: false,
             cfg,
             view: view.clone(),
             commands,
@@ -458,7 +470,11 @@ impl Session {
         let now = Instant::now();
         if let Some(run) = &mut self.video {
             if let Some(exit) = run.child.exited() {
-                let message = format!("{exit}: {}", run.child.stderr_text());
+                // What the exit is judged by: the first error and encoder lines too.
+                let judged = format!("{exit}: {}", run.child.stderr_text());
+                // What a user may see (a "Recording stopped" message): the last lines, as in
+                // 1.1.2. The log line below has both.
+                let shown = format!("{exit}: {}", run.child.stderr_tail());
                 let age = run.child.age();
                 crate::applog::warn(&format!(
                     "video ffmpeg exited after {:.1} s ({:?} capture, {} on the {} path): {exit}: {}",
@@ -470,15 +486,10 @@ impl Session {
                 ));
                 self.video = None;
                 lock(&self.view).video_pid = None;
-                self.on_video_exit(age, &message);
+                self.on_video_exit(age, &judged, &shown);
             }
         }
-        if self.step_trial.is_some()
-            && self
-                .video
-                .as_ref()
-                .is_some_and(|run| run.child.age() >= FALLBACK_PROVEN)
-        {
+        if self.step_trial.is_some() && self.step_recorded() {
             if let Some(trial) = self.step_trial.take() {
                 self.prove_step(trial);
             }
@@ -537,26 +548,36 @@ impl Session {
         }
     }
 
-    fn on_video_exit(&mut self, age: Duration, message: &str) {
-        let proven = self.cfg.quality_proven.load(Ordering::SeqCst);
-        if quality_rejected(&self.cfg.encoder, self.cfg.rate_control, age, message, proven) {
-            self.fall_back_to_constant_bitrate(message);
-            return;
+    /// Whether the current video run, after a step ([`Session::step_trial`]), has produced
+    /// real output: it has lasted [`FALLBACK_PROVEN`] and closed at least one segment. A run
+    /// that merely stays alive (a filter stalled on its first frame, a minimised window that
+    /// delivers no frames) proves nothing.
+    fn step_recorded(&self) -> bool {
+        self.video.as_ref().is_some_and(|run| {
+            run.child.age() >= FALLBACK_PROVEN && !read_list(&run.list).is_empty()
+        })
+    }
+
+    /// The video run ended on its own after `age`. `judged` is what the exit is classified
+    /// by (exit, first error and encoder lines, last lines); `shown` the short form a failure
+    /// message shows.
+    fn on_video_exit(&mut self, age: Duration, judged: &str, shown: &str) {
+        let run = RunEnd {
+            encoder: &self.cfg.encoder,
+            mode: self.cfg.rate_control,
+            age,
+            message: judged,
+            quality_proven: self.cfg.quality_proven.load(Ordering::SeqCst),
+            stepping: self.stepping,
+            window_capture: self.mode == CaptureMode::Window
+                && self.cfg.source == RecordSource::Capture,
+        };
+        match on_exit(&run, &mut self.pipeline_failures, &mut self.video_restarts) {
+            OnExit::ConstantBitrate => self.fall_back_to_constant_bitrate(shown),
+            OnExit::RetryPath => self.video_restart_at = Some(Instant::now() + PIPELINE_RETRY),
+            OnExit::StepDown => self.step_down(judged, shown),
+            OnExit::Ordinary(next) => self.after_video_exit(next, shown),
         }
-        if pipeline_failed(&self.cfg.encoder, age, message) {
-            self.pipeline_failures += 1;
-            if self.pipeline_failures >= PIPELINE_FAILURES_FOR_STEP {
-                self.step_down(message);
-            } else {
-                self.video_restart_at = Some(Instant::now() + PIPELINE_RETRY);
-            }
-            return;
-        }
-        self.pipeline_failures = 0;
-        let window_capture =
-            self.mode == CaptureMode::Window && self.cfg.source == RecordSource::Capture;
-        let next = self.video_restarts.on_exit(window_capture, age);
-        self.after_video_exit(next, message);
     }
 
     fn after_video_exit(&mut self, next: AfterExit, message: &str) {
@@ -597,11 +618,11 @@ impl Session {
 
     /// The encoder encoded nothing on its path [`PIPELINE_FAILURES_FOR_STEP`] times in a row
     /// (see [`pipeline_failed`]): tries the encoder's next path at once, then the CPU encoder
-    /// ([`next_step`]). What works is remembered on disk once proven
-    /// ([`StepTrial::Remember`]).
-    fn step_down(&mut self, message: &str) {
+    /// ([`next_step`]). What works may be remembered on disk once it has recorded
+    /// ([`persist_step`]). `judged` (the full exit text) goes to the log, `shown` to a failure.
+    fn step_down(&mut self, judged: &str, shown: &str) {
         let Some((encoder, path)) = next_step(&self.cfg.encoder, self.cfg.path) else {
-            self.fail(format!("video capture keeps failing ({message})"));
+            self.fail(format!("video capture keeps failing ({shown})"));
             return;
         };
         let next = if encoder == VideoEncoder::Cpu {
@@ -611,19 +632,29 @@ impl Session {
         };
         crate::applog::warn(&format!(
             "video with {} on the {} path encoded nothing {} times in a row (each run ended \
-             within {} s: the encoder or its input failed, not the capture); trying {next}",
+             within {} s: the encoder or its input failed, not the capture; last: {}); trying {next}",
             ffmpeg_name(self.cfg.encoder.clone()),
             self.cfg.path.label(),
             self.pipeline_failures,
             PIPELINE_FAILURE_WINDOW.as_secs(),
+            crate::applog::last_lines(judged, 3),
         ));
-        self.switch_to(encoder, path, StepTrial::Remember);
+        let from = Choice {
+            encoder: self.cfg.encoder.clone(),
+            path: self.cfg.path,
+            mode: self.cfg.rate_control,
+        };
+        self.stepping = true;
+        self.switch_to(encoder, path, StepTrial::Remember { from });
     }
 
     /// Records with `encoder` on `path` from now on, with fresh retries and capture back in
-    /// its configured mode; `trial` says what happens once it proves itself.
+    /// its configured mode, in the mode [`step_mode`] gives; `trial` says what happens once it
+    /// has recorded.
     fn switch_to(&mut self, encoder: VideoEncoder, path: InputPath, trial: StepTrial) {
         self.stop_video();
+        let constant_proven = self.cfg.constant_fallback.load(Ordering::SeqCst);
+        self.cfg.rate_control = step_mode(&encoder, self.start_mode, constant_proven);
         self.cfg.encoder = encoder;
         self.cfg.path = path;
         self.step_trial = Some(trial);
@@ -638,8 +669,8 @@ impl Session {
         self.start_video_or_retry();
     }
 
-    /// The step has recorded for [`FALLBACK_PROVEN`]: later sessions of this app run start
-    /// with it, and after zero-frame failures it is written to the encoder cache too.
+    /// The step has recorded ([`Session::step_recorded`]): later sessions of this app run
+    /// start with it, and [`persist_step`] decides what is written to the encoder cache.
     fn prove_step(&mut self, trial: StepTrial) {
         let choice = Choice {
             encoder: self.cfg.encoder.clone(),
@@ -647,20 +678,8 @@ impl Session {
             mode: self.cfg.rate_control,
         };
         *lock(&self.cfg.stepped) = Some((choice.encoder.clone(), choice.path));
-        match (trial, &self.cfg.remember) {
-            (StepTrial::Remember, Some(remember)) => {
-                crate::applog::warn(&format!(
-                    "{} works where the earlier path encoded nothing: using it from now on",
-                    choice.describe()
-                ));
-                remember(&choice);
-            }
-            _ => crate::applog::warn(&format!(
-                "{} works where the earlier choice failed: using it for the rest of this run \
-                 (the encoder choice on disk is unchanged)",
-                choice.describe()
-            )),
-        }
+        // The probe's thread, if any, ends on its own (one probe, at most its timeout).
+        let _ = persist_step(&trial, self.cfg.remember.as_ref(), &choice);
     }
 
     /// The hardware encoder refused its quality mode when it opened (an older GPU or driver
@@ -779,13 +798,14 @@ impl Session {
             pointer: self.cfg.desktop.is_some(),
         };
         let mut args = video_args(&spec);
-        set_segment_list(&mut args, &self.dir.join(video_list_name(start_number)));
+        let list = self.dir.join(video_list_name(start_number));
+        set_segment_list(&mut args, &list);
         if self.cfg.source != RecordSource::Capture {
             args = test_source_args(args, self.cfg.settings.fps, self.test_codec());
         }
         let child = FfmpegChild::spawn(&self.cfg.ffmpeg, &args)?;
         lock(&self.view).video_pid = Some(child.id());
-        self.video = Some(VideoRun { child });
+        self.video = Some(VideoRun { child, list });
         Ok(())
     }
 
@@ -803,6 +823,10 @@ impl Session {
                 InputPath::Download => TestCodec::Works,
                 _ => TestCodec::Missing,
             };
+        }
+        #[cfg(test)]
+        if self.cfg.source == RecordSource::LavfiEndsAfterFrames {
+            return TestCodec::Brief;
         }
         #[cfg(test)]
         if self.cfg.source == RecordSource::LavfiQualityRejected {
@@ -993,29 +1017,154 @@ fn quality_rejected(
         && is_encoder_rejection(message)
 }
 
-/// How a session that switched encoder or path treats the switch once it has recorded for
-/// [`FALLBACK_PROVEN`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// How a session that switched encoder or path treats the switch once it has recorded
+/// ([`Session::step_recorded`]); see [`persist_step`].
+#[derive(Debug, Clone, PartialEq)]
 enum StepTrial {
-    /// After runs that encoded nothing ([`pipeline_failed`]): the encoder or path cannot
-    /// encode the capture's frames on this machine, so the step is written to the encoder
-    /// cache (for this driver and app version) as well as used for this app run.
-    Remember,
-    /// After the ordinary retries ran out ([`Session::fall_back_to_cpu`]): this app run only.
+    /// After runs that encoded nothing ([`pipeline_failed`]) with `from`: the encoder or
+    /// path cannot encode the capture's frames on this machine, so the step may be written
+    /// to the encoder cache (for this driver and app version) as well as used for this app run.
+    Remember { from: Choice },
+    /// After the ordinary retries ran out ([`Session::fall_back_to_cpu`]): failures after
+    /// frames, capture errors, failures that may pass. This app run only.
     ThisRun,
+}
+
+/// What is written to the encoder cache once a step has recorded (`to`), as `trial` says:
+/// - [`StepTrial::ThisRun`], or no cache to write to: nothing.
+/// - A step to another path of the hardware encoder: `to`, at once.
+/// - A step to the CPU encoder: only if the hardware encoder's own download-path probe
+///   (capture-independent, about 0.5 s) fails now too. If it works the encoder itself is
+///   fine and what failed may pass, so the CPU encoder is kept for this app run only. The
+///   probe runs on a thread of its own, returned, so the session keeps recording meanwhile.
+fn persist_step(
+    trial: &StepTrial,
+    remember: Option<&RememberChoice>,
+    to: &Choice,
+) -> Option<std::thread::JoinHandle<()>> {
+    let (StepTrial::Remember { from }, Some(remember)) = (trial, remember) else {
+        crate::applog::warn(&format!(
+            "{} works where the earlier choice failed: using it for the rest of this run \
+             (the encoder choice on disk is unchanged)",
+            to.describe()
+        ));
+        return None;
+    };
+    if to.encoder != VideoEncoder::Cpu {
+        crate::applog::warn(&format!(
+            "{} works where the earlier path encoded nothing: using it from now on",
+            to.describe()
+        ));
+        (remember.write)(to);
+        return None;
+    }
+    let hardware = Choice { path: InputPath::Download, ..from.clone() };
+    let (remember, to) = (remember.clone(), to.clone());
+    let probe = move || match (remember.probe)(&hardware) {
+        Ok(()) => crate::applog::warn(&format!(
+            "{} works where {} encoded nothing, but the hardware encoder passes its test \
+             encode now: using the CPU encoder for the rest of this run only (the encoder \
+             choice on disk is unchanged)",
+            to.describe(),
+            hardware.describe()
+        )),
+        Err(reason) => {
+            crate::applog::warn(&format!(
+                "{} works where {} encoded nothing, and the hardware encoder fails its test \
+                 encode now too ({reason}): using the CPU encoder from now on",
+                to.describe(),
+                hardware.describe()
+            ));
+            (remember.write)(&to);
+        }
+    };
+    std::thread::Builder::new()
+        .name("overworld-step-probe".into())
+        .spawn(probe)
+        .ok()
+}
+
+/// How a video run ended, for [`on_exit`].
+struct RunEnd<'a> {
+    encoder: &'a VideoEncoder,
+    mode: RateControl,
+    age: Duration,
+    /// Exit, and the first error and encoder lines and the last lines of stderr.
+    message: &'a str,
+    /// A quality-mode run has lasted [`FALLBACK_PROVEN`] in this app run.
+    quality_proven: bool,
+    /// The session stepped to another path after runs that encoded nothing: an encoder-open
+    /// error is then the path's failure, not a rejection of the quality mode.
+    stepping: bool,
+    /// Window capture of a real window (it may fall back to monitor capture).
+    window_capture: bool,
+}
+
+/// What a session does after a video run ended on its own.
+#[derive(Debug, PartialEq)]
+enum OnExit {
+    /// The encoder rejected its quality mode ([`quality_rejected`]): constant bitrate on the
+    /// same path.
+    ConstantBitrate,
+    /// The encoder or its path encoded nothing ([`pipeline_failed`]): the same path again
+    /// after [`PIPELINE_RETRY`].
+    RetryPath,
+    /// That happened [`PIPELINE_FAILURES_FOR_STEP`] times in a row: the next path, then the
+    /// CPU encoder ([`next_step`]).
+    StepDown,
+    /// Anything else (failures after frames, capture errors, failures that may pass, a
+    /// window that closed): the ordinary retries and monitor fallback of 1.1.2, and once
+    /// those run out the CPU encoder for this app run only.
+    Ordinary(AfterExit),
+}
+
+/// The decision after a video run ended (`run`); `pipeline_failures` and `restarts` are the
+/// session's counters. Any exit that is no pipeline failure resets `pipeline_failures`.
+fn on_exit(run: &RunEnd, pipeline_failures: &mut u32, restarts: &mut VideoRestarts) -> OnExit {
+    if !run.stepping
+        && quality_rejected(run.encoder, run.mode, run.age, run.message, run.quality_proven)
+    {
+        return OnExit::ConstantBitrate;
+    }
+    if pipeline_failed(run.encoder, run.age, run.message) {
+        *pipeline_failures += 1;
+        return if *pipeline_failures >= PIPELINE_FAILURES_FOR_STEP {
+            OnExit::StepDown
+        } else {
+            OnExit::RetryPath
+        };
+    }
+    *pipeline_failures = 0;
+    OnExit::Ordinary(restarts.on_exit(run.window_capture, run.age))
+}
+
+/// The rate control a session records in after a step to `encoder`: constant bitrate for an
+/// encoder without a quality mode, or once constant bitrate has proven itself in this app
+/// run (`constant_proven`); otherwise the mode the session began with (`start`), so that a
+/// constant-bitrate switch on a path that then failed is undone and what is remembered is
+/// what later sessions use.
+fn step_mode(encoder: &VideoEncoder, start: RateControl, constant_proven: bool) -> RateControl {
+    if !has_quality_mode(encoder) || constant_proven {
+        RateControl::Constant
+    } else {
+        start
+    }
 }
 
 /// Whether a video run of `encoder` that ended after `age` with `message` (exit, and the
 /// first error and encoder lines and the last lines of stderr) failed in the encoder or its
 /// input path: a hardware encoder, ended within [`PIPELINE_FAILURE_WINDOW`], encoded no
-/// frame ([`encoded_nothing`]) and no capture error ([`capture_failed`]). The field report
-/// of an AMD machine: `h264_amf` given the capture's D3D11 frames ends after 0.8 s with
-/// "Output file is empty, nothing was encoded", in window and monitor capture alike.
+/// frame ([`encoded_nothing`]), no capture error ([`capture_failed`]) and no failure that
+/// may pass ([`is_transient_failure`]: the encoder session could not be opened, memory ran
+/// out, the device was lost). The field report of an AMD machine: `h264_amf` given the
+/// capture's D3D11 frames ends after 0.8 s with "Output file is empty, nothing was encoded",
+/// in window and monitor capture alike.
 fn pipeline_failed(encoder: &VideoEncoder, age: Duration, message: &str) -> bool {
     *encoder != VideoEncoder::Cpu
         && age < PIPELINE_FAILURE_WINDOW
         && encoded_nothing(message)
         && !capture_failed(message)
+        && !is_transient_failure(message)
 }
 
 /// Whether ffmpeg's output says no frame was encoded: its final `frame=` count is 0, or one
@@ -1062,6 +1211,8 @@ enum TestCodec {
     Works,
     /// A codec ffmpeg does not have: fails at once like a hardware encoder that cannot record.
     Missing,
+    /// A software codec that records 1 s of frames, then the run ends.
+    Brief,
     /// A software codec given parameters it refuses when it opens, like an encoder rejecting
     /// its quality mode.
     Rejects,
@@ -1071,7 +1222,7 @@ enum TestCodec {
 /// software one, keeping the epoch, keyframe and segment arguments (see [`TestCodec`]).
 fn test_source_args(args: Vec<String>, fps: u32, codec: TestCodec) -> Vec<String> {
     let name = match codec {
-        TestCodec::Works | TestCodec::Rejects => "mpeg2video",
+        TestCodec::Works | TestCodec::Rejects | TestCodec::Brief => "mpeg2video",
         TestCodec::Missing => "overworld_unavailable_test_encoder",
     };
     let input = args.iter().position(|a| a == "-i").map(|i| i + 1);
@@ -1081,7 +1232,8 @@ fn test_source_args(args: Vec<String>, fps: u32, codec: TestCodec) -> Vec<String
         return args;
     };
     let mut out: Vec<String> = args[..filters].to_vec();
-    out[input] = format!("testsrc=size=320x240:rate={fps},realtime");
+    let duration = if codec == TestCodec::Brief { ":duration=1" } else { "" };
+    out[input] = format!("testsrc=size=320x240:rate={fps}{duration},realtime");
     for a in [
         "-vf",
         &format!("fps={fps}"),
@@ -1265,6 +1417,169 @@ mod tests {
         assert!(!pipeline_failed(&VideoEncoder::Cpu, early, AMF_NOTHING_ENCODED));
         // A run killed without a word says nothing about frames.
         assert!(!pipeline_failed(&VideoEncoder::Amf, early, "ffmpeg exited with code 1: "));
+    }
+
+    #[test]
+    fn a_failure_that_may_pass_is_no_pipeline_failure() {
+        // Nothing encoded at once, but for a reason that is not this pipeline's: the session
+        // limit, memory, a lost device. These keep the ordinary retries.
+        let early = Duration::from_millis(800);
+        for cause in [
+            "[h264_nvenc @ 0] OpenEncodeSessionEx failed: incompatible client key (21)",
+            "[h264_nvenc @ 0] OpenEncodeSessionEx failed: out of memory (10)",
+            "[h264_amf @ 0] encoder->Init() failed with error AMF_OUT_OF_MEMORY",
+            "[d3d11va @ 0] Device removed: 0x887A0005",
+            "[AVHWDeviceContext @ 0] DXGI_ERROR_DEVICE_RESET",
+        ] {
+            let message = format!("{cause}\n{AMF_NOTHING_ENCODED}");
+            assert!(!pipeline_failed(&VideoEncoder::Nvenc, early, &message), "{cause}");
+        }
+    }
+
+    /// The actions for `messages`, one early exit (0.8 s) each of an AMF quality-mode run in
+    /// monitor capture, from fresh counters; `stepping` as [`RunEnd::stepping`].
+    fn actions(stepping: bool, messages: &[&str]) -> Vec<OnExit> {
+        let (mut failures, mut restarts) = (0, VideoRestarts::default());
+        let encoder = VideoEncoder::Amf;
+        messages
+            .iter()
+            .map(|message| {
+                let run = RunEnd {
+                    encoder: &encoder,
+                    mode: RateControl::Quality,
+                    age: Duration::from_millis(800),
+                    message,
+                    quality_proven: false,
+                    stepping,
+                    window_capture: false,
+                };
+                on_exit(&run, &mut failures, &mut restarts)
+            })
+            .collect()
+    }
+
+    /// The ordinary chain of 1.1.2: retries after 1, 2 and 4 s, then give up (a hardware
+    /// encoder then falls back to the CPU encoder for this app run only).
+    fn ordinary_chain() -> Vec<OnExit> {
+        [1, 2, 4]
+            .map(|s| OnExit::Ordinary(AfterExit::RetryIn(Duration::from_secs(s))))
+            .into_iter()
+            .chain([OnExit::Ordinary(AfterExit::GiveUp)])
+            .collect()
+    }
+
+    #[test]
+    fn capture_errors_failures_after_frames_and_passing_failures_take_the_ordinary_chain() {
+        let capture = format!("[gfxcapture @ 0] Failed to capture frame: access lost\n{AMF_NOTHING_ENCODED}");
+        let frames = "ffmpeg exited with code -1: [vost#0:0/h264_amf @ 0] Error submitting video frame\n\
+            frame=  412 fps= 60 q=-0.0 size=    2048KiB time=00:00:06.86";
+        let busy = format!("[h264_amf @ 0] Init() failed: out of memory\n{AMF_NOTHING_ENCODED}");
+        for message in [capture.as_str(), frames, busy.as_str()] {
+            let four = [message; 4];
+            assert_eq!(actions(false, &four), ordinary_chain(), "{message}");
+        }
+    }
+
+    #[test]
+    fn two_runs_that_encoded_nothing_in_a_row_step_down() {
+        assert_eq!(
+            actions(false, &[AMF_NOTHING_ENCODED, AMF_NOTHING_ENCODED]),
+            [OnExit::RetryPath, OnExit::StepDown]
+        );
+    }
+
+    #[test]
+    fn a_window_that_closes_between_two_pipeline_failures_changes_nothing() {
+        assert_eq!(
+            actions(false, &[AMF_NOTHING_ENCODED, WINDOW_GONE, AMF_NOTHING_ENCODED]),
+            [
+                OnExit::RetryPath,
+                OnExit::Ordinary(AfterExit::RetryIn(Duration::from_secs(1))),
+                OnExit::RetryPath
+            ]
+        );
+    }
+
+    #[test]
+    fn an_encoder_open_error_after_a_path_step_is_the_paths_failure() {
+        let init = "ffmpeg exited with code -1: [h264_amf @ 0] encoder->Init() failed with error 4\n\
+            [vost#0:0/h264_amf @ 0] Could not open encoder before EOF\n\
+            frame=    0 fps=0.0 q=0.0 Lsize=N/A time=N/A bitrate=N/A speed=N/A";
+        // On the chosen path it may be the quality mode: constant bitrate is tried first.
+        assert_eq!(actions(false, &[init]), [OnExit::ConstantBitrate]);
+        // After a path step it is the path's: the mode stays.
+        assert_eq!(actions(true, &[init, init]), [OnExit::RetryPath, OnExit::StepDown]);
+    }
+
+    #[test]
+    fn a_step_records_in_the_mode_the_session_began_with_and_the_cpu_encoder_in_its_own() {
+        use RateControl::{Constant, Quality};
+        // A constant-bitrate switch on the failed path was never proven: it is undone.
+        assert_eq!(step_mode(&VideoEncoder::Amf, Quality, false), Quality);
+        // Proven in this app run: kept.
+        assert_eq!(step_mode(&VideoEncoder::Amf, Quality, true), Constant);
+        assert_eq!(step_mode(&VideoEncoder::Nvenc, Constant, false), Constant);
+        // Encoders without a quality mode record with constant bitrate.
+        assert_eq!(step_mode(&VideoEncoder::Cpu, Quality, false), Constant);
+        assert_eq!(step_mode(&VideoEncoder::Qsv, Quality, false), Constant);
+    }
+
+    type Calls = Arc<Mutex<Vec<Choice>>>;
+
+    /// A [`RememberChoice`] that records what it writes and probes; its probe answers `probe`.
+    fn remember_spy(probe: std::result::Result<(), String>) -> (RememberChoice, Calls, Calls) {
+        let (writes, probes): (Calls, Calls) = Default::default();
+        let (w, p) = (writes.clone(), probes.clone());
+        let remember = RememberChoice {
+            write: Arc::new(move |c: &Choice| lock(&w).push(c.clone())),
+            probe: Arc::new(move |c: &Choice| {
+                lock(&p).push(c.clone());
+                probe.clone()
+            }),
+        };
+        (remember, writes, probes)
+    }
+
+    fn choice(encoder: VideoEncoder, path: InputPath, mode: RateControl) -> Choice {
+        Choice { encoder, path, mode }
+    }
+
+    #[test]
+    fn a_proven_step_to_another_path_is_remembered_at_once() {
+        use {InputPath::*, RateControl::*, VideoEncoder::*};
+        let (remember, writes, probes) = remember_spy(Ok(()));
+        let trial = StepTrial::Remember { from: choice(Amf, Direct, Quality) };
+        assert!(persist_step(&trial, Some(&remember), &choice(Amf, Download, Quality)).is_none());
+        assert_eq!(*lock(&writes), [choice(Amf, Download, Quality)]);
+        assert!(lock(&probes).is_empty());
+    }
+
+    #[test]
+    fn a_step_to_the_cpu_encoder_is_remembered_only_if_the_hardware_download_probe_fails_too() {
+        use {InputPath::*, RateControl::*, VideoEncoder::*};
+        let trial = StepTrial::Remember { from: choice(Nvenc, Download, Quality) };
+        let cpu = choice(Cpu, Download, Constant);
+        // The encoder itself fails now: the CPU encoder is remembered, in its own mode.
+        let (remember, writes, probes) = remember_spy(Err("exit code -1; no device".into()));
+        persist_step(&trial, Some(&remember), &cpu).unwrap().join().unwrap();
+        assert_eq!(*lock(&probes), [choice(Nvenc, Download, Quality)]);
+        assert_eq!(*lock(&writes), std::slice::from_ref(&cpu));
+        // The encoder works now: what failed may pass, so the CPU is for this app run only.
+        let (remember, writes, probes) = remember_spy(Ok(()));
+        persist_step(&trial, Some(&remember), &cpu).unwrap().join().unwrap();
+        assert_eq!(lock(&probes).len(), 1);
+        assert!(lock(&writes).is_empty());
+    }
+
+    #[test]
+    fn a_fallback_for_this_run_only_never_remembers_or_probes() {
+        use {InputPath::*, RateControl::*, VideoEncoder::*};
+        let (remember, writes, probes) = remember_spy(Err("fails".into()));
+        assert!(persist_step(&StepTrial::ThisRun, Some(&remember), &choice(Cpu, Download, Constant)).is_none());
+        assert!(lock(&writes).is_empty() && lock(&probes).is_empty());
+        // Without a cache to write (unknown driver, tests) nothing happens either.
+        let trial = StepTrial::Remember { from: choice(Amf, Direct, Quality) };
+        assert!(persist_step(&trial, None, &choice(Amf, Download, Quality)).is_none());
     }
 
     #[test]

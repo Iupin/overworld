@@ -1933,7 +1933,10 @@ fn a_path_that_encodes_nothing_steps_down_fast_and_the_working_path_is_remembere
         encoder: VideoEncoder::Amf,
         rate_control: RateControl::Quality,
         path: InputPath::Direct,
-        remember: Some(Arc::new(move |choice: &Choice| lock(&sink).push(choice.clone()))),
+        remember: Some(RememberChoice {
+            write: Arc::new(move |choice: &Choice| lock(&sink).push(choice.clone())),
+            probe: Arc::new(|choice: &Choice| panic!("no probe for a hardware step: {choice:?}")),
+        }),
         modes: (CaptureMode::Window, AudioMode::Process),
         quality_reprobe: None,
     };
@@ -1971,4 +1974,64 @@ fn a_path_that_encodes_nothing_steps_down_fast_and_the_working_path_is_remembere
     recorder.stop();
     pids.assert_all_gone();
     println!("stepped to the download path after {stepped_after:?}");
+}
+
+/// A hardware encoder whose runs record frames and then end (a driver reset while
+/// recording) takes the route of 1.1.2: the ordinary retries after 1, 2 and 4 s, then the
+/// CPU encoder for the rest of this app run. No path step, and nothing is remembered or
+/// probed: such a failure may pass.
+#[test]
+#[ignore = "runs the bundled ffmpeg for about 20 s"]
+fn a_failure_after_frames_falls_back_to_cpu_for_this_run_only_and_remembers_nothing() {
+    use crate::encoder::{Choice, InputPath};
+    let root = tempfile::tempdir().unwrap();
+    let calls: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (writes, probes) = (calls.clone(), calls.clone());
+    let statuses: Statuses = Arc::default();
+    let seen = statuses.clone();
+    let deps = RecorderDeps {
+        ffmpeg: ffmpeg_exe(),
+        buffer_root: root.path().join("buffer"),
+        encoder: VideoEncoder::Nvenc,
+        rate_control: RateControl::Quality,
+        path: InputPath::Direct,
+        remember: Some(RememberChoice {
+            write: Arc::new(move |c: &Choice| lock(&writes).push(format!("write {c:?}"))),
+            probe: Arc::new(move |c: &Choice| {
+                lock(&probes).push(format!("probe {c:?}"));
+                Err("fails".into())
+            }),
+        }),
+        modes: (CaptureMode::Window, AudioMode::Process),
+        quality_reprobe: None,
+    };
+    let recorder = Recorder::with_parts(deps, RecordSource::LavfiEndsAfterFrames, Arc::new(ToneAudio), move |s| {
+        lock(&seen).push(s)
+    });
+    let mut pids = Pids::default();
+    let s = settings(30, &root.path().join("clips"), false);
+    let begun = Instant::now();
+    recorder.start(game("Hades"), target(), &s).unwrap();
+    // Four runs of about 1 s with retries after 1, 2 and 4 s: the CPU after about 11 s,
+    // never a quick path step.
+    assert!(
+        wait_for(&recorder, &mut pids, 20, |r| encoder_of(&r.status()) == Some(VideoEncoder::Cpu)),
+        "no CPU fallback: {:?}",
+        recorder.status()
+    );
+    let fell_back_after = begun.elapsed();
+    assert!(fell_back_after > Duration::from_secs(9), "the ordinary retries ran: {fell_back_after:?}");
+    // The CPU records and proves itself; still nothing on disk.
+    record_for(&recorder, &mut pids, 4.5);
+    assert!(lock(&calls).is_empty(), "{:?}", lock(&calls));
+    assert!(lock(&statuses).iter().all(|st| !matches!(st, RecorderStatus::Failed { .. })));
+    assert_eq!(recorder.encoder_choice().0, VideoEncoder::Cpu);
+    // The next session of this run starts with the CPU encoder at once.
+    recorder.start(game("Hades"), target(), &s).unwrap();
+    assert_eq!(encoder_of(&recorder.status()), Some(VideoEncoder::Cpu));
+    record_for(&recorder, &mut pids, 1.0);
+    recorder.stop();
+    assert!(lock(&calls).is_empty(), "{:?}", lock(&calls));
+    pids.assert_all_gone();
+    println!("fell back to the CPU encoder after {fell_back_after:?}");
 }

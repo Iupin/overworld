@@ -46,8 +46,12 @@ pub(crate) struct StderrLog {
     encoder: Vec<String>,
 }
 
-/// Lines naming an encoder: ffmpeg's stream mapping and the encoders' own messages.
-const ENCODER_MARKERS: [&str; 4] = ["h264_amf", "amf", "nvenc", "qsv"];
+/// Lines naming an encoder (lower case): ffmpeg's stream mapping and the encoders' own
+/// messages (`[h264_amf @ …]`, AMF's runtime `[AMF @ …]`, the NVENC library
+/// `nvEncodeAPI64.dll`), and the encoders' GPU filters. Whole names only: a path or word that
+/// merely contains `amf` or `qsv` is no encoder line.
+const ENCODER_MARKERS: [&str; 7] =
+    ["h264_amf", "h264_nvenc", "h264_qsv", "[amf @", "nvencodeapi", "vpp_amf", "vpp_qsv"];
 
 /// Whether `line` says something went wrong or names a hardware encoder.
 pub(crate) fn is_notable(line: &str) -> bool {
@@ -545,7 +549,22 @@ mod tests {
         ] {
             assert!(is_notable(line), "{line}");
         }
-        for line in ["Press [q] to stop, [?] for help", "  Duration: N/A, start: 0.000000", "Stream mapping:"] {
+        for line in [
+            "[AMF @ 0] AMF initialisation succeeded via D3D11",
+            "[h264_nvenc @ 0] Loaded Nvenc version 13.0",
+            "Cannot load nvEncodeAPI64.dll",
+            "[vf#0:0 @ 0] filter: vpp_amf",
+        ] {
+            assert!(is_notable(line), "{line}");
+        }
+        for line in [
+            "Press [q] to stop, [?] for help",
+            "  Duration: N/A, start: 0.000000",
+            "Stream mapping:",
+            // Words and paths that only contain the letters of an encoder's name.
+            r"[segment @ 0] Opening 'C:\Users\samfisher\AppData\Local\Temp\v_000001.ts' for writing",
+            "  Metadata: title: amfibian qsvtest",
+        ] {
             assert!(!is_notable(line), "{line}");
         }
     }
