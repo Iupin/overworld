@@ -613,6 +613,44 @@ fn a_clip_saved_into_the_source_during_the_move_survives() {
 }
 
 #[test]
+fn screenshots_move_with_their_game_folders_also_without_clips() {
+    let old = tempfile::tempdir().unwrap();
+    let new = tempfile::tempdir().unwrap();
+    let library = library_with_clips(old.path());
+    let with_clips = clip_file(old.path(), "Hades\\Screenshots", "Hades 2026-12-14 20-01-02.png");
+    // A game with screenshots and no clips yet, and desktop capture's folder.
+    let only_shots = clip_file(old.path(), "Celeste\\Screenshots", "Celeste 2026-12-14 20-01-03.png");
+    clip_file(old.path(), "Desktop\\Screenshots", "Desktop 2026-12-14 20-01-04.png");
+    // A folder that only has an empty Screenshots folder, and one of other files, stay.
+    fs::create_dir_all(old.path().join("Empty").join("Screenshots")).unwrap();
+    clip_file(old.path(), "Unrelated\\Screenshots", "notes.txt");
+    fs::remove_file(old.path().join("Unrelated").join("Screenshots").join("notes.txt")).unwrap();
+    fs::write(old.path().join("Unrelated").join("notes.txt"), b"x").unwrap();
+
+    move_game_folders(
+        &LibraryMoves(&library),
+        &MoveJournal::default(),
+        &pending_in(old.path()),
+        old.path(),
+        new.path(),
+    )
+    .unwrap()
+    .finish();
+
+    let moved = |game: &str, name: &str| new.path().join(game).join("Screenshots").join(name);
+    assert!(moved("Hades", "Hades 2026-12-14 20-01-02.png").is_file());
+    assert!(moved("Celeste", "Celeste 2026-12-14 20-01-03.png").is_file());
+    assert!(moved("Desktop", "Desktop 2026-12-14 20-01-04.png").is_file());
+    assert!(!with_clips.exists() && !only_shots.exists());
+    assert!(!old.path().join("Celeste").exists(), "emptied folder removed");
+    assert!(old.path().join("Unrelated").join("notes.txt").is_file());
+    assert!(old.path().join("Empty").join("Screenshots").is_dir());
+    assert!(!new.path().join("Empty").exists() && !new.path().join("Unrelated").exists());
+    // Screenshots are not library items.
+    assert_rows_match_files(&library, 4);
+}
+
+#[test]
 fn recorder_temp_files_are_not_moved() {
     let old = tempfile::tempdir().unwrap();
     let new = tempfile::tempdir().unwrap();

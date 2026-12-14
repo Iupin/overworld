@@ -1,0 +1,318 @@
+//! The screenshot hotkey in the app: from the press to the file and the feedback.
+//!
+//! On the hotkey's path only the target is chosen and the press queued
+//! ([`trigger`]); nothing there waits for a capture or the disk. Feedback mirrors a clip
+//! save: the same chime, the in-game card ("Screenshot saved" / "Screenshot not saved")
+//! while a game is in front, else a silent Windows notification, and in the app a
+//! `screenshot-saved` / `screenshot-failed` event for its toast. With nothing being recorded
+//! the press only sends `screenshot-nothing` (a quiet toast in the app; no sound).
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::app;
+use crate::applog;
+use crate::chime;
+use crate::clips_move::is_within;
+use crate::engine::{ShotSource, ShotTarget};
+use crate::error::{AppError, Result};
+use crate::notice;
+use crate::platform;
+use crate::types::{events, CaptureMode, InGameNotice, NoticeKind, ScreenshotFailed, ScreenshotSaved};
+
+use super::pixels::{encode_png, Frame};
+use super::{fallback, is_screenshot_path, wgc, write_png, Worker};
+
+/// One press of the screenshot hotkey, with everything taken at the moment of the press.
+pub struct Press {
+    target: ShotTarget,
+    at: Instant,
+    /// Local time of the press, for the file name.
+    local: chrono::NaiveDateTime,
+    /// The recorder captures games' windows (Windows 11), else their screen.
+    window_mode: bool,
+    ffmpeg: PathBuf,
+}
+
+/// The app's screenshot worker (managed state).
+pub struct Shots(Worker<Press>);
+
+/// Starts the screenshot worker for `app`.
+pub fn start(app: &AppHandle) -> std::io::Result<Shots> {
+    let handle = app.clone();
+    Worker::start_prepared(wgc::prepare, capture, move |press, frame| finish(&handle, press, frame)).map(Shots)
+}
+
+/// The screenshot hotkey was pressed: queues a screenshot of what is being recorded, or
+/// tells the app that nothing is.
+pub fn trigger(app: &AppHandle) {
+    let at = Instant::now();
+    let Ok(state) = app::state(app) else { return };
+    let target = state.engine.screenshot_target();
+    let ffmpeg = state.recorder().map(|r| r.ffmpeg());
+    let (Some(target), Some(ffmpeg)) = (target, ffmpeg) else {
+        applog::info("screenshot hotkey pressed while nothing is being recorded");
+        let _ = app.emit(events::SCREENSHOT_NOTHING, ());
+        return;
+    };
+    let Some(shots) = app.try_state::<Shots>() else {
+        applog::error("screenshot hotkey pressed, but screenshots could not be started");
+        return;
+    };
+    let settings = state.settings();
+    let press = Press {
+        target,
+        at,
+        local: chrono::Local::now().naive_local(),
+        window_mode: platform::modes_for_build(platform::windows_build(), settings.force_legacy_capture).0
+            == CaptureMode::Window,
+        ffmpeg,
+    };
+    shots.0.press(press);
+}
+
+/// What WGC captures for `source`, and whether with the pointer (desktop capture only).
+fn wgc_item(source: ShotSource) -> (wgc::Item, bool) {
+    match source {
+        ShotSource::Window { hwnd, .. } => (wgc::Item::Window(hwnd), false),
+        ShotSource::Screen { output_index } => (wgc::Item::Screen(output_index), true),
+    }
+}
+
+/// The capture thread's work: WGC, else the FFmpeg fallback when WGC is not available for
+/// the target.
+fn capture(press: &Press) -> Result<Frame> {
+    let (item, pointer) = wgc_item(press.target.source);
+    let frame = match wgc::capture(item, pointer) {
+        Ok(frame) => {
+            applog::info(&format!(
+                "screenshot captured {} ms after the press ({}x{}, Windows Graphics Capture)",
+                press.at.elapsed().as_millis(),
+                frame.width,
+                frame.height
+            ));
+            frame
+        }
+        Err(wgc::WgcError::Failed(why)) => return Err(AppError::Io(std::io::Error::other(why))),
+        Err(wgc::WgcError::Unavailable(why)) => {
+            applog::warn(&format!("screenshot: Windows Graphics Capture not available ({why}); using FFmpeg"));
+            let frame = fallback::capture(&press.ffmpeg, press.target.source, press.window_mode)?;
+            applog::info(&format!(
+                "screenshot captured {} ms after the press ({}x{}, FFmpeg)",
+                press.at.elapsed().as_millis(),
+                frame.width,
+                frame.height
+            ));
+            frame
+        }
+    };
+    Ok(frame)
+}
+
+/// The user-facing message for a screenshot that was not saved.
+pub fn failure_message(error: &AppError) -> String {
+    match error {
+        AppError::ClipsDirUnavailable(dir) if dir.as_os_str().is_empty() => {
+            "Screenshot not saved: no clips folder is set".into()
+        }
+        AppError::ClipsDirUnavailable(dir) => format!(
+            "Screenshot not saved: the clips folder {} is not available",
+            dir.display()
+        ),
+        AppError::Io(e) => format!("Screenshot not saved: {e}"),
+        AppError::RecordingOff(message) => format!("Screenshot not saved: {message}"),
+        other => format!("Screenshot not saved: {other}"),
+    }
+}
+
+/// The message without the "Screenshot not saved: " prefix the card's title already says.
+fn short_message(message: &str) -> String {
+    message.strip_prefix("Screenshot not saved: ").unwrap_or(message).to_string()
+}
+
+/// Encodes `frame` and writes it for `game_name` at `local` into `clips_dir`, unless the
+/// clips folder is being moved (the file could be left behind in the old folder).
+pub fn save(
+    frame: Result<Frame>,
+    clips_dir: Option<&Path>,
+    moving: bool,
+    game_name: &str,
+    local: chrono::NaiveDateTime,
+) -> Result<PathBuf> {
+    let frame = frame?;
+    let clips_dir = clips_dir.ok_or_else(|| AppError::ClipsDirUnavailable(PathBuf::new()))?;
+    if moving {
+        return Err(AppError::RecordingOff(
+            "the clips folder is being moved; try again when that has finished".into(),
+        ));
+    }
+    let png = encode_png(&frame)?;
+    write_png(clips_dir, game_name, local, &png)
+}
+
+/// The writing thread's work: save, then the feedback.
+fn finish(app: &AppHandle, press: Press, frame: Result<Frame>) {
+    let state = app::state(app);
+    let (clips_dir, sound_on, moving) = match &state {
+        Ok(state) => {
+            let settings = state.settings();
+            (settings.clips_dir, settings.save_sound, state.is_moving())
+        }
+        Err(_) => (None, true, false),
+    };
+    // Where the feedback goes is decided here, off the hotkey's path (it may read a cached
+    // theme from disk).
+    let in_game = state.as_ref().ok().and_then(|state| app::in_game_context(app, state));
+    let game_name = press.target.game.name.clone();
+    let result = save(frame, clips_dir.as_deref(), moving, &game_name, press.local);
+    match &result {
+        Ok(path) => applog::info(&format!(
+            "screenshot saved {} ms after the press: {}",
+            press.at.elapsed().as_millis(),
+            path.display()
+        )),
+        Err(e) => applog::warn(&format!("screenshot not saved: {e}")),
+    }
+    let message = result.as_ref().err().map(failure_message);
+    if sound_on {
+        let wav = if result.is_ok() { chime::SAVED_WAV } else { chime::FAILED_WAV };
+        if !platform::play_wav(wav) {
+            applog::warn("the screenshot sound could not be played");
+        }
+    }
+    let shown_in_game = in_game.is_some_and(|context| {
+        let notice = InGameNotice {
+            id: 0,
+            kind: if result.is_ok() { NoticeKind::Saved } else { NoticeKind::Failed },
+            title: if result.is_ok() { "Screenshot saved" } else { "Screenshot not saved" }.into(),
+            game_name: Some(game_name.clone()),
+            duration_ms: None,
+            message: message.as_deref().map(short_message),
+            theme: context.theme,
+            show_ms: notice::SHOW_MS,
+        };
+        notice::show(app, notice, context.hwnd)
+    });
+    match result {
+        Ok(path) => {
+            let _ = app.emit(
+                events::SCREENSHOT_SAVED,
+                ScreenshotSaved {
+                    path,
+                    game_name: game_name.clone(),
+                },
+            );
+            if !shown_in_game {
+                app::notify(app, &format!("Screenshot saved — {game_name}"));
+            }
+        }
+        Err(_) => {
+            let message = message.unwrap_or_default();
+            let _ = app.emit(events::SCREENSHOT_FAILED, ScreenshotFailed { message: message.clone() });
+            if !shown_in_game {
+                app::notify(app, &message);
+            }
+        }
+    }
+}
+
+/// Checks that `path` may be shown in Explorer: a screenshot (a `.png` in a `Screenshots`
+/// folder) under the clips folder `clips_dir`, that exists.
+pub fn check_reveal(path: &Path, clips_dir: Option<&Path>) -> Result<()> {
+    let inside = clips_dir.is_some_and(|dir| is_within(path, dir));
+    if !is_screenshot_path(path) || !inside {
+        return Err(AppError::InvalidInput(format!("{} is not a screenshot", path.display())));
+    }
+    if !path.try_exists()? {
+        return Err(AppError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{} no longer exists", path.display()),
+        )));
+    }
+    Ok(())
+}
+
+/// Shows the screenshot at `path` selected in Explorer (the toast's "Show in folder").
+pub fn reveal(app: &AppHandle, path: &Path) -> Result<()> {
+    let clips_dir = app::state(app)?.settings().clips_dir;
+    check_reveal(path, clips_dir.as_deref())?;
+    app::show_in_explorer(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::screenshot::Pixels;
+
+    fn at() -> chrono::NaiveDateTime {
+        chrono::NaiveDate::from_ymd_opt(2026, 12, 14).unwrap().and_hms_opt(20, 1, 2).unwrap()
+    }
+
+    fn frame() -> Result<Frame> {
+        Ok(Frame { width: 2, height: 1, pixels: Pixels::Bgra8(vec![0, 0, 255, 255, 255, 0, 0, 255]) })
+    }
+
+    #[test]
+    fn a_screenshot_is_saved_under_its_game_and_is_a_real_png() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = save(frame(), Some(dir.path()), false, "Desktop", at()).unwrap();
+        assert_eq!(path, dir.path().join("Desktop").join("Screenshots").join("Desktop 2026-12-14 20-01-02.png"));
+        let picture = image::open(&path).unwrap().to_rgb8();
+        assert_eq!(picture.dimensions(), (2, 1));
+        assert_eq!(picture.into_raw(), [255, 0, 0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn failures_say_why_like_a_failed_clip_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let no_folder = save(frame(), None, false, "Hades", at()).unwrap_err();
+        assert_eq!(failure_message(&no_folder), "Screenshot not saved: no clips folder is set");
+        let moving = save(frame(), Some(dir.path()), true, "Hades", at()).unwrap_err();
+        assert_eq!(
+            failure_message(&moving),
+            "Screenshot not saved: the clips folder is being moved; try again when that has finished"
+        );
+        assert!(!dir.path().join("Hades").exists(), "nothing written during a move");
+        let capture = save(
+            Err(AppError::Io(std::io::Error::other("the game's window is minimised"))),
+            Some(dir.path()),
+            false,
+            "Hades",
+            at(),
+        )
+        .unwrap_err();
+        assert_eq!(failure_message(&capture), "Screenshot not saved: the game's window is minimised");
+        std::fs::write(dir.path().join("Hades"), b"a file, not a folder").unwrap();
+        let unwritable = save(frame(), Some(dir.path()), false, "Hades", at()).unwrap_err();
+        assert!(
+            failure_message(&unwritable).starts_with("Screenshot not saved: the clips folder ")
+                && failure_message(&unwritable).ends_with(r"Hades\Screenshots is not available"),
+            "{}",
+            failure_message(&unwritable)
+        );
+        assert_eq!(short_message("Screenshot not saved: no clips folder is set"), "no clips folder is set");
+    }
+
+    #[test]
+    fn the_pointer_is_captured_only_in_desktop_capture() {
+        assert_eq!(wgc_item(ShotSource::Window { hwnd: 5, monitor_index: 0 }), (wgc::Item::Window(5), false));
+        assert_eq!(wgc_item(ShotSource::Screen { output_index: 1 }), (wgc::Item::Screen(1), true));
+    }
+
+    #[test]
+    fn only_screenshots_in_the_clips_folder_can_be_revealed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = save(frame(), Some(dir.path()), false, "Hades", at()).unwrap();
+        assert!(check_reveal(&path, Some(dir.path())).is_ok());
+        let elsewhere = tempfile::tempdir().unwrap();
+        assert!(matches!(check_reveal(&path, Some(elsewhere.path())), Err(AppError::InvalidInput(_))));
+        assert!(matches!(check_reveal(&path, None), Err(AppError::InvalidInput(_))));
+        let not_a_shot = dir.path().join("Hades").join("clip.mp4");
+        std::fs::write(&not_a_shot, b"x").unwrap();
+        assert!(matches!(check_reveal(&not_a_shot, Some(dir.path())), Err(AppError::InvalidInput(_))));
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(check_reveal(&path, Some(dir.path())), Err(AppError::Io(_))));
+    }
+}

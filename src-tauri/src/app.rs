@@ -203,6 +203,11 @@ impl AppState {
     pub(crate) fn library_gate(&self) -> &Mutex<()> {
         &self.scan_or_move
     }
+
+    /// Whether a clips-folder move is running.
+    pub fn is_moving(&self) -> bool {
+        self.moving.load(Ordering::SeqCst)
+    }
 }
 
 /// Locks a mutex, recovering from poisoning (every value guarded here stays consistent
@@ -369,6 +374,12 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
         engine::fetch_theme_blocking(paths.theme_cache_dir.clone()),
     );
     app.manage(AppState::new(shared, library, engine, paths));
+    match crate::screenshot::flow::start(&handle) {
+        Ok(shots) => {
+            app.manage(shots);
+        }
+        Err(e) => applog::error(&format!("screenshots cannot be taken: {e}")),
+    }
     // Before anything can ask for FFmpeg; it is looked for on the start-up thread below.
     ffmpeg::init(&handle, &data_dir);
 
@@ -922,9 +933,9 @@ pub fn trigger_save(app: &AppHandle) {
 }
 
 /// What the screenshot hotkey does: saves a picture of what is being recorded (see
-/// `screenshot.rs`).
-pub fn trigger_screenshot(_app: &AppHandle) {
-    applog::info("screenshots are not available yet");
+/// [`crate::screenshot`]). Returns at once.
+pub fn trigger_screenshot(app: &AppHandle) {
+    crate::screenshot::flow::trigger(app);
 }
 
 /// [`save_clip_flow`] unless another save is running, in which case
@@ -1015,15 +1026,15 @@ pub fn save_clip_flow(app: &AppHandle) -> Result<Clip> {
 }
 
 /// What the in-game card needs about the running game.
-struct InGameContext {
-    game: Game,
-    hwnd: Option<isize>,
-    theme: Theme,
+pub(crate) struct InGameContext {
+    pub(crate) game: Game,
+    pub(crate) hwnd: Option<isize>,
+    pub(crate) theme: Theme,
 }
 
 /// The running game, its window and its theme, when the save's feedback goes to the in-game
 /// card (see [`notice::route`]); `None` for a Windows notification.
-fn in_game_context(app: &AppHandle, state: &AppState) -> Option<InGameContext> {
+pub(crate) fn in_game_context(app: &AppHandle, state: &AppState) -> Option<InGameContext> {
     let game = state.engine.current_game();
     let route = notice::route(
         state.settings().ingame_notification,
@@ -1779,7 +1790,6 @@ fn rescan_in_background(app: &AppHandle) {
 
 /// Shows the clip's file selected in Explorer.
 pub fn reveal_clip(app: &AppHandle, id: i64) -> Result<()> {
-    use std::os::windows::process::CommandExt;
     let clip = state(app)?.library.get(id)?;
     if !clip.path.try_exists()? {
         return Err(AppError::Io(io::Error::new(
@@ -1787,12 +1797,18 @@ pub fn reveal_clip(app: &AppHandle, id: i64) -> Result<()> {
             format!("{} no longer exists", clip.path.display()),
         )));
     }
+    show_in_explorer(&clip.path)
+}
+
+/// Opens Explorer with `path` selected.
+pub(crate) fn show_in_explorer(path: &Path) -> Result<()> {
+    use std::os::windows::process::CommandExt;
     let explorer = std::env::var_os("WINDIR")
         .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
         .join("explorer.exe");
     // Explorer wants `/select,"<path>"` as one raw argument.
     Command::new(explorer)
-        .raw_arg(format!("/select,\"{}\"", clip.path.display()))
+        .raw_arg(format!("/select,\"{}\"", path.display()))
         .spawn()?;
     Ok(())
 }

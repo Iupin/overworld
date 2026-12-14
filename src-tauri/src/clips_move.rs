@@ -1015,7 +1015,7 @@ fn game_folders(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut folders = Vec::new();
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
-        if path.is_dir() && contains_mp4(&path) {
+        if path.is_dir() && (contains_mp4(&path) || contains_screenshots(&path)) {
             folders.push(path);
         }
     }
@@ -1027,6 +1027,13 @@ fn contains_mp4(dir: &Path) -> bool {
         let p = e.path();
         p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4"))
     })
+}
+
+/// Whether `dir` is a game folder by its screenshots: a `Screenshots` folder with a picture
+/// (a game with screenshots and no clips yet).
+fn contains_screenshots(dir: &Path) -> bool {
+    let shots = dir.join(crate::screenshot::FOLDER);
+    fs::read_dir(shots).into_iter().flatten().flatten().any(|e| crate::screenshot::is_screenshot_path(&e.path()))
 }
 
 /// Appends `(file, same place under dst)` for every file under `src` except the recorder's

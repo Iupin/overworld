@@ -72,6 +72,20 @@ features = [
     "Wdk_System_SystemServices",
     "Win32_Security_Authorization",
     "Win32_System_JobObjects",
+    # Screenshots: one frame through Windows Graphics Capture, and the screen's HDR state.
+    "Foundation",
+    "Graphics",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_Devices",
+    "Win32_Devices_Display",
 ]
 
 [dev-dependencies]

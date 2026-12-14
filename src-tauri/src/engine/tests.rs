@@ -9,6 +9,7 @@ use crate::desktop::Screen;
 use crate::types::{BitratePreset, GameSource, Monitor, VideoEncoder};
 
 mod desktop;
+mod screenshot;
 
 fn game(id: &str) -> Game {
     Game {

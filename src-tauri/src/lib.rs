@@ -21,6 +21,7 @@ pub mod mouse_hotkey;
 pub mod notice;
 pub mod platform;
 pub mod recorder;
+pub mod screenshot;
 pub mod settings;
 pub mod theme;
 pub mod trim;
@@ -87,6 +88,7 @@ pub fn run() {
             commands::trim_clip,
             commands::delete_clip,
             commands::reveal_clip,
+            commands::reveal_screenshot,
             commands::editor_open,
             commands::editor_save_draft,
             commands::editor_discard_draft,

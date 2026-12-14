@@ -140,6 +140,24 @@ pub type Reprobe<R> = Arc<dyn Fn() -> Option<R> + Send + Sync>;
 /// app). Quick; called under `lifecycle`.
 pub type ScreenSource = Arc<dyn Fn() -> Vec<Screen> + Send + Sync>;
 
+/// Where a screenshot's picture comes from: the same thing the recorder captures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShotSource {
+    /// A game's window (a game's recording): its handle, and the DXGI output index of its
+    /// screen (what the recorder captures in Monitor mode).
+    Window { hwnd: isize, monitor_index: u32 },
+    /// A whole screen (desktop capture): its DXGI output index on the first adapter.
+    Screen { output_index: u32 },
+}
+
+/// What a screenshot taken now captures, and the game it is filed under (the one a clip
+/// saved at that moment would be filed under).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShotTarget {
+    pub source: ShotSource,
+    pub game: Game,
+}
+
 /// The screen a desktop-capture session was started on.
 #[derive(Debug, Clone, PartialEq)]
 struct RecordedScreen {
@@ -716,6 +734,37 @@ impl<R: Recording> Engine<R> {
             Some((self.current_game().unwrap_or_else(desktop::desktop_game), true))
         } else {
             self.current_game().map(|game| (game, false))
+        }
+    }
+
+    /// What a screenshot now would capture: the recorded screen and the game a clip would be
+    /// filed under while desktop capture records, the game's window while a game's
+    /// recording runs (also paused in the background), `None` while nothing is being
+    /// recorded. Quick (a few locks), so it can run on the hotkey's path.
+    pub fn screenshot_target(&self) -> Option<ShotTarget> {
+        let recorder = self.recorder()?;
+        match recorder.status() {
+            RecorderStatus::Buffering { desktop: Some(_), .. } => {
+                let screen = lock(&self.desktop).clone()?;
+                Some(ShotTarget {
+                    source: ShotSource::Screen {
+                        output_index: screen.output_index,
+                    },
+                    game: self.current_game().unwrap_or_else(desktop::desktop_game),
+                })
+            }
+            RecorderStatus::Buffering { game, .. } | RecorderStatus::Paused { game } => {
+                lock(&self.current).as_ref()?;
+                let target = lock(&self.target).clone()?;
+                Some(ShotTarget {
+                    source: ShotSource::Window {
+                        hwnd: target.hwnd,
+                        monitor_index: target.monitor_index,
+                    },
+                    game,
+                })
+            }
+            _ => None,
         }
     }
 

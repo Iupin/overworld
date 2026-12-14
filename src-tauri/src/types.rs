@@ -35,6 +35,12 @@ pub mod events {
     /// Payload: `MicTestEnded`, once when a microphone test ends (also when stopped). Sent
     /// only to the main window.
     pub const MIC_TEST_ENDED: &str = "mic-test-ended";
+    /// Payload: `ScreenshotSaved`, after the screenshot hotkey saved a screenshot.
+    pub const SCREENSHOT_SAVED: &str = "screenshot-saved";
+    /// Payload: `ScreenshotFailed`, after a screenshot could not be saved.
+    pub const SCREENSHOT_FAILED: &str = "screenshot-failed";
+    /// No payload: the screenshot hotkey was pressed while nothing is being recorded.
+    pub const SCREENSHOT_NOTHING: &str = "screenshot-nothing";
     /// Payload: `ImportProgress`, while a Medal import copies. Sent only to the main window.
     pub const MEDAL_IMPORT_PROGRESS: &str = "medal-import-progress";
 }
@@ -135,6 +141,21 @@ pub struct Settings {
     /// `hotkey`; `None` = no screenshot hotkey (the default; absent in files from older
     /// versions). Never the same combination as `hotkey`.
     pub screenshot_hotkey: Option<String>,
+}
+
+/// A screenshot the screenshot hotkey saved.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenshotSaved {
+    pub path: PathBuf,
+    pub game_name: String,
+}
+
+/// Why a screenshot was not saved, for the user ("Screenshot not saved: ...").
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenshotFailed {
+    pub message: String,
 }
 
 /// A screen desktop capture can record (returned by `list_monitors`).

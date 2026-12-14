@@ -57,7 +57,14 @@ pub async fn update_settings(app: AppHandle, settings: Settings) -> Result<Setti
     blocking(move || app::update_settings(&app, settings)).await
 }
 
-/// Unregisters the save hotkey while the UI records a new one (see `hotkey::suspend`).
+/// Shows a screenshot (by its path, from the `screenshot-saved` event) selected in Explorer.
+/// Only screenshots in the clips folder.
+#[tauri::command]
+pub async fn reveal_screenshot(app: AppHandle, path: PathBuf) -> Result<()> {
+    blocking(move || crate::screenshot::flow::reveal(&app, &path)).await
+}
+
+/// Unregisters the hotkeys while the UI records a new one (see `hotkey::suspend`).
 #[tauri::command]
 pub async fn suspend_hotkey(app: AppHandle) -> Result<()> {
     // The epoch at the time of asking: a resume that overtakes this on the blocking pool
