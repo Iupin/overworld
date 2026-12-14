@@ -181,8 +181,9 @@ pub(crate) fn spec(w: u32, h: u32, fps: u32, seconds: f64, tracks: Vec<SampleTra
 }
 
 
-/// The developer helper: writes three sample clips (two 1080p60, one 720p30, 25-60 s, two
-/// or three labelled tracks each) under `%OVERWORLD_SAMPLE_CLIPS%`, in game folders as the
+/// The developer helper: writes five sample clips (two 1080p60 of 25-40 s, a 720p30 of 60 s
+/// with two or three labelled tracks each; a 5-minute 1080p30 with five tracks; a 720p30
+/// without audio) under `%OVERWORLD_SAMPLE_CLIPS%`, in game folders as the
 /// recorder names them. Point the app's clips folder there (or use its own), then rescan.
 #[test]
 #[ignore = "developer helper: set OVERWORLD_SAMPLE_CLIPS to a clips folder"]
@@ -228,6 +229,29 @@ fn make_sample_clips() {
                 tracks: vec![tone("Game", 440.0, 0.25), tone("System sound", 550.0, 0.1)],
                 flashes: 0,
             },
+        ),
+        (
+            // Long, with five tracks: timeline performance and long exports.
+            "Sample Arena/Sample Arena 2026-12-14 12-00-00.mp4",
+            SampleClip {
+                width: 1920,
+                height: 1080,
+                fps: 30,
+                seconds: 300.0,
+                tracks: vec![
+                    tone("Game", 220.0, 0.25),
+                    beep("Microphone", 1000.0, 0.5),
+                    tone("Voice chat", 660.0, 0.12),
+                    tone("Music", 330.0, 0.15),
+                    tone("Browser", 880.0, 0.08),
+                ],
+                flashes: 1,
+            },
+        ),
+        (
+            // No audio at all.
+            "Quiet Room/Quiet Room 2026-12-14 13-00-00.mp4",
+            SampleClip { width: 1280, height: 720, fps: 30, seconds: 20.0, tracks: vec![], flashes: 0 },
         ),
     ];
     for (name, spec) in clips {

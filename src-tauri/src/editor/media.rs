@@ -295,8 +295,10 @@ fn track_media(ffmpeg: &Path, clip: &Path, track: &SourceTrack, dir: &Path, coun
 fn filmstrip(ffmpeg: &Path, clip: &Path, facts: &MediaFacts, dir: &Path) -> Option<Filmstrip> {
     let plan = filmstrip_plan(facts.duration_s, facts.width, facts.height)?;
     let path = dir.join("filmstrip.jpg");
+    // eof_action=pass: the fps filter would otherwise drop the last slot's key frame (its
+    // end rounds into that same slot), leaving the last tile black.
     let vf = format!(
-        "fps=1/{}:round=down,scale={}:{},tile={}x{}",
+        "fps=1/{}:round=down:eof_action=pass,scale={}:{},tile={}x{}",
         plan.interval_s, plan.tile_width, plan.tile_height, plan.columns, plan.rows
     );
     let args: Vec<String> = ["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-skip_frame", "nokey", "-i"]

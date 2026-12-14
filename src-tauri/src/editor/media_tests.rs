@@ -36,6 +36,17 @@ fn image_size(file: &Path) -> (u32, u32) {
     (w.parse().unwrap(), h.parse().unwrap())
 }
 
+/// Mean brightness (0..255) of each filmstrip tile, in tile order.
+fn tile_brightness(strip: &super::media::Filmstrip) -> Vec<u8> {
+    let f = strip.path.to_string_lossy();
+    let vf = format!(
+        "scale={}:{}:flags=area,format=gray",
+        strip.columns, strip.rows
+    );
+    let raw = run(&["-v", "error", "-i", &f, "-vf", &vf, "-f", "rawvideo", "-"]);
+    raw[..strip.count as usize].to_vec()
+}
+
 #[test]
 #[ignore = "runs the bundled ffmpeg (slow)"]
 fn prepares_tracks_peaks_and_filmstrip_once() {
@@ -81,6 +92,10 @@ fn prepares_tracks_peaks_and_filmstrip_once() {
     assert_eq!((strip.tile_width, strip.tile_height, strip.columns, strip.rows, strip.count), (160, 90, 10, 4, 40));
     assert_eq!(strip.interval_s, 1.0);
     assert_eq!(image_size(&strip.path), (1600, 360));
+    // Every tile holds a frame, the last one too (an empty tile is black; the test pattern
+    // never is).
+    let lit = tile_brightness(strip);
+    assert!(lit.iter().all(|&b| b > 40), "tile brightness: {lit:?}");
 
     // Cached: the same media, quickly, without running ffmpeg again.
     let t = Instant::now();
@@ -107,7 +122,10 @@ fn a_clip_without_audio_has_no_tracks() {
     let media = prepare(&ffmpeg(), &src.clip, &src.dir.path().join("cache")).unwrap();
     assert!(media.tracks.is_empty());
     assert_eq!((media.width, media.height, media.fps), (1280, 720, 30.0));
-    assert_eq!(media.filmstrip.unwrap().count, 5);
+    let strip = media.filmstrip.unwrap();
+    assert_eq!(strip.count, 5);
+    let lit = tile_brightness(&strip);
+    assert!(lit.iter().all(|&b| b > 40), "tile brightness: {lit:?}");
 }
 
 #[test]
