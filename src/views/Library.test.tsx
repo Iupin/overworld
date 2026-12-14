@@ -141,7 +141,8 @@ describe("Library", () => {
     const thumb = screen.getByRole("button", { name: "Play Boss run" }).querySelector("img");
     expect(thumb).toHaveAttribute(
       "src",
-      `http://asset.localhost/${encodeURIComponent("C:\\Data\\thumbs\\1.jpg")}`,
+      // versioned by the clip's size and length (a changed file gets a fresh image)
+      `http://asset.localhost/${encodeURIComponent("C:\\Data\\thumbs\\1.jpg")}?v=1000-${bossRun.durationMs}`,
     );
     expect(within(screen.getByRole("article", { name: "Boss run" })).getByText("funny")).toBeInTheDocument();
   });
