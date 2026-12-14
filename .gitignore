@@ -7,3 +7,4 @@ src-tauri/binaries/*.exe
 preview/public/
 preview/shots/
 __pycache__/
+release/
