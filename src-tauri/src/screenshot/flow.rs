@@ -70,8 +70,15 @@ pub fn trigger(app: &AppHandle) {
             == CaptureMode::Window,
         ffmpeg,
     };
-    shots.0.press(press);
+    if !shots.0.press(press) {
+        // Quietly in the app only (no sound, no card): the presses before it are served.
+        let _ = app.emit(events::SCREENSHOT_FAILED, ScreenshotFailed { message: SKIPPED_MESSAGE.into() });
+    }
 }
+
+/// The app's toast for a press dropped because earlier screenshots are still being taken.
+pub const SKIPPED_MESSAGE: &str =
+    "Screenshot not saved: the screenshots before it are still being saved. Press again in a moment.";
 
 /// What WGC captures for `source`, and whether with the pointer (desktop capture only).
 fn wgc_item(source: ShotSource) -> (wgc::Item, bool) {
@@ -155,18 +162,20 @@ pub fn save(
 /// The writing thread's work: save, then the feedback.
 fn finish(app: &AppHandle, press: Press, frame: Result<Frame>) {
     let state = app::state(app);
-    let (clips_dir, sound_on, moving) = match &state {
-        Ok(state) => {
-            let settings = state.settings();
-            (settings.clips_dir, settings.save_sound, state.is_moving())
-        }
-        Err(_) => (None, true, false),
-    };
+    let sound_on = state.as_ref().map_or(true, |state| state.settings().save_sound);
     // Where the feedback goes is decided here, off the hotkey's path (it may read a cached
     // theme from disk).
     let in_game = state.as_ref().ok().and_then(|state| app::in_game_context(app, state));
     let game_name = press.target.game.name.clone();
-    let result = save(frame, clips_dir.as_deref(), moving, &game_name, press.local);
+    let result = match &state {
+        // The clips folder and whether it is being moved are read where a move that starts
+        // now waits for this write (see `MoveFence`).
+        Ok(state) => state.screenshot_write(|moving| {
+            let clips_dir = state.settings().clips_dir;
+            save(frame, clips_dir.as_deref(), moving, &game_name, press.local)
+        }),
+        Err(_) => save(frame, None, false, &game_name, press.local),
+    };
     match &result {
         Ok(path) => applog::info(&format!(
             "screenshot saved {} ms after the press: {}",
@@ -267,32 +276,38 @@ mod tests {
     #[test]
     fn failures_say_why_like_a_failed_clip_save() {
         let dir = tempfile::tempdir().unwrap();
-        let no_folder = save(frame(), None, false, "Hades", at()).unwrap_err();
+        let no_folder = save(frame(), None, false, "Lantern Deep", at()).unwrap_err();
         assert_eq!(failure_message(&no_folder), "Screenshot not saved: no clips folder is set");
-        let moving = save(frame(), Some(dir.path()), true, "Hades", at()).unwrap_err();
+        let moving = save(frame(), Some(dir.path()), true, "Lantern Deep", at()).unwrap_err();
         assert_eq!(
             failure_message(&moving),
             "Screenshot not saved: the clips folder is being moved; try again when that has finished"
         );
-        assert!(!dir.path().join("Hades").exists(), "nothing written during a move");
+        assert!(!dir.path().join("Lantern Deep").exists(), "nothing written during a move");
         let capture = save(
             Err(AppError::Io(std::io::Error::other("the game's window is minimised"))),
             Some(dir.path()),
             false,
-            "Hades",
+            "Lantern Deep",
             at(),
         )
         .unwrap_err();
         assert_eq!(failure_message(&capture), "Screenshot not saved: the game's window is minimised");
-        std::fs::write(dir.path().join("Hades"), b"a file, not a folder").unwrap();
-        let unwritable = save(frame(), Some(dir.path()), false, "Hades", at()).unwrap_err();
+        std::fs::write(dir.path().join("Lantern Deep"), b"a file, not a folder").unwrap();
+        let unwritable = save(frame(), Some(dir.path()), false, "Lantern Deep", at()).unwrap_err();
         assert!(
             failure_message(&unwritable).starts_with("Screenshot not saved: the clips folder ")
-                && failure_message(&unwritable).ends_with(r"Hades\Screenshots is not available"),
+                && failure_message(&unwritable).ends_with(r"Lantern Deep\Screenshots is not available"),
             "{}",
             failure_message(&unwritable)
         );
         assert_eq!(short_message("Screenshot not saved: no clips folder is set"), "no clips folder is set");
+        // A press dropped while earlier screenshots are still being saved says so in the
+        // same words as any other screenshot that was not saved.
+        assert_eq!(
+            short_message(SKIPPED_MESSAGE),
+            "the screenshots before it are still being saved. Press again in a moment."
+        );
     }
 
     #[test]
@@ -304,12 +319,12 @@ mod tests {
     #[test]
     fn only_screenshots_in_the_clips_folder_can_be_revealed() {
         let dir = tempfile::tempdir().unwrap();
-        let path = save(frame(), Some(dir.path()), false, "Hades", at()).unwrap();
+        let path = save(frame(), Some(dir.path()), false, "Lantern Deep", at()).unwrap();
         assert!(check_reveal(&path, Some(dir.path())).is_ok());
         let elsewhere = tempfile::tempdir().unwrap();
         assert!(matches!(check_reveal(&path, Some(elsewhere.path())), Err(AppError::InvalidInput(_))));
         assert!(matches!(check_reveal(&path, None), Err(AppError::InvalidInput(_))));
-        let not_a_shot = dir.path().join("Hades").join("clip.mp4");
+        let not_a_shot = dir.path().join("Lantern Deep").join("clip.mp4");
         std::fs::write(&not_a_shot, b"x").unwrap();
         assert!(matches!(check_reveal(&not_a_shot, Some(dir.path())), Err(AppError::InvalidInput(_))));
         std::fs::remove_file(&path).unwrap();

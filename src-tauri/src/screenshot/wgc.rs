@@ -261,8 +261,17 @@ pub fn capture(item: Item, pointer: bool) -> Result<Frame, WgcError> {
         capture_with(device, item, pointer)
     });
     if result.is_err() {
-        // A lost device (driver update, adapter reset) is made again next time.
-        DEVICE.with(|cell| *cell.borrow_mut() = None);
+        // A lost device (driver update, adapter reset) is made again next time; after any
+        // other failure (a minimised window, no frame) it is kept, so the next press does not
+        // pay for making one.
+        DEVICE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            // SAFETY: a plain query on our own device.
+            let lost = slot.as_ref().is_some_and(|d| unsafe { d.d3d.GetDeviceRemovedReason() }.is_err());
+            if lost {
+                *slot = None;
+            }
+        });
     }
     result
 }

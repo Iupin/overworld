@@ -345,8 +345,15 @@ fn register(devices: &[RAWINPUTDEVICE]) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// This process's current raw input registration for the mouse, if any.
+/// This process's current raw input registration for the mouse, if any (`None` also when
+/// it could not be read).
 fn registered_mouse() -> Option<RAWINPUTDEVICE> {
+    query_mouse().ok().flatten()
+}
+
+/// This process's current raw input registration for the mouse; `Err` when it could not be
+/// read (the list changed between the count and the read: another watcher registering).
+fn query_mouse() -> Result<Option<RAWINPUTDEVICE>, ()> {
     let size = std::mem::size_of::<RAWINPUTDEVICE>() as u32;
     let mut count = 0u32;
     // SAFETY: a count query (no buffer), then a read into a buffer of that many entries.
@@ -355,12 +362,26 @@ fn registered_mouse() -> Option<RAWINPUTDEVICE> {
         let mut list = vec![RAWINPUTDEVICE::default(); count as usize];
         let read = GetRegisteredRawInputDevices(Some(list.as_mut_ptr()), &mut count, size);
         if read == u32::MAX {
-            return None;
+            return Err(());
         }
         list.truncate(read as usize);
-        list.into_iter()
-            .find(|d| d.usUsagePage == MOUSE_USAGE_PAGE && d.usUsage == MOUSE_USAGE)
+        Ok(list
+            .into_iter()
+            .find(|d| d.usUsagePage == MOUSE_USAGE_PAGE && d.usUsage == MOUSE_USAGE))
     }
+}
+
+/// Whether the mouse class still points at `hwnd`. A read that fails (the registration is
+/// changing at that moment) is tried again a few times, so a watcher that ends does not
+/// leave the class pointing at its destroyed window because of one unlucky read.
+fn mouse_still_ours(hwnd: HWND) -> bool {
+    for _ in 0..5 {
+        match query_mouse() {
+            Ok(current) => return current.is_some_and(|d| d.hwndTarget == hwnd),
+            Err(()) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    false
 }
 
 /// One `WM_INPUT`: reads the report and checks its button transitions.
@@ -531,7 +552,7 @@ fn run(
     // ours. Neither changes what any other program receives. Only while the class still
     // points at this window: a newer watcher (started after this one's stop timed out) has
     // taken it, and keeps it.
-    if registered_mouse().is_some_and(|d| d.hwndTarget == hwnd) {
+    if mouse_still_ours(hwnd) {
         let restore = match previous {
             Some(previous) => previous,
             None => RAWINPUTDEVICE {

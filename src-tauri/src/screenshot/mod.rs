@@ -80,6 +80,27 @@ pub fn write_png(clips_dir: &Path, game_name: &str, local: chrono::NaiveDateTime
     Ok(path)
 }
 
+/// Keeps a screenshot's write and the start of a clips-folder move apart, so a screenshot
+/// never lands in the old clips folder once the move has begun copying it: a write reads
+/// whether a move runs (and where the clips folder is) under the fence; a move, once marked
+/// as running, waits at the fence for a write that began before it.
+#[derive(Default)]
+pub struct MoveFence(std::sync::Mutex<()>);
+
+impl MoveFence {
+    /// Runs `write` with whether a clips-folder move runs (`moving`), read under the fence.
+    pub fn write<T>(&self, moving: &std::sync::atomic::AtomicBool, write: impl FnOnce(bool) -> T) -> T {
+        let _fence = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        write(moving.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// For a move that has just marked itself as running: returns once no write that began
+    /// before runs.
+    pub fn wait_for_writes(&self) {
+        drop(self.0.lock().unwrap_or_else(|p| p.into_inner()));
+    }
+}
+
 /// How many presses can wait for the capture thread.
 pub const PRESS_QUEUE: usize = 2;
 /// How many captured frames can wait for the writing thread (a 4K HDR frame is 66 MB).
@@ -186,23 +207,23 @@ mod tests {
     #[test]
     fn screenshots_go_in_the_game_folders_screenshots_folder() {
         let clips = Path::new(r"D:\Clips");
-        assert_eq!(folder(clips, "Ori: Will of the Wisps"), clips.join("Ori Will of the Wisps").join("Screenshots"));
+        assert_eq!(folder(clips, "Lantern: Tales of the Deep"), clips.join("Lantern Tales of the Deep").join("Screenshots"));
         assert_eq!(folder(clips, "Desktop"), clips.join("Desktop").join("Screenshots"));
-        assert!(is_screenshot_path(&clips.join("Hades").join("Screenshots").join("x.png")));
-        assert!(is_screenshot_path(&clips.join("Hades").join("screenshots").join("x.PNG")));
-        assert!(!is_screenshot_path(&clips.join("Hades").join("x.png")));
-        assert!(!is_screenshot_path(&clips.join("Hades").join("Screenshots").join("x.mp4")));
+        assert!(is_screenshot_path(&clips.join("Lantern Deep").join("Screenshots").join("x.png")));
+        assert!(is_screenshot_path(&clips.join("Lantern Deep").join("screenshots").join("x.PNG")));
+        assert!(!is_screenshot_path(&clips.join("Lantern Deep").join("x.png")));
+        assert!(!is_screenshot_path(&clips.join("Lantern Deep").join("Screenshots").join("x.mp4")));
     }
 
     #[test]
     fn a_screenshot_is_named_like_a_clip_and_never_overwrites() {
         let dir = tempfile::tempdir().unwrap();
-        let first = write_png(dir.path(), "Hades", at(9, 5, 3), b"one").unwrap();
-        assert_eq!(first, dir.path().join("Hades").join("Screenshots").join("Hades 2026-12-14 09-05-03.png"));
-        let second = write_png(dir.path(), "Hades", at(9, 5, 3), b"two").unwrap();
-        assert_eq!(second.file_name().unwrap(), "Hades 2026-12-14 09-05-03 (2).png");
-        let third = write_png(dir.path(), "Hades", at(9, 5, 3), b"three").unwrap();
-        assert_eq!(third.file_name().unwrap(), "Hades 2026-12-14 09-05-03 (3).png");
+        let first = write_png(dir.path(), "Lantern Deep", at(9, 5, 3), b"one").unwrap();
+        assert_eq!(first, dir.path().join("Lantern Deep").join("Screenshots").join("Lantern Deep 2026-12-14 09-05-03.png"));
+        let second = write_png(dir.path(), "Lantern Deep", at(9, 5, 3), b"two").unwrap();
+        assert_eq!(second.file_name().unwrap(), "Lantern Deep 2026-12-14 09-05-03 (2).png");
+        let third = write_png(dir.path(), "Lantern Deep", at(9, 5, 3), b"three").unwrap();
+        assert_eq!(third.file_name().unwrap(), "Lantern Deep 2026-12-14 09-05-03 (3).png");
         assert_eq!(std::fs::read(&first).unwrap(), b"one");
         assert_eq!(std::fs::read(&second).unwrap(), b"two");
     }
@@ -211,10 +232,10 @@ mod tests {
     fn a_clips_folder_that_cannot_be_written_is_reported_as_such() {
         let dir = tempfile::tempdir().unwrap();
         // A file where the game folder should be.
-        std::fs::write(dir.path().join("Hades"), b"x").unwrap();
-        let err = write_png(dir.path(), "Hades", at(1, 2, 3), b"png").unwrap_err();
+        std::fs::write(dir.path().join("Lantern Deep"), b"x").unwrap();
+        let err = write_png(dir.path(), "Lantern Deep", at(1, 2, 3), b"png").unwrap_err();
         assert!(
-            matches!(&err, AppError::ClipsDirUnavailable(p) if p.ends_with(r"Hades\Screenshots")),
+            matches!(&err, AppError::ClipsDirUnavailable(p) if p.ends_with(r"Lantern Deep\Screenshots")),
             "{err:?}"
         );
     }
@@ -223,16 +244,53 @@ mod tests {
     fn a_rescan_never_adds_screenshots_or_anything_in_a_screenshots_folder() {
         let dir = tempfile::tempdir().unwrap();
         let png = b"\x89PNG";
-        write_png(dir.path(), "Hades", at(1, 2, 3), png).unwrap();
-        write_png(dir.path(), "Celeste", at(1, 2, 4), png).unwrap();
+        write_png(dir.path(), "Lantern Deep", at(1, 2, 3), png).unwrap();
+        write_png(dir.path(), "Skyward Peak", at(1, 2, 4), png).unwrap();
         // Even a video someone put into a Screenshots folder is not a clip.
-        std::fs::write(dir.path().join("Hades").join(FOLDER).join("odd.mp4"), b"mp4").unwrap();
-        std::fs::write(dir.path().join("Hades").join("Hades 1.mp4"), b"mp4").unwrap();
+        std::fs::write(dir.path().join("Lantern Deep").join(FOLDER).join("odd.mp4"), b"mp4").unwrap();
+        std::fs::write(dir.path().join("Lantern Deep").join("Lantern Deep 1.mp4"), b"mp4").unwrap();
         let library = crate::library::Library::open_in_memory().unwrap();
         library.rescan(dir.path(), |_| Some(1000)).unwrap();
         let clips = library.list_clips().unwrap();
         assert_eq!(clips.len(), 1, "{clips:?}");
-        assert!(clips[0].path.ends_with(r"Hades\Hades 1.mp4"));
+        assert!(clips[0].path.ends_with(r"Lantern Deep\Lantern Deep 1.mp4"));
+    }
+
+    #[test]
+    fn a_move_that_starts_during_a_write_waits_for_it_and_later_writes_see_the_move() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let fence = Arc::new(MoveFence::default());
+        let moving = Arc::new(AtomicBool::new(false));
+        let written = Arc::new(AtomicBool::new(false));
+        let (began, began_rx) = mpsc::channel();
+        let (finish, finish_rx) = mpsc::channel::<()>();
+        let writer = {
+            let (fence, moving, written) = (fence.clone(), moving.clone(), written.clone());
+            std::thread::spawn(move || {
+                fence.write(&moving, |move_runs| {
+                    assert!(!move_runs);
+                    began.send(()).unwrap();
+                    finish_rx.recv().unwrap();
+                    written.store(true, Ordering::SeqCst);
+                })
+            })
+        };
+        began_rx.recv().unwrap();
+        // The move starts while the screenshot is being written.
+        moving.store(true, Ordering::SeqCst);
+        let mover = {
+            let (fence, written) = (fence.clone(), written.clone());
+            std::thread::spawn(move || {
+                fence.wait_for_writes();
+                written.load(Ordering::SeqCst)
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!mover.is_finished(), "the move waits for the write");
+        finish.send(()).unwrap();
+        writer.join().unwrap();
+        assert!(mover.join().unwrap(), "the move copies only after the screenshot is written");
+        assert!(fence.write(&moving, |move_runs| move_runs), "a later write sees the move and is refused");
     }
 
     fn tiny() -> Frame {

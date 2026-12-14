@@ -4,8 +4,8 @@ use crate::types::ClipTrack;
 use std::cell::{Cell, RefCell};
 
 const NAMES: [(&str, &str); 4] = [
-    ("Hades", "Hades 1.mp4"),
-    ("Hades", "Hades 2.mp4"),
+    ("Lantern Deep", "Lantern Deep 1.mp4"),
+    ("Lantern Deep", "Lantern Deep 2.mp4"),
     ("东方", "东方 1.mp4"),
     ("东方", "东方 2.mp4"),
 ];
@@ -211,9 +211,9 @@ fn game_folders_move_and_the_library_follows() {
     .unwrap();
     moved.finish();
 
-    assert!(new.path().join("Hades").join("Hades 1.mp4").is_file());
+    assert!(new.path().join("Lantern Deep").join("Lantern Deep 1.mp4").is_file());
     assert!(new.path().join("东方").join("东方 2.mp4").is_file());
-    assert!(!old.path().join("Hades").exists(), "emptied folder removed");
+    assert!(!old.path().join("Lantern Deep").exists(), "emptied folder removed");
     assert!(!old.path().join("东方").exists());
     assert!(old.path().join("Unrelated").join("notes.txt").is_file());
     assert_rows_match_files(&library, 4);
@@ -227,8 +227,8 @@ fn game_folders_move_and_the_library_follows() {
 fn merges_into_an_existing_game_folder_but_never_overwrites() {
     let old = tempfile::tempdir().unwrap();
     let new = tempfile::tempdir().unwrap();
-    clip_file(old.path(), "Hades", "Hades 1.mp4");
-    clip_file(new.path(), "Hades", "Hades 2.mp4");
+    clip_file(old.path(), "Lantern Deep", "Lantern Deep 1.mp4");
+    clip_file(new.path(), "Lantern Deep", "Lantern Deep 2.mp4");
     let library = Library::open_in_memory().unwrap();
     let journal = MoveJournal::default();
     let pending = pending_in(old.path());
@@ -241,11 +241,11 @@ fn merges_into_an_existing_game_folder_but_never_overwrites() {
     )
     .unwrap()
     .finish();
-    assert!(new.path().join("Hades").join("Hades 1.mp4").is_file());
-    assert!(new.path().join("Hades").join("Hades 2.mp4").is_file());
+    assert!(new.path().join("Lantern Deep").join("Lantern Deep 1.mp4").is_file());
+    assert!(new.path().join("Lantern Deep").join("Lantern Deep 2.mp4").is_file());
 
     let old = tempfile::tempdir().unwrap();
-    let original = clip_file(old.path(), "Hades", "Hades 2.mp4");
+    let original = clip_file(old.path(), "Lantern Deep", "Lantern Deep 2.mp4");
     let err = move_game_folders(
         &LibraryMoves(&library),
         &journal,
@@ -264,7 +264,7 @@ fn merges_into_an_existing_game_folder_but_never_overwrites() {
 #[test]
 fn move_into_own_subfolder_is_rejected() {
     let old = tempfile::tempdir().unwrap();
-    clip_file(old.path(), "Hades", "Hades 1.mp4");
+    clip_file(old.path(), "Lantern Deep", "Lantern Deep 1.mp4");
     let library = Library::open_in_memory().unwrap();
     let inner = old.path().join("Sub");
     assert!(matches!(
@@ -575,7 +575,7 @@ fn undo_after_success_puts_everything_back() {
     assert_eq!(library.list_clips().unwrap(), before);
     assert_eq!(files_under(old.path()), 4);
     assert!(
-        !new.path().join("Hades").exists(),
+        !new.path().join("Lantern Deep").exists(),
         "created folders removed"
     );
 }
@@ -585,7 +585,7 @@ fn a_clip_saved_into_the_source_during_the_move_survives() {
     let old = tempfile::tempdir().unwrap();
     let new = tempfile::tempdir().unwrap();
     let library = library_with_clips(old.path());
-    let late = old.path().join("Hades").join("Hades 3.mp4");
+    let late = old.path().join("Lantern Deep").join("Lantern Deep 3.mp4");
     let mut ops = Faulty::new(&library, old.path());
     let late_clip = late.clone();
     let moves = Cell::new(0);
@@ -617,9 +617,9 @@ fn screenshots_move_with_their_game_folders_also_without_clips() {
     let old = tempfile::tempdir().unwrap();
     let new = tempfile::tempdir().unwrap();
     let library = library_with_clips(old.path());
-    let with_clips = clip_file(old.path(), "Hades\\Screenshots", "Hades 2026-12-14 20-01-02.png");
+    let with_clips = clip_file(old.path(), "Lantern Deep\\Screenshots", "Lantern Deep 2026-12-14 20-01-02.png");
     // A game with screenshots and no clips yet, and desktop capture's folder.
-    let only_shots = clip_file(old.path(), "Celeste\\Screenshots", "Celeste 2026-12-14 20-01-03.png");
+    let only_shots = clip_file(old.path(), "Skyward Peak\\Screenshots", "Skyward Peak 2026-12-14 20-01-03.png");
     clip_file(old.path(), "Desktop\\Screenshots", "Desktop 2026-12-14 20-01-04.png");
     // A folder that only has an empty Screenshots folder, and one of other files, stay.
     fs::create_dir_all(old.path().join("Empty").join("Screenshots")).unwrap();
@@ -638,11 +638,11 @@ fn screenshots_move_with_their_game_folders_also_without_clips() {
     .finish();
 
     let moved = |game: &str, name: &str| new.path().join(game).join("Screenshots").join(name);
-    assert!(moved("Hades", "Hades 2026-12-14 20-01-02.png").is_file());
-    assert!(moved("Celeste", "Celeste 2026-12-14 20-01-03.png").is_file());
+    assert!(moved("Lantern Deep", "Lantern Deep 2026-12-14 20-01-02.png").is_file());
+    assert!(moved("Skyward Peak", "Skyward Peak 2026-12-14 20-01-03.png").is_file());
     assert!(moved("Desktop", "Desktop 2026-12-14 20-01-04.png").is_file());
     assert!(!with_clips.exists() && !only_shots.exists());
-    assert!(!old.path().join("Celeste").exists(), "emptied folder removed");
+    assert!(!old.path().join("Skyward Peak").exists(), "emptied folder removed");
     assert!(old.path().join("Unrelated").join("notes.txt").is_file());
     assert!(old.path().join("Empty").join("Screenshots").is_dir());
     assert!(!new.path().join("Empty").exists() && !new.path().join("Unrelated").exists());
@@ -654,8 +654,8 @@ fn screenshots_move_with_their_game_folders_also_without_clips() {
 fn recorder_temp_files_are_not_moved() {
     let old = tempfile::tempdir().unwrap();
     let new = tempfile::tempdir().unwrap();
-    clip_file(old.path(), "Hades", "Hades 1.mp4");
-    let temp = clip_file(old.path(), "Hades", ".overworld-clip-1-0.tmp.mp4");
+    clip_file(old.path(), "Lantern Deep", "Lantern Deep 1.mp4");
+    let temp = clip_file(old.path(), "Lantern Deep", ".overworld-clip-1-0.tmp.mp4");
     let library = Library::open_in_memory().unwrap();
     move_game_folders(
         &LibraryMoves(&library),
@@ -667,7 +667,7 @@ fn recorder_temp_files_are_not_moved() {
     .unwrap()
     .finish();
     assert!(temp.is_file());
-    assert!(new.path().join("Hades").join("Hades 1.mp4").is_file());
+    assert!(new.path().join("Lantern Deep").join("Lantern Deep 1.mp4").is_file());
 }
 
 // ---- journal ----
@@ -677,7 +677,7 @@ fn journal_resolves_moved_files_for_the_save_flow() {
     let old = tempfile::tempdir().unwrap();
     let new = tempfile::tempdir().unwrap();
     // Saved to disk but not yet in the library when the move runs.
-    let saved = clip_file(old.path(), "Hades", "Hades 1.mp4");
+    let saved = clip_file(old.path(), "Lantern Deep", "Lantern Deep 1.mp4");
     let library = Library::open_in_memory().unwrap();
     let journal = MoveJournal::default();
     move_game_folders(
@@ -690,7 +690,7 @@ fn journal_resolves_moved_files_for_the_save_flow() {
     .unwrap()
     .finish();
     let now = journal.with_current_path(&saved, Path::to_path_buf);
-    assert_eq!(now, new.path().join("Hades").join("Hades 1.mp4"));
+    assert_eq!(now, new.path().join("Lantern Deep").join("Lantern Deep 1.mp4"));
     assert!(now.is_file());
     let untouched = old.path().join("Other").join("x.mp4");
     assert_eq!(
@@ -870,7 +870,7 @@ fn switch_success_commits_the_new_folder_and_rescans_it() {
     assert_eq!(saved.clips_dir.as_deref(), Some(new.path()));
     assert_eq!(*h.commits.borrow(), vec![new.path().to_path_buf()]);
     assert_eq!(*h.rescans.borrow(), vec![new.path().to_path_buf()]);
-    assert!(!old.path().join("Hades").exists());
+    assert!(!old.path().join("Lantern Deep").exists());
     assert!(
         journal.lock().moved.is_empty(),
         "journal cleared at the end"
@@ -968,7 +968,7 @@ fn switch_whose_settings_save_fails_undoes_the_move() {
 fn path_comparison_ignores_case() {
     assert!(same_path(Path::new(r"C:\Clips"), Path::new(r"c:\clips")));
     assert!(is_within(
-        Path::new(r"C:\Clips\Hades"),
+        Path::new(r"C:\Clips\Lantern Deep"),
         Path::new(r"C:\clips")
     ));
     assert!(!is_within(
@@ -1090,11 +1090,11 @@ fn a_crash_mid_move_is_reconciled_by_the_startup_repair() {
     let data = tempfile::tempdir().unwrap();
     let library = library_with_clips(old.path());
     let pending = pending_in(data.path());
-    let row = old.path().join("Hades").join("Hades 1.mp4");
+    let row = old.path().join("Lantern Deep").join("Lantern Deep 1.mp4");
     let before = row_at(&library, &row).unwrap();
     // The app died after this file moved and before its repoint committed.
     pending.begin_move(old.path(), new.path()).unwrap();
-    let moved_to = new.path().join("Hades").join("Hades 1.mp4");
+    let moved_to = new.path().join("Lantern Deep").join("Lantern Deep 1.mp4");
     fs::create_dir_all(moved_to.parent().unwrap()).unwrap();
     fs::rename(&row, &moved_to).unwrap();
 
@@ -1359,8 +1359,8 @@ fn a_repair_blocked_by_an_existing_row_gives_way_to_that_row() {
     let library = library_with_clips(data.path());
     let ops = LibraryMoves(&library);
     let pending = pending_in(data.path());
-    let stale = data.path().join("Hades").join("Hades 1.mp4");
-    let holder = data.path().join("Hades").join("Hades 2.mp4");
+    let stale = data.path().join("Lantern Deep").join("Lantern Deep 1.mp4");
+    let holder = data.path().join("Lantern Deep").join("Lantern Deep 2.mp4");
     let entry = PendingRepoint {
         file: holder.clone(),
         row: stale.clone(),
@@ -1441,7 +1441,7 @@ fn a_read_only_clip_moved_to_another_drive_ends_only_at_the_destination() {
     let new = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     let library = library_with_clips(old.path());
-    let source = old.path().join("Hades").join("Hades 1.mp4");
+    let source = old.path().join("Lantern Deep").join("Lantern Deep 1.mp4");
     let id = row_at(&library, &source).unwrap().id;
     set_read_only(&source, true);
     let pending = pending_in(data.path());
@@ -1456,7 +1456,7 @@ fn a_read_only_clip_moved_to_another_drive_ends_only_at_the_destination() {
         new.path(),
     );
 
-    let destination = new.path().join("Hades").join("Hades 1.mp4");
+    let destination = new.path().join("Lantern Deep").join("Lantern Deep 1.mp4");
     let ok = moved.is_ok();
     let at_destination = destination.is_file();
     let read_only_kept = at_destination && is_read_only(&destination);
@@ -1581,8 +1581,8 @@ fn deleting_a_stale_clip_never_recycles_a_file_another_clip_holds() {
     let data = tempfile::tempdir().unwrap();
     let library = library_with_clips(data.path());
     let pending = pending_in(data.path());
-    let stale = data.path().join("Hades").join("Hades 1.mp4");
-    let holder = data.path().join("Hades").join("Hades 2.mp4");
+    let stale = data.path().join("Lantern Deep").join("Lantern Deep 1.mp4");
+    let holder = data.path().join("Lantern Deep").join("Lantern Deep 2.mp4");
     // The stale row's file is missing, so deleting it touches no real Recycle Bin.
     fs::remove_file(&stale).unwrap();
     pending
@@ -1616,9 +1616,9 @@ fn a_marker_that_does_not_mention_the_clips_folder_is_ignored_and_removed() {
     let data = tempfile::tempdir().unwrap();
     let library = library_with_clips(old.path());
     let pending = pending_in(data.path());
-    let row = old.path().join("Hades").join("Hades 1.mp4");
+    let row = old.path().join("Lantern Deep").join("Lantern Deep 1.mp4");
     pending.begin_move(old.path(), new.path()).unwrap();
-    let moved_to = new.path().join("Hades").join("Hades 1.mp4");
+    let moved_to = new.path().join("Lantern Deep").join("Lantern Deep 1.mp4");
     fs::create_dir_all(moved_to.parent().unwrap()).unwrap();
     fs::rename(&row, &moved_to).unwrap();
 

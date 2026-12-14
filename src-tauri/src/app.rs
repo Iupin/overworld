@@ -160,6 +160,8 @@ pub struct AppState {
     pub mic: MicSession,
     /// An encoder probe for a newly available FFmpeg is running.
     recorder_init: AtomicBool,
+    /// Keeps screenshot writes and the start of a clips-folder move apart.
+    shot_fence: crate::screenshot::MoveFence,
 }
 
 impl AppState {
@@ -186,6 +188,7 @@ impl AppState {
             allowed_dirs: Mutex::new(std::collections::HashSet::new()),
             mic: MicSession::default(),
             recorder_init: AtomicBool::new(false),
+            shot_fence: crate::screenshot::MoveFence::default(),
         }
     }
 
@@ -207,6 +210,12 @@ impl AppState {
     /// Whether a clips-folder move is running.
     pub fn is_moving(&self) -> bool {
         self.moving.load(Ordering::SeqCst)
+    }
+
+    /// Runs a screenshot's write with whether a clips-folder move runs; a move that starts
+    /// meanwhile waits for it (see `screenshot::MoveFence`).
+    pub fn screenshot_write<T>(&self, write: impl FnOnce(bool) -> T) -> T {
+        self.shot_fence.write(&self.moving, write)
     }
 }
 
@@ -1447,6 +1456,9 @@ pub fn move_clips_dir(app: &AppHandle, new_dir: PathBuf, move_files: bool) -> Re
         return Err(move_busy());
     }
     let _moving = MoveInProgress(&state.moving);
+    // A screenshot being written into the old folder now is finished first; later ones are
+    // refused while the move runs.
+    state.shot_fence.wait_for_writes();
     // Waits for a rescan in progress; rescans started from now on are skipped.
     let _no_rescans = lock(&state.scan_or_move);
 
