@@ -46,6 +46,9 @@ export function formatEta(etaS: number | null): string | null {
 //   [export-unchanged]                   nothing to export
 //   [export-kept-as-new] [clip <id>]     replacing, the original could not go to the Recycle
 //                                        Bin: the edit was kept as new clip <id> (not a failure)
+/** How often a cancel is asked again while the export request is still unanswered. */
+const CANCEL_RETRY_MS = 100;
+
 const isCancelledError = (e: unknown) => hasErrorMarker(e, "export-cancelled");
 const isBusy = (e: unknown) => hasErrorMarker(e, "export-busy");
 const isUnchangedError = (e: unknown) => hasErrorMarker(e, "export-unchanged");
@@ -64,18 +67,21 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
   const cancelled = useRef(false);
   /** An export is under way (from the click to its end): a second start is ignored. */
   const starting = useRef(false);
+  /** The export request is with the backend (sent, not yet answered). */
+  const inFlight = useRef(false);
   const mounted = useRef(true);
   const nameRef = useRef<HTMLInputElement>(null);
   const submitRef = useRef<HTMLButtonElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
   const keptRef = useRef<HTMLButtonElement>(null);
   const wasRunning = useRef(false);
-  useEffect(
-    () => () => {
+  // Set again on every mount: StrictMode (development) unmounts and remounts once.
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
       mounted.current = false;
-    },
-    [],
-  );
+    };
+  }, []);
 
   const cleaned = cleanFileName(name.trim());
   const state = store.getState();
@@ -127,7 +133,10 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
         releasePreviewSource(store);
         released = true;
       }
-      const result = await exportEdit(selectProject(store.getState()), trimmed, replace);
+      inFlight.current = true;
+      const result = await exportEdit(selectProject(store.getState()), trimmed, replace).finally(() => {
+        inFlight.current = false;
+      });
       if (!mounted.current) return;
       onExported(result, { replaced: replace });
     } catch (err) {
@@ -161,9 +170,18 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
   function cancel() {
     cancelled.current = true;
     setPhase("cancelling");
-    cancelEditorExport().catch((err) => {
-      if (mounted.current) setError({ title: "Could not cancel", message: errorMessage(err) });
-    });
+    // The backend cancels only an export that is running: one asked for a moment ago may not
+    // have started yet. Ask again until the request is answered (an export ends it).
+    const ask = () => {
+      cancelEditorExport()
+        .then(() => {
+          if (inFlight.current) window.setTimeout(() => inFlight.current && ask(), CANCEL_RETRY_MS);
+        })
+        .catch((err) => {
+          if (mounted.current) setError({ title: "Could not cancel", message: errorMessage(err) });
+        });
+    };
+    ask();
   }
 
   const running = phase === "running" || phase === "cancelling";

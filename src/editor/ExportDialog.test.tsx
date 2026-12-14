@@ -1,3 +1,4 @@
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -170,6 +171,27 @@ describe("Export dialog", () => {
     expect(onExported).toHaveBeenCalledWith(result, { replaced: false });
   });
 
+  it("exports under StrictMode too (its effects run twice in development)", async () => {
+    let finish!: (c: Clip) => void;
+    vi.mocked(exportEdit).mockReturnValue(new Promise((r) => (finish = r)));
+    const onExported = vi.fn();
+    render(
+      <StrictMode>
+        <Editor clip={clip} onClose={() => {}} onExported={onExported} />
+      </StrictMode>,
+    );
+    await screen.findByRole("group", { name: "Playback" });
+    await userEvent.click(screen.getByRole("button", { name: "Export" }));
+    const dialog = screen.getByRole("dialog", { name: "Export the edit" });
+    await userEvent.click(within(dialog).getByRole("button", { name: "Export" }));
+    await waitFor(() => expect(exportEdit).toHaveBeenCalledTimes(1));
+    act(() => progress?.({ clipId: 7, fraction: 0.5, etaS: null }));
+    expect(within(dialog).getByRole("progressbar")).toHaveAttribute("aria-valuenow", "50");
+    const result = { ...clip, id: 8 };
+    await act(async () => finish(result));
+    expect(onExported).toHaveBeenCalledWith(result, { replaced: false });
+  });
+
   it("shows a failure inline and leaves the project as it was", async () => {
     vi.mocked(exportEdit).mockRejectedValue({ kind: "ffmpeg", message: "The encoder could not start." });
     const { dialog, onExported } = await openDialog();
@@ -211,15 +233,18 @@ describe("Export dialog", () => {
     await waitFor(() => expect(onExported).toHaveBeenCalledWith(expect.objectContaining({ id: 7 }), { replaced: true }));
   });
 
-  it("says a draft was restored; Discard changes there asks first", async () => {
+  it("says a draft was restored; one Discard changes (next to it) asks first", async () => {
     render(<Editor clip={clip} onClose={() => {}} />);
     await screen.findByRole("group", { name: "Playback" });
     const notice = screen.getByText("Draft restored").closest("[role=status]") as HTMLElement;
-    await userEvent.click(within(notice).getByRole("button", { name: "Discard changes" }));
+    // The notice only tells; the header's own button discards (never two of the same side by side).
+    expect(within(notice).queryByRole("button", { name: "Discard changes" })).not.toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "Discard changes" })).toHaveLength(1);
+    await userEvent.click(screen.getByRole("button", { name: "Discard changes" }));
     const confirm = screen.getByRole("alertdialog", { name: "Discard your changes?" });
     await userEvent.click(within(confirm).getByRole("button", { name: "Keep editing" }));
     expect(screen.getByText("/ 0:20.00")).toBeInTheDocument();
-    await userEvent.click(within(notice).getByRole("button", { name: "Discard changes" }));
+    await userEvent.click(screen.getByRole("button", { name: "Discard changes" }));
     await userEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Discard changes" }));
     expect(screen.getByText("/ 0:30.00")).toBeInTheDocument();
     expect(screen.queryByText("Draft restored")).not.toBeInTheDocument();
@@ -299,6 +324,37 @@ describe("Export dialog", () => {
     expect(document.querySelector("video")?.getAttribute("src")).toContain("asset.localhost"); // never released
     // back to the form, focus on the Export button
     expect(within(dialog).getByRole("button", { name: "Export and replace" })).toHaveFocus();
+  });
+
+  it("Cancel just after the export was asked for (before the backend runs it) still stops it", async () => {
+    // The backend only cancels an export that is running; this one registers a moment later.
+    let running = false;
+    let fail!: (e: unknown) => void;
+    let succeed!: (c: Clip) => void;
+    vi.mocked(exportEdit).mockImplementation(
+      () =>
+        new Promise<Clip>((resolve, reject) => {
+          fail = reject;
+          succeed = resolve;
+          setTimeout(() => (running = true), 150);
+        }),
+    );
+    vi.mocked(cancelEditorExport).mockImplementation(async () => {
+      if (running) fail({ kind: "invalidInput", message: "[export-cancelled] The export was cancelled." });
+    });
+    const { dialog, onExported } = await openDialog();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Export" }));
+    await waitFor(() => expect(exportEdit).toHaveBeenCalled());
+    await userEvent.click(within(dialog).getByRole("button", { name: "Cancel export" }));
+    await waitFor(() => expect(within(dialog).getByRole("status")).toHaveTextContent("Export cancelled. Nothing was changed."), {
+      timeout: 2000,
+    });
+    expect(onExported).not.toHaveBeenCalled();
+    // no more cancels once the export has ended
+    const calls = vi.mocked(cancelEditorExport).mock.calls.length;
+    await act(() => new Promise((r) => setTimeout(r, 400)));
+    expect(vi.mocked(cancelEditorExport).mock.calls.length).toBe(calls);
+    void succeed;
   });
 
   it("a double-click on Export starts one export and cannot cancel it", async () => {
