@@ -1,60 +1,1334 @@
 {
-  "about": "Shared test vectors for the clip editor's maths (docs/superpowers/specs/2026-12-14-clip-editor-design.md). Times in seconds. 'mapping' cases hold in both directions: sourceToTimeline(segments, sourceT) == timelineT and timelineToSource(segments, timelineT) == sourceT; a time at a cut belongs to the later segment's start. 'sourceToTimeline' and 'timelineToSource' hold in the one direction named (gaps, cuts approached from the earlier segment, times outside the result). 'zoom' gives the view at SOURCE time t (centre clamped for the scale): between keyframes a.t <= t < b.t interpolate a..b; at a keyframe's own time that keyframe applies, and of two keyframes at the same time the LATER one (in array order) applies from that time (same rule as a cut: a time on a boundary belongs to what follows). 'length' gives the total timeline length. Compare with a tolerance of 1e-9.",
+  "about": "Shared test vectors for the clip editor's maths (docs/superpowers/specs/2026-12-14-clip-editor-design.md). Times in seconds. 'mapping' cases hold in both directions: sourceToTimeline(segments, sourceT) == timelineT and timelineToSource(segments, timelineT) == sourceT; a time at a cut belongs to the later segment's start. 'sourceToTimeline' and 'timelineToSource' hold in the one direction named (gaps, cuts approached from the earlier segment, times outside the result). 'zoom' gives the view at SOURCE time t (centre clamped for the scale): between keyframes a.t <= t < b.t interpolate a..b; at a keyframe's own time that keyframe applies, and of two keyframes at the same time the LATER one (in array order) applies from that time (same rule as a cut: a time on a boundary belongs to what follows). 'length' gives the total timeline length. Compare with a tolerance of 1e-9. 'unchanged' says whether a project changes nothing (Export is refused/disabled for it), for a clip of durationS whose tracks are those listed in audio: unchanged iff (1) exactly one segment, with |start| <= 0.001 s, |end - durationS| <= 0.001 s and speed exactly 1 (within 1e-9); (2) no keyframe zooms in: every keyframe has scale <= 1 + 1e-9 (keyframes at scale 1, wherever their centre, have no visible effect and do not count); (3) every track is included with gainDb exactly 0 (within 1e-9). Anything else is a change.",
   "mapping": [
-    { "segments": [{ "id": "a", "start": 0, "end": 2, "speed": 1 }, { "id": "b", "start": 3, "end": 5, "speed": 2 }, { "id": "c", "start": 6, "end": 7, "speed": 0.5 }], "sourceT": 0, "timelineT": 0 },
-    { "segments": [{ "id": "a", "start": 0, "end": 2, "speed": 1 }, { "id": "b", "start": 3, "end": 5, "speed": 2 }, { "id": "c", "start": 6, "end": 7, "speed": 0.5 }], "sourceT": 1, "timelineT": 1 },
-    { "segments": [{ "id": "a", "start": 0, "end": 2, "speed": 1 }, { "id": "b", "start": 3, "end": 5, "speed": 2 }, { "id": "c", "start": 6, "end": 7, "speed": 0.5 }], "sourceT": 3, "timelineT": 2 },
-    { "segments": [{ "id": "a", "start": 0, "end": 2, "speed": 1 }, { "id": "b", "start": 3, "end": 5, "speed": 2 }, { "id": "c", "start": 6, "end": 7, "speed": 0.5 }], "sourceT": 4, "timelineT": 2.5 },
-    { "segments": [{ "id": "a", "start": 0, "end": 2, "speed": 1 }, { "id": "b", "start": 3, "end": 5, "speed": 2 }, { "id": "c", "start": 6, "end": 7, "speed": 0.5 }], "sourceT": 6, "timelineT": 3 },
-    { "segments": [{ "id": "a", "start": 0, "end": 2, "speed": 1 }, { "id": "b", "start": 3, "end": 5, "speed": 2 }, { "id": "c", "start": 6, "end": 7, "speed": 0.5 }], "sourceT": 6.5, "timelineT": 4 },
-    { "segments": [{ "id": "a", "start": 0, "end": 2, "speed": 1 }, { "id": "b", "start": 3, "end": 5, "speed": 2 }, { "id": "c", "start": 6, "end": 7, "speed": 0.5 }], "sourceT": 7, "timelineT": 5 },
-    { "segments": [{ "id": "a", "start": 1, "end": 3, "speed": 0.25 }, { "id": "b", "start": 3, "end": 4, "speed": 4 }], "sourceT": 1, "timelineT": 0 },
-    { "segments": [{ "id": "a", "start": 1, "end": 3, "speed": 0.25 }, { "id": "b", "start": 3, "end": 4, "speed": 4 }], "sourceT": 2, "timelineT": 4 },
-    { "segments": [{ "id": "a", "start": 1, "end": 3, "speed": 0.25 }, { "id": "b", "start": 3, "end": 4, "speed": 4 }], "sourceT": 3, "timelineT": 8 },
-    { "segments": [{ "id": "a", "start": 1, "end": 3, "speed": 0.25 }, { "id": "b", "start": 3, "end": 4, "speed": 4 }], "sourceT": 3.5, "timelineT": 8.125 },
-    { "segments": [{ "id": "a", "start": 1, "end": 3, "speed": 0.25 }, { "id": "b", "start": 3, "end": 4, "speed": 4 }], "sourceT": 4, "timelineT": 8.25 },
-    { "segments": [{ "id": "a", "start": 10, "end": 20, "speed": 1 }], "sourceT": 15, "timelineT": 5 },
-    { "segments": [{ "id": "a", "start": 0, "end": 1, "speed": 4 }], "sourceT": 0.5, "timelineT": 0.125 },
-    { "segments": [{ "id": "a", "start": 0.5, "end": 1.5, "speed": 0.5 }, { "id": "b", "start": 2, "end": 2.5, "speed": 1 }, { "id": "c", "start": 4, "end": 8, "speed": 4 }], "sourceT": 1, "timelineT": 1 },
-    { "segments": [{ "id": "a", "start": 0.5, "end": 1.5, "speed": 0.5 }, { "id": "b", "start": 2, "end": 2.5, "speed": 1 }, { "id": "c", "start": 4, "end": 8, "speed": 4 }], "sourceT": 2, "timelineT": 2 },
-    { "segments": [{ "id": "a", "start": 0.5, "end": 1.5, "speed": 0.5 }, { "id": "b", "start": 2, "end": 2.5, "speed": 1 }, { "id": "c", "start": 4, "end": 8, "speed": 4 }], "sourceT": 2.25, "timelineT": 2.25 },
-    { "segments": [{ "id": "a", "start": 0.5, "end": 1.5, "speed": 0.5 }, { "id": "b", "start": 2, "end": 2.5, "speed": 1 }, { "id": "c", "start": 4, "end": 8, "speed": 4 }], "sourceT": 6, "timelineT": 3 }
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 2,
+          "speed": 1
+        },
+        {
+          "id": "b",
+          "start": 3,
+          "end": 5,
+          "speed": 2
+        },
+        {
+          "id": "c",
+          "start": 6,
+          "end": 7,
+          "speed": 0.5
+        }
+      ],
+      "sourceT": 0,
+      "timelineT": 0
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 2,
+          "speed": 1
+        },
+        {
+          "id": "b",
+          "start": 3,
+          "end": 5,
+          "speed": 2
+        },
+        {
+          "id": "c",
+          "start": 6,
+          "end": 7,
+          "speed": 0.5
+        }
+      ],
+      "sourceT": 1,
+      "timelineT": 1
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 2,
+          "speed": 1
+        },
+        {
+          "id": "b",
+          "start": 3,
+          "end": 5,
+          "speed": 2
+        },
+        {
+          "id": "c",
+          "start": 6,
+          "end": 7,
+          "speed": 0.5
+        }
+      ],
+      "sourceT": 3,
+      "timelineT": 2
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 2,
+          "speed": 1
+        },
+        {
+          "id": "b",
+          "start": 3,
+          "end": 5,
+          "speed": 2
+        },
+        {
+          "id": "c",
+          "start": 6,
+          "end": 7,
+          "speed": 0.5
+        }
+      ],
+      "sourceT": 4,
+      "timelineT": 2.5
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 2,
+          "speed": 1
+        },
+        {
+          "id": "b",
+          "start": 3,
+          "end": 5,
+          "speed": 2
+        },
+        {
+          "id": "c",
+          "start": 6,
+          "end": 7,
+          "speed": 0.5
+        }
+      ],
+      "sourceT": 6,
+      "timelineT": 3
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 2,
+          "speed": 1
+        },
+        {
+          "id": "b",
+          "start": 3,
+          "end": 5,
+          "speed": 2
+        },
+        {
+          "id": "c",
+          "start": 6,
+          "end": 7,
+          "speed": 0.5
+        }
+      ],
+      "sourceT": 6.5,
+      "timelineT": 4
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 2,
+          "speed": 1
+        },
+        {
+          "id": "b",
+          "start": 3,
+          "end": 5,
+          "speed": 2
+        },
+        {
+          "id": "c",
+          "start": 6,
+          "end": 7,
+          "speed": 0.5
+        }
+      ],
+      "sourceT": 7,
+      "timelineT": 5
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 1,
+          "end": 3,
+          "speed": 0.25
+        },
+        {
+          "id": "b",
+          "start": 3,
+          "end": 4,
+          "speed": 4
+        }
+      ],
+      "sourceT": 1,
+      "timelineT": 0
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 1,
+          "end": 3,
+          "speed": 0.25
+        },
+        {
+          "id": "b",
+          "start": 3,
+          "end": 4,
+          "speed": 4
+        }
+      ],
+      "sourceT": 2,
+      "timelineT": 4
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 1,
+          "end": 3,
+          "speed": 0.25
+        },
+        {
+          "id": "b",
+          "start": 3,
+          "end": 4,
+          "speed": 4
+        }
+      ],
+      "sourceT": 3,
+      "timelineT": 8
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 1,
+          "end": 3,
+          "speed": 0.25
+        },
+        {
+          "id": "b",
+          "start": 3,
+          "end": 4,
+          "speed": 4
+        }
+      ],
+      "sourceT": 3.5,
+      "timelineT": 8.125
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 1,
+          "end": 3,
+          "speed": 0.25
+        },
+        {
+          "id": "b",
+          "start": 3,
+          "end": 4,
+          "speed": 4
+        }
+      ],
+      "sourceT": 4,
+      "timelineT": 8.25
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 10,
+          "end": 20,
+          "speed": 1
+        }
+      ],
+      "sourceT": 15,
+      "timelineT": 5
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 1,
+          "speed": 4
+        }
+      ],
+      "sourceT": 0.5,
+      "timelineT": 0.125
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 0.5,
+          "end": 1.5,
+          "speed": 0.5
+        },
+        {
+          "id": "b",
+          "start": 2,
+          "end": 2.5,
+          "speed": 1
+        },
+        {
+          "id": "c",
+          "start": 4,
+          "end": 8,
+          "speed": 4
+        }
+      ],
+      "sourceT": 1,
+      "timelineT": 1
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 0.5,
+          "end": 1.5,
+          "speed": 0.5
+        },
+        {
+          "id": "b",
+          "start": 2,
+          "end": 2.5,
+          "speed": 1
+        },
+        {
+          "id": "c",
+          "start": 4,
+          "end": 8,
+          "speed": 4
+        }
+      ],
+      "sourceT": 2,
+      "timelineT": 2
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 0.5,
+          "end": 1.5,
+          "speed": 0.5
+        },
+        {
+          "id": "b",
+          "start": 2,
+          "end": 2.5,
+          "speed": 1
+        },
+        {
+          "id": "c",
+          "start": 4,
+          "end": 8,
+          "speed": 4
+        }
+      ],
+      "sourceT": 2.25,
+      "timelineT": 2.25
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 0.5,
+          "end": 1.5,
+          "speed": 0.5
+        },
+        {
+          "id": "b",
+          "start": 2,
+          "end": 2.5,
+          "speed": 1
+        },
+        {
+          "id": "c",
+          "start": 4,
+          "end": 8,
+          "speed": 4
+        }
+      ],
+      "sourceT": 6,
+      "timelineT": 3
+    }
   ],
   "sourceToTimeline": [
-    { "segments": [{ "id": "a", "start": 0, "end": 2, "speed": 1 }, { "id": "b", "start": 3, "end": 5, "speed": 2 }, { "id": "c", "start": 6, "end": 7, "speed": 0.5 }], "sourceT": 2, "timelineT": 2 },
-    { "segments": [{ "id": "a", "start": 0, "end": 2, "speed": 1 }, { "id": "b", "start": 3, "end": 5, "speed": 2 }, { "id": "c", "start": 6, "end": 7, "speed": 0.5 }], "sourceT": 2.5, "timelineT": 2 },
-    { "segments": [{ "id": "a", "start": 0, "end": 2, "speed": 1 }, { "id": "b", "start": 3, "end": 5, "speed": 2 }, { "id": "c", "start": 6, "end": 7, "speed": 0.5 }], "sourceT": -1, "timelineT": 0 },
-    { "segments": [{ "id": "a", "start": 0, "end": 2, "speed": 1 }, { "id": "b", "start": 3, "end": 5, "speed": 2 }, { "id": "c", "start": 6, "end": 7, "speed": 0.5 }], "sourceT": 9, "timelineT": 5 },
-    { "segments": [{ "id": "a", "start": 10, "end": 20, "speed": 1 }], "sourceT": 4, "timelineT": 0 }
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 2,
+          "speed": 1
+        },
+        {
+          "id": "b",
+          "start": 3,
+          "end": 5,
+          "speed": 2
+        },
+        {
+          "id": "c",
+          "start": 6,
+          "end": 7,
+          "speed": 0.5
+        }
+      ],
+      "sourceT": 2,
+      "timelineT": 2
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 2,
+          "speed": 1
+        },
+        {
+          "id": "b",
+          "start": 3,
+          "end": 5,
+          "speed": 2
+        },
+        {
+          "id": "c",
+          "start": 6,
+          "end": 7,
+          "speed": 0.5
+        }
+      ],
+      "sourceT": 2.5,
+      "timelineT": 2
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 2,
+          "speed": 1
+        },
+        {
+          "id": "b",
+          "start": 3,
+          "end": 5,
+          "speed": 2
+        },
+        {
+          "id": "c",
+          "start": 6,
+          "end": 7,
+          "speed": 0.5
+        }
+      ],
+      "sourceT": -1,
+      "timelineT": 0
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 2,
+          "speed": 1
+        },
+        {
+          "id": "b",
+          "start": 3,
+          "end": 5,
+          "speed": 2
+        },
+        {
+          "id": "c",
+          "start": 6,
+          "end": 7,
+          "speed": 0.5
+        }
+      ],
+      "sourceT": 9,
+      "timelineT": 5
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 10,
+          "end": 20,
+          "speed": 1
+        }
+      ],
+      "sourceT": 4,
+      "timelineT": 0
+    }
   ],
   "timelineToSource": [
-    { "segments": [{ "id": "a", "start": 0, "end": 2, "speed": 1 }, { "id": "b", "start": 3, "end": 5, "speed": 2 }, { "id": "c", "start": 6, "end": 7, "speed": 0.5 }], "sourceT": 0, "timelineT": -1 },
-    { "segments": [{ "id": "a", "start": 0, "end": 2, "speed": 1 }, { "id": "b", "start": 3, "end": 5, "speed": 2 }, { "id": "c", "start": 6, "end": 7, "speed": 0.5 }], "sourceT": 7, "timelineT": 9 },
-    { "segments": [{ "id": "a", "start": 10, "end": 20, "speed": 1 }], "sourceT": 10, "timelineT": -0.5 }
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 2,
+          "speed": 1
+        },
+        {
+          "id": "b",
+          "start": 3,
+          "end": 5,
+          "speed": 2
+        },
+        {
+          "id": "c",
+          "start": 6,
+          "end": 7,
+          "speed": 0.5
+        }
+      ],
+      "sourceT": 0,
+      "timelineT": -1
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 2,
+          "speed": 1
+        },
+        {
+          "id": "b",
+          "start": 3,
+          "end": 5,
+          "speed": 2
+        },
+        {
+          "id": "c",
+          "start": 6,
+          "end": 7,
+          "speed": 0.5
+        }
+      ],
+      "sourceT": 7,
+      "timelineT": 9
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 10,
+          "end": 20,
+          "speed": 1
+        }
+      ],
+      "sourceT": 10,
+      "timelineT": -0.5
+    }
   ],
   "zoom": [
-    { "keyframes": [{ "id": "k1", "t": 2, "scale": 1, "cx": 0.5, "cy": 0.5 }, { "id": "k2", "t": 4, "scale": 3, "cx": 0.8, "cy": 0.2 }], "t": 0, "scale": 1, "cx": 0.5, "cy": 0.5 },
-    { "keyframes": [{ "id": "k1", "t": 2, "scale": 1, "cx": 0.5, "cy": 0.5 }, { "id": "k2", "t": 4, "scale": 3, "cx": 0.8, "cy": 0.2 }], "t": 2, "scale": 1, "cx": 0.5, "cy": 0.5 },
-    { "keyframes": [{ "id": "k1", "t": 2, "scale": 1, "cx": 0.5, "cy": 0.5 }, { "id": "k2", "t": 4, "scale": 3, "cx": 0.8, "cy": 0.2 }], "t": 3, "scale": 2, "cx": 0.65, "cy": 0.35 },
-    { "keyframes": [{ "id": "k1", "t": 2, "scale": 1, "cx": 0.5, "cy": 0.5 }, { "id": "k2", "t": 4, "scale": 3, "cx": 0.8, "cy": 0.2 }], "t": 4, "scale": 3, "cx": 0.8, "cy": 0.2 },
-    { "keyframes": [{ "id": "k1", "t": 2, "scale": 1, "cx": 0.5, "cy": 0.5 }, { "id": "k2", "t": 4, "scale": 3, "cx": 0.8, "cy": 0.2 }], "t": 10, "scale": 3, "cx": 0.8, "cy": 0.2 },
-    { "keyframes": [{ "id": "k1", "t": 0, "scale": 1, "cx": 0.5, "cy": 0.5 }, { "id": "k2", "t": 2, "scale": 4, "cx": 0.125, "cy": 0.875 }], "t": 1, "scale": 2.5, "cx": 0.3125, "cy": 0.6875 },
-    { "keyframes": [{ "id": "k1", "t": 0, "scale": 1, "cx": 0.5, "cy": 0.5 }, { "id": "k2", "t": 2, "scale": 4, "cx": 0.125, "cy": 0.875 }], "t": 2, "scale": 4, "cx": 0.125, "cy": 0.875 },
-    { "keyframes": [{ "id": "k1", "t": 1, "scale": 1, "cx": 0.5, "cy": 0.5 }, { "id": "k2", "t": 1, "scale": 2, "cx": 0.25, "cy": 0.25 }, { "id": "k3", "t": 3, "scale": 2, "cx": 0.75, "cy": 0.75 }], "t": 1, "scale": 2, "cx": 0.25, "cy": 0.25 },
-    { "keyframes": [{ "id": "k1", "t": 1, "scale": 1, "cx": 0.5, "cy": 0.5 }, { "id": "k2", "t": 1, "scale": 2, "cx": 0.25, "cy": 0.25 }, { "id": "k3", "t": 3, "scale": 2, "cx": 0.75, "cy": 0.75 }], "t": 0.5, "scale": 1, "cx": 0.5, "cy": 0.5 },
-    { "keyframes": [{ "id": "k1", "t": 1, "scale": 1, "cx": 0.5, "cy": 0.5 }, { "id": "k2", "t": 1, "scale": 2, "cx": 0.25, "cy": 0.25 }, { "id": "k3", "t": 3, "scale": 2, "cx": 0.75, "cy": 0.75 }], "t": 2, "scale": 2, "cx": 0.5, "cy": 0.5 },
-    { "keyframes": [], "t": 5, "scale": 1, "cx": 0.5, "cy": 0.5 },
-    { "keyframes": [{ "id": "k1", "t": 5, "scale": 2, "cx": 0.25, "cy": 0.75 }], "t": 0, "scale": 2, "cx": 0.25, "cy": 0.75 }
+    {
+      "keyframes": [
+        {
+          "id": "k1",
+          "t": 2,
+          "scale": 1,
+          "cx": 0.5,
+          "cy": 0.5
+        },
+        {
+          "id": "k2",
+          "t": 4,
+          "scale": 3,
+          "cx": 0.8,
+          "cy": 0.2
+        }
+      ],
+      "t": 0,
+      "scale": 1,
+      "cx": 0.5,
+      "cy": 0.5
+    },
+    {
+      "keyframes": [
+        {
+          "id": "k1",
+          "t": 2,
+          "scale": 1,
+          "cx": 0.5,
+          "cy": 0.5
+        },
+        {
+          "id": "k2",
+          "t": 4,
+          "scale": 3,
+          "cx": 0.8,
+          "cy": 0.2
+        }
+      ],
+      "t": 2,
+      "scale": 1,
+      "cx": 0.5,
+      "cy": 0.5
+    },
+    {
+      "keyframes": [
+        {
+          "id": "k1",
+          "t": 2,
+          "scale": 1,
+          "cx": 0.5,
+          "cy": 0.5
+        },
+        {
+          "id": "k2",
+          "t": 4,
+          "scale": 3,
+          "cx": 0.8,
+          "cy": 0.2
+        }
+      ],
+      "t": 3,
+      "scale": 2,
+      "cx": 0.65,
+      "cy": 0.35
+    },
+    {
+      "keyframes": [
+        {
+          "id": "k1",
+          "t": 2,
+          "scale": 1,
+          "cx": 0.5,
+          "cy": 0.5
+        },
+        {
+          "id": "k2",
+          "t": 4,
+          "scale": 3,
+          "cx": 0.8,
+          "cy": 0.2
+        }
+      ],
+      "t": 4,
+      "scale": 3,
+      "cx": 0.8,
+      "cy": 0.2
+    },
+    {
+      "keyframes": [
+        {
+          "id": "k1",
+          "t": 2,
+          "scale": 1,
+          "cx": 0.5,
+          "cy": 0.5
+        },
+        {
+          "id": "k2",
+          "t": 4,
+          "scale": 3,
+          "cx": 0.8,
+          "cy": 0.2
+        }
+      ],
+      "t": 10,
+      "scale": 3,
+      "cx": 0.8,
+      "cy": 0.2
+    },
+    {
+      "keyframes": [
+        {
+          "id": "k1",
+          "t": 0,
+          "scale": 1,
+          "cx": 0.5,
+          "cy": 0.5
+        },
+        {
+          "id": "k2",
+          "t": 2,
+          "scale": 4,
+          "cx": 0.125,
+          "cy": 0.875
+        }
+      ],
+      "t": 1,
+      "scale": 2.5,
+      "cx": 0.3125,
+      "cy": 0.6875
+    },
+    {
+      "keyframes": [
+        {
+          "id": "k1",
+          "t": 0,
+          "scale": 1,
+          "cx": 0.5,
+          "cy": 0.5
+        },
+        {
+          "id": "k2",
+          "t": 2,
+          "scale": 4,
+          "cx": 0.125,
+          "cy": 0.875
+        }
+      ],
+      "t": 2,
+      "scale": 4,
+      "cx": 0.125,
+      "cy": 0.875
+    },
+    {
+      "keyframes": [
+        {
+          "id": "k1",
+          "t": 1,
+          "scale": 1,
+          "cx": 0.5,
+          "cy": 0.5
+        },
+        {
+          "id": "k2",
+          "t": 1,
+          "scale": 2,
+          "cx": 0.25,
+          "cy": 0.25
+        },
+        {
+          "id": "k3",
+          "t": 3,
+          "scale": 2,
+          "cx": 0.75,
+          "cy": 0.75
+        }
+      ],
+      "t": 1,
+      "scale": 2,
+      "cx": 0.25,
+      "cy": 0.25
+    },
+    {
+      "keyframes": [
+        {
+          "id": "k1",
+          "t": 1,
+          "scale": 1,
+          "cx": 0.5,
+          "cy": 0.5
+        },
+        {
+          "id": "k2",
+          "t": 1,
+          "scale": 2,
+          "cx": 0.25,
+          "cy": 0.25
+        },
+        {
+          "id": "k3",
+          "t": 3,
+          "scale": 2,
+          "cx": 0.75,
+          "cy": 0.75
+        }
+      ],
+      "t": 0.5,
+      "scale": 1,
+      "cx": 0.5,
+      "cy": 0.5
+    },
+    {
+      "keyframes": [
+        {
+          "id": "k1",
+          "t": 1,
+          "scale": 1,
+          "cx": 0.5,
+          "cy": 0.5
+        },
+        {
+          "id": "k2",
+          "t": 1,
+          "scale": 2,
+          "cx": 0.25,
+          "cy": 0.25
+        },
+        {
+          "id": "k3",
+          "t": 3,
+          "scale": 2,
+          "cx": 0.75,
+          "cy": 0.75
+        }
+      ],
+      "t": 2,
+      "scale": 2,
+      "cx": 0.5,
+      "cy": 0.5
+    },
+    {
+      "keyframes": [],
+      "t": 5,
+      "scale": 1,
+      "cx": 0.5,
+      "cy": 0.5
+    },
+    {
+      "keyframes": [
+        {
+          "id": "k1",
+          "t": 5,
+          "scale": 2,
+          "cx": 0.25,
+          "cy": 0.75
+        }
+      ],
+      "t": 0,
+      "scale": 2,
+      "cx": 0.25,
+      "cy": 0.75
+    }
   ],
   "length": [
-    { "segments": [{ "id": "a", "start": 0, "end": 30, "speed": 1 }], "total": 30 },
-    { "segments": [{ "id": "a", "start": 0, "end": 2, "speed": 1 }, { "id": "b", "start": 3, "end": 5, "speed": 2 }, { "id": "c", "start": 6, "end": 7, "speed": 0.5 }], "total": 5 },
-    { "segments": [{ "id": "a", "start": 0, "end": 1, "speed": 4 }], "total": 0.25 },
-    { "segments": [{ "id": "a", "start": 0, "end": 1, "speed": 0.25 }], "total": 4 },
-    { "segments": [{ "id": "a", "start": 1, "end": 3, "speed": 0.25 }, { "id": "b", "start": 3, "end": 4, "speed": 4 }], "total": 8.25 },
-    { "segments": [{ "id": "a", "start": 0, "end": 10, "speed": 2 }, { "id": "b", "start": 10, "end": 20, "speed": 0.5 }], "total": 25 },
-    { "segments": [{ "id": "a", "start": 0, "end": 0.1, "speed": 4 }], "total": 0.025 },
-    { "segments": [{ "id": "a", "start": 0.5, "end": 1.5, "speed": 0.5 }, { "id": "b", "start": 2, "end": 2.5, "speed": 1 }, { "id": "c", "start": 4, "end": 8, "speed": 4 }], "total": 3.5 },
-    { "segments": [{ "id": "a", "start": 0, "end": 1, "speed": 1 }, { "id": "b", "start": 5, "end": 6, "speed": 1 }, { "id": "c", "start": 9, "end": 10, "speed": 1 }], "total": 3 }
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 30,
+          "speed": 1
+        }
+      ],
+      "total": 30
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 2,
+          "speed": 1
+        },
+        {
+          "id": "b",
+          "start": 3,
+          "end": 5,
+          "speed": 2
+        },
+        {
+          "id": "c",
+          "start": 6,
+          "end": 7,
+          "speed": 0.5
+        }
+      ],
+      "total": 5
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 1,
+          "speed": 4
+        }
+      ],
+      "total": 0.25
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 1,
+          "speed": 0.25
+        }
+      ],
+      "total": 4
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 1,
+          "end": 3,
+          "speed": 0.25
+        },
+        {
+          "id": "b",
+          "start": 3,
+          "end": 4,
+          "speed": 4
+        }
+      ],
+      "total": 8.25
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 10,
+          "speed": 2
+        },
+        {
+          "id": "b",
+          "start": 10,
+          "end": 20,
+          "speed": 0.5
+        }
+      ],
+      "total": 25
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 0.1,
+          "speed": 4
+        }
+      ],
+      "total": 0.025
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 0.5,
+          "end": 1.5,
+          "speed": 0.5
+        },
+        {
+          "id": "b",
+          "start": 2,
+          "end": 2.5,
+          "speed": 1
+        },
+        {
+          "id": "c",
+          "start": 4,
+          "end": 8,
+          "speed": 4
+        }
+      ],
+      "total": 3.5
+    },
+    {
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 1,
+          "speed": 1
+        },
+        {
+          "id": "b",
+          "start": 5,
+          "end": 6,
+          "speed": 1
+        },
+        {
+          "id": "c",
+          "start": 9,
+          "end": 10,
+          "speed": 1
+        }
+      ],
+      "total": 3
+    }
+  ],
+  "unchanged": [
+    {
+      "name": "untouched",
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 30,
+          "speed": 1
+        }
+      ],
+      "zoom": [],
+      "audio": [
+        {
+          "index": 1,
+          "included": true,
+          "gainDb": 0
+        },
+        {
+          "index": 2,
+          "included": true,
+          "gainDb": 0
+        }
+      ],
+      "durationS": 30,
+      "unchanged": true
+    },
+    {
+      "name": "end within 1 ms",
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 29.9995,
+          "speed": 1
+        }
+      ],
+      "zoom": [],
+      "audio": [
+        {
+          "index": 1,
+          "included": true,
+          "gainDb": 0
+        },
+        {
+          "index": 2,
+          "included": true,
+          "gainDb": 0
+        }
+      ],
+      "durationS": 30,
+      "unchanged": true
+    },
+    {
+      "name": "start within 1 ms",
+      "segments": [
+        {
+          "id": "a",
+          "start": 0.0008,
+          "end": 30,
+          "speed": 1
+        }
+      ],
+      "zoom": [],
+      "audio": [
+        {
+          "index": 1,
+          "included": true,
+          "gainDb": 0
+        },
+        {
+          "index": 2,
+          "included": true,
+          "gainDb": 0
+        }
+      ],
+      "durationS": 30,
+      "unchanged": true
+    },
+    {
+      "name": "end 2 ms short",
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 29.998,
+          "speed": 1
+        }
+      ],
+      "zoom": [],
+      "audio": [
+        {
+          "index": 1,
+          "included": true,
+          "gainDb": 0
+        },
+        {
+          "index": 2,
+          "included": true,
+          "gainDb": 0
+        }
+      ],
+      "durationS": 30,
+      "unchanged": false
+    },
+    {
+      "name": "start trimmed",
+      "segments": [
+        {
+          "id": "a",
+          "start": 0.5,
+          "end": 30,
+          "speed": 1
+        }
+      ],
+      "zoom": [],
+      "audio": [
+        {
+          "index": 1,
+          "included": true,
+          "gainDb": 0
+        },
+        {
+          "index": 2,
+          "included": true,
+          "gainDb": 0
+        }
+      ],
+      "durationS": 30,
+      "unchanged": false
+    },
+    {
+      "name": "scale-1 keyframes only",
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 30,
+          "speed": 1
+        }
+      ],
+      "zoom": [
+        {
+          "id": "k1",
+          "t": 1,
+          "scale": 1,
+          "cx": 0.2,
+          "cy": 0.8
+        },
+        {
+          "id": "k2",
+          "t": 5,
+          "scale": 1,
+          "cx": 0.5,
+          "cy": 0.5
+        }
+      ],
+      "audio": [
+        {
+          "index": 1,
+          "included": true,
+          "gainDb": 0
+        },
+        {
+          "index": 2,
+          "included": true,
+          "gainDb": 0
+        }
+      ],
+      "durationS": 30,
+      "unchanged": true
+    },
+    {
+      "name": "one keyframe zooms in",
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 30,
+          "speed": 1
+        }
+      ],
+      "zoom": [
+        {
+          "id": "k1",
+          "t": 1,
+          "scale": 1,
+          "cx": 0.5,
+          "cy": 0.5
+        },
+        {
+          "id": "k2",
+          "t": 5,
+          "scale": 1.01,
+          "cx": 0.5,
+          "cy": 0.5
+        }
+      ],
+      "audio": [
+        {
+          "index": 1,
+          "included": true,
+          "gainDb": 0
+        },
+        {
+          "index": 2,
+          "included": true,
+          "gainDb": 0
+        }
+      ],
+      "durationS": 30,
+      "unchanged": false
+    },
+    {
+      "name": "speed 2",
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 30,
+          "speed": 2
+        }
+      ],
+      "zoom": [],
+      "audio": [
+        {
+          "index": 1,
+          "included": true,
+          "gainDb": 0
+        },
+        {
+          "index": 2,
+          "included": true,
+          "gainDb": 0
+        }
+      ],
+      "durationS": 30,
+      "unchanged": false
+    },
+    {
+      "name": "two segments covering the clip",
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 10,
+          "speed": 1
+        },
+        {
+          "id": "b",
+          "start": 10,
+          "end": 30,
+          "speed": 1
+        }
+      ],
+      "zoom": [],
+      "audio": [
+        {
+          "index": 1,
+          "included": true,
+          "gainDb": 0
+        },
+        {
+          "index": 2,
+          "included": true,
+          "gainDb": 0
+        }
+      ],
+      "durationS": 30,
+      "unchanged": false
+    },
+    {
+      "name": "gain exactly 0",
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 30,
+          "speed": 1
+        }
+      ],
+      "zoom": [],
+      "audio": [
+        {
+          "index": 1,
+          "included": true,
+          "gainDb": 0.0
+        },
+        {
+          "index": 2,
+          "included": true,
+          "gainDb": -0.0
+        }
+      ],
+      "durationS": 30,
+      "unchanged": true
+    },
+    {
+      "name": "gain 0.1 dB",
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 30,
+          "speed": 1
+        }
+      ],
+      "zoom": [],
+      "audio": [
+        {
+          "index": 1,
+          "included": true,
+          "gainDb": 0.1
+        },
+        {
+          "index": 2,
+          "included": true,
+          "gainDb": 0
+        }
+      ],
+      "durationS": 30,
+      "unchanged": false
+    },
+    {
+      "name": "a track omitted",
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 30,
+          "speed": 1
+        }
+      ],
+      "zoom": [],
+      "audio": [
+        {
+          "index": 1,
+          "included": true,
+          "gainDb": 0
+        },
+        {
+          "index": 2,
+          "included": false,
+          "gainDb": 0
+        }
+      ],
+      "durationS": 30,
+      "unchanged": false
+    },
+    {
+      "name": "no tracks",
+      "segments": [
+        {
+          "id": "a",
+          "start": 0,
+          "end": 30,
+          "speed": 1
+        }
+      ],
+      "zoom": [],
+      "audio": [],
+      "durationS": 30,
+      "unchanged": true
+    }
   ]
 }

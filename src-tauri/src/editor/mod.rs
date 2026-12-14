@@ -41,7 +41,13 @@ pub const EXPORT_PROGRESS_EVENT: &str = "editor-export-progress";
 /// At most one progress event per this long (the last one always goes).
 const PROGRESS_PERIOD: Duration = Duration::from_millis(200);
 /// The error message when an export is asked for while one runs.
-pub const BUSY_MESSAGE: &str = "another export is still running";
+pub const BUSY_MESSAGE: &str = "[export-busy] Wait for another export to finish first.";
+/// The error message for a change to a clip that is being exported (rename, delete, mix).
+pub const CLIP_EXPORTING_MESSAGE: &str =
+    "[export-in-progress] This clip is being exported. Try again when the export has finished.";
+/// The error message for a clips-folder move while an export runs.
+pub const MOVE_WHILE_EXPORTING_MESSAGE: &str =
+    "[export-in-progress] A clip is being exported. Move the clips folder when the export has finished.";
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -59,6 +65,8 @@ pub struct Editor {
     /// concurrent opens of one clip do the work once.
     clip_locks: Mutex<HashMap<i64, Arc<Mutex<()>>>>,
     exporting: AtomicBool,
+    /// The clip being exported, while an export runs.
+    exporting_clip: Mutex<Option<i64>>,
     cancel: AtomicBool,
 }
 
@@ -66,12 +74,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Clears `exporting` when the export ends, however it ends.
-struct Exporting<'a>(&'a AtomicBool);
+/// Clears `exporting` (and the clip being exported) when the export ends, however it ends.
+struct Exporting<'a>(&'a Editor);
 
 impl Drop for Exporting<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        *lock(&self.0.exporting_clip) = None;
+        self.0.exporting.store(false, Ordering::SeqCst);
     }
 }
 
@@ -84,6 +93,7 @@ impl Editor {
             drafts: Drafts::new(data_dir.join("editor-drafts")),
             clip_locks: Mutex::new(HashMap::new()),
             exporting: AtomicBool::new(false),
+            exporting_clip: Mutex::new(None),
             cancel: AtomicBool::new(false),
         }
     }
@@ -147,6 +157,11 @@ impl Editor {
         self.drafts.discard(clip_id);
     }
 
+    /// Removes drafts of clips that are no longer in the library (e.g. dropped by a rescan).
+    pub fn prune_drafts(&self, exists: impl Fn(i64) -> bool) {
+        self.drafts.prune(exists);
+    }
+
     /// The clip left the library: its draft and preview media go.
     pub fn clip_deleted(&self, clip_id: i64) {
         self.drafts.discard(clip_id);
@@ -169,7 +184,8 @@ impl Editor {
         if self.exporting.swap(true, Ordering::SeqCst) {
             return Err(AppError::InvalidInput(BUSY_MESSAGE.into()));
         }
-        let _exporting = Exporting(&self.exporting);
+        let _exporting = Exporting(self);
+        *lock(&self.exporting_clip) = Some(clip.id);
         self.cancel.store(false, Ordering::SeqCst);
         let mut throttle = progress::Throttle::new(PROGRESS_PERIOD);
         let mut on_progress = |fraction: f64, eta_s: Option<f64>| {
@@ -191,9 +207,29 @@ impl Editor {
         if self.cancel.load(Ordering::SeqCst) {
             return Err(AppError::InvalidInput(export::CANCELLED_MESSAGE.into()));
         }
-        let saved = finish(rendered)?;
-        self.drafts.discard(clip.id);
-        Ok(saved)
+        self.finished(clip.id, finish(rendered))
+    }
+
+    /// The draft goes once the edit is saved: on success, and also when it was kept as a
+    /// new clip (the original stays, but the edit exists).
+    fn finished(&self, clip_id: i64, result: Result<Clip>) -> Result<Clip> {
+        match &result {
+            Ok(_) => self.drafts.discard(clip_id),
+            Err(e) if e.message().starts_with(export::KEPT_AS_NEW_PREFIX) => self.drafts.discard(clip_id),
+            Err(_) => {}
+        }
+        result
+    }
+
+    /// Whether `clip_id` is being exported (its file is open and will be replaced or
+    /// copied: renames, deletes and mix changes wait).
+    pub fn is_exporting(&self, clip_id: i64) -> bool {
+        *lock(&self.exporting_clip) == Some(clip_id)
+    }
+
+    /// Whether any export runs.
+    pub fn is_busy(&self) -> bool {
+        self.exporting.load(Ordering::SeqCst)
     }
 
     /// Stops the running export, if any (its temporary file is removed); the export
@@ -258,6 +294,54 @@ mod tests {
         assert!(err.is_err());
         assert!(!editor.exporting.load(Ordering::SeqCst));
         assert_eq!(editor.drafts.load(7), Some(p));
+    }
+
+    #[test]
+    fn the_draft_goes_when_the_edit_was_saved_even_as_a_new_clip() {
+        let dir = tempfile::tempdir().unwrap();
+        let editor = Editor::new(dir.path());
+        let p = project(vec![seg(0.0, 1.0, 1.0)]);
+        let kept = || {
+            AppError::Io(std::io::Error::other(format!(
+                "{} [clip 9] The original clip could not be moved to the Recycle Bin.",
+                export::KEPT_AS_NEW_PREFIX
+            )))
+        };
+        for (result, gone) in [
+            (Ok(clip_stub()), true),
+            (Err(kept()), true),
+            (Err(AppError::Io(std::io::Error::other("disk full"))), false),
+        ] {
+            editor.save_draft(&p).unwrap();
+            let ok = result.is_ok();
+            assert_eq!(editor.finished(7, result).is_ok(), ok);
+            assert_eq!(editor.drafts.load(7).is_none(), gone);
+        }
+    }
+
+    #[test]
+    fn the_clip_being_exported_is_known_until_the_export_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let editor = Editor::new(dir.path());
+        assert!(!editor.is_exporting(7) && !editor.is_busy());
+        let seen = std::cell::Cell::new(false);
+        let _ = editor.export(
+            &dir.path().join("no-ffmpeg.exe"),
+            &clip_stub(),
+            &project(vec![seg(0.0, 1.0, 1.0)]),
+            cpu(),
+            &|_| {},
+            |_| unreachable!(),
+        );
+        // The probe failed at once; afterwards nothing is being exported.
+        seen.set(editor.is_exporting(7));
+        assert!(!seen.get() && !editor.is_busy());
+        let guard = Exporting(&editor);
+        editor.exporting.store(true, Ordering::SeqCst);
+        *lock(&editor.exporting_clip) = Some(7);
+        assert!(editor.is_exporting(7) && !editor.is_exporting(8) && editor.is_busy());
+        drop(guard);
+        assert!(!editor.is_exporting(7) && !editor.is_busy());
     }
 
     #[test]

@@ -25,8 +25,6 @@ pub const MAX_KEYFRAMES: usize = 1000;
 pub const END_TOLERANCE_S: f64 = 0.05;
 /// Overlap between neighbouring segments that is floating-point noise, not an error.
 const OVERLAP_EPS: f64 = 1e-6;
-/// Precision of the "unchanged" comparison of the full-length segment.
-const UNCHANGED_EPS: f64 = 1e-3;
 
 /// An edit of one clip. All times are seconds in the SOURCE clip.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -310,23 +308,32 @@ pub fn zoom_at(keyframes: &[ZoomKeyframe], t: f64) -> ZoomView {
     }
 }
 
-/// Whether any keyframe zooms in (scale above 1). Without one the zoom has no effect.
+/// Tolerance of a "whole clip" segment's start and end for [`is_unchanged`] (s).
+pub const UNCHANGED_END_S: f64 = 1e-3;
+/// Tolerance of speed 1, gain 0 dB and scale 1 for [`is_unchanged`].
+pub const UNCHANGED_EPS: f64 = 1e-9;
+
+/// Whether any keyframe zooms in (scale above 1). Without one the zoom has no visible
+/// effect, wherever the keyframes' centres are.
 pub fn has_zoom(keyframes: &[ZoomKeyframe]) -> bool {
-    keyframes.iter().any(|k| k.scale > MIN_SCALE + 1e-9)
+    keyframes.iter().any(|k| k.scale > MIN_SCALE + UNCHANGED_EPS)
 }
 
-/// Whether a (validated) project changes nothing: one segment over the whole clip at 1x, no
-/// zoom, every track included at 0 dB. Export is refused for it.
+/// Whether a (validated) project changes nothing; Export is refused for it. The rule both
+/// sides share (vectors' `unchanged` section): exactly one segment, its start within
+/// [`UNCHANGED_END_S`] of 0 and its end within that of the clip's end, speed 1; no keyframe
+/// zooms in (scale-1 keyframes do not count); every track included at 0 dB.
 pub fn is_unchanged(p: &EditProject, facts: &ClipFacts) -> bool {
     let full = match p.segments.as_slice() {
         [s] => {
-            s.start.abs() <= UNCHANGED_EPS
-                && (s.end - facts.duration_s).abs() <= UNCHANGED_EPS
-                && s.speed == 1.0
+            s.start.abs() <= UNCHANGED_END_S
+                && (s.end - facts.duration_s).abs() <= UNCHANGED_END_S
+                && (s.speed - 1.0).abs() <= UNCHANGED_EPS
         }
         _ => false,
     };
-    full && !has_zoom(&p.zoom) && p.audio.iter().all(|a| a.included && a.gain_db == 0.0)
+    full && !has_zoom(&p.zoom)
+        && p.audio.iter().all(|a| a.included && a.gain_db.abs() <= UNCHANGED_EPS)
 }
 
 #[cfg(test)]
@@ -548,7 +555,18 @@ pub(crate) mod tests {
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
+        struct Unchanged {
+            name: String,
+            segments: Vec<EditSegment>,
+            zoom: Vec<ZoomKeyframe>,
+            audio: Vec<AudioTrackEdit>,
+            duration_s: f64,
+            unchanged: bool,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
         struct Vectors {
+            unchanged: Vec<Unchanged>,
             mapping: Vec<Mapping>,
             source_to_timeline: Vec<Mapping>,
             timeline_to_source: Vec<Mapping>,
@@ -558,6 +576,23 @@ pub(crate) mod tests {
         let v: Vectors =
             serde_json::from_str(include_str!("testdata/edit-vectors.json")).unwrap();
         assert!(v.mapping.len() >= 8 && v.zoom.len() >= 8 && v.length.len() >= 8);
+        assert!(v.unchanged.len() >= 8);
+        for u in &v.unchanged {
+            let facts = ClipFacts {
+                clip_id: 7,
+                duration_s: u.duration_s,
+                tracks: u.audio.iter().map(|a| a.index).collect(),
+            };
+            let p = EditProject {
+                version: VERSION,
+                clip_id: 7,
+                segments: u.segments.clone(),
+                zoom: u.zoom.clone(),
+                audio: u.audio.clone(),
+            };
+            let p = validate(&p, &facts).unwrap_or_else(|e| panic!("unchanged '{}': {e}", u.name));
+            assert_eq!(is_unchanged(&p, &facts), u.unchanged, "unchanged '{}'", u.name);
+        }
         let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
         for (i, m) in v.mapping.iter().enumerate() {
             let t = source_to_timeline(&m.segments, m.source_t);

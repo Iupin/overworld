@@ -410,7 +410,16 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
                 }
                 // This process has just started, so any recorder temporary file in the
                 // clips folder is a leftover of an earlier run (e.g. a crash mid-save).
+                // Also in earlier clips folders that still hold clips: an export writes its
+                // temporary file beside the clip it edits.
+                let clips = state.library.list_clips().unwrap_or_default();
+                let mut folders = clip_folder_parents(&clips, Path::is_dir);
                 if let Some(dir) = &clips_dir {
+                    if !folders.iter().any(|f| same_path(f, dir)) {
+                        folders.push(dir.clone());
+                    }
+                }
+                for dir in &folders {
                     let removed = remove_stale_recorder_temps(dir, std::process::id());
                     if removed > 0 {
                         applog::info(&format!(
@@ -420,6 +429,7 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
                     }
                 }
             }
+            prune_drafts(&handle, &state);
             // Clips left in an earlier clips folder stay playable.
             allow_library_dirs(&handle, &state);
             if no_detection {
@@ -1140,6 +1150,9 @@ pub fn move_clips_dir(app: &AppHandle, new_dir: PathBuf, move_files: bool) -> Re
         return Err(AppError::ClipsDirUnavailable(new_dir));
     }
     let state = state(app)?;
+    if app.try_state::<Editor>().is_some_and(|e| e.is_busy()) {
+        return Err(AppError::InvalidInput(editor::MOVE_WHILE_EXPORTING_MESSAGE.into()));
+    }
     if state.moving.swap(true, Ordering::SeqCst) {
         return Err(move_busy());
     }
@@ -1201,6 +1214,7 @@ pub fn change_library<T>(app: &AppHandle, f: impl FnOnce(&Library) -> Result<T>)
 /// `scan_or_move`: it waits for a rescan, but during a clips-folder move it is refused as
 /// busy rather than waiting for the copy.
 pub fn delete_clip(app: &AppHandle, id: i64) -> Result<()> {
+    refuse_if_exporting(app, id)?;
     let state = state(app)?;
     let _no_scans_or_moves = no_scans_or_moves(&state.scan_or_move, &state.moving)?;
     clips_move::delete_clip(&state.library, &state.pending, id, recycle)?;
@@ -1214,6 +1228,37 @@ pub fn delete_clip(app: &AppHandle, id: i64) -> Result<()> {
 /// Moves a file to the Recycle Bin (undo allowed).
 fn recycle(path: &Path) -> Result<()> {
     trash::delete(path).map_err(|e| AppError::Io(io::Error::other(e.to_string())))
+}
+
+/// Refuses a change to clip `id` while it is being exported (ffmpeg has its file open,
+/// and the export may replace it).
+fn refuse_if_exporting(app: &AppHandle, id: i64) -> Result<()> {
+    if app.try_state::<Editor>().is_some_and(|e| e.is_exporting(id)) {
+        return Err(AppError::InvalidInput(editor::CLIP_EXPORTING_MESSAGE.into()));
+    }
+    Ok(())
+}
+
+/// Takes `scan_or_move` like [`no_scans_or_moves`], but waits for a clips-folder move too,
+/// for up to `limit` (then the move's busy error). For finishing an export, whose render
+/// must not be thrown away because a move is still copying.
+fn scans_and_moves_done<'a>(
+    scan_or_move: &'a Mutex<()>,
+    limit: std::time::Duration,
+) -> Result<MutexGuard<'a, ()>> {
+    let until = std::time::Instant::now() + limit;
+    loop {
+        match scan_or_move.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(p)) => return Ok(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() >= until => {
+                return Err(move_busy());
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
 }
 
 /// Takes `scan_or_move` for a change to a clip's file or row: waits for a rescan (they are
@@ -1240,6 +1285,7 @@ fn no_scans_or_moves<'a>(
 /// Renames a clip (its file first, then its library entry; see `Library::rename_clip`).
 /// Refused as busy during a clips-folder move, like [`delete_clip`].
 pub fn rename_clip(app: &AppHandle, id: i64, name: &str) -> Result<Clip> {
+    refuse_if_exporting(app, id)?;
     let state = state(app)?;
     let _no_scans_or_moves = no_scans_or_moves(&state.scan_or_move, &state.moving)?;
     change_library(app, |library| library.rename_clip(id, name))
@@ -1249,6 +1295,7 @@ pub fn rename_clip(app: &AppHandle, id: i64, name: &str) -> Result<Clip> {
 /// Refused as busy during a clips-folder move, like [`delete_clip`] (the move would copy
 /// the file while it is rewritten).
 pub fn set_clip_mix(app: &AppHandle, id: i64, tracks: &[u32]) -> Result<Clip> {
+    refuse_if_exporting(app, id)?;
     let ffmpeg = ffmpeg_path();
     let state = state(app)?;
     let _no_scans_or_moves = no_scans_or_moves(&state.scan_or_move, &state.moving)?;
@@ -1293,6 +1340,10 @@ pub fn editor_cancel_export(app: &AppHandle) -> Result<()> {
     Ok(())
 }
 
+/// How long a finished export waits for a clips-folder move (started before the export)
+/// to end before giving up.
+const FINISH_WAIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
 /// The encoder an export uses: the recorder's (with its CPU fallback and rate-control
 /// mode) at the user's quality setting; the CPU at constant bitrate while no encoder has
 /// been chosen yet.
@@ -1306,8 +1357,8 @@ fn export_encoder(state: &AppState) -> EncoderChoice {
 
 /// Exports an edit: renders it (progress as `editor-export-progress` events), then puts it
 /// in the library as a new clip or in place of the original (see `editor::export::finish`)
-/// under the same guard as deletes and renames (refused as busy during a clips-folder
-/// move). Emits `library-changed` whenever the library may have changed, also when
+/// under the same guard as deletes and renames (waiting for a clips-folder move to end;
+/// while an export runs, new moves and changes to the exported clip are refused). Emits `library-changed` whenever the library may have changed, also when
 /// finishing failed after keeping the edit as a new clip.
 pub fn editor_export(app: &AppHandle, project: &EditProject, name: &str, replace: bool) -> Result<Clip> {
     let state = state(app)?;
@@ -1317,8 +1368,10 @@ pub fn editor_export(app: &AppHandle, project: &EditProject, name: &str, replace
     let emit = |progress: editor::ExportProgress| {
         let _ = app.emit(editor::EXPORT_PROGRESS_EVENT, progress);
     };
-    clip_editor.export(&ffmpeg, &clip, project, export_encoder(&state), &emit, |rendered| {
-        let _no_scans_or_moves = no_scans_or_moves(&state.scan_or_move, &state.moving)?;
+    clip_editor.export(&ffmpeg, &clip, project, export_encoder(&state), &emit, |mut rendered| {
+        // Before the guard: ffmpeg may take a while.
+        rendered.make_thumbnail(&ffmpeg, &state.paths.thumbs_dir, name);
+        let _no_scans_or_moves = scans_and_moves_done(&state.scan_or_move, FINISH_WAIT)?;
         let context = FinishContext {
             library: &state.library,
             ffmpeg: &ffmpeg,
@@ -1353,7 +1406,17 @@ pub fn rescan_library(app: &AppHandle) -> Result<Vec<Clip>> {
         }
     }
     allow_library_dirs(app, &state);
+    prune_drafts(app, &state);
     state.library.list_clips()
+}
+
+/// Removes editor drafts of clips that are no longer in the library.
+fn prune_drafts(app: &AppHandle, state: &AppState) {
+    let (Some(clip_editor), Ok(clips)) = (app.try_state::<Editor>(), state.library.list_clips()) else {
+        return;
+    };
+    let ids: std::collections::HashSet<i64> = clips.iter().map(|c| c.id).collect();
+    clip_editor.prune_drafts(|id| ids.contains(&id));
 }
 
 fn rescan_in_background(app: &AppHandle) {

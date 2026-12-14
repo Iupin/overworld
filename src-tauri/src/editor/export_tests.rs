@@ -415,6 +415,132 @@ fn cancel_stops_ffmpeg_and_removes_the_temp_file() {
     assert_eq!(left.len(), 1, "only the clip is left: {left:?}");
 }
 
+/// 100 short segments alternating 0.25x and 4x: source i*0.6 .. i*0.6+0.5 (on the frame
+/// grid). Every whole source second inside a kept segment flashes (4 frames, so 4x shows it)
+/// and beeps.
+fn many_segments() -> Vec<EditSegment> {
+    (0..100)
+        .map(|i| {
+            let start = f64::from(i) * 0.6;
+            seg(start, start + 0.5, if i % 2 == 0 { 0.25 } else { 4.0 })
+        })
+        .collect()
+}
+
+/// Where each kept whole source second should appear on the timeline: (time, speed).
+fn expected_flashes(segments: &[EditSegment]) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    for k in 0..60 {
+        let k = f64::from(k);
+        if let Some(s) = segments.iter().find(|s| s.start <= k && k < s.end) {
+            out.push((super::model::source_to_timeline(segments, k), s.speed));
+        }
+    }
+    out
+}
+
+/// Checks total length, frame count and that every flash sits where the model puts it.
+fn check_many_segments(src: &Source, p: &EditProject, with_audio: bool) {
+    let expected = super::model::total_length(&p.segments);
+    let r = export(src, p, cpu());
+    let frames = frame_means(r.path()).len();
+    let want = (expected * 60.0).round() as usize;
+    println!("{} segments: {frames} frames, want {want} ({expected} s)", p.segments.len());
+    assert!(frames.abs_diff(want) <= 1, "{frames} frames, want {want}");
+    let got: Vec<f64> = flashes(r.path()).iter().map(|&n| n as f64 / 60.0).collect();
+    let want_flashes = expected_flashes(&p.segments);
+    assert_eq!(got.len(), want_flashes.len(), "flashes {got:?}");
+    for (g, (w, _)) in got.iter().zip(&want_flashes) {
+        assert!((g - w).abs() <= 1.0 / 60.0 + 1e-6, "flash at {g}, want {w}");
+    }
+    if with_audio {
+        let streams = facts(r.path()).audio_titles.len();
+        assert_eq!(streams, 3);
+        for a in 0..3 {
+            let secs = samples(r.path(), a).len() as f64 / 48_000.0;
+            assert!((secs - expected).abs() < 0.03, "audio {a}: {secs} s, want {expected}");
+        }
+        // A/V sync at the end: the last beeps against their flashes.
+        let mic = samples(r.path(), 2);
+        for (w, speed) in want_flashes.iter().rev().take(4) {
+            let c = centre(&mic, (w - 0.01).max(0.0), 0.05 / speed + 0.04);
+            let want_c = w + 0.025 / speed;
+            assert!((c - want_c).abs() < 0.02, "beep centre {c}, want {want_c} ({speed}x)");
+        }
+    } else {
+        assert!(facts(r.path()).audio_titles.is_empty());
+    }
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn many_short_segments_do_not_drift() {
+    let src = source(&spec(1280, 720, 60, 60.0, vec![tone("Game", 300.0, 0.1), beep("Microphone", 1000.0, 0.5)], 4));
+    let p = project(&src, many_segments(), vec![]);
+    check_many_segments(&src, &p, true);
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn many_short_segments_without_audio_do_not_drift() {
+    let src = source(&spec(1280, 720, 60, 60.0, vec![tone("Game", 300.0, 0.1)], 4));
+    let mut p = project(&src, many_segments(), vec![]);
+    p.audio = vec![track(1, false, 0.0)];
+    check_many_segments(&src, &p, false);
+}
+
+/// Consecutive-frame changes of a slow zoom on a still picture: (repeated frames, mean
+/// change, coefficient of variation of the change).
+fn zoom_steps(file: &Path) -> (usize, f64, f64) {
+    let f = file.to_string_lossy();
+    let raw = run(&["-v", "error", "-i", &f, "-map", "0:v:0", "-fps_mode", "passthrough", "-pix_fmt", "gray", "-f", "rawvideo", "-"]);
+    let n = 1280 * 720;
+    let frames: Vec<&[u8]> = raw.chunks_exact(n).collect();
+    let d: Vec<f64> = frames
+        .windows(2)
+        .map(|w| w[0].iter().zip(w[1]).step_by(7).map(|(&a, &b)| f64::from(a.abs_diff(b))).sum::<f64>() / (n / 7) as f64)
+        .collect();
+    let mean = d.iter().sum::<f64>() / d.len() as f64;
+    let var = d.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / d.len() as f64;
+    (d.iter().filter(|&&x| x < 0.05).count(), mean, var.sqrt() / mean)
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn a_slow_zoom_is_smooth() {
+    // A still picture (so every change between frames is the zoom), zoomed 1 -> 1.1 over 3 s.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Ember Run").join("Still.mp4");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let out = path.to_string_lossy().into_owned();
+    run(&[
+        "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=60:d=1,trim=end_frame=1,loop=299:1:0,setpts=N/60/TB",
+        "-c:v", "h264_mf", "-hw_encoding", "0", "-b:v", "20000k", "-g", "60", "-pix_fmt", "nv12", &out,
+    ]);
+    let src = Source {
+        clip: Clip {
+            id: 1,
+            path,
+            game_id: "steam:1".into(),
+            game_name: "Ember Run".into(),
+            name: "Still".into(),
+            created_at: 0,
+            duration_ms: 5000,
+            size_bytes: 0,
+            thumbnail_path: None,
+            tags: vec![],
+            tracks: vec![],
+        },
+        dir,
+    };
+    let p = project(&src, vec![seg(0.5, 3.5, 1.0)], vec![key(0.5, 1.0, 0.5, 0.5), key(3.5, 1.1, 0.4, 0.5)]);
+    let r = export(&src, &p, cpu());
+    let (repeats, mean, cv) = zoom_steps(r.path());
+    println!("slow zoom: {repeats} repeated frames, mean change {mean:.3}, variation {cv:.2}");
+    assert_eq!(repeats, 0, "the zoom stands still between steps");
+    assert!(cv < 0.45, "uneven steps: variation {cv:.2}");
+}
+
 /// Export speed (x real time) at 1080p60 with NVENC and with the CPU encoder. Prints only.
 #[test]
 #[ignore = "benchmark: runs the bundled ffmpeg with NVENC and the CPU encoder"]

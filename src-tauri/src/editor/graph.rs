@@ -315,8 +315,12 @@ pub fn atempo_chain(speed: f64) -> Vec<f64> {
     factors
 }
 
-/// The zoom of the source range `s0..s1` as a `zoompan` filter, or `None` when it does not
-/// zoom in anywhere in that range (no cost for unzoomed segments).
+/// The zoom of the source range `s0..s1` as a `zoompan` filter (on the frame scaled up 2x
+/// first: zoompan crops on whole pixels of its input, aligned to the chroma grid, so a slow
+/// zoom or pan would step and wobble; on twice the resolution the steps are half
+/// as large in output pixels: measured smooth, no repeated frames and an even step size),
+/// or `None` when it does not zoom in anywhere in that range (no cost for unzoomed
+/// segments).
 fn zoompan(keys: &[ZoomKeyframe], s0: f64, s1: f64, w: u32, h: u32, fps: Fps) -> Option<String> {
     if keys.is_empty() {
         return None;
@@ -346,7 +350,7 @@ fn zoompan(keys: &[ZoomKeyframe], s0: f64, s1: f64, w: u32, h: u32, fps: Fps) ->
     let x = format!("max(0,min(iw-iw/zoom,({})*iw-iw/zoom/2))", curve(|k| k.cx));
     let y = format!("max(0,min(ih-ih/zoom,({})*ih-ih/zoom/2))", curve(|k| k.cy));
     Some(format!(
-        "zoompan=z='{z}':x='{x}':y='{y}':d=1:s={w}x{h}:fps={}",
+        "scale=iw*2:ih*2:flags=bicubic,zoompan=z='{z}':x='{x}':y='{y}':d=1:s={w}x{h}:fps={}",
         fps.arg()
     ))
 }
@@ -608,7 +612,7 @@ mod tests {
         f.tracks.clear();
         let g = build_for(&p, &f).graph;
         assert!(g.contains(
-            "[v0]trim=end_pts=120,setpts=PTS-STARTPTS,zoompan=z='2':x='max(0,min(iw-iw/zoom,(0.5)*iw-iw/zoom/2))':\
+            "[v0]trim=end_pts=120,setpts=PTS-STARTPTS,scale=iw*2:ih*2:flags=bicubic,zoompan=z='2':x='max(0,min(iw-iw/zoom,(0.5)*iw-iw/zoom/2))':\
              y='max(0,min(ih-ih/zoom,(0.5)*ih-ih/zoom/2))':d=1:s=1920x1080:fps=60,settb=1/60000,\
              setpts=PTS/1[sv0]"
         ), "{g}");
@@ -636,7 +640,7 @@ mod tests {
         assert!(g.contains(
             "zoompan=z='if(lt(it,-3),2,if(lt(it,1),2+(1)*(it+3)/4,if(lt(it,14),3+(-2)*(it-1)/13,1)))'"
         ), "{g}");
-        assert!(g.contains("[v1]trim=start_pts=360:end_pts=600,setpts=PTS-STARTPTS,zoompan="));
+        assert!(g.contains("[v1]trim=start_pts=360:end_pts=600,setpts=PTS-STARTPTS,scale=iw*2:ih*2:flags=bicubic,zoompan="));
         assert!(g.contains("setpts=PTS/2[sv1]"));
     }
 

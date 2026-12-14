@@ -45,6 +45,24 @@ impl Drafts {
         }
     }
 
+    /// Removes the drafts of clips for which `exists` is false (clips a rescan dropped).
+    pub fn prune(&self, exists: impl Fn(i64) -> bool) {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let id = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".json"))
+                .and_then(|n| n.parse::<i64>().ok());
+            if id.is_some_and(|id| !exists(id)) {
+                remove(&path);
+            }
+        }
+    }
+
     /// Removes the clip's draft, if any.
     pub fn discard(&self, clip_id: i64) {
         remove(&self.path(clip_id));
@@ -83,6 +101,23 @@ mod tests {
         drafts.discard(7);
         assert_eq!(drafts.load(7), None);
         drafts.discard(7); // already gone: fine
+    }
+
+    #[test]
+    fn pruning_keeps_only_drafts_of_existing_clips() {
+        let dir = tempfile::tempdir().unwrap();
+        let drafts = Drafts::new(dir.path().to_path_buf());
+        for id in [7, 8] {
+            let mut p = project(vec![seg(0.0, 2.0, 1.0)]);
+            p.clip_id = id;
+            drafts.save(&p).unwrap();
+        }
+        std::fs::write(dir.path().join("notes.txt"), "x").unwrap();
+        drafts.prune(|id| id == 8);
+        assert_eq!(drafts.load(7), None);
+        assert!(drafts.load(8).is_some());
+        assert!(dir.path().join("notes.txt").exists(), "only drafts are touched");
+        Drafts::new(dir.path().join("missing")).prune(|_| false);
     }
 
     #[test]

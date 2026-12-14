@@ -16,7 +16,11 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use windows::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS;
 
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +44,8 @@ const COLUMNS: u32 = 10;
 /// Filmstrip intervals (s) to choose from: the smallest that keeps the count in bounds.
 const INTERVALS: [u32; 12] = [1, 2, 3, 5, 10, 15, 20, 30, 60, 120, 300, 600];
 const MANIFEST: &str = "media.json";
+/// At most this many ffmpeg processes prepare one clip's media at a time.
+const WORKERS: usize = 3;
 /// Longest an ffmpeg run of the preparation may take.
 const RUN_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -191,19 +197,36 @@ fn build(ffmpeg: &Path, clip: &Clip, dir: &Path) -> Result<EditorMedia> {
     std::fs::create_dir_all(dir)?;
     let facts = probe::media_facts(&probe::probe(ffmpeg, &clip.path)?, &clip.tracks)?;
     let count = peak_count(facts.duration_s);
-    let (tracks, filmstrip) = std::thread::scope(|scope| {
-        let tracks: Vec<_> = facts
-            .tracks
-            .iter()
-            .map(|t| scope.spawn(move || track_media(ffmpeg, &clip.path, t, dir, count)))
-            .collect();
-        let filmstrip = scope.spawn(|| filmstrip(ffmpeg, &clip.path, &facts, dir));
-        let tracks: Result<Vec<TrackMedia>> = tracks
-            .into_iter()
-            .map(|h| h.join().unwrap_or_else(|_| Err(AppError::Ffmpeg("track preparation panicked".into()))))
-            .collect();
-        (tracks, filmstrip.join().ok().flatten())
+    // The filmstrip first (it is the slowest), then the tracks, on at most `WORKERS`
+    // ffmpeg processes at a time.
+    let jobs = facts.tracks.len() + 1;
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<Result<TrackMedia>>>> = Mutex::new((0..facts.tracks.len()).map(|_| None).collect());
+    let strip: Mutex<Option<Filmstrip>> = Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..WORKERS.min(jobs) {
+            scope.spawn(|| loop {
+                let job = next.fetch_add(1, Ordering::SeqCst);
+                if job >= jobs {
+                    break;
+                }
+                if job == 0 {
+                    let made = filmstrip(ffmpeg, &clip.path, &facts, dir);
+                    *strip.lock().unwrap_or_else(|p| p.into_inner()) = made;
+                } else {
+                    let made = track_media(ffmpeg, &clip.path, &facts.tracks[job - 1], dir, count);
+                    results.lock().unwrap_or_else(|p| p.into_inner())[job - 1] = Some(made);
+                }
+            });
+        }
     });
+    let tracks: Result<Vec<TrackMedia>> = results
+        .into_inner()
+        .unwrap_or_else(|p| p.into_inner())
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|| Err(AppError::Ffmpeg("track preparation did not run".into()))))
+        .collect();
+    let filmstrip = strip.into_inner().unwrap_or_else(|p| p.into_inner());
     let media = EditorMedia {
         clip_id: clip.id,
         duration_s: facts.duration_s,
@@ -308,7 +331,8 @@ fn filmstrip(ffmpeg: &Path, clip: &Path, facts: &MediaFacts, dir: &Path) -> Opti
 /// Runs ffmpeg (no window, in the app's job) and returns its stdout; an error with the
 /// end of stderr if it fails or takes longer than `RUN_TIMEOUT`.
 fn run_capture(ffmpeg: &Path, args: &[String]) -> Result<Vec<u8>> {
-    let mut child = child::spawn_piped(ffmpeg, args, 0)?;
+    // Below normal priority: a game may be running and recording.
+    let mut child = child::spawn_piped(ffmpeg, args, BELOW_NORMAL_PRIORITY_CLASS.0)?;
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     let out = std::thread::spawn(move || {
