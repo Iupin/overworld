@@ -20,7 +20,7 @@ import {
   type ReactNode,
 } from "react";
 import { flushSync } from "react-dom";
-import { deleteClip, editorHasDraft, normaliseClip, revealClip, setClipMix, trimClip } from "../api";
+import { deleteClip, editorHasDraft, normaliseClip, revealClip, setClipMix, setOpenClip, trimClip } from "../api";
 import { errorMessage, hasErrorMarker } from "../lib/errors";
 import { clipVideoUrl, thumbnailUrl } from "../lib/clipUrls";
 import { formatDuration } from "../lib/filter";
@@ -384,6 +384,8 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
       const event = await ended;
       if (event === null) {
         setNormaliseNote("Normalising is taking longer than expected; it goes on in the background.");
+        // The player takes its file back: the job must not count on the release any more.
+        setOpenClip(clip.id).catch(() => {});
       } else if (event.phase === "queued" || event.phase === "dropped") {
         // It has to wait (in use elsewhere, no room on the drive…) or was given up: the clip
         // plays as it is.

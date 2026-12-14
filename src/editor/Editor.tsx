@@ -54,7 +54,7 @@ export interface EditorProps {
   /** Replaces the built-in export dialog (Export pressed, only when something changed). */
   onExport?: (project: EditProject, store: EditorStore) => void;
   /** An export succeeded: the new clip (or the replaced original, same id). The draft is gone. */
-  onExported?: (clip: Clip, result: { replaced: boolean }) => void;
+  onExported?: (clip: Clip, result: { replaced: boolean; notNormalised?: boolean }) => void;
 }
 
 type Loaded = { media: EditorClipInfo; store: EditorStore; openedWithDraft: boolean };

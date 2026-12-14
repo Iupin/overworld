@@ -36,7 +36,7 @@ vi.mock("../editor/Editor", () => ({
   }: {
     clip: Clip;
     onClose: (r: { draftKept: boolean; saveError?: string; keptAsNew?: { message: string; clipId: number | null } }) => void;
-    onExported?: (c: Clip, r: { replaced: boolean }) => void;
+    onExported?: (c: Clip, r: { replaced: boolean; notNormalised?: boolean }) => void;
   }) => (
     <div role="region" aria-label={`Editing ${clip.name}`}>
       <button type="button" onClick={() => onClose({ draftKept: true })}>
@@ -58,6 +58,12 @@ vi.mock("../editor/Editor", () => ({
       </button>
       <button type="button" onClick={() => onExported?.({ ...clip, name: "Renamed", durationMs: 5000 }, { replaced: true })}>
         Export and replace
+      </button>
+      <button
+        type="button"
+        onClick={() => onExported?.({ ...clip, id: 901, name: `${clip.name} (loud)`, loudness: null }, { replaced: false, notNormalised: true })}
+      >
+        Export not normalised
       </button>
     </div>
   ),
@@ -459,6 +465,17 @@ describe("Library", () => {
     expect(screen.getByText("Edited clip saved").closest(".ow-library")).toBeNull();
   });
 
+  it("after an export whose sound could not be normalised: the toast says so and where to do it", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.click(screen.getByRole("button", { name: "More actions for Chase" }));
+    await user.click(screen.getByRole("menuitem", { name: "Edit" }));
+    await user.click(screen.getByRole("button", { name: "Export not normalised" }));
+    const toast = document.querySelector(".ow-toast") as HTMLElement;
+    expect(toast).toHaveTextContent("Edited clip saved");
+    expect(toast).toHaveTextContent("Chase (loud). Its sound could not be normalised now; Normalise loudness is in its menu.");
+  });
+
   it("after a replacing export: the clip is updated in place and opens in the Player", async () => {
     const user = userEvent.setup();
     await renderLibrary();
@@ -742,5 +759,10 @@ describe("Library", () => {
     const toast = document.querySelector(".ow-toast") as HTMLElement;
     expect(toast).toHaveTextContent("Not normalised yet");
     expect(toast).toHaveTextContent("Chase: This clip is in use; it will be normalised later.");
+    // The retries over the next hour say the same: no new toast for each (N4).
+    act(() => send!({ clipId: 2, phase: "running", message: null, asked: true }));
+    act(() => send!({ clipId: 2, phase: "queued", message: "This clip is in use; it will be normalised later.", asked: true }));
+    act(() => send!({ clipId: 2, phase: "dropped", message: "This clip is in use; it will be normalised later.", asked: true }));
+    expect(document.querySelector(".ow-toast")).toBe(toast);
   });
 });

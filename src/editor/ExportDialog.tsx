@@ -5,6 +5,7 @@
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { errorMessage, hasErrorMarker, keptAsNewClipId } from "../lib/errors";
+import { canNormalise } from "../lib/loudness";
 import type { Clip } from "../types";
 import { cancelEditorExport, exportEdit, onEditorExportProgress } from "./api";
 import { Dialog } from "./Dialog";
@@ -20,7 +21,9 @@ export interface ExportDialogProps {
   /** Runs before the render starts (saves the draft so nothing is pending). */
   beforeExport?: () => Promise<unknown>;
   onClose: () => void;
-  onExported: (clip: Clip, result: { replaced: boolean }) => void;
+  /** `notNormalised`: the normalising phase ran but the result's sound was not normalised (e.g.
+   *  too little free space on the clip's drive); the user is told it can be done later. */
+  onExported: (clip: Clip, result: { replaced: boolean; notNormalised?: boolean }) => void;
   /**
    * A replace was kept as a new clip (the original could not be recycled): leave the editor
    * and open that clip. Gets the backend's message (naming it) and its id.
@@ -81,6 +84,8 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
   const cancelRef = useRef<HTMLButtonElement>(null);
   const keptRef = useRef<HTMLButtonElement>(null);
   const wasRunning = useRef(false);
+  /** The export reported its normalising phase. */
+  const sawNormalising = useRef(false);
   // Set again on every mount: StrictMode (development) unmounts and remounts once.
   useEffect(() => {
     mounted.current = true;
@@ -116,6 +121,7 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
     setError(null);
     setNote(null);
     setProgress(null);
+    sawNormalising.current = false;
     setPhase("running");
     cancelled.current = false;
     let unlisten: (() => void) | null = null;
@@ -131,7 +137,9 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
     };
     try {
       unlisten = await onEditorExportProgress((p) => {
-        if (p.clipId === clip.id && mounted.current) setProgress({ fraction: p.fraction, etaS: p.etaS, normalising: p.normalising === true });
+        if (p.clipId !== clip.id || !mounted.current) return;
+        if (p.normalising === true) sawNormalising.current = true;
+        setProgress({ fraction: p.fraction, etaS: p.etaS, normalising: p.normalising === true });
       }).catch(() => null);
       if (!mounted.current || stopIfCancelled()) return;
       await beforeExport?.();
@@ -143,7 +151,7 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
       }
       const result = await exportEdit(selectProject(store.getState()), trimmed, replace, mine);
       if (!mounted.current) return;
-      onExported(result, { replaced: replace });
+      onExported(result, { replaced: replace, notNormalised: sawNormalising.current && canNormalise(result) });
     } catch (err) {
       if (released) restorePreviewSource(store);
       if (!mounted.current) return;

@@ -19,7 +19,7 @@ vi.mock("../api", () => ({
   editorHasDraft: vi.fn(),
 }));
 
-import { deleteClip, editorHasDraft, normaliseClip, revealClip, setClipMix, trimClip } from "../api";
+import { deleteClip, editorHasDraft, normaliseClip, revealClip, setClipMix, setOpenClip, trimClip } from "../api";
 import { receiveLoudnessEvent } from "../lib/loudness";
 import { setWindowShown } from "../lib/visibility";
 import Player, { NORMALISE_WAIT_MS } from "./Player";
@@ -1096,6 +1096,9 @@ describe("Player loudness", () => {
       expect(screen.queryByText("Normalising loudness…")).not.toBeInTheDocument();
       expect(screen.getByText(/taking longer than expected/)).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Edit" })).toBeEnabled();
+      // The player has the file again: the backend is told, so the job waits for it to close
+      // instead of counting on the release (N3).
+      expect(setOpenClip).toHaveBeenLastCalledWith(7);
     } finally {
       vi.useRealTimers();
     }

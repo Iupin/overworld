@@ -12,7 +12,16 @@ vi.mock("../api", () => ({
 }));
 
 import { normaliseQueue } from "../api";
-import { canNormalise, endsWait, isFinal, loudnessText, nextBusy, trackLoudness, waitForLoudness } from "./loudness";
+import {
+  canNormalise,
+  endsWait,
+  isFinal,
+  loudnessText,
+  nextBusy,
+  trackLoudness,
+  waitForLoudness,
+  waitNoticeDue,
+} from "./loudness";
 
 const event = (clipId: number, phase: ClipLoudnessEvent["phase"], message: string | null = null): ClipLoudnessEvent => ({
   clipId,
@@ -110,5 +119,23 @@ describe("loudness", () => {
       vi.useRealTimers();
     }
     stop();
+  });
+
+  it("tells about a clip's wait once, not at every retry, until the clip's normalisation ends", () => {
+    const told = new Set<number>();
+    const inUse = "This clip is in use; it will be normalised later.";
+    expect(waitNoticeDue(told, event(1, "queued"))).toBe(false);
+    expect(waitNoticeDue(told, event(1, "queued", inUse))).toBe(true);
+    expect(waitNoticeDue(told, event(1, "running"))).toBe(false);
+    for (let retry = 0; retry < 4; retry++) expect(waitNoticeDue(told, event(1, "queued", inUse))).toBe(false);
+    // Given up after the last try: already told, so nothing more.
+    expect(waitNoticeDue(told, event(1, "dropped", inUse))).toBe(false);
+    // A later request for the same clip is told again; another clip has its own.
+    expect(waitNoticeDue(told, event(1, "queued", inUse))).toBe(true);
+    expect(waitNoticeDue(told, event(2, "queued", inUse))).toBe(true);
+    expect(waitNoticeDue(told, event(1, "done"))).toBe(false);
+    expect(waitNoticeDue(told, event(1, "queued", inUse))).toBe(true);
+    // Given up without an earlier wait notice (e.g. it waited before the app started): told.
+    expect(waitNoticeDue(told, event(3, "dropped", inUse))).toBe(true);
   });
 });

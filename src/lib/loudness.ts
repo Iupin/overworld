@@ -25,6 +25,17 @@ export const isFinal = (event: ClipLoudnessEvent) =>
  *  clip is in use elsewhere, the drive is full…; the message says why) and is done later. */
 export const endsWait = (event: ClipLoudnessEvent) => isFinal(event) || (event.phase === "queued" && event.message !== null);
 
+/** Whether `event` should tell the user why the clip's normalisation waits (a `queued` or
+ *  `dropped` event with a reason): only the first time for the clip, not at every retry, until
+ *  its normalisation ends. `told` holds the clips told about (updated here). */
+export function waitNoticeDue(told: Set<number>, event: ClipLoudnessEvent): boolean {
+  const waits = (event.phase === "queued" || event.phase === "dropped") && event.message !== null;
+  const due = waits && !told.has(event.clipId);
+  if (isFinal(event)) told.delete(event.clipId);
+  else if (due) told.add(event.clipId);
+  return due;
+}
+
 const lufs = (v: number) => `${v.toFixed(1).replace("-", "−")} LUFS`;
 
 /** The Player's "Loudness" line for a clip. */

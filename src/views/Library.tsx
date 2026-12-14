@@ -22,7 +22,7 @@ import { errorMessage } from "../lib/errors";
 import { hotkeyLabel } from "../lib/hotkeys";
 import { applyQuery, type SortKey } from "../lib/filter";
 import { keepListening } from "../lib/listeners";
-import { trackLoudness } from "../lib/loudness";
+import { trackLoudness, waitNoticeDue } from "../lib/loudness";
 import type { Clip } from "../types";
 
 interface Props {
@@ -141,11 +141,15 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
   // Player shows its own).
   const playingRef = useRef(playingId);
   playingRef.current = playingId;
+  // A clip's wait is told once, not at every retry (see `waitNoticeDue`).
+  const waitTold = useRef(new Set<number>());
   useEffect(() => {
     const stopTracking = trackLoudness();
     const stopListening = keepListening([
       onClipLoudness((e) => {
-        if (!e.asked || e.clipId === playingRef.current) return;
+        if (!e.asked) return;
+        const due = waitNoticeDue(waitTold.current, e);
+        if (e.clipId === playingRef.current) return;
         const name = clipsRef.current?.find((c) => c.id === e.clipId)?.name;
         if (e.phase === "failed") {
           showToast({
@@ -153,7 +157,7 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
             body: [name, errorMessage({ message: e.message ?? "" })].filter(Boolean).join(": "),
             tone: "error",
           });
-        } else if ((e.phase === "queued" || e.phase === "dropped") && e.message) {
+        } else if (due) {
           showToast({ title: "Not normalised yet", body: [name, e.message].filter(Boolean).join(": "), tone: "info" });
         }
       }),
@@ -308,14 +312,20 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
             else setDraftNotice(draftKept ? "Your edit is kept as a draft; Edit picks it up again." : null);
             if (draftKept) showToast({ title: "Edit saved as a draft", body: "Edit picks it up where you left off.", tone: "info" });
           }}
-          onExported={(result, { replaced }) => {
+          onExported={(result, { replaced, notNormalised }) => {
             // The list shows the result at once (a replaced clip keeps its id), and the Player opens it.
             onChanged(result);
             if (!replaced) onMutatedRef.current?.();
             setPlayingId(result.id);
             setEditing(false);
             setDraftNotice(null);
-            showToast({ title: replaced ? "Clip replaced" : "Edited clip saved", body: result.name });
+            showToast({
+              title: replaced ? "Clip replaced" : "Edited clip saved",
+              body: notNormalised
+                ? `${result.name}. Its sound could not be normalised now; Normalise loudness is in its menu.`
+                : result.name,
+              tone: notNormalised ? "info" : undefined,
+            });
           }}
         />
       )}

@@ -168,7 +168,7 @@ describe("Export dialog", () => {
     expect(within(dialog).getByRole("status")).toHaveTextContent("42% · about 12 s left");
     const result = { ...clip, id: 8, name: "Run 2026-12-12 20-15-00 (edited)" };
     await act(async () => finish(result));
-    expect(onExported).toHaveBeenCalledWith(result, { replaced: false });
+    expect(onExported).toHaveBeenCalledWith(result, { replaced: false, notNormalised: false });
   });
 
   it("exports under StrictMode too (its effects run twice in development)", async () => {
@@ -189,7 +189,7 @@ describe("Export dialog", () => {
     expect(within(dialog).getByRole("progressbar")).toHaveAttribute("aria-valuenow", "50");
     const result = { ...clip, id: 8 };
     await act(async () => finish(result));
-    expect(onExported).toHaveBeenCalledWith(result, { replaced: false });
+    expect(onExported).toHaveBeenCalledWith(result, { replaced: false, notNormalised: false });
   });
 
   it("shows a failure inline and leaves the project as it was", async () => {
@@ -248,7 +248,7 @@ describe("Export dialog", () => {
     await userEvent.click(within(dialog).getByRole("switch", { name: "Replace the original clip" }));
     await userEvent.click(within(dialog).getByRole("button", { name: "Export and replace" }));
     expect(exportEdit).toHaveBeenCalledWith(expect.anything(), "Run 2026-12-12 20-15-00", true, expect.any(Number));
-    await waitFor(() => expect(onExported).toHaveBeenCalledWith(expect.objectContaining({ id: 7 }), { replaced: true }));
+    await waitFor(() => expect(onExported).toHaveBeenCalledWith(expect.objectContaining({ id: 7 }), { replaced: true, notNormalised: false }));
   });
 
   it("says a draft was restored; one Discard changes (next to it) asks first", async () => {
@@ -285,6 +285,17 @@ describe("Export dialog", () => {
     expect(within(dialog).getByRole("status")).toHaveTextContent("Normalising the loudness… 85%");
     act(() => progress?.({ clipId: 7, fraction: 0.995, etaS: null, normalising: true }));
     expect(within(dialog).getByRole("status")).toHaveTextContent("Normalising the loudness… 99%");
+  });
+
+  it("hands over that an export whose normalising phase ran came back not normalised", async () => {
+    let finish!: (c: Clip) => void;
+    vi.mocked(exportEdit).mockReturnValue(new Promise((r) => (finish = r)));
+    const { dialog, onExported } = await openDialog();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Export" }));
+    act(() => progress?.({ clipId: 7, fraction: 0.85, etaS: null, normalising: true }));
+    const result = { ...clip, id: 8, loudness: null };
+    await act(async () => finish(result));
+    expect(onExported).toHaveBeenCalledWith(result, { replaced: false, notNormalised: true });
   });
 
   it("a replace that could not recycle the original: kept as a new clip, said as such, then opens it", async () => {
