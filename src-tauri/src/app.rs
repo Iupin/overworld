@@ -293,7 +293,7 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
     if no_detection {
         applog::info(&format!(
             "{NO_DETECTION_ENV} is set: a developer/testing switch; this run detects and records \
-             no game (no encoder choice, no game watcher)"
+             no game (no game watcher); desktop capture still records when it is on"
         ));
     }
     let settings = match settings::try_load(&paths.settings_file) {
@@ -431,19 +431,19 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
             // still detected, and recording starts once FFmpeg is there, without a restart.
             let custom = state.settings().ffmpeg_custom_path;
             let ffmpeg_found = ffmpeg::resolve_at_startup(&handle, custom.as_deref());
+            if !ffmpeg_found {
+                state.engine.set_ffmpeg_missing(true);
+            }
             if no_detection {
                 applog::warn(&format!(
-                    "game detection and recording are OFF for this run ({NO_DETECTION_ENV} is set); \
-                     unset it to record games"
+                    "game detection is OFF for this run ({NO_DETECTION_ENV} is set); \
+                     unset it to record games (desktop capture still records when it is on)"
                 ));
                 state.engine.set_detection_off();
                 if setup_complete {
                     rescan_in_background(&handle);
                 }
                 return;
-            }
-            if !ffmpeg_found {
-                state.engine.set_ffmpeg_missing(true);
             }
             if setup_complete {
                 rescan_in_background(&handle);
@@ -453,8 +453,21 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
             state.engine.start_watcher(watcher::installed_games);
             applog::info("game watcher started");
         })?;
+    // Desktop capture follows screens being plugged in and out (does nothing while off).
+    let screens = app.handle().clone();
+    std::thread::Builder::new()
+        .name("overworld-screens".into())
+        .spawn(move || loop {
+            std::thread::sleep(SCREEN_CHECK_INTERVAL);
+            if let Ok(state) = state(&screens) {
+                state.engine.check_desktop_screen();
+            }
+        })?;
     Ok(())
 }
+
+/// How often desktop capture checks that it records the right screen.
+const SCREEN_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 // ---- FFmpeg ----
 
@@ -503,41 +516,39 @@ pub fn ffmpeg_available(app: &AppHandle, info: &ffmpeg::FfmpegInfo, fresh: bool)
         recorder.begin_ffmpeg_switch(&info.path);
     }
     // A switch always chooses again (the recorder refuses to start until it has); a first
-    // choice only once.
-    if switching || !detection_disabled(std::env::var_os(NO_DETECTION_ENV)) {
-        let init = RecorderInit {
-            ffmpeg: info.path.clone(),
-            ffmpeg_version: info.version.clone(),
-            buffer_root: state.paths.buffer_root.clone(),
-            encoder_cache: state.paths.encoder_cache.clone(),
-            app_version: app.package_info().version.to_string(),
-        };
-        let handle = app.clone();
-        let spawned = std::thread::Builder::new()
-            .name("overworld-encoders".into())
-            .spawn(move || {
-                let Ok(state) = self::state(&handle) else { return };
-                // One choice at a time: a switch waits for a choice still running.
-                while state.recorder_init.swap(true, Ordering::SeqCst) {
-                    if !switching {
-                        return;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(200));
+    // choice only once. Also with the developer switch set: desktop capture records under it.
+    let init = RecorderInit {
+        ffmpeg: info.path.clone(),
+        ffmpeg_version: info.version.clone(),
+        buffer_root: state.paths.buffer_root.clone(),
+        encoder_cache: state.paths.encoder_cache.clone(),
+        app_version: app.package_info().version.to_string(),
+    };
+    let handle = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("overworld-encoders".into())
+        .spawn(move || {
+            let Ok(state) = self::state(&handle) else { return };
+            // One choice at a time: a switch waits for a choice still running.
+            while state.recorder_init.swap(true, Ordering::SeqCst) {
+                if !switching {
+                    return;
                 }
-                // Held through the probe, so FFmpeg is not replaced under it.
-                let _lease = ffmpeg::acquire(&handle);
-                if switching {
-                    engine::switch_ffmpeg(&state.engine, init);
-                } else {
-                    engine::init_recorder(&state.engine, init);
-                }
-                state.recorder_init.store(false, Ordering::SeqCst);
-            });
-        if spawned.is_err() {
-            applog::error("cannot start the encoder choice");
-            if let Some(recorder) = state.recorder() {
-                recorder.finish_ffmpeg_switch(None);
+                std::thread::sleep(std::time::Duration::from_millis(200));
             }
+            // Held through the probe, so FFmpeg is not replaced under it.
+            let _lease = ffmpeg::acquire(&handle);
+            if switching {
+                engine::switch_ffmpeg(&state.engine, init);
+            } else {
+                engine::init_recorder(&state.engine, init);
+            }
+            state.recorder_init.store(false, Ordering::SeqCst);
+        });
+    if spawned.is_err() {
+        applog::error("cannot start the encoder choice");
+        if let Some(recorder) = state.recorder() {
+            recorder.finish_ffmpeg_switch(None);
         }
     }
     state.engine.set_ffmpeg_missing(false);

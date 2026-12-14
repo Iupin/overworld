@@ -18,8 +18,9 @@ use crate::editor::model::EditProject;
 use crate::error::Result;
 use crate::hotkey;
 use crate::updater::{self, machine::UpdateState, whats_new::Notes};
+use crate::desktop;
 use crate::types::{
-    About, AudioApp, AudioDevice, Clip, GameCount, RecorderStatus, Settings, Theme,
+    About, AudioApp, AudioDevice, Clip, GameCount, Monitor, RecorderStatus, Settings, Theme,
 };
 
 #[tauri::command]
@@ -95,6 +96,12 @@ pub async fn move_clips_dir(
 #[tauri::command]
 pub async fn pick_folder(app: AppHandle) -> Result<Option<PathBuf>> {
     app::pick_folder(&app).await
+}
+
+/// The screens desktop capture can record, for the screen picker.
+#[tauri::command]
+pub async fn list_monitors() -> Result<Vec<Monitor>> {
+    blocking(|| Ok(desktop::list_monitors())).await
 }
 
 #[tauri::command]

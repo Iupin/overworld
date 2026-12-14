@@ -61,6 +61,11 @@ pub fn target_for(screen: &Screen) -> CaptureTarget {
     }
 }
 
+/// The screens desktop capture can record (see [`crate::platform::list_screens`]).
+pub fn list_monitors() -> Vec<Monitor> {
+    crate::platform::list_screens().into_iter().map(|s| s.monitor).collect()
+}
+
 /// "Display N" for the screen listed `position`th (from 0).
 pub fn display_name(position: usize) -> String {
     format!("Display {}", position + 1)
