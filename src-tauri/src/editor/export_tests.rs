@@ -301,6 +301,46 @@ fn tracks_gains_mix_titles_and_layout() {
     println!("gains {g:.2} / {v:.2} dB, mix residual {rel:.1} dB");
 }
 
+/// With "Normalise clip loudness" on, the export's mix is brought to the target before the
+/// render is finished: the mix is still the sum of the edit's tracks (with one gain), and the
+/// video and the separate tracks are the render's own.
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn the_export_mix_is_normalised_and_still_the_sum_of_its_tracks() {
+    let tracks = vec![tone("Game", 300.0, 0.03), tone("Microphone", 500.0, 0.02), tone("Voice chat", 700.0, 0.2)];
+    let src = source(&spec(1280, 720, 30, 4.0, tracks, 0));
+    let mut p = project(&src, vec![seg(0.0, 4.0, 1.0)], vec![]);
+    p.audio = vec![track(1, true, 0.0), track(2, true, 3.0), track(3, false, 0.0)];
+    let mut r = export(&src, &p, cpu());
+    let first = r.path().to_path_buf();
+    let hashes = |f: &Path| run(&["-v", "error", "-i", &f.to_string_lossy(), "-map", "0:v:0", "-map", "0:a:1", "-map", "0:a:2", "-c", "copy", "-f", "streamhash", "-hash", "md5", "-"]);
+    let before = hashes(&first);
+    let begun = Instant::now();
+    r.normalise_mix(&ffmpeg(), &AtomicBool::new(false)).unwrap();
+    let took = begun.elapsed();
+    let l = r.loudness.expect("normalised");
+    assert!(!first.exists(), "the first render was left behind");
+    assert_eq!(hashes(r.path()), before, "the video or a separate track changed");
+    assert_eq!(facts(r.path()).audio_titles, ["Mix", "Game", "Microphone"]);
+    let measured = Command::new(ffmpeg())
+        .args(["-hide_banner", "-nostats", "-i"])
+        .arg(r.path())
+        .args(["-map", "0:a:0", "-af", "ebur128=peak=true:framelog=quiet", "-f", "null", "-"])
+        .output()
+        .unwrap();
+    let m = crate::loudness::parse_summary(&String::from_utf8_lossy(&measured.stderr)).unwrap();
+    println!("export mix {l:?}, measured {m:?}, in {took:?}");
+    assert!((m.integrated_lufs + 23.0).abs() <= 1.0 && m.true_peak_dbtp <= -1.0, "{m:?}");
+    // The mix is the sum of the two tracks times one gain.
+    let inner = |x: Vec<f32>| x[4800..x.len() - 4800].to_vec();
+    let (mix, game, mic) = (inner(samples(r.path(), 0)), inner(samples(r.path(), 1)), inner(samples(r.path(), 2)));
+    let n = mix.len().min(game.len()).min(mic.len());
+    let gain = 10f64.powf((l.after_lufs.unwrap() - l.before_lufs.unwrap()) / 20.0) as f32;
+    let residual: Vec<f32> = (0..n).map(|i| mix[i] - gain * (game[i] + mic[i])).collect();
+    let rel = rms_db(&residual) - rms_db(&mix[..n]);
+    assert!(rel < -20.0, "the mix is not the tracks' sum with one gain ({rel:.1} dB)");
+}
+
 #[test]
 #[ignore = "runs the bundled ffmpeg (slow)"]
 fn a_720p30_clip_keeps_its_size_and_rate() {
@@ -404,6 +444,7 @@ fn source_stub() -> Clip {
         tags: vec![],
         tracks: vec![],
         origin: None,
+        loudness: None,
     }
 }
 
@@ -558,6 +599,7 @@ fn a_slow_zoom_is_smooth() {
             tags: vec![],
             tracks: vec![],
             origin: None,
+            loudness: None,
         },
         dir,
     };

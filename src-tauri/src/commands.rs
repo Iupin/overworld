@@ -158,6 +158,28 @@ pub async fn set_clip_mix(app: AppHandle, id: i64, tracks: Vec<u32>) -> Result<C
     blocking(move || app::set_clip_mix(&app, id, &tracks)).await
 }
 
+/// The "Normalise" action: queues the clip's loudness normalisation (it runs in the
+/// background; `clip-loudness` events tell how it goes). `released`: the player that has the
+/// clip open let go of its file for this.
+#[tauri::command]
+pub async fn normalise_clip(app: AppHandle, id: i64, released: bool) -> Result<()> {
+    blocking(move || app::normalise_clip(&app, id, released)).await
+}
+
+/// Clips queued for loudness normalisation or being normalised (when the window opens).
+#[tauri::command]
+pub fn normalise_queue(app: AppHandle) -> Vec<i64> {
+    crate::loudness::host::queue(&app).map(|q| q.pending()).unwrap_or_default()
+}
+
+/// The clip open in the player or the Editor (`None`: none): it is not normalised meanwhile.
+#[tauri::command]
+pub fn set_open_clip(app: AppHandle, id: Option<i64>) {
+    if let Some(q) = crate::loudness::host::queue(&app) {
+        q.set_open(id);
+    }
+}
+
 /// Quick trim: cuts the clip to `start_ms..end_ms` without re-encoding (the start moves back
 /// to the key frame at or before it, at most a second); returns the clip as it is now.
 #[tauri::command]

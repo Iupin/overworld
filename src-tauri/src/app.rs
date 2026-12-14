@@ -383,6 +383,8 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
         engine::fetch_theme_blocking(paths.theme_cache_dir.clone()),
     );
     app.manage(AppState::new(shared, library, engine, paths));
+    // Clip loudness normalisation runs in the background from here on (see `loudness`).
+    app.manage(crate::loudness::host::start(&handle));
     match crate::screenshot::flow::start(&handle) {
         Ok(shots) => {
             app.manage(shots);
@@ -768,10 +770,19 @@ pub fn on_run_event(app: &AppHandle, event: RunEvent) {
     if let RunEvent::Exit = event {
         applog::info("exiting");
         hotkey::shutdown(app);
+        stop_normalising(app);
         if let Ok(state) = state(app) {
             state.mic.stop();
             state.engine.shutdown();
         }
+    }
+}
+
+/// Abandons a running loudness normalisation (the clip stays as it was saved; its temporary
+/// file is removed) and starts no more.
+fn stop_normalising(app: &AppHandle) {
+    if let Some(queue) = crate::loudness::host::queue(app) {
+        queue.shutdown();
     }
 }
 
@@ -858,7 +869,9 @@ pub fn update_busy(app: &AppHandle) -> Option<updater::machine::Busy> {
     // A mix change or a rescan holds the library lock (a move also sets `moving`).
     let library = matches!(state.scan_or_move.try_lock(), Err(std::sync::TryLockError::WouldBlock))
         // A Medal import also adds to the library.
-        || crate::medal_import::flow::busy(app);
+        || crate::medal_import::flow::busy(app)
+        // A clip's mix is being normalised (it ends within seconds).
+        || crate::loudness::host::queue(app).is_some_and(|q| q.is_running());
     updater::machine::busy_reason(
         recording,
         state.saving.load(Ordering::SeqCst),
@@ -873,6 +886,7 @@ pub fn update_busy(app: &AppHandle) -> Option<updater::machine::Busy> {
 pub fn before_update_exit(app: &AppHandle) {
     applog::info("closing for the update installer");
     hotkey::shutdown(app);
+    stop_normalising(app);
     if let Ok(state) = state(app) {
         state.mic.stop();
         state.engine.shutdown();
@@ -1026,6 +1040,9 @@ pub fn save_clip_flow(app: &AppHandle) -> Result<Clip> {
             if !shown_in_game {
                 notify(app, &format!("Clip saved — {}", clip.game_name));
             }
+            // Only now, with the clip in the library and its sound and card out: its mix is
+            // normalised in the background (this only queues it).
+            queue_normalisation(app, &clip);
             Ok(clip)
         }
         Err(failure) => {
@@ -1045,6 +1062,31 @@ pub fn save_clip_flow(app: &AppHandle) -> Result<Clip> {
             })
         }
     }
+}
+
+/// Queues a saved clip's loudness normalisation when the setting is on and it has sound.
+fn queue_normalisation(app: &AppHandle, clip: &Clip) {
+    let on = state(app).is_ok_and(|s| s.settings().normalise_loudness);
+    if on && !clip.tracks.is_empty() {
+        if let Some(queue) = crate::loudness::host::queue(app) {
+            queue.enqueue(crate::loudness::job::Request { clip_id: clip.id, asked: false, released: false });
+        }
+    }
+}
+
+/// Keeps clip `id`'s loudness normalisation away while a change to its file runs: a running
+/// job on it stops (it is done again afterwards).
+fn hold_normalisation(app: &AppHandle, id: i64) -> Option<crate::loudness::queue::ClipHold> {
+    crate::loudness::host::queue(app).map(|q| q.hold_clip(id))
+}
+
+/// The "Normalise" action: queues clip `id` (whether the setting is on or off). `released`:
+/// the player that has it open let go of its file for this.
+pub fn normalise_clip(app: &AppHandle, id: i64, released: bool) -> Result<()> {
+    state(app)?.library.get(id)?;
+    let queue = crate::loudness::host::queue(app).ok_or_else(|| AppError::Io(io::Error::other("the app is still starting")))?;
+    queue.enqueue(crate::loudness::job::Request { clip_id: id, asked: true, released });
+    Ok(())
 }
 
 /// What the in-game card needs about the running game.
@@ -1510,6 +1552,8 @@ pub fn move_clips_dir(app: &AppHandle, new_dir: PathBuf, move_files: bool) -> Re
         return Err(move_busy());
     }
     let _moving = MoveInProgress(&state.moving);
+    // No clip is normalised while files move (a running job stops; they go on afterwards).
+    let _no_normalising = crate::loudness::host::queue(app).map(|q| q.pause());
     // Checked again now `moving` is set: an import that started in between sees `moving`, or
     // is seen here (`medal_import::flow::start` sets `running`, then looks at `moving`).
     if crate::medal_import::flow::busy(app) {
@@ -1580,6 +1624,7 @@ pub fn change_library<T>(app: &AppHandle, f: impl FnOnce(&Library) -> Result<T>)
 /// busy rather than waiting for the copy.
 pub fn delete_clip(app: &AppHandle, id: i64) -> Result<()> {
     refuse_if_exporting(app, id)?;
+    let _held = hold_normalisation(app, id);
     let state = state(app)?;
     let _no_scans_or_moves = no_scans_or_moves(&state.scan_or_move, &state.moving)?;
     clips_move::delete_clip(&state.library, &state.pending, id, recycle)?;
@@ -1662,6 +1707,7 @@ fn no_scans_or_moves<'a>(
 /// Refused as busy during a clips-folder move, like [`delete_clip`].
 pub fn rename_clip(app: &AppHandle, id: i64, name: &str) -> Result<Clip> {
     refuse_if_exporting(app, id)?;
+    let _held = hold_normalisation(app, id);
     let state = state(app)?;
     let _no_scans_or_moves = no_scans_or_moves(&state.scan_or_move, &state.moving)?;
     change_library(app, |library| library.rename_clip(id, name))
@@ -1677,10 +1723,13 @@ pub fn set_clip_mix(app: &AppHandle, id: i64, tracks: &[u32]) -> Result<Clip> {
     crate::medal_import::refuse_mix(&state(app)?.library.get(id)?)?;
     let ffmpeg = ffmpeg::acquire(app)?;
     let state = state(app)?;
+    let _held = hold_normalisation(app, id);
     let _no_scans_or_moves = no_scans_or_moves(&state.scan_or_move, &state.moving)?;
+    // The new mix is normalised in the same run when the setting is on.
+    let normalise = state.settings().normalise_loudness;
     change_library(app, |library| {
         library.set_mix(id, tracks, |clip, labels, mix| {
-            recorder::remix_clip(&ffmpeg.path, clip, labels, mix)
+            recorder::remix_clip(&ffmpeg.path, clip, labels, mix, normalise)
         })
     })
 }
@@ -1696,6 +1745,7 @@ pub fn trim_clip(app: &AppHandle, id: i64, start_ms: i64, end_ms: i64) -> Result
         return Err(move_busy());
     }
     let ffmpeg = ffmpeg::acquire(app)?;
+    let _held = hold_normalisation(app, id);
     let _gate = trim::library_gate(&state.scan_or_move, trim::GATE_WAIT)?;
     let ops = trim::FfmpegOps { ffmpeg: &ffmpeg.path, thumbs_dir: &state.paths.thumbs_dir };
     let clip_editor = app.try_state::<Editor>();
@@ -1781,11 +1831,24 @@ pub fn editor_export(app: &AppHandle, project: &EditProject, name: &str, replace
     // Held to the end: FFmpeg is not replaced during an export.
     let lease = ffmpeg::acquire(app)?;
     let ffmpeg = lease.path.clone();
+    // The clip's file is read (and may be replaced) throughout: no normalisation of it meanwhile.
+    let _held = hold_normalisation(app, clip.id);
+    let normalise = state.settings().normalise_loudness;
     let emit = |progress: editor::ExportProgress| {
         let _ = app.emit(editor::EXPORT_PROGRESS_EVENT, progress);
     };
     clip_editor.export(ticket, &ffmpeg, &clip, project, export_encoder(&state), &emit, |mut rendered| {
-        // Before the guard: ffmpeg may take a while.
+        // Before the guard: ffmpeg may take a while. The mix is normalised as part of the
+        // export, so the result arrives in the library normalised (a failure here keeps the
+        // edit as rendered: the user can still normalise it later).
+        if normalise {
+            if let Err(e) = rendered.normalise_mix(&ffmpeg, clip_editor.cancel_flag()) {
+                if e.message().starts_with(editor::export::CANCELLED_PREFIX) {
+                    return Err(e);
+                }
+                applog::warn(&format!("export: the edit's mix was not normalised: {e}"));
+            }
+        }
         rendered.make_thumbnail(&ffmpeg, &state.paths.thumbs_dir, name);
         // A move that was already running when the export started: wait for it (it can be
         // cancelled), telling the dialog it is still working, just short of done.
@@ -2565,6 +2628,7 @@ mod tests {
             tags: Vec::new(),
             tracks: Vec::new(),
             origin: None,
+            loudness: None,
         }
     }
 

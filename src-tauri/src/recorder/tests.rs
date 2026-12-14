@@ -875,7 +875,7 @@ fn save_produces_playable_clip_and_remix_changes_only_mix() {
         "the save stopped the recording"
     );
 
-    remix_clip(&ffmpeg_exe(), &saved.path, &labels, &[1]).unwrap();
+    remix_clip(&ffmpeg_exe(), &saved.path, &labels, &[1], false).unwrap();
     let after = probe(&saved.path);
     assert!(
         (after.duration - before.duration).abs() < 0.1,

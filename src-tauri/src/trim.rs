@@ -280,7 +280,7 @@ fn check_failed(why: &str) -> AppError {
 }
 
 /// Whether Windows refused the rename because a file is open elsewhere (worth retrying).
-fn briefly_locked(e: &std::io::Error) -> bool {
+pub(crate) fn briefly_locked(e: &std::io::Error) -> bool {
     const ERROR_ACCESS_DENIED: i32 = 5;
     const ERROR_SHARING_VIOLATION: i32 = 32;
     e.kind() == std::io::ErrorKind::PermissionDenied
@@ -388,6 +388,8 @@ pub fn trim_clip(
         size_bytes: trimmed.size_bytes,
         thumbnail_path: thumbnail.clone().or_else(|| clip.thumbnail_path.clone()),
         tracks: clip.tracks.clone(),
+        // The mix is copied as it is: a normalised clip stays normalised.
+        loudness: clip.loudness,
     };
     library.replace_clip_file(id, file).map_err(|e| {
         if let Some(new) = &thumbnail {

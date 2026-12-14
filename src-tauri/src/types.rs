@@ -43,6 +43,9 @@ pub mod events {
     pub const SCREENSHOT_NOTHING: &str = "screenshot-nothing";
     /// Payload: `ImportProgress`, while a Medal import copies. Sent only to the main window.
     pub const MEDAL_IMPORT_PROGRESS: &str = "medal-import-progress";
+    /// Payload: `ClipLoudnessEvent`, as a clip's loudness normalisation is queued, starts,
+    /// finishes or fails. Sent only to the main window.
+    pub const CLIP_LOUDNESS: &str = "clip-loudness";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -141,6 +144,10 @@ pub struct Settings {
     /// `hotkey`; `None` = no screenshot hotkey (the default; absent in files from older
     /// versions). Never the same combination as `hotkey`.
     pub screenshot_hotkey: Option<String>,
+    /// Bring each saved clip's mixed track to the same loudness in the background (and the
+    /// mix written by the audio-track switches and the Editor). Default true; absent in files
+    /// from older versions.
+    pub normalise_loudness: bool,
 }
 
 /// A screenshot the screenshot hotkey saved.
@@ -291,6 +298,45 @@ pub struct Clip {
     /// track switches and the Editor are not offered for them.
     #[serde(default)]
     pub origin: Option<ClipOrigin>,
+    /// `Some` once the clip's mixed track (an imported clip's one track) is normalised (see
+    /// `loudness`); `None` for clips recorded before, clips whose normalisation has not
+    /// finished, and clips saved with the setting off.
+    #[serde(default)]
+    pub loudness: Option<ClipLoudness>,
+}
+
+/// A normalised clip's mix: its measured integrated loudness before and after, in LUFS.
+/// Both `None` for a clip without sound (nothing to normalise).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipLoudness {
+    pub before_lufs: Option<f64>,
+    pub after_lufs: Option<f64>,
+}
+
+/// Where a clip's loudness normalisation is (event `clip-loudness`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum LoudnessPhase {
+    /// Waiting for its turn (or for the clip to be free).
+    Queued,
+    Running,
+    /// Normalised (or found to need nothing): the library has it.
+    Done,
+    Failed,
+    /// No longer wanted: the clip left the library, or the app is closing.
+    Dropped,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipLoudnessEvent {
+    pub clip_id: i64,
+    pub phase: LoudnessPhase,
+    /// Why it failed (`Failed` only).
+    pub message: Option<String>,
+    /// Whether the user asked for it (the "Normalise" action) rather than a save.
+    pub asked: bool,
 }
 
 /// Another program a clip was imported from.

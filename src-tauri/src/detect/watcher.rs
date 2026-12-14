@@ -302,6 +302,7 @@ mod tests {
             desktop_capture: false,
             desktop_monitor: None,
             screenshot_hotkey: None,
+            normalise_loudness: true,
         }
     }
 

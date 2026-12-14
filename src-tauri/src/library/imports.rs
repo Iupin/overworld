@@ -357,7 +357,7 @@ mod tests {
         assert_eq!(clips.len(), 1);
         assert_eq!((clips[0].name.as_str(), clips[0].origin), ("a", None));
         let version: i64 = lib.conn().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         drop(lib);
         // Opening again changes nothing.
         let again = Library::open(&db).unwrap();

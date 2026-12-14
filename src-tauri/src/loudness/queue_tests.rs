@@ -1,0 +1,373 @@
+//! The queue with fake jobs.
+
+use std::sync::atomic::AtomicU32;
+use std::time::{Duration, Instant};
+
+use super::*;
+use crate::types::Clip;
+
+type Behaviour = dyn Fn(&Request, &AtomicBool, u32) -> Outcome + Send + Sync;
+
+struct FakeRunner {
+    behaviour: Box<Behaviour>,
+    calls: AtomicU32,
+    events: Mutex<Vec<ClipLoudnessEvent>>,
+    /// (clip, started, ended) of every run.
+    runs: Mutex<Vec<(i64, Instant, Instant)>>,
+}
+
+impl Runner for FakeRunner {
+    fn run(&self, req: &Request, cancel: &AtomicBool) -> Outcome {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        let started = Instant::now();
+        let outcome = (self.behaviour)(req, cancel, n);
+        self.runs.lock().unwrap().push((req.clip_id, started, Instant::now()));
+        outcome
+    }
+    fn event(&self, event: ClipLoudnessEvent) {
+        self.events.lock().unwrap().push(event);
+    }
+}
+
+fn runner(behaviour: impl Fn(&Request, &AtomicBool, u32) -> Outcome + Send + Sync + 'static) -> Arc<FakeRunner> {
+    Arc::new(FakeRunner {
+        behaviour: Box::new(behaviour),
+        calls: AtomicU32::new(0),
+        events: Mutex::new(Vec::new()),
+        runs: Mutex::new(Vec::new()),
+    })
+}
+
+fn done() -> Outcome {
+    Outcome::Done(Clip {
+        id: 0,
+        path: Default::default(),
+        game_id: String::new(),
+        game_name: String::new(),
+        name: String::new(),
+        created_at: 0,
+        duration_ms: 0,
+        size_bytes: 0,
+        thumbnail_path: None,
+        tags: vec![],
+        tracks: vec![],
+        origin: None,
+        loudness: None,
+    })
+}
+
+/// Sleeps `d` in small steps, returning early (cancelled) when `cancel` is raised.
+fn work_for(d: Duration, cancel: &AtomicBool) -> Outcome {
+    let end = Instant::now() + d;
+    while Instant::now() < end {
+        if cancel.load(Ordering::SeqCst) {
+            return Outcome::Cancelled;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    done()
+}
+
+fn req(clip_id: i64) -> Request {
+    Request { clip_id, asked: false, released: false }
+}
+
+fn wait_for(limit: Duration, mut ok: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + limit;
+    while Instant::now() < end {
+        if ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    ok()
+}
+
+fn phases(r: &FakeRunner, clip_id: i64) -> Vec<LoudnessPhase> {
+    r.events.lock().unwrap().iter().filter(|e| e.clip_id == clip_id).map(|e| e.phase).collect()
+}
+
+fn finished(r: &FakeRunner, clip_id: i64) -> bool {
+    phases(r, clip_id).iter().any(|p| matches!(p, LoudnessPhase::Done | LoudnessPhase::Failed | LoudnessPhase::Dropped))
+}
+
+const LONG: Duration = Duration::from_secs(10);
+
+#[test]
+fn jobs_run_one_at_a_time_in_the_order_they_came() {
+    let r = runner(|_, cancel, _| work_for(Duration::from_millis(60), cancel));
+    let q = Queue::start(r.clone());
+    for id in [1, 2, 3] {
+        q.enqueue(req(id));
+    }
+    assert!(wait_for(LONG, || finished(&r, 3)));
+    let runs = r.runs.lock().unwrap().clone();
+    assert_eq!(runs.iter().map(|r| r.0).collect::<Vec<_>>(), [1, 2, 3]);
+    for pair in runs.windows(2) {
+        assert!(pair[1].1 >= pair[0].2, "two jobs overlapped");
+    }
+    assert_eq!(phases(&r, 2), [LoudnessPhase::Queued, LoudnessPhase::Running, LoudnessPhase::Done]);
+    assert!(q.pending().is_empty());
+    q.shutdown();
+}
+
+#[test]
+fn a_clip_asked_for_twice_runs_once_and_counts_as_asked() {
+    let r = runner(|_, cancel, n| work_for(Duration::from_millis(if n == 0 { 200 } else { 1 }), cancel));
+    let q = Queue::start(r.clone());
+    q.enqueue(req(1));
+    q.enqueue(req(2));
+    q.enqueue(Request { clip_id: 2, asked: true, released: false });
+    assert_eq!(q.pending(), [1, 2]);
+    assert!(wait_for(LONG, || finished(&r, 2)));
+    assert_eq!(r.calls.load(Ordering::SeqCst), 2);
+    let last = r.events.lock().unwrap().iter().rev().find(|e| e.clip_id == 2).cloned().unwrap();
+    assert_eq!((last.phase, last.asked), (LoudnessPhase::Done, true));
+    q.shutdown();
+}
+
+#[test]
+fn a_deferred_job_is_retried_not_failed() {
+    let r = runner(|_, _, n| if n == 0 { Outcome::Deferred("the clip is open in another program".into()) } else { done() });
+    let q = Queue::start(r.clone());
+    q.enqueue(req(5));
+    assert!(wait_for(LONG, || phases(&r, 5).len() >= 3));
+    // Waiting for its retry (2 s); a nudge (e.g. the player closed) retries at once.
+    q.nudge();
+    assert!(wait_for(LONG, || finished(&r, 5)));
+    assert_eq!(
+        phases(&r, 5),
+        [LoudnessPhase::Queued, LoudnessPhase::Running, LoudnessPhase::Queued, LoudnessPhase::Running, LoudnessPhase::Done]
+    );
+    q.shutdown();
+}
+
+#[test]
+fn retries_slow_down_but_never_stop() {
+    assert_eq!(retry_after(1), Duration::from_secs(2));
+    assert_eq!(retry_after(2), Duration::from_secs(4));
+    assert_eq!(retry_after(5), Duration::from_secs(32));
+    assert_eq!(retry_after(9), Duration::from_secs(300));
+    assert_eq!(retry_after(u32::MAX), Duration::from_secs(300));
+}
+
+#[test]
+fn a_failure_is_reported_with_its_message() {
+    let r = runner(|_, _, _| Outcome::Failed(crate::error::AppError::Ffmpeg("[normalise-check] no".into())));
+    let q = Queue::start(r.clone());
+    q.enqueue(Request { clip_id: 4, asked: true, released: false });
+    assert!(wait_for(LONG, || finished(&r, 4)));
+    let last = r.events.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(last.phase, LoudnessPhase::Failed);
+    assert!(last.asked);
+    assert_eq!(last.message.as_deref(), Some("[normalise-check] no"));
+    q.shutdown();
+}
+
+#[test]
+fn holding_a_clip_stops_its_job_and_it_runs_again_once_released() {
+    let r = runner(|_, cancel, n| work_for(Duration::from_millis(if n == 0 { 5_000 } else { 1 }), cancel));
+    let q = Queue::start(r.clone());
+    q.enqueue(req(7));
+    assert!(wait_for(LONG, || q.is_running()));
+    let begun = Instant::now();
+    let hold = q.hold_clip(7);
+    assert!(begun.elapsed() < Duration::from_secs(1), "the hold waited for the whole job");
+    assert!(!q.is_running());
+    // Held: it does not start again.
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(r.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(q.pending(), [7]);
+    drop(hold);
+    assert!(wait_for(LONG, || finished(&r, 7)));
+    assert_eq!(r.calls.load(Ordering::SeqCst), 2);
+    q.shutdown();
+}
+
+#[test]
+fn a_hold_on_another_clip_lets_the_running_job_finish() {
+    let r = runner(|_, cancel, _| work_for(Duration::from_millis(150), cancel));
+    let q = Queue::start(r.clone());
+    q.enqueue(req(1));
+    q.enqueue(req(2));
+    assert!(wait_for(LONG, || q.is_running()));
+    let hold = q.hold_clip(2);
+    assert!(wait_for(LONG, || finished(&r, 1)));
+    assert_eq!(phases(&r, 1).last(), Some(&LoudnessPhase::Done));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!finished(&r, 2), "a held clip started");
+    drop(hold);
+    assert!(wait_for(LONG, || finished(&r, 2)));
+    q.shutdown();
+}
+
+#[test]
+fn a_folder_move_pauses_everything() {
+    let r = runner(|_, cancel, n| work_for(Duration::from_millis(if n == 0 { 5_000 } else { 1 }), cancel));
+    let q = Queue::start(r.clone());
+    q.enqueue(req(1));
+    assert!(wait_for(LONG, || q.is_running()));
+    let pause = q.pause();
+    assert!(!q.is_running());
+    q.enqueue(req(2));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(r.calls.load(Ordering::SeqCst), 1, "a job ran during the move");
+    drop(pause);
+    assert!(wait_for(LONG, || finished(&r, 1) && finished(&r, 2)));
+    q.shutdown();
+}
+
+#[test]
+fn the_clip_open_in_the_player_waits_unless_the_player_let_go() {
+    let r = runner(|_, _, _| done());
+    let q = Queue::start(r.clone());
+    q.set_open(Some(3));
+    q.enqueue(req(3));
+    q.enqueue(req(4));
+    assert!(wait_for(LONG, || finished(&r, 4)));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!finished(&r, 3), "the open clip was normalised");
+    // The player lets go of the file for the "Normalise" action.
+    q.enqueue(Request { clip_id: 3, asked: true, released: true });
+    assert!(wait_for(LONG, || finished(&r, 3)));
+    // Another open clip waits until the player closes.
+    q.set_open(Some(6));
+    q.enqueue(req(6));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!finished(&r, 6));
+    q.set_open(None);
+    assert!(wait_for(LONG, || finished(&r, 6)));
+    q.shutdown();
+}
+
+#[test]
+fn shutting_down_abandons_the_running_job_at_once() {
+    let r = runner(|_, cancel, _| work_for(Duration::from_secs(30), cancel));
+    let q = Queue::start(r.clone());
+    q.enqueue(req(1));
+    q.enqueue(req(2));
+    assert!(wait_for(LONG, || q.is_running()));
+    let begun = Instant::now();
+    q.shutdown();
+    assert!(begun.elapsed() < Duration::from_secs(1), "{:?}", begun.elapsed());
+    assert!(!q.is_running());
+    assert!(wait_for(LONG, || phases(&r, 1).last() == Some(&LoudnessPhase::Dropped)), "{:?}", phases(&r, 1));
+    q.enqueue(req(3));
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(r.calls.load(Ordering::SeqCst), 1, "nothing starts after a shutdown");
+}
+
+#[test]
+fn a_crashing_job_fails_and_the_queue_goes_on() {
+    let r = runner(|req, _, _| if req.clip_id == 1 { panic!("boom") } else { done() });
+    let q = Queue::start(r.clone());
+    q.enqueue(req(1));
+    q.enqueue(req(2));
+    assert!(wait_for(LONG, || finished(&r, 2)));
+    assert_eq!(phases(&r, 1).last(), Some(&LoudnessPhase::Failed));
+    q.shutdown();
+}
+
+/// The save path while a slow job runs: adding the saved clip to the library and queueing it
+/// take as long as with no job at all. The job is the real one (`job::run`) with an FFmpeg
+/// that takes 1.5 s per run, so a lock it held while FFmpeg runs would show here.
+#[test]
+fn a_save_during_a_running_job_is_as_fast_as_without_one() {
+    use crate::library::db::tests::new_clip;
+    use crate::library::Library;
+
+    let dir = tempfile::tempdir().unwrap();
+    let library = Arc::new(Library::open_in_memory().unwrap());
+    let mut first = new_clip(dir.path(), "first", 1);
+    first.tracks = vec![crate::types::ClipTrack { index: 1, label: "Game".into(), in_mix: true }];
+    let first = library.add_clip(first).unwrap();
+
+    let host_library = library.clone();
+    let r = runner(move |req, cancel, _| super::super::job::run(&slow::Host { library: &host_library }, req, cancel));
+    let save = |q: &Queue, stem: &str| {
+        let begun = Instant::now();
+        let clip = library.add_clip(new_clip(dir.path(), stem, 2)).unwrap();
+        q.enqueue(req(clip.id));
+        begun.elapsed()
+    };
+
+    // Without a job: a queue whose jobs finish at once (the first save warms up the database).
+    let idle = Queue::start(runner(|_, _, _| done()));
+    let _ = save(&idle, "warm-up");
+    let quiet: Vec<Duration> = (0..5).map(|i| save(&idle, &format!("quiet {i}"))).collect();
+    idle.shutdown();
+
+    let q = Queue::start(r.clone());
+    q.enqueue(req(first.id));
+    assert!(wait_for(LONG, || q.is_running()));
+    let busy: Vec<Duration> = (0..5).map(|i| save(&q, &format!("busy {i}"))).collect();
+    assert!(q.is_running(), "the slow job should still be running");
+    let worst_quiet = quiet.iter().max().unwrap();
+    let worst_busy = busy.iter().max().unwrap();
+    assert!(
+        *worst_busy < *worst_quiet + Duration::from_millis(50),
+        "saves took up to {worst_busy:?} while a job ran, {worst_quiet:?} without"
+    );
+    q.shutdown();
+}
+
+/// A job host whose FFmpeg takes 1.5 s per run.
+mod slow {
+    use std::path::Path;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Mutex, MutexGuard, OnceLock};
+    use std::time::Duration;
+
+    use super::super::super::job::{self, JobTools};
+    use super::super::super::Tools;
+    use crate::editor::probe::{Fps, Probed};
+    use crate::error::Result;
+    use crate::library::Library;
+    use crate::recorder::child::RunOutput;
+    use crate::types::Clip;
+
+    pub struct Host<'a> {
+        pub library: &'a Library,
+    }
+
+    struct Slow;
+
+    impl Tools for Slow {
+        fn probe(&self, _file: &Path) -> Result<Probed> {
+            Ok(Probed { duration_s: 30.0, video: Some((1280, 720, Fps { num: 30, den: 1 })), audio_titles: vec!["Mix".into(), "Game".into()] })
+        }
+        fn run(&self, _args: &[String], cancel: &AtomicBool) -> Result<RunOutput> {
+            if let job::Outcome::Cancelled = super::work_for(Duration::from_millis(1500), cancel) {
+                return Err(crate::error::AppError::InvalidInput(super::super::super::CANCELLED_MESSAGE.into()));
+            }
+            use std::os::windows::process::ExitStatusExt;
+            Ok(RunOutput { status: std::process::ExitStatus::from_raw(0), stderr: "Summary:\n I: -23.1 LUFS\n Peak: -9.0 dBFS\n".into() })
+        }
+    }
+
+    impl JobTools for Slow {
+        fn replace(&self, _temp: &Path, _clip: &Path) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn gate() -> &'static Mutex<()> {
+        static GATE: OnceLock<Mutex<()>> = OnceLock::new();
+        GATE.get_or_init(|| Mutex::new(()))
+    }
+
+    impl job::Host for Host<'_> {
+        fn library(&self) -> &Library {
+            self.library
+        }
+        fn busy(&self, _clip: &Clip, _released: bool) -> Option<String> {
+            None
+        }
+        fn tools(&self) -> Result<Box<dyn JobTools + '_>> {
+            Ok(Box::new(Slow))
+        }
+        fn gate(&self) -> Option<MutexGuard<'_, ()>> {
+            gate().lock().ok()
+        }
+    }
+}

@@ -1,0 +1,394 @@
+//! Clip loudness normalisation (design 2026-12-14, sections B and C).
+//!
+//! One constant gain per clip brings its mixed track (`a:0`) to [`TARGET_LUFS`] integrated:
+//! a measuring pass (`ebur128` over exactly the mix that will be written), then the mix is
+//! re-encoded once with `volume` (and a limiter only where the gain would push the true peak
+//! over [`CEILING_DBTP`]). The video and the separate tracks are copied untouched.
+//!
+//! - [`plan`] is the rule; [`parse_summary`] reads the measurement; [`MixSource`] builds the
+//!   FFmpeg arguments for the two kinds of clip (an Overworld clip, whose mix is rebuilt from
+//!   its source tracks, and any other file, whose first audio track is re-encoded from itself).
+//! - [`transform`] measures, writes and verifies one file; the background job (`job`), the
+//!   audio-track switches (`recorder::remix_clip`) and the Editor export all use it.
+//! - [`queue`] runs the background jobs, one at a time.
+
+pub mod host;
+pub mod job;
+pub mod queue;
+#[cfg(test)]
+mod ffmpeg_tests;
+
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use crate::editor::probe::Probed;
+use crate::error::{AppError, Result};
+use crate::recorder::child;
+use crate::recorder::command::{mix_chain, remix_args_with};
+use crate::types::ClipLoudness;
+
+/// The loudness every normalised mix is brought to (the level of the Medal clips measured).
+pub const TARGET_LUFS: f64 = -23.0;
+/// The largest boost: a very quiet clip is lifted by this much and no more.
+pub const MAX_BOOST_DB: f64 = 15.0;
+/// Quieter than this is near silence: left as it is (a boost would only lift noise).
+pub const SILENCE_LUFS: f64 = -45.0;
+/// A clip this close to the target is left as it is.
+pub const TOLERANCE_LU: f64 = 0.5;
+/// The true-peak ceiling of a normalised mix.
+pub const CEILING_DBTP: f64 = -1.0;
+/// The limiter's (sample-peak) ceiling: 0.5 dB under [`CEILING_DBTP`] for the peaks between
+/// samples and the AAC encoder's overshoot (measured: the output stays at or under −1 dBTP).
+pub const LIMITER_DBFS: f64 = -1.5;
+/// At most this much limiting: a boost that would push the true peak further over the
+/// ceiling is reduced instead (so the limiter never squashes audibly).
+pub const MAX_LIMITING_DB: f64 = 6.0;
+/// The AAC bitrate of the re-encoded mix (as the recorder writes it).
+pub const MIX_BITRATE: &str = "192k";
+/// How far the written file's length may be from the original's (the re-encoded AAC track
+/// may end one frame earlier or later).
+const MAX_LENGTH_DRIFT_S: f64 = 0.25;
+/// How far the written mix's measured loudness may be from the planned one before the result
+/// is refused (catches a broken output, e.g. silence; the limiter costs at most a few LU).
+const MAX_RESULT_DRIFT_LU: f64 = 6.0;
+/// Upper bound for one FFmpeg run of a long clip at low priority while a game runs.
+const RUN_TIMEOUT: Duration = Duration::from_secs(900);
+
+/// The error message of a run that was cancelled (the job is abandoned, not failed).
+pub const CANCELLED_MESSAGE: &str = "[normalise-cancelled] Normalising was stopped.";
+
+/// What the measuring pass found.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Measured {
+    /// Integrated loudness (EBU R128), LUFS; −70 for silence.
+    pub integrated_lufs: f64,
+    /// True peak, dBTP; −∞ for silence.
+    pub true_peak_dbtp: f64,
+}
+
+/// Why a clip is left as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeepReason {
+    NearSilence,
+    OnTarget,
+}
+
+/// What normalising does to a mix.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Plan {
+    Keep(KeepReason),
+    /// One constant gain; the limiter only when the peaks would pass the ceiling.
+    Apply { gain_db: f64, limiter: bool },
+}
+
+impl Plan {
+    /// The filters appended to the mix chain (`,volume=…[,alimiter=…]`); empty for `Keep`.
+    pub fn filter(&self) -> String {
+        match *self {
+            Plan::Keep(_) => String::new(),
+            Plan::Apply { gain_db, limiter } => {
+                let mut f = format!(",volume={gain_db:.2}dB");
+                if limiter {
+                    let limit = 10f64.powf(LIMITER_DBFS / 20.0);
+                    // latency=1: the limiter's look-ahead is compensated, so the mix stays in
+                    // sync with the video.
+                    f.push_str(&format!(",alimiter=limit={limit:.6}:level=0:attack=5:release=50:latency=1"));
+                }
+                f
+            }
+        }
+    }
+
+    /// The loudness the mix should have afterwards (before any limiting).
+    pub fn expected_lufs(&self, before: f64) -> f64 {
+        match *self {
+            Plan::Keep(_) => before,
+            Plan::Apply { gain_db, .. } => before + gain_db,
+        }
+    }
+}
+
+/// The rule (design B): near silence and clips within ±[`TOLERANCE_LU`] of the target are
+/// left alone; otherwise one gain to the target, at most +[`MAX_BOOST_DB`] (cuts as needed),
+/// reduced where it would need more than [`MAX_LIMITING_DB`] of limiting; the limiter is on
+/// only when the true peak would pass [`CEILING_DBTP`].
+pub fn plan(m: Measured) -> Plan {
+    let i = m.integrated_lufs;
+    if !i.is_finite() || i < SILENCE_LUFS {
+        return Plan::Keep(KeepReason::NearSilence);
+    }
+    let mut gain = (TARGET_LUFS - i).min(MAX_BOOST_DB);
+    if gain.abs() <= TOLERANCE_LU {
+        return Plan::Keep(KeepReason::OnTarget);
+    }
+    let peak = m.true_peak_dbtp;
+    if peak.is_finite() && gain > 0.0 && peak + gain > CEILING_DBTP + MAX_LIMITING_DB {
+        gain = (CEILING_DBTP + MAX_LIMITING_DB - peak).max(0.0);
+        if gain <= TOLERANCE_LU {
+            return Plan::Keep(KeepReason::OnTarget);
+        }
+    }
+    let limiter = peak.is_finite() && peak + gain > CEILING_DBTP;
+    Plan::Apply { gain_db: gain, limiter }
+}
+
+/// The integrated loudness and true peak from the `ebur128` summary FFmpeg prints at the end
+/// (`I: -23.0 LUFS` under "Integrated loudness", `Peak: -1.2 dBFS` under "True peak").
+pub fn parse_summary(stderr: &str) -> Option<Measured> {
+    let summary = &stderr[stderr.rfind("Summary:")?..];
+    let value = |key: &str, unit: &str| {
+        summary.lines().find_map(|line| {
+            let rest = line.trim().strip_prefix(key)?;
+            rest.trim().strip_suffix(unit)?.trim().parse::<f64>().ok()
+        })
+    };
+    Some(Measured {
+        integrated_lufs: value("I:", "LUFS")?,
+        true_peak_dbtp: value("Peak:", "dBFS")?,
+    })
+}
+
+/// Where a file's mix comes from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MixSource {
+    /// An Overworld clip: `a:0` is the mix of the source tracks `a:1..=count`; `mix` holds the
+    /// 1-based tracks in it (as the library's `in_mix`). The mix is rebuilt from them with
+    /// the recorder's recipe.
+    Tracks { count: usize, mix: Vec<u32> },
+    /// Any other file (an imported clip): `a:0` is re-encoded from itself, any further audio
+    /// streams (`streams` in all) are copied. `title` is `a:0`'s title, kept.
+    Single { streams: usize, title: String },
+}
+
+impl MixSource {
+    /// The source of a clip with these library tracks, as `probed`: its tracks when the file
+    /// has exactly the mix plus one stream per track, else its first audio stream. `None` for
+    /// a file without audio.
+    pub fn of(tracks: &[crate::types::ClipTrack], probed: &Probed) -> Option<MixSource> {
+        let streams = probed.audio_titles.len();
+        if streams == 0 {
+            return None;
+        }
+        if !tracks.is_empty() && streams == tracks.len() + 1 {
+            return Some(MixSource::Tracks {
+                count: tracks.len(),
+                mix: tracks.iter().filter(|t| t.in_mix).map(|t| t.index).collect(),
+            });
+        }
+        Some(MixSource::Single { streams, title: probed.audio_titles[0].clone() })
+    }
+
+    /// The filter chain that produces the mix (without an output label).
+    fn chain(&self) -> String {
+        match self {
+            MixSource::Tracks { count, mix } => mix_chain(0, 1, &valid(mix, *count)),
+            MixSource::Single { .. } => "[0:a:0]anull".into(),
+        }
+    }
+
+    /// Measures the mix: `ebur128` over the chain, nothing written.
+    pub fn measure_args(&self, file: &Path) -> Vec<String> {
+        measure_chain_args(file, &self.chain())
+    }
+
+    /// Writes `file` to `out` with the mix rebuilt through `post` (see [`Plan::filter`]);
+    /// everything else copied.
+    pub fn write_args(&self, file: &Path, out: &Path, post: &str) -> Vec<String> {
+        match self {
+            MixSource::Tracks { count, mix } => remix_args_with(file, out, *count, mix, post),
+            MixSource::Single { streams, title } => {
+                let mut args = strings(&["-hide_banner", "-nostdin", "-v", "error", "-y", "-i"]);
+                args.push(path_arg(file));
+                args.push("-filter_complex".into());
+                args.push(format!("[0:a:0]anull{post}[mix]"));
+                args.extend(strings(&["-map", "0:v:0", "-map", "[mix]"]));
+                for s in 1..*streams {
+                    args.push("-map".into());
+                    args.push(format!("0:a:{s}"));
+                }
+                args.extend(strings(&["-c:v", "copy", "-c:a", "copy", "-c:a:0", "aac", "-b:a:0", MIX_BITRATE]));
+                if !title.is_empty() {
+                    args.push("-metadata:s:a:0".into());
+                    args.push(format!("handler_name={title}"));
+                }
+                args.extend(strings(&["-disposition:a:0", "default", "-map_metadata", "0", "-movflags", "+faststart"]));
+                args.push(path_arg(out));
+                args
+            }
+        }
+    }
+}
+
+/// The entries of `mix` in `1..=count`, first occurrence of each, in order.
+fn valid(mix: &[u32], count: usize) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    for &t in mix {
+        if t >= 1 && (t as usize) <= count && !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// Measures the first audio track of a written file.
+pub fn output_measure_args(file: &Path) -> Vec<String> {
+    measure_chain_args(file, "[0:a:0]anull")
+}
+
+fn measure_chain_args(file: &Path, chain: &str) -> Vec<String> {
+    // The summary is printed at the `info` level; -nostats keeps the progress lines out.
+    let mut args = strings(&["-hide_banner", "-nostdin", "-nostats", "-i"]);
+    args.push(path_arg(file));
+    args.push("-filter_complex".into());
+    args.push(format!("{chain},ebur128=peak=true:framelog=quiet[m]"));
+    args.extend(strings(&["-map", "[m]", "-f", "null", "-"]));
+    args
+}
+
+fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| s.to_string()).collect()
+}
+
+fn path_arg(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+// ---- running ----
+
+/// What [`transform`] needs done: FFmpeg runs and probes. [`FfmpegTools`] in the app; fakes
+/// in the tests.
+pub trait Tools {
+    fn probe(&self, file: &Path) -> Result<Probed>;
+    /// Runs `args`; `Err` with [`CANCELLED_MESSAGE`] when `cancel` was raised meanwhile.
+    fn run(&self, args: &[String], cancel: &AtomicBool) -> Result<child::RunOutput>;
+}
+
+/// The real tools: the given FFmpeg, at low CPU and I/O priority when `background`.
+pub struct FfmpegTools<'a> {
+    pub ffmpeg: &'a Path,
+    pub background: bool,
+}
+
+impl Tools for FfmpegTools<'_> {
+    fn probe(&self, file: &Path) -> Result<Probed> {
+        crate::editor::probe::probe(self.ffmpeg, file)
+    }
+
+    fn run(&self, args: &[String], cancel: &AtomicBool) -> Result<child::RunOutput> {
+        match child::run_cancellable(self.ffmpeg, args, self.background, RUN_TIMEOUT, cancel)? {
+            Some(out) => Ok(out),
+            None => Err(AppError::InvalidInput(CANCELLED_MESSAGE.into())),
+        }
+    }
+}
+
+/// Whether `e` is a cancelled run.
+pub fn is_cancelled(e: &AppError) -> bool {
+    matches!(e, AppError::InvalidInput(m) if m == CANCELLED_MESSAGE)
+}
+
+/// What [`transform`] did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Transformed {
+    pub before: Measured,
+    pub plan: Plan,
+    /// The written mix's measured loudness (the measured one when nothing was written).
+    pub after_lufs: f64,
+    /// Whether `out` was written.
+    pub written: bool,
+}
+
+impl Transformed {
+    /// As the library stores it.
+    pub fn loudness(&self) -> ClipLoudness {
+        ClipLoudness {
+            before_lufs: Some(round1(self.before.integrated_lufs)),
+            after_lufs: Some(round1(self.after_lufs)),
+        }
+    }
+}
+
+fn round1(x: f64) -> f64 {
+    (x * 10.0).round() / 10.0
+}
+
+/// Measures `source`'s mix in `file`, and writes `file` with the mix normalised to `out`
+/// (also when nothing needs to change if `always_write`, e.g. a remix that must write its new
+/// mix anyway). The written file is checked against `probed` (`file`'s own probe): it has
+/// video, the same audio tracks with the same titles, and about the same length; its mix is
+/// measured again. `out` may be left behind after an error: the caller owns it.
+pub fn transform(
+    tools: &dyn Tools,
+    file: &Path,
+    probed: &Probed,
+    out: &Path,
+    source: &MixSource,
+    always_write: bool,
+    cancel: &AtomicBool,
+) -> Result<Transformed> {
+    let before = measure(tools, &source.measure_args(file), cancel)?;
+    let plan = plan(before);
+    if matches!(plan, Plan::Keep(_)) && !always_write {
+        return Ok(Transformed { before, plan, after_lufs: before.integrated_lufs, written: false });
+    }
+    let run = tools.run(&source.write_args(file, out, &plan.filter()), cancel)?;
+    if !run.status.success() {
+        return Err(AppError::Ffmpeg(format!(
+            "writing the normalised mix failed: {}",
+            crate::applog::last_lines(&run.stderr, 5)
+        )));
+    }
+    let written = tools.probe(out).map_err(|e| check_failed(&e.message()))?;
+    check_written(&written, probed).map_err(|why| check_failed(&why))?;
+    let after = measure(tools, &output_measure_args(out), cancel)?;
+    let expected = plan.expected_lufs(before.integrated_lufs);
+    let silent_before = before.integrated_lufs < SILENCE_LUFS;
+    if !silent_before && (!after.integrated_lufs.is_finite() || (after.integrated_lufs - expected).abs() > MAX_RESULT_DRIFT_LU) {
+        return Err(check_failed(&format!(
+            "its mix measures {:.1} LUFS instead of about {expected:.1}",
+            after.integrated_lufs
+        )));
+    }
+    Ok(Transformed { before, plan, after_lufs: after.integrated_lufs, written: true })
+}
+
+fn measure(tools: &dyn Tools, args: &[String], cancel: &AtomicBool) -> Result<Measured> {
+    let run = tools.run(args, cancel)?;
+    let found = run.status.success().then(|| parse_summary(&run.stderr)).flatten();
+    found.ok_or_else(|| {
+        AppError::Ffmpeg(format!(
+            "could not measure the clip's loudness: {}",
+            crate::applog::last_lines(&run.stderr, 3)
+        ))
+    })
+}
+
+/// Whether the written file keeps what it must; why not if it does not.
+fn check_written(written: &Probed, source: &Probed) -> std::result::Result<(), String> {
+    if written.video.is_none() {
+        return Err("it has no video".into());
+    }
+    if written.audio_titles != source.audio_titles {
+        return Err(format!(
+            "its audio tracks are {:?} instead of {:?}",
+            written.audio_titles, source.audio_titles
+        ));
+    }
+    if (written.duration_s - source.duration_s).abs() > MAX_LENGTH_DRIFT_S {
+        return Err(format!(
+            "it lasts {:.2} s instead of {:.2} s",
+            written.duration_s, source.duration_s
+        ));
+    }
+    Ok(())
+}
+
+fn check_failed(why: &str) -> AppError {
+    AppError::Ffmpeg(format!(
+        "[normalise-check] The normalised file did not check out ({why}); the clip was not changed."
+    ))
+}
+
+#[cfg(test)]
+mod tests;

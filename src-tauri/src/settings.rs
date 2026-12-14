@@ -40,6 +40,7 @@ impl Default for Settings {
             desktop_capture: false,
             desktop_monitor: None,
             screenshot_hotkey: None,
+            normalise_loudness: true,
         }
     }
 }
@@ -349,6 +350,20 @@ mod tests {
         let s = load(&file);
         assert!(s.ingame_notification);
         assert!(!s.save_sound);
+    }
+
+    #[test]
+    fn file_without_the_loudness_field_normalises_and_off_stays_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = settings_file(&dir);
+        let mut value = serde_json::to_value(Settings { normalise_loudness: false, ..Settings::default() }).unwrap();
+        assert_eq!(value["normaliseLoudness"], serde_json::json!(false));
+        fs::write(&file, value.to_string()).unwrap();
+        assert!(!load(&file).normalise_loudness);
+        value.as_object_mut().unwrap().remove("normaliseLoudness");
+        fs::write(&file, value.to_string()).unwrap();
+        assert!(load(&file).normalise_loudness);
+        assert!(Settings::default().normalise_loudness);
     }
 
     #[test]

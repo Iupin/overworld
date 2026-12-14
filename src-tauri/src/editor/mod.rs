@@ -257,6 +257,12 @@ impl Editor {
         self.cancel.load(Ordering::SeqCst)
     }
 
+    /// The running export's cancel flag (for work on its render outside the render, e.g.
+    /// normalising its mix).
+    pub fn cancel_flag(&self) -> &AtomicBool {
+        &self.cancel
+    }
+
     /// Whether `clip_id` is being exported (its file is open and will be replaced or
     /// copied: renames, deletes and mix changes wait).
     pub fn is_exporting(&self, clip_id: i64) -> bool {
@@ -515,6 +521,7 @@ mod tests {
             tags: vec![],
             tracks: vec![],
             origin: None,
+            loudness: None,
         }
     }
 }

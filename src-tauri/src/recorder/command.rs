@@ -398,11 +398,16 @@ pub fn join_args(
 /// The copied source tracks keep their own `handler_name`; `labels` gives K. Entries of
 /// `mix` outside `1..=K` and repeats are ignored, so the old mix is never mixed in.
 pub fn remix_args(clip: &Path, out: &Path, labels: &[String], mix: &[u32]) -> Vec<String> {
-    let k = labels.len();
+    remix_args_with(clip, out, labels.len(), mix, "")
+}
+
+/// [`remix_args`] for `k` source tracks, with `post` (filters starting with a comma, e.g. the
+/// loudness normalisation's gain) applied to the mix after the recipe.
+pub(crate) fn remix_args_with(clip: &Path, out: &Path, k: usize, mix: &[u32], post: &str) -> Vec<String> {
     let mut args = strings(&["-hide_banner", "-v", "error", "-y", "-i"]);
     args.push(path_arg(clip));
     args.push("-filter_complex".into());
-    args.push(mix_filter(0, 1, &valid_mix(mix, k)));
+    args.push(format!("{}{post}[mix]", mix_chain(0, 1, &valid_mix(mix, k))));
     args.extend(strings(&["-map", "0:v:0", "-map", "[mix]"]));
     for t in 1..=k {
         args.push("-map".into());
@@ -433,14 +438,20 @@ fn valid_mix(mix: &[u32], tracks: usize) -> Vec<u32> {
 /// The `[mix]` filter over the 1-based tracks in `mix` (all in range, see [`valid_mix`]). Track `t` is `[<input>:a:<t-1+base>]`:
 /// base 0 for the segments (slot k = `1:a:k`), base 1 for a saved clip (slot k = `0:a:k+1`).
 fn mix_filter(input: u32, base: u32, mix: &[u32]) -> String {
+    format!("{}[mix]", mix_chain(input, base, mix))
+}
+
+/// [`mix_filter`] without its output label, so filters can follow it (the loudness
+/// measurement and gain).
+pub(crate) fn mix_chain(input: u32, base: u32, mix: &[u32]) -> String {
     let pad = |t: u32| format!("[{input}:a:{}]", (t + base).saturating_sub(1));
     match mix {
-        [] => format!("[{input}:a:{base}]volume=0[mix]"),
-        [t] => format!("{}anull[mix]", pad(*t)),
+        [] => format!("[{input}:a:{base}]volume=0"),
+        [t] => format!("{}anull", pad(*t)),
         _ => {
             let pads: String = mix.iter().map(|&t| pad(t)).collect();
             format!(
-                "{pads}amix=inputs={}:normalize=0:duration=longest,alimiter=limit=0.97:level=0:latency=1[mix]",
+                "{pads}amix=inputs={}:normalize=0:duration=longest,alimiter=limit=0.97:level=0:latency=1",
                 mix.len()
             )
         }

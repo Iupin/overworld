@@ -78,8 +78,9 @@ impl AppError {
 /// Messages that start with one of these are sent to the UI as they are, without the kind's
 /// "invalid input: ", "I/O error: " or "ffmpeg error: " label, so the UI can match their
 /// fixed start (the editor's export errors, see `editor::export`; the quick trim's, see
-/// `trim`; the Medal import's, see `medal_import`).
-const MARKED: [&str; 3] = ["[export-", "[trim-", "[import-"];
+/// `trim`; the Medal import's, see `medal_import`; the loudness normalisation's, see
+/// `loudness`).
+const MARKED: [&str; 4] = ["[export-", "[trim-", "[import-", "[normalise-"];
 
 fn marked(message: &str) -> bool {
     MARKED.iter().any(|m| message.starts_with(m))

@@ -17,7 +17,7 @@ use crate::library::names::{recorder_temp_name, sanitize_file_name, unique_path}
 use crate::library::{Library, NewClip};
 use crate::recorder::child;
 use crate::recorder::command::thumbnail_args;
-use crate::types::{Clip, ClipTrack, VideoEncoder};
+use crate::types::{Clip, ClipLoudness, ClipTrack, VideoEncoder};
 use crate::encoder::RateControl;
 
 /// Shortest result the export makes.
@@ -69,6 +69,8 @@ pub struct Rendered {
     pub tracks: Vec<OutputTrack>,
     /// Made before finishing (see [`Rendered::make_thumbnail`]); deleted if unused.
     thumbnail: Option<PathBuf>,
+    /// Set once the mix was normalised (see [`Rendered::normalise_mix`]).
+    pub loudness: Option<ClipLoudness>,
 }
 
 impl Rendered {
@@ -81,6 +83,41 @@ impl Rendered {
     /// the library guard) does not wait for ffmpeg. Named after `name`.
     pub fn make_thumbnail(&mut self, ffmpeg: &Path, thumbs_dir: &Path, name: &str) {
         self.thumbnail = thumbnail_named(ffmpeg, self.temp.path(), thumbs_dir, &sanitize_file_name(name), self.duration_ms);
+    }
+
+    /// Brings the render's mix to the loudness target (see `loudness`), as the recorder's
+    /// clips are: measured, then (unless it is already right) rewritten from the render's
+    /// own tracks, which are the edit's tracks with their gains, so the mix is the Editor's
+    /// mix with one gain. Runs before finishing, so the result goes into the library
+    /// normalised. A cancel stops it with the export's cancelled error.
+    pub fn normalise_mix(&mut self, ffmpeg: &Path, cancel: &AtomicBool) -> Result<()> {
+        if self.tracks.is_empty() {
+            return Ok(());
+        }
+        let folder = self.temp.path().parent().unwrap_or(Path::new(".")).to_path_buf();
+        let out = TempFile(Some(folder.join(recorder_temp_name(
+            "edit",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::SeqCst),
+        ))));
+        let tools = crate::loudness::FfmpegTools { ffmpeg, background: true };
+        let probed = crate::loudness::Tools::probe(&tools, self.temp.path())?;
+        let count = self.tracks.len();
+        let source = crate::loudness::MixSource::Tracks { count, mix: (1..=count as u32).collect() };
+        let done = crate::loudness::transform(&tools, self.temp.path(), &probed, out.path(), &source, false, cancel)
+            .map_err(|e| {
+                if crate::loudness::is_cancelled(&e) {
+                    AppError::InvalidInput(CANCELLED_MESSAGE.into())
+                } else {
+                    e
+                }
+            })?;
+        if done.written {
+            // The first render goes (its file is removed when dropped).
+            self.temp = out;
+        }
+        self.loudness = Some(done.loudness());
+        Ok(())
     }
 }
 
@@ -187,6 +224,7 @@ pub fn render(job: RenderJob, on_progress: &mut dyn FnMut(f64, Option<f64>)) -> 
         duration_ms,
         tracks: cmd.tracks,
         thumbnail: None,
+        loudness: None,
     })
 }
 
@@ -281,6 +319,7 @@ fn folder_of(path: &Path) -> Result<&Path> {
 /// being replaced). If the library refuses it, the file and its thumbnail are removed
 /// again (nothing changed).
 fn add_new(mut rendered: Rendered, base: &Clip, stem: &str, ctx: &FinishContext, not_free: &Path) -> Result<Clip> {
+    let loudness = rendered.loudness;
     let folder = folder_of(&base.path)?.to_path_buf();
     let path = move_to_free_name(rendered.temp.path(), &folder, stem, not_free)?;
     let _moved = std::mem::replace(&mut rendered.temp, TempFile(None)).keep();
@@ -308,7 +347,14 @@ fn add_new(mut rendered: Rendered, base: &Clip, stem: &str, ctx: &FinishContext,
         }
         let _ = std::fs::remove_file(&path);
     }
-    clip
+    match (clip, loudness) {
+        (Ok(clip), Some(loudness)) => Ok(ctx.library.set_loudness(clip.id, Some(loudness), None).unwrap_or_else(|e| {
+            // The clip is there, only shown as not normalised (the action offers it again).
+            crate::applog::warn(&format!("export: clip {} is normalised, but the library could not record it: {e}", clip.id));
+            clip
+        })),
+        (clip, _) => clip,
+    }
 }
 
 /// The error for a render kept as a new clip instead of replacing the original.
@@ -512,6 +558,7 @@ mod tests {
         (
             Rendered {
                 thumbnail: None,
+                loudness: None,
                 temp: TempFile(Some(temp.clone())),
                 original: s.clip.clone(),
                 duration_ms: 4_000,
@@ -615,6 +662,27 @@ mod tests {
         assert!(clip.path.ends_with("Short version.mp4"));
         assert!(!s.clip.path.exists());
         assert_eq!(s.lib.list_clips().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_normalised_render_arrives_in_the_library_normalised_whether_new_or_replacing() {
+        let normalised = ClipLoudness { before_lufs: Some(-30.0), after_lufs: Some(-23.0) };
+        let s = setup();
+        let (mut r, _) = rendered(&s);
+        r.loudness = Some(normalised);
+        let clip = finish(r, "New", false, &ctx(&s, &never)).unwrap();
+        assert_eq!(clip.loudness, Some(normalised));
+        assert_eq!(s.lib.get(clip.id).unwrap().loudness, Some(normalised));
+        let (mut r, _) = rendered(&s);
+        r.loudness = Some(normalised);
+        let recycle = |p: &Path| Ok(fs::remove_file(p)?);
+        let clip = finish(r, "Replaced", true, &ctx(&s, &recycle)).unwrap();
+        assert_eq!(clip.id, s.clip.id);
+        assert_eq!(s.lib.get(clip.id).unwrap().loudness, Some(normalised));
+        // Not normalised (the setting is off): not marked.
+        let (r, _) = rendered(&s);
+        let clip = finish(r, "Plain", false, &ctx(&s, &never)).unwrap();
+        assert_eq!(clip.loudness, None);
     }
 
     #[test]

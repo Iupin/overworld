@@ -15,6 +15,7 @@ pub mod error;
 pub mod ffmpeg;
 pub mod hotkey;
 pub mod library;
+pub mod loudness;
 pub mod medal_import;
 pub mod mic_session;
 pub mod mouse_hotkey;
@@ -85,6 +86,9 @@ pub fn run() {
             commands::rename_clip,
             commands::set_clip_tags,
             commands::set_clip_mix,
+            commands::normalise_clip,
+            commands::normalise_queue,
+            commands::set_open_clip,
             commands::trim_clip,
             commands::delete_clip,
             commands::reveal_clip,

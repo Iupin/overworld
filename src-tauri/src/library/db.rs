@@ -9,16 +9,18 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use super::names::{sanitize_file_name, unique_path};
 use crate::error::{AppError, Result};
-use crate::types::{Clip, ClipOrigin, ClipTrack, GameCount};
+use crate::types::{Clip, ClipLoudness, ClipOrigin, ClipTrack, GameCount};
 
 /// Longest tag (in chars) `normalize_tag` produces.
 const MAX_TAG_CHARS: usize = 32;
 
 /// `PRAGMA user_version` once all migrations have run.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 #[cfg(test)]
 pub(super) const SCHEMA_V1_FOR_TESTS: &str = SCHEMA_V1;
+#[cfg(test)]
+pub(super) const SCHEMA_V2_FOR_TESTS: &str = SCHEMA_V2;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE games (id TEXT PRIMARY KEY, name TEXT NOT NULL);
@@ -77,8 +79,18 @@ BEGIN
 END;
 ";
 
+/// Version 3: whether the clip's mixed track is normalised (see `loudness`), and its
+/// integrated loudness before and after (LUFS; NULL for a clip without sound). Every clip of
+/// an older library is not normalised.
+const SCHEMA_V3: &str = "
+ALTER TABLE clips ADD COLUMN loudness_normalised INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE clips ADD COLUMN loudness_before REAL;
+ALTER TABLE clips ADD COLUMN loudness_after REAL;
+";
+
 const SELECT_CLIP: &str = "SELECT c.id, c.path, c.game_id, g.name, c.name, c.created_at, \
-     c.duration_ms, c.size_bytes, c.thumbnail_path, c.origin \
+     c.duration_ms, c.size_bytes, c.thumbnail_path, c.origin, \
+     c.loudness_normalised, c.loudness_before, c.loudness_after \
      FROM clips c JOIN games g ON g.id = c.game_id";
 
 /// A clip to be added to the library, as saved by the recorder.
@@ -104,6 +116,9 @@ pub struct ReplacedFile {
     pub size_bytes: i64,
     pub thumbnail_path: Option<PathBuf>,
     pub tracks: Vec<ClipTrack>,
+    /// The new file's loudness state: a trim passes the clip's own on (its mix is copied),
+    /// an exported edit brings its own.
+    pub loudness: Option<ClipLoudness>,
 }
 
 /// The saved clips, their tags and audio tracks.
@@ -187,6 +202,7 @@ impl Library {
             size_bytes: source.size_bytes,
             thumbnail_path: source.thumbnail_path,
             tracks: source.tracks,
+            loudness: source.loudness,
         };
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM clips WHERE id = ?1", [from])?;
@@ -349,14 +365,36 @@ impl Library {
         get_clip(&conn, id)
     }
 
+    /// Records clip `id`'s loudness state (`None`: not normalised) and, if given, its file's
+    /// new size; nothing else changes (its creation time stays). For the normalisation job.
+    pub fn set_loudness(&self, id: i64, loudness: Option<ClipLoudness>, size_bytes: Option<i64>) -> Result<Clip> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE clips SET loudness_normalised = ?1, loudness_before = ?2, loudness_after = ?3, \
+             size_bytes = COALESCE(?4, size_bytes) WHERE id = ?5",
+            params![
+                loudness.is_some(),
+                loudness.and_then(|l| l.before_lufs),
+                loudness.and_then(|l| l.after_lufs),
+                size_bytes,
+                id
+            ],
+        )?;
+        if changed == 0 {
+            return Err(AppError::InvalidInput(format!("no clip with id {id}")));
+        }
+        get_clip(&conn, id)
+    }
+
     /// Sets which source tracks are in the clip's mix. `remix` rebuilds the file's mix
     /// track from the clip's path, the labels of all its tracks in index order, and the
-    /// requested indices; the rows change only if it succeeds.
+    /// requested indices, and says whether it normalised the new mix (its loudness, or
+    /// `None`); the rows change only if it succeeds.
     pub fn set_mix(
         &self,
         id: i64,
         tracks: &[u32],
-        remix: impl Fn(&Path, &[String], &[u32]) -> Result<()>,
+        remix: impl Fn(&Path, &[String], &[u32]) -> Result<Option<ClipLoudness>>,
     ) -> Result<Clip> {
         let clip = self.get(id)?;
         if let Some(bad) = tracks
@@ -370,13 +408,23 @@ impl Library {
         let labels: Vec<String> = clip.tracks.iter().map(|t| t.label.clone()).collect();
 
         // The remix runs ffmpeg, so the lock is not held meanwhile.
-        remix(&clip.path, &labels, tracks)?;
+        let loudness = remix(&clip.path, &labels, tracks)?;
         // The rewritten file's size (the UI versions the clip's media URLs with it).
         let size = fs::metadata(&clip.path).map_or(clip.size_bytes, |m| i64::try_from(m.len()).unwrap_or(i64::MAX));
 
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        tx.execute("UPDATE clips SET size_bytes = ?1 WHERE id = ?2", params![size, id])?;
+        tx.execute(
+            "UPDATE clips SET size_bytes = ?1, loudness_normalised = ?2, loudness_before = ?3, \
+             loudness_after = ?4 WHERE id = ?5",
+            params![
+                size,
+                loudness.is_some(),
+                loudness.and_then(|l| l.before_lufs),
+                loudness.and_then(|l| l.after_lufs),
+                id
+            ],
+        )?;
         for track in &clip.tracks {
             tx.execute(
                 "UPDATE clip_tracks SET in_mix = ?1 WHERE clip_id = ?2 AND idx = ?3",
@@ -520,7 +568,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     // Each step in its own transaction: a failed step leaves the database at the version
     // before it, still usable.
-    for (step, schema) in [(1, SCHEMA_V1), (SCHEMA_VERSION, SCHEMA_V2)] {
+    for (step, schema) in [(1, SCHEMA_V1), (2, SCHEMA_V2), (SCHEMA_VERSION, SCHEMA_V3)] {
         if version < step {
             let tx = conn.transaction()?;
             tx.execute_batch(schema)?;
@@ -600,13 +648,17 @@ pub(super) fn delete_unused_tags(conn: &Connection) -> Result<()> {
 fn write_replacement(tx: &rusqlite::Transaction, id: i64, file: &ReplacedFile) -> Result<()> {
     tx.execute(
         "UPDATE clips SET path = ?1, name = ?2, duration_ms = ?3, size_bytes = ?4, \
-         thumbnail_path = ?5 WHERE id = ?6",
+         thumbnail_path = ?5, loudness_normalised = ?6, loudness_before = ?7, loudness_after = ?8 \
+         WHERE id = ?9",
         params![
             path_text(&file.path),
             file.name,
             file.duration_ms,
             file.size_bytes,
             file.thumbnail_path.as_deref().map(path_text),
+            file.loudness.is_some(),
+            file.loudness.and_then(|l| l.before_lufs),
+            file.loudness.and_then(|l| l.after_lufs),
             id
         ],
     )?;
@@ -656,6 +708,10 @@ fn clip_from_row(r: &Row) -> rusqlite::Result<Clip> {
         tags: Vec::new(),
         tracks: Vec::new(),
         origin: r.get::<_, Option<String>>(9)?.as_deref().and_then(ClipOrigin::parse),
+        loudness: r.get::<_, bool>(10)?.then_some(ClipLoudness {
+            before_lufs: r.get(11)?,
+            after_lufs: r.get(12)?,
+        }),
     })
 }
 
@@ -1039,7 +1095,10 @@ pub(crate) mod tests {
         let added = clip_with_two_tracks(&lib, dir.path());
         assert_eq!(added.size_bytes, 5);
         let clip = lib
-            .set_mix(added.id, &[1], |path, _, _| Ok(fs::write(path, b"remixed video")?))
+            .set_mix(added.id, &[1], |path, _, _| {
+                fs::write(path, b"remixed video")?;
+                Ok(None)
+            })
             .unwrap();
         assert_eq!(clip.size_bytes, 13);
         assert_eq!(lib.get(added.id).unwrap().size_bytes, 13);
@@ -1056,7 +1115,7 @@ pub(crate) mod tests {
                 calls
                     .borrow_mut()
                     .push((path.to_path_buf(), labels.to_vec(), indices.to_vec()));
-                Ok(())
+                Ok(None)
             })
             .unwrap();
         assert_eq!(
@@ -1076,7 +1135,7 @@ pub(crate) mod tests {
         let called = RefCell::new(false);
         let result = lib.set_mix(added.id, &[9], |_, _, _| {
             *called.borrow_mut() = true;
-            Ok(())
+            Ok(None)
         });
         assert!(matches!(result, Err(AppError::InvalidInput(_))));
         assert!(!called.into_inner());
@@ -1100,7 +1159,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let lib = Library::open_in_memory().unwrap();
         let added = clip_with_two_tracks(&lib, dir.path());
-        let clip = lib.set_mix(added.id, &[], |_, _, _| Ok(())).unwrap();
+        let clip = lib.set_mix(added.id, &[], |_, _, _| Ok(None)).unwrap();
         assert!(clip.tracks.iter().all(|t| !t.in_mix));
     }
 
@@ -1159,6 +1218,7 @@ pub(crate) mod tests {
                         label: "Microphone".into(),
                         in_mix: true,
                     }],
+                    loudness: None,
                 },
             )
             .unwrap();
@@ -1223,6 +1283,7 @@ pub(crate) mod tests {
                 size_bytes: 1,
                 thumbnail_path: None,
                 tracks: vec![],
+                loudness: None,
             },
         );
         assert!(matches!(result, Err(AppError::InvalidInput(_))));

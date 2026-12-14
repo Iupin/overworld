@@ -252,6 +252,125 @@ pub fn run(
     Ok(RunOutput { status, stderr })
 }
 
+/// [`run`] that stops early: `None` once `cancel` is raised (the process is killed and
+/// reaped). With `background` it runs at below-normal CPU priority and very low I/O and
+/// memory priority, so a game and the recorder keep the processor and the disk (the loudness
+/// normalisation's runs; see [`lower_priority`]).
+pub fn run_cancellable(
+    ffmpeg: &Path,
+    args: &[String],
+    background: bool,
+    timeout: Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Option<RunOutput>> {
+    use std::sync::atomic::Ordering;
+    use windows::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS;
+    let flags = if background { BELOW_NORMAL_PRIORITY_CLASS.0 } else { 0 };
+    let mut child = spawn_with(ffmpeg, args, None, Stdio::null(), Stdio::null(), flags)?;
+    if background {
+        lower_priority(&child);
+    }
+    let reader: Option<JoinHandle<String>> = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            String::from_utf8_lossy(&bytes).into_owned()
+        })
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if cancel.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(AppError::Ffmpeg(format!("ffmpeg did not finish within {timeout:?}")));
+            }
+        }
+    };
+    let stderr = reader.and_then(|r| r.join().ok()).unwrap_or_default();
+    Ok(Some(RunOutput { status, stderr }))
+}
+
+/// Gives `child` very low I/O priority and low memory priority (best effort; logged when
+/// Windows refuses). Windows has no documented call for another process's I/O priority:
+/// `NtSetInformationProcess(ProcessIoPriority)` is the one Task Manager-like tools use; the
+/// memory priority is `SetProcessInformation(ProcessMemoryPriority)`.
+fn lower_priority(child: &Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::System::Threading::{
+        ProcessMemoryPriority, SetProcessInformation, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_LOW,
+    };
+    let process = HANDLE(child.as_raw_handle());
+    let memory = MEMORY_PRIORITY_INFORMATION { MemoryPriority: MEMORY_PRIORITY_LOW };
+    // SAFETY: `process` is the child's own handle (full access), valid while `child` lives;
+    // the information has the size passed.
+    let set = unsafe {
+        SetProcessInformation(
+            process,
+            ProcessMemoryPriority,
+            (&memory as *const MEMORY_PRIORITY_INFORMATION).cast(),
+            std::mem::size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
+        )
+    };
+    if let Err(e) = set {
+        crate::applog::warn(&format!("cannot lower ffmpeg's memory priority: {e}"));
+    }
+    if let Err(status) = set_io_priority_very_low(process) {
+        crate::applog::warn(&format!("cannot lower ffmpeg's I/O priority (status {status:#x})"));
+    }
+}
+
+/// `ProcessIoPriority` information class and `IoPriorityVeryLow`.
+const PROCESS_IO_PRIORITY: u32 = 33;
+const IO_PRIORITY_VERY_LOW: u32 = 0;
+
+/// Sets `process`'s I/O priority to very low through ntdll (looked up at run time).
+fn set_io_priority_very_low(process: HANDLE) -> std::result::Result<(), i32> {
+    type SetInformation = unsafe extern "system" fn(HANDLE, u32, *const std::ffi::c_void, u32) -> i32;
+    use windows::core::{s, w};
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    // SAFETY: ntdll is loaded in every process; the looked-up function has the signature of
+    // `NtSetInformationProcess`; the value outlives the call and has the size passed.
+    unsafe {
+        let ntdll = GetModuleHandleW(w!("ntdll.dll")).map_err(|e| e.code().0)?;
+        let Some(f) = GetProcAddress(ntdll, s!("NtSetInformationProcess")) else {
+            return Err(-1);
+        };
+        let set: SetInformation = std::mem::transmute(f);
+        let value = IO_PRIORITY_VERY_LOW;
+        match set(process, PROCESS_IO_PRIORITY, (&value as *const u32).cast(), 4) {
+            0 => Ok(()),
+            status => Err(status),
+        }
+    }
+}
+
+/// The I/O priority of `pid` (test helper): `NtQueryInformationProcess(ProcessIoPriority)`.
+#[cfg(test)]
+pub(crate) fn io_priority(pid: u32) -> Option<u32> {
+    type QueryInformation = unsafe extern "system" fn(HANDLE, u32, *mut std::ffi::c_void, u32, *mut u32) -> i32;
+    use windows::core::{s, w};
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION};
+    // SAFETY: as in `set_io_priority_very_low`; the handle is closed before returning.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_INFORMATION, false, pid).ok()?;
+        let ntdll = GetModuleHandleW(w!("ntdll.dll")).ok()?;
+        let query: QueryInformation = std::mem::transmute(GetProcAddress(ntdll, s!("NtQueryInformationProcess"))?);
+        let mut value = 0u32;
+        let status = query(process, PROCESS_IO_PRIORITY, (&mut value as *mut u32).cast(), 4, std::ptr::null_mut());
+        let _ = windows::Win32::Foundation::CloseHandle(process);
+        (status == 0).then_some(value)
+    }
+}
+
 /// Like the processes of [`run`] (no console window, in the app's kill-on-close job), but
 /// with stdout and stderr both piped, stdin closed, and `extra_flags` added to the creation
 /// flags (e.g. a below-normal priority class). The caller owns the child and must reap it.
@@ -584,6 +703,38 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         assert!(!process_alive(pid));
+    }
+
+    #[test]
+    #[ignore = "runs the bundled ffmpeg"]
+    fn background_runs_get_very_low_io_priority_and_stop_when_cancelled() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use windows::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS;
+        // The priority step on its own: a normal child reports normal (2), then very low (0).
+        let mut child = spawn_with(&ffmpeg_exe(), &endless(), None, Stdio::null(), Stdio::null(), BELOW_NORMAL_PRIORITY_CLASS.0).unwrap();
+        assert_eq!(io_priority(child.id()), Some(2));
+        lower_priority(&child);
+        assert_eq!(io_priority(child.id()), Some(IO_PRIORITY_VERY_LOW));
+        let _ = child.kill();
+        let _ = child.wait();
+        // A cancelled run returns soon with nothing.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let raise = cancel.clone();
+        let raiser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            raise.store(true, Ordering::SeqCst);
+        });
+        let begun = Instant::now();
+        let out = run_cancellable(&ffmpeg_exe(), &endless(), true, Duration::from_secs(30), &cancel).unwrap();
+        raiser.join().unwrap();
+        assert!(out.is_none());
+        assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", begun.elapsed());
+        // A run that finishes returns its stderr.
+        let quick: Vec<String> = ["-hide_banner", "-f", "lavfi", "-i", "anullsrc=d=0.1", "-f", "null", "-"]
+            .map(String::from)
+            .to_vec();
+        let out = run_cancellable(&ffmpeg_exe(), &quick, true, Duration::from_secs(30), &AtomicBool::new(false)).unwrap().unwrap();
+        assert!(out.status.success(), "{}", out.stderr);
     }
 
     #[test]

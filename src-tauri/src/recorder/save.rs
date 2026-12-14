@@ -13,7 +13,8 @@ use super::folder::{audio_segments, video_segments};
 use super::SavedClip;
 use crate::error::{AppError, Result};
 use crate::library::names::{clip_file_stem, recorder_temp_name, sanitize_file_name, unique_path};
-use crate::types::ClipTrack;
+use crate::loudness;
+use crate::types::{ClipLoudness, ClipTrack};
 
 /// How long a save waits for the segment being written to close.
 const GROW_TIMEOUT: Duration = Duration::from_millis(2500);
@@ -335,26 +336,39 @@ pub fn thumbnail(ffmpeg: &Path, clip: &Path, thumbs_dir: &Path, duration_ms: i64
 }
 
 /// Rebuilds the clip's mix track from the 1-based source tracks in `mix` (`labels` gives
-/// their count), writing a temporary file beside the clip and then replacing the clip.
-pub fn remix_clip(ffmpeg: &Path, clip: &Path, labels: &[String], mix: &[u32]) -> Result<()> {
+/// their count), writing a temporary file beside the clip and then replacing the clip (the
+/// quick trim's crash-safe replace). With `normalise` the new mix is measured first and
+/// written at the loudness target in the same run (see `loudness`); its loudness is returned.
+pub fn remix_clip(
+    ffmpeg: &Path,
+    clip: &Path,
+    labels: &[String],
+    mix: &[u32],
+    normalise: bool,
+) -> Result<Option<ClipLoudness>> {
     let folder = clip.parent().unwrap_or(Path::new("."));
     let mut temp = TempFile(Some(folder.join(temp_name("remix"))));
     let temp_path = temp.0.clone().unwrap_or_default();
-    let out = child::run(
-        ffmpeg,
-        &remix_args(clip, &temp_path, labels, mix),
-        None,
-        RUN_TIMEOUT,
-    )?;
-    if !out.status.success() {
-        return Err(AppError::Ffmpeg(format!(
-            "re-mixing the clip failed: {}",
-            last_lines(&out.stderr)
-        )));
-    }
-    std::fs::rename(&temp_path, clip)?;
+    let loudness = if normalise {
+        let tools = loudness::FfmpegTools { ffmpeg, background: false };
+        let probed = loudness::Tools::probe(&tools, clip)?;
+        let source = loudness::MixSource::Tracks { count: labels.len(), mix: mix.to_vec() };
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let done = loudness::transform(&tools, clip, &probed, &temp_path, &source, true, &never)?;
+        Some(done.loudness())
+    } else {
+        let out = child::run(ffmpeg, &remix_args(clip, &temp_path, labels, mix), None, RUN_TIMEOUT)?;
+        if !out.status.success() {
+            return Err(AppError::Ffmpeg(format!(
+                "re-mixing the clip failed: {}",
+                last_lines(&out.stderr)
+            )));
+        }
+        None
+    };
+    crate::trim::replace_file(&temp_path, clip)?;
     temp.0 = None;
-    Ok(())
+    Ok(loudness)
 }
 
 #[cfg(test)]

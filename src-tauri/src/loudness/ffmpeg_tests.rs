@@ -1,0 +1,395 @@
+//! Normalisation with the bundled FFmpeg on synthetic clips (`#[ignore]`: run with
+//! `cargo test --lib loudness::ffmpeg_tests -- --ignored --nocapture`). Each result is
+//! measured again with `ebur128` and checked against the design: about −23 LUFS, true peak
+//! at most −1 dBTP, the video and the separate tracks bit-identical to the input (per-stream
+//! MD5 of the packets), the titles, the length and the timing of the sound kept, the index
+//! at the front of the file.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Mutex, MutexGuard};
+use std::time::Instant;
+
+use super::job::{self, FfmpegJobTools, Outcome, Request};
+use super::*;
+use crate::editor::samples::{self, beep, tone, SampleClip};
+use crate::library::{Library, NewClip};
+use crate::types::{Clip, ClipTrack};
+
+fn ffmpeg() -> PathBuf {
+    samples::ffmpeg()
+}
+
+fn tools() -> FfmpegTools<'static> {
+    static PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    FfmpegTools { ffmpeg: PATH.get_or_init(ffmpeg), background: true }
+}
+
+/// `ebur128` of audio stream `a:<stream>`.
+fn loudness_of(file: &Path, stream: usize) -> Measured {
+    let out = Command::new(ffmpeg())
+        .args(["-hide_banner", "-nostdin", "-nostats", "-i"])
+        .arg(file)
+        .args(["-map", &format!("0:a:{stream}"), "-af", "ebur128=peak=true:framelog=quiet", "-f", "null", "-"])
+        .output()
+        .unwrap();
+    parse_summary(&String::from_utf8_lossy(&out.stderr)).expect("measured")
+}
+
+/// MD5 of the packets of each of `maps` (e.g. `0:v:0`), in order.
+fn stream_hashes(file: &Path, maps: &[String]) -> Vec<String> {
+    let mut cmd = Command::new(ffmpeg());
+    cmd.args(["-hide_banner", "-v", "error", "-i"]).arg(file);
+    for m in maps {
+        cmd.args(["-map", m]);
+    }
+    let out = cmd.args(["-c", "copy", "-f", "streamhash", "-hash", "md5", "-"]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(str::to_string)
+        .collect()
+}
+
+fn probe(file: &Path) -> crate::editor::probe::Probed {
+    crate::editor::probe::probe(&ffmpeg(), file).unwrap()
+}
+
+/// Where the clip's beeps start, from `silencedetect` on audio stream `a:<stream>` (seconds).
+fn onsets(file: &Path, stream: usize) -> Vec<f64> {
+    let out = Command::new(ffmpeg())
+        .args(["-hide_banner", "-nostdin", "-nostats", "-i"])
+        .arg(file)
+        .args(["-map", &format!("0:a:{stream}"), "-af", "silencedetect=n=-45dB:d=0.3", "-f", "null", "-"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .filter_map(|l| l.split("silence_end: ").nth(1)?.split_whitespace().next()?.parse().ok())
+        .collect()
+}
+
+/// Whether the index (`moov`) comes before the media (`mdat`): `+faststart`.
+fn fast_start(file: &Path) -> bool {
+    let bytes = std::fs::read(file).unwrap();
+    let find = |tag: &[u8]| bytes.windows(4).position(|w| w == tag);
+    matches!((find(b"moov"), find(b"mdat")), (Some(m), Some(d)) if m < d)
+}
+
+/// A clip as the recorder writes it (mix of all tracks, then the tracks), small and short.
+fn clip_spec(seconds: f64, tracks: Vec<samples::SampleTrack>) -> SampleClip {
+    samples::spec(320, 180, 30, seconds, tracks, 0)
+}
+
+/// Writes a clip whose source tracks are the lavfi expressions `waves` (stereo, both
+/// channels alike), laid out as the recorder writes them; `mix` lists the 1-based tracks in
+/// the mix (the others are recorded but not mixed, as after a switch was turned off).
+fn custom_clip(out: &Path, seconds: f64, waves: &[(&str, &str)], mix: &[usize]) {
+    let mut args: Vec<String> = ["-hide_banner", "-v", "error", "-y", "-f", "lavfi", "-i"].map(String::from).to_vec();
+    args.push(format!("testsrc2=s=320x180:r=30:d={seconds}"));
+    for (_, wave) in waves {
+        args.extend(["-f", "lavfi", "-i"].map(String::from));
+        args.push(format!("aevalsrc='{wave}|{wave}':s=48000:c=stereo:d={seconds}"));
+    }
+    let mut graph: Vec<String> = Vec::new();
+    for i in 1..=waves.len() {
+        graph.push(format!("[{i}:a]asplit=2[m{i}][s{i}]"));
+    }
+    let used: String = mix.iter().map(|i| format!("[m{i}]")).collect();
+    for i in (1..=waves.len()).filter(|i| !mix.contains(i)) {
+        graph.push(format!("[m{i}]anullsink"));
+    }
+    graph.push(if mix.len() == 1 {
+        format!("{used}anull[mix]")
+    } else {
+        format!("{used}amix=inputs={}:normalize=0:duration=longest,alimiter=limit=0.97:level=0:latency=1[mix]", mix.len())
+    });
+    args.push("-filter_complex".into());
+    args.push(graph.join(";"));
+    args.extend(["-map", "0:v", "-pix_fmt", "nv12"].map(String::from));
+    args.extend(crate::recorder::command::codec_args(&crate::types::VideoEncoder::Cpu, 30, 1000, 28, crate::encoder::RateControl::Constant));
+    args.extend(["-map", "[mix]"].map(String::from));
+    for i in 1..=waves.len() {
+        args.push("-map".into());
+        args.push(format!("[s{i}]"));
+    }
+    args.extend(["-c:a", "aac", "-b:a", "160k", "-b:a:0", "192k", "-metadata:s:a:0", "handler_name=Mix", "-disposition:a:0", "default"].map(String::from));
+    for (i, (label, _)) in waves.iter().enumerate() {
+        args.push(format!("-metadata:s:a:{}", i + 1));
+        args.push(format!("handler_name={label}"));
+    }
+    args.extend(["-movflags", "+faststart"].map(String::from));
+    args.push(out.to_string_lossy().into_owned());
+    std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+    let result = Command::new(ffmpeg()).args(&args).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+}
+
+/// A clip as another app writes it: video and one audio track titled "All Audio".
+fn single_track_clip(out: &Path, seconds: f64, amplitude: f64) {
+    std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+    let wave = format!("{amplitude}*sin(2*PI*330*t)");
+    let mut args: Vec<String> = ["-hide_banner", "-v", "error", "-y", "-f", "lavfi", "-i"].map(String::from).to_vec();
+    args.push(format!("testsrc2=s=320x180:r=30:d={seconds}"));
+    args.extend(["-f", "lavfi", "-i"].map(String::from));
+    args.push(format!("aevalsrc='{wave}|{wave}':s=48000:c=stereo:d={seconds}"));
+    args.extend(["-map", "0:v", "-map", "1:a", "-pix_fmt", "nv12"].map(String::from));
+    args.extend(crate::recorder::command::codec_args(&crate::types::VideoEncoder::Cpu, 30, 1000, 28, crate::encoder::RateControl::Constant));
+    args.extend(["-c:a", "aac", "-b:a", "192k", "-metadata:s:a:0", "handler_name=All Audio", "-metadata", "comment=from another app", "-movflags", "+faststart"].map(String::from));
+    args.push(out.to_string_lossy().into_owned());
+    let result = Command::new(ffmpeg()).args(&args).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+}
+
+// ---- the job on a real library ----
+
+struct TestHost {
+    library: Library,
+    gate: Mutex<()>,
+}
+
+impl job::Host for TestHost {
+    fn library(&self) -> &Library {
+        &self.library
+    }
+    fn busy(&self, _clip: &Clip, _released: bool) -> Option<String> {
+        None
+    }
+    fn tools(&self) -> Result<Box<dyn job::JobTools + '_>> {
+        Ok(Box::new(FfmpegJobTools { tools: tools() }))
+    }
+    fn gate(&self) -> Option<MutexGuard<'_, ()>> {
+        self.gate.lock().ok()
+    }
+}
+
+/// Adds `path` to a fresh library with `tracks` (1-based in-mix flags as given).
+fn host_with(path: &Path, tracks: &[(&str, bool)]) -> (TestHost, Clip) {
+    let library = Library::open_in_memory().unwrap();
+    let clip = library
+        .add_clip(NewClip {
+            path: path.to_path_buf(),
+            game_id: "steam:1".into(),
+            game_name: "Ember Run".into(),
+            name: "clip".into(),
+            created_at: 1_765_700_000,
+            duration_ms: 1,
+            size_bytes: 1,
+            thumbnail_path: None,
+            tracks: tracks
+                .iter()
+                .zip(1u32..)
+                .map(|((label, in_mix), index)| ClipTrack { index, label: label.to_string(), in_mix: *in_mix })
+                .collect(),
+        })
+        .unwrap();
+    (TestHost { library, gate: Mutex::new(()) }, clip)
+}
+
+/// Runs the job and checks the result against the input (kept as `<clip>.orig.mp4`).
+fn normalise(host: &TestHost, clip: &Clip) -> (Clip, PathBuf, f64) {
+    let orig = clip.path.with_extension("orig.mp4");
+    std::fs::copy(&clip.path, &orig).unwrap();
+    let begun = Instant::now();
+    let outcome = job::run(host, &Request { clip_id: clip.id, asked: false, released: false }, &AtomicBool::new(false));
+    let took = begun.elapsed().as_secs_f64();
+    let Outcome::Done(done) = outcome else { panic!("{outcome:?}") };
+    (done, orig, took)
+}
+
+/// The design's checks on a written result: video and source tracks identical, titles,
+/// length and start kept, index at the front.
+fn assert_only_the_mix_changed(orig: &Path, out: &Path, tracks: usize) {
+    let mut maps = vec!["0:v:0".to_string()];
+    maps.extend((1..=tracks).map(|t| format!("0:a:{t}")));
+    assert_eq!(stream_hashes(orig, &maps), stream_hashes(out, &maps), "video or a source track changed");
+    assert_ne!(stream_hashes(orig, &["0:a:0".into()]), stream_hashes(out, &["0:a:0".into()]), "the mix did not change");
+    let (a, b) = (probe(orig), probe(out));
+    assert_eq!(a.audio_titles, b.audio_titles);
+    assert!((a.duration_s - b.duration_s).abs() < 0.05, "{} vs {}", a.duration_s, b.duration_s);
+    assert!(fast_start(out), "the index is not at the front");
+}
+
+fn assert_on_target(m: Measured) {
+    assert!((m.integrated_lufs - TARGET_LUFS).abs() <= 1.0, "{m:?}");
+    assert!(m.true_peak_dbtp <= CEILING_DBTP, "{m:?}");
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn a_quiet_multi_track_clip_reaches_the_target_and_only_its_mix_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Ember Run").join("quiet.mp4");
+    // Game a quiet tone, microphone beeps (in sync with whole seconds), voice chat not mixed.
+    samples::make_clip(
+        &path,
+        &clip_spec(12.0, vec![tone("Game", 440.0, 0.02), beep("Microphone", 1000.0, 0.05), tone("Voice chat", 660.0, 0.3)]),
+    );
+    // As after turning Voice chat off: the mix is Game + Microphone (written by the remix).
+    crate::recorder::remix_clip(&ffmpeg(), &path, &["Game".into(), "Microphone".into(), "Voice chat".into()], &[1, 2], false).unwrap();
+    let (host, clip) = host_with(&path, &[("Game", true), ("Microphone", true), ("Voice chat", false)]);
+    let before = loudness_of(&path, 0);
+    let created = std::fs::metadata(&path).unwrap().created().unwrap();
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let (done, orig, took) = normalise(&host, &clip);
+    let after = loudness_of(&path, 0);
+    println!("quiet multi-track: {before:?} -> {after:?} in {took:.2} s; stored {:?}", done.loudness);
+    assert_on_target(after);
+    assert_only_the_mix_changed(&orig, &path, 3);
+    // The library: normalised with both values; its time and length kept; the file's
+    // creation time kept, its modified time new.
+    let l = done.loudness.unwrap();
+    assert!((l.before_lufs.unwrap() - before.integrated_lufs).abs() <= 0.2, "{l:?} vs {before:?}");
+    assert!((l.after_lufs.unwrap() - after.integrated_lufs).abs() <= 0.2, "{l:?} vs {after:?}");
+    assert_eq!((done.created_at, done.duration_ms), (clip.created_at, clip.duration_ms));
+    assert_eq!(done.size_bytes, std::fs::metadata(&path).unwrap().len() as i64);
+    assert_eq!(std::fs::metadata(&path).unwrap().created().unwrap(), created);
+    assert!(std::fs::metadata(&path).unwrap().modified().unwrap() > modified);
+    // Only the clip and the copy are left in the folder.
+    assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 2);
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn the_normalised_mix_stays_in_sync_with_the_video_and_its_tracks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Ember Run").join("sync.mp4");
+    // Beeps at every whole second (a white frame with each) are the mix; Game is not mixed.
+    let mut spec = clip_spec(10.0, vec![beep("Microphone", 1000.0, 0.05), tone("Game", 440.0, 0.3)]);
+    spec.flashes = 1;
+    samples::make_clip(&path, &spec);
+    crate::recorder::remix_clip(&ffmpeg(), &path, &["Microphone".into(), "Game".into()], &[1], false).unwrap();
+    let (host, clip) = host_with(&path, &[("Microphone", true), ("Game", false)]);
+    let (_, orig, _) = normalise(&host, &clip);
+    assert_on_target(loudness_of(&path, 0));
+    let (track, mix_before, mix_after) = (onsets(&orig, 1), onsets(&orig, 0), onsets(&path, 0));
+    println!("beep onsets: track {track:?}\n  mix before {mix_before:?}\n  mix after  {mix_after:?}");
+    assert!(track.len() >= 8 && track.len() == mix_after.len(), "{track:?} vs {mix_after:?}");
+    for ((t, b), a) in track.iter().zip(&mix_before).zip(&mix_after) {
+        assert!((t - a).abs() < 0.005 && (b - a).abs() < 0.005, "a beep moved: track {t}, mix {b} -> {a}");
+    }
+    assert_only_the_mix_changed(&orig, &path, 2);
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn a_loud_clip_is_turned_down_to_the_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Ember Run").join("loud.mp4");
+    samples::make_clip(&path, &clip_spec(10.0, vec![tone("Game", 1000.0, 0.7), tone("Microphone", 300.0, 0.3)]));
+    let (host, clip) = host_with(&path, &[("Game", true), ("Microphone", true)]);
+    let before = loudness_of(&path, 0);
+    let (done, orig, took) = normalise(&host, &clip);
+    let after = loudness_of(&path, 0);
+    println!("loud: {before:?} -> {after:?} in {took:.2} s; stored {:?}", done.loudness);
+    assert!(before.integrated_lufs > -10.0);
+    assert_on_target(after);
+    assert_only_the_mix_changed(&orig, &path, 2);
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn near_silence_and_a_clip_on_target_are_left_byte_for_byte() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, amplitude) in [("silent.mp4", 0.0005), ("on-target.mp4", 0.0765)] {
+        let path = dir.path().join("Ember Run").join(name);
+        samples::make_clip(&path, &clip_spec(8.0, vec![tone("Game", 440.0, amplitude)]));
+        let (host, clip) = host_with(&path, &[("Game", true)]);
+        let (done, orig, took) = normalise(&host, &clip);
+        let l = done.loudness.unwrap();
+        println!("{name}: stored {l:?} in {took:.2} s");
+        assert_eq!(std::fs::read(&path).unwrap(), std::fs::read(&orig).unwrap(), "{name} was rewritten");
+        assert_eq!(l.before_lufs, l.after_lufs);
+        if name == "silent.mp4" {
+            assert!(l.before_lufs.unwrap() < SILENCE_LUFS, "{l:?}");
+        } else {
+            assert!((l.before_lufs.unwrap() - TARGET_LUFS).abs() <= TOLERANCE_LU, "{l:?}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn a_clipping_prone_clip_is_limited_under_the_ceiling() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Ember Run").join("peaky.mp4");
+    // Quiet noise with short loud clicks: the gain to the target would push the clicks over
+    // full scale.
+    let wave = "0.03*(random(0)-0.5)+0.6*sin(2*PI*3000*t)*lt(mod(t,2),0.004)";
+    custom_clip(&path, 12.0, &[("Game", wave)], &[1]);
+    let (host, clip) = host_with(&path, &[("Game", true)]);
+    let before = loudness_of(&path, 0);
+    assert!(matches!(plan(before), Plan::Apply { limiter: true, .. }), "{before:?} {:?}", plan(before));
+    let (done, orig, took) = normalise(&host, &clip);
+    let after = loudness_of(&path, 0);
+    println!("clipping-prone: {before:?} -> {after:?} in {took:.2} s; stored {:?}", done.loudness);
+    assert!(after.true_peak_dbtp <= CEILING_DBTP, "{after:?}");
+    // The limiter takes the clicks down, so the loudness may end a little under the target.
+    assert!(after.integrated_lufs > before.integrated_lufs && after.integrated_lufs <= TARGET_LUFS + 1.0, "{after:?}");
+    assert_only_the_mix_changed(&orig, &path, 1);
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn an_imported_single_track_clip_has_its_track_normalised_and_keeps_its_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Ember Run").join("imported.mp4");
+    single_track_clip(&path, 10.0, 0.02);
+    let (host, clip) = host_with(&path, &[]);
+    let before = loudness_of(&path, 0);
+    let (done, orig, took) = normalise(&host, &clip);
+    let after = loudness_of(&path, 0);
+    println!("single track: {before:?} -> {after:?} in {took:.2} s; stored {:?}", done.loudness);
+    assert_on_target(after);
+    assert_eq!(stream_hashes(&orig, &["0:v:0".into()]), stream_hashes(&path, &["0:v:0".into()]));
+    assert_eq!(probe(&path).audio_titles, ["All Audio"]);
+    let tags = Command::new(ffmpeg()).args(["-hide_banner", "-i"]).arg(&path).output().unwrap();
+    assert!(String::from_utf8_lossy(&tags.stderr).contains("from another app"), "the file's own metadata was lost");
+    assert!(fast_start(&path));
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn a_remix_with_normalisation_writes_the_new_mix_at_the_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Ember Run").join("remix.mp4");
+    samples::make_clip(&path, &clip_spec(8.0, vec![tone("Game", 440.0, 0.02), tone("Microphone", 880.0, 0.5)]));
+    let orig = path.with_extension("orig.mp4");
+    std::fs::copy(&path, &orig).unwrap();
+    let labels = ["Game".to_string(), "Microphone".to_string()];
+    let l = crate::recorder::remix_clip(&ffmpeg(), &path, &labels, &[1], true).unwrap().unwrap();
+    let after = loudness_of(&path, 0);
+    println!("remix (Game only): stored {l:?}, measured {after:?}");
+    assert_on_target(after);
+    assert!((l.after_lufs.unwrap() - after.integrated_lufs).abs() <= 0.2);
+    assert_only_the_mix_changed(&orig, &path, 2);
+    // Off: the mix as recorded (Game alone stays at its own level).
+    crate::recorder::remix_clip(&ffmpeg(), &path, &labels, &[1], false).unwrap();
+    assert!(loudness_of(&path, 0).integrated_lufs < -30.0);
+}
+
+/// The cost measured for the report: a 120 s 1080p60 clip with three tracks.
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow; ~1 min to make the clip)"]
+fn a_two_minute_clip_takes_about_this_long() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Ember Run").join("long.mp4");
+    let spec = samples::spec(
+        1920,
+        1080,
+        60,
+        120.0,
+        vec![tone("Game", 220.0, 0.03), beep("Microphone", 1000.0, 0.1), tone("discord.exe", 660.0, 0.02)],
+        0,
+    );
+    samples::make_clip(&path, &spec);
+    let (host, clip) = host_with(&path, &[("Game", true), ("Microphone", true), ("discord.exe", true)]);
+    let size = std::fs::metadata(&path).unwrap().len();
+    let (done, orig, took) = normalise(&host, &clip);
+    let after = loudness_of(&path, 0);
+    println!("120 s 1080p60, 3 tracks, {} MB: {:?} in {took:.2} s (measure, write, verify, measure the result, replace)", size / 1_000_000, done.loudness);
+    assert_on_target(after);
+    assert_only_the_mix_changed(&orig, &path, 3);
+}
