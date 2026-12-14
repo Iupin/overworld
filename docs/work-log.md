@@ -853,3 +853,32 @@ gain).
   `9f5df7fb217f5cda7e40fa601c1bad50243cfe0b20e1121680a6483243711f97`; `latest.json` 2,280
   bytes, `245b51f8f357600f3afd5890c9afec70129b14fd89fe0e9747a66f4786baead7`. "Signature
   verified." Nothing installed, published, tagged or pushed.
+
+## 2026-12-14 — Review fixes: mouse hotkey through Raw Input; 1.0.1 rebuilt (on `shell`)
+
+- **I1:** the low-level mouse hook is gone. Mouse hotkeys are watched through Raw Input: a
+  message-only window on its own thread, registered for the mouse with `RIDEV_INPUTSINK` only
+  (no `RIDEV_NOLEGACY`), reading `usButtonFlags`; not in the input path, so no program's mouse
+  input waits for Overworld. tao's earlier mouse registration is restored on stop; a 10 s check
+  re-registers if the class was taken over. Stopping is bounded (private message, 2 s wait);
+  nothing logs on the message path.
+- **I2:** the hotkey's modifiers must be held, more may be (Shift to sprint no longer blocks
+  `Mouse4`). **M2:** a missed release is forgotten after 1 s. **M3:** a mouse button that cannot
+  be watched is refused (`hotkeyUnavailable`) and the previous hotkey stays (start-up and setup
+  keep it with a status message). **M6-M9:** recorded anywhere in the window while recording,
+  case-insensitive labels, no "invalid input:" prefix, help note linked, preview version.
+- **Docs:** decisions (why Raw Input; what Microsoft's documentation says and does not say),
+  README, release notes and CHANGELOG reworded as intended behaviour, checklist H2/H5 no
+  longer claim runs that did not happen.
+- **Tests:** `cargo test --lib` 815 passed (86 ignored); `npm test` 749 passed (1 skipped);
+  `npx tsc --noEmit` and `cargo clippy --all-targets` clean. The ignored
+  `real_watcher_reports_one_synthetic_thumb_button_press` was run once with no game running:
+  one `SendInput` XBUTTON1 press, received through raw input while another process was in
+  front, reported exactly once; registration flags exactly `RIDEV_INPUTSINK`; gone after stop.
+- **Not run:** the debug-app end-to-end (the installed `overworld.exe` was running throughout;
+  nothing launched or stopped).
+- **1.0.1 rebuilt** per the checklist (supersedes the build above): installer 7,020,746 bytes,
+  SHA-256 `5ed0eaaa6dd85aaf359ccc91e6727b2579fb4ca98113b22ef7cb587bfd7a747e`; `.sig` 440 bytes,
+  `877a74ab1569eab74c6209e847069f83af89be5ca5652a83fbbf0bf925a7d58f`; `latest.json` 2,444 bytes,
+  `ad9628aa2656021e1d880f921432722626440f5360168ab7ad70c7767aecd603` (it carries the date).
+  "Signature verified." Nothing installed, published, tagged or pushed.
