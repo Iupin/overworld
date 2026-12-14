@@ -1676,3 +1676,112 @@ page, the meter and the muted note showed, the test stopped on leaving the secti
 reload, on minimising and on closing to the tray (each confirmed by the log), and a microphone
 that is not connected showed "The microphone is not connected." inline. MMCSS registration did not
 log a failure. The owner's checks are in `docs/manual-checklist.md` (M1–M10).
+
+## Clip editor: backend (2026-12-14)
+
+The design is `docs/superpowers/specs/2026-12-14-clip-editor-design.md`; its contract (commands,
+payloads, event) is implemented unchanged. Code: `src-tauri/src/editor/` (`model`, `probe`,
+`media`, `draft`, `graph`, `run`, `progress`, `export`, and `Editor` in `mod.rs`); the app wiring
+is in `app.rs` (`editor_*` functions) and `commands.rs`.
+
+### Edit model
+
+- Validation clamps and normalises (keyframes sorted, centres clamped so the view stays in the
+  frame, missing audio entries completed) and rejects what cannot be meant: segments shorter than
+  0.1 s, overlapping or unsorted segments, speeds outside 0.25–4, zoom outside 1–4, gain outside
+  -60..+12 dB, times past the clip's end by more than 0.05 s, unknown or duplicate tracks, a
+  wrong version or clip id.
+- **Two keyframes at the same time:** the later one in the array applies from that time (the
+  earlier one only ends the interpolation into it). The design is silent; this matches the cut
+  rule (a boundary belongs to the later segment). Stated in the shared vectors
+  (`editor/testdata/edit-vectors.json`, "about"); vector `zoom` #7 tests it, and the frontend
+  must follow it.
+
+### Preview media (`editor_open`)
+
+- **Per track a FLAC file, not a stream copy to `.m4a`** (a deliberate deviation from the first
+  plan): both the FLAC and the peaks go through `aresample=async=1:first_pts=0`, so the preview
+  audio starts at clip time 0 exactly like the export's tracks, whatever edit list or start
+  offset the MP4 has and whether or not the browser honours it. FLAC at compression level 0 is
+  as quick to write as a copy for these lengths and WebView2 plays it in `<audio>`.
+- One decode per track writes the FLAC and 8 kHz mono samples on stdout for the peaks (largest
+  magnitude per 1/100 s, rounded to 0.001, exactly `round(durationS × 100)` values); tracks and
+  the filmstrip run in parallel.
+- Filmstrip: key frames only (`-skip_frame nokey`; the recorder writes one a second), tiles 160 px
+  wide, interval the smallest of 1, 2, 3, 5, 10, 15, 20, 30, 60, 120, 300, 600 s that gives at
+  most 120 tiles, 10 per row, one JPEG. A filmstrip failure is not fatal (`filmstrip: null`).
+- Cache: `<data>/editor-cache/<clip id>-<FNV-1a of lowercased path, size, mtime>/`, with
+  `media.json` written last (atomically) as the proof of completeness; a folder without it is
+  rebuilt. Opening removes the clip's other (stale) folders; `editor_close` and deleting the clip
+  remove all of them; the whole cache is cleared at startup. Per clip id one lock, so concurrent
+  opens prepare once and close never races a preparation. Only `editor-cache` is added to the
+  webview's asset scope (at runtime, like the thumbnails, so `OVERWORLD_DATA_DIR` works);
+  `editor-drafts` is not.
+- Measured (bundled ffmpeg, synthetic 1080p60 clips, 2 tracks): 60 s clip 0.60 s, 5-minute clip
+  1.77 s; a cached open returns in milliseconds.
+
+### Drafts
+
+`<data>/editor-drafts/<clip id>.json`, temp file then rename. Shape-checked on save (and only for
+clips in the library); on open validated against the clip, and removed if it no longer fits (or
+cannot be read). Removed after a successful export and when the clip is deleted; kept when an
+export fails or is cancelled.
+
+### Export
+
+- **Graph:** one input, one filter graph (in a file, passed with `-/filter_complex`), everything
+  re-encoded. Video: `fps=F`; per segment `trim` by frame number, timestamps reset, the zoom
+  (only where it zooms in), `settb=1/(1000·F)`, `setpts=PTS/speed`; `concat`; the same time base
+  again; `fps=F:round=up`; `format=nv12`. Audio per included track:
+  `aresample=async=1:first_pts=0`, per segment `atrim` on the same frame-snapped bounds, an
+  `atempo` chain (pitch kept), then `apad`+`atrim` to the segment's exact video length; `concat`;
+  `volume`; the Mix with the recorder's recipe (`amix normalize=0`, `alimiter`).
+- **Cuts snap to the source's frame grid** (start `round(start·F)`, end `round(end·F)`, at least
+  one frame). The result's length is the sum of whole frames divided by the speed.
+- **Timing details found by measurement:** with `AV_TIME_BASE` (microseconds) after `setpts`
+  speed changes jittered which source frame was shown (e.g. 2× showed frames 1, 2, 5, 7, …);
+  `concat` with audio hands video on in microseconds, so a frame 1 µs late landed one slot late
+  and a cut lost its second frame; zoompan numbers its output from 0 but passes its input's end
+  time on, so without resetting timestamps before it a zoomed segment came out longer (2.5 s
+  became 3.0 s). Hence the fine exact time base, its restoration after `concat`, and
+  `fps=…:round=up`, which makes output frame k show source frame floor(k·speed) of its segment
+  (checked exactly for 0.25, 0.3, 0.5, 1.5, 2, 3.7 and 4).
+- **Zoom** is `zoompan` (one output frame per input frame) before the speed change, so its input
+  time is source time minus the segment's start; keyframe expressions are piecewise linear in
+  that time. A keyframed zoom across a 2× speed change matches the model's view at the source
+  time (PSNR 51 dB against a static zoom of the same source frame; the timeline-time mistake
+  scores 9 dB).
+- **Encoder:** the recorder's choice (`Recorder::encoder_choice`: its encoder or the CPU after a
+  proven hardware failure, and its rate-control mode) at the user's quality setting; the CPU at
+  constant bitrate if no encoder has been chosen yet. Same codec arguments as recording (1-s
+  keyframes), AAC 192k Mix / 160k tracks. If the hardware encoder fails before the first frame,
+  the export retries once on the CPU. ffmpeg runs at below-normal priority in the app's
+  kill-on-close job.
+- **Measured** (58 s of 1080p60 output from a 60 s clip with cuts, 2 tracks): NVENC 6.7× real
+  time (5.7× with a keyframed zoom); CPU (`h264_mf`) 5.5× (5.1× with zoom). Decoding and filtering
+  dominate, so the two are close.
+- **Progress:** `-progress` parsed into fraction (output time / expected length) and ETA (after
+  1 s and 2 %); at most one event per 200 ms; never backwards (also across the CPU retry); 1
+  only after the result is verified.
+- **One export at a time:** a second is refused with `InvalidInput` "another export is still
+  running". Cancel kills ffmpeg; the export returns `InvalidInput` "the export was cancelled"
+  and its temporary file is removed. Temporary output: `.overworld-edit-<pid>-<n>.tmp.mp4` in
+  the clip's folder, ignored by rescans and swept as stale like the recorder's.
+- **Verification before the library:** video present, audio streams = included tracks + Mix (or
+  none), duration within 0.1 s + 2 frames of the expected length. Results under 0.1 s are refused
+  before rendering, and so is an edit that changes nothing.
+- **Finishing** runs under the same guard as delete and rename (refused as busy during a
+  clips-folder move; the render is then lost). New clip: same game, creation time and tags, name
+  sanitised and numbered if taken, thumbnail, tracks recorded (all in the mix). Replace: the
+  original goes to the Recycle Bin (undo possible); if that fails the export is kept as a new
+  clip and the command returns an error saying so (`library-changed` is still emitted). The
+  clip keeps its id and tags; duration, size, thumbnail and tracks are refreshed. A clip deleted
+  during the export is finished as a new clip. Moves never overwrite (`MoveFileExW` without
+  `REPLACE_EXISTING`).
+
+### Not verified
+
+No export or preview ran inside the app or on a recorded game clip (the app was not launched in
+this work); everything was measured with the bundled ffmpeg on synthetic clips laid out like the
+recorder's. AMD and Intel hardware encoders were not tried (the CPU fallback was, by asking for
+QSV on a machine without it).

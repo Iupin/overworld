@@ -657,3 +657,25 @@ video-setting change restarts the recording".
   device open no longer makes guarded captures wait 250 ms; decisions.md now says that up to
   about 25 ms of the test's sound can reach the System track if the test's thread stalls for
   more than 250 ms.
+
+## 2026-12-14 — Clip editor backend (on `shell`)
+
+See decisions, "Clip editor: backend". Commands `editor_open`, `editor_save_draft`,
+`editor_discard_draft`, `editor_export`, `editor_cancel_export`, `editor_close` and the event
+`editor-export-progress`, as the design's contract says.
+
+- `src-tauri/src/editor/`: edit model and validation (shared vectors with the frontend), probe,
+  preview media (FLAC + peaks per track, filmstrip sprite, cache per clip file), drafts, the
+  export's filter graph, ffmpeg runner with progress and cancel, finishing into the library (new
+  clip or replace via the Recycle Bin), and `Editor` (one export at a time).
+- Helpers: `Library::add_clip_with_tags`, `Library::replace_clip_file`,
+  `recorder::child::spawn_piped`, `Recorder::encoder_choice`; `edit` added to the recorder's
+  temporary-file kinds.
+- Deleting a clip removes its draft and preview media.
+- Tests: unit tests for all pure parts; ignored integration tests with the bundled ffmpeg on
+  synthetic clips (`cargo test --lib editor::export_tests editor::media_tests -- --ignored`).
+- Developer helper: `set OVERWORLD_SAMPLE_CLIPS=<folder>` then
+  `cargo test --lib make_sample_clips -- --ignored --nocapture` writes three sample clips (two
+  1080p60 with 3 and 2 labelled tracks, one 720p30) laid out exactly as the recorder saves them.
+- Measured: preview preparation 0.6 s (60 s clip) and 1.8 s (5 minutes); export of 1080p60 at
+  6.7× real time with NVENC, 5.5× on the CPU.
