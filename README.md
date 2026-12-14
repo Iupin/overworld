@@ -269,10 +269,13 @@ are removed when you leave the editor.
   open).
 - **Export:** **Export** asks for a name and whether to save the edit as a **new clip**
   (the original stays) or to **replace the original** (the original file goes to the Recycle
-  Bin; the clip keeps its place, tags and game). The result has the source's resolution and
+  Bin; the clip keeps its place, tags and game). If the clips folder is on a drive without a
+  Recycle Bin (a network drive or some USB drives), the original cannot go there: it is kept
+  and the edit is saved as a new clip instead. The result has the source's resolution and
   frame rate, a Mix track and the tracks you kept, with their names; its tags, game and date
   are the original's. A progress bar shows the time left; **Cancel** stops the export and
-  leaves everything as it was. Only one export runs at a time, and an unchanged clip cannot
+  leaves everything as it was, until the new clip is being saved (from then on the export
+  finishes). Only one export runs at a time, and an unchanged clip cannot
   be exported. While a clip is exported it cannot be renamed, deleted or have its mix
   changed.
 
