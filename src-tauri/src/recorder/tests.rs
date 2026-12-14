@@ -606,6 +606,40 @@ fn a_monitor_capture_started_in_the_background_records_no_video_until_the_game_i
     pids.assert_all_gone();
 }
 
+/// Desktop capture on a recorder set up for window capture: system sound, never paused by a
+/// game in the background, and a save filed under the name the engine gives it.
+#[test]
+#[ignore = "runs the bundled ffmpeg for about 5 s"]
+fn a_desktop_session_records_system_sound_ignores_the_foreground_and_files_clips_by_name() {
+    let root = tempfile::tempdir().unwrap();
+    let (recorder, _) = recorder(&root.path().join("buffer"), Arc::new(ToneAudio));
+    let mut pids = Pids::default();
+    let clips = root.path().join("clips");
+    let s = settings(30, &clips, false);
+    let desktop = DesktopStatus { monitor_missing: true };
+    recorder.start_desktop(target(), desktop.clone(), &s).unwrap();
+    assert!(wait_for(&recorder, &mut pids, 3, |r| matches!(
+        r.status(),
+        RecorderStatus::Buffering { desktop: Some(ref d), ref game, .. } if *d == desktop && game.id == "desktop"
+    )), "{:?}", recorder.status());
+    recorder.set_foreground(false);
+    record_for(&recorder, &mut pids, 2.5);
+    assert!(recorder.pids().0.is_some(), "a game in the background does not pause the desktop");
+    assert!(is_buffering(&recorder.status()));
+    let saved = recorder
+        .save_clip_as(&s, &root.path().join("thumbs"), Some("Ember Run"))
+        .unwrap();
+    assert_eq!(saved.path.parent(), Some(clips.join("Ember Run").as_path()));
+    assert_eq!(
+        saved.tracks.iter().map(|t| t.label.as_str()).collect::<Vec<_>>(),
+        ["System sound"]
+    );
+    let saved = recorder.save_clip(&s, &root.path().join("thumbs")).unwrap();
+    assert_eq!(saved.path.parent(), Some(clips.join("Desktop").as_path()));
+    recorder.stop();
+    pids.assert_all_gone();
+}
+
 #[test]
 fn stale_session_folders_are_removed_on_creation() {
     let root = tempfile::tempdir().unwrap();

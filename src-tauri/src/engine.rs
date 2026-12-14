@@ -14,6 +14,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::applog;
+use crate::desktop::{self, Screen};
 use crate::detect::watcher::{self, WatcherHandle};
 use crate::encoder::{self, RateControl};
 use crate::error::{AppError, Result};
@@ -21,7 +22,8 @@ use crate::platform;
 use crate::recorder::{Recorder, RecorderDeps, SavedClip};
 use crate::theme;
 use crate::types::{
-    AudioSettings, CaptureTarget, DetectEvent, Game, RecorderStatus, Settings, Theme,
+    AudioSettings, CaptureTarget, DesktopStatus, DetectEvent, Game, RecorderStatus, Settings,
+    Theme,
 };
 
 #[cfg(test)]
@@ -38,6 +40,8 @@ pub const FFMPEG_MISSING_MESSAGE: &str = "FFmpeg is needed to record";
 /// What a save gets while FFmpeg is not there.
 pub const FFMPEG_MISSING_SAVE_MESSAGE: &str =
     "Clip not saved: FFmpeg is needed to record. Download it in Overworld's window.";
+/// The status while desktop capture is on but Windows lists no screen it can record.
+pub const NO_SCREEN_MESSAGE: &str = "No screen to record";
 
 /// What the engine tells the user interface. Implementations must return quickly and must
 /// not call back into the engine or the recorder.
@@ -65,6 +69,14 @@ pub trait Recording: Send + Sync + 'static {
         settings: &Settings,
         game_is_foreground: bool,
     ) -> Result<()>;
+    /// Starts (or restarts) desktop capture of the screen `target` describes (see
+    /// [`Recorder::start_desktop`]).
+    fn start_desktop(
+        &self,
+        target: CaptureTarget,
+        desktop: DesktopStatus,
+        settings: &Settings,
+    ) -> Result<()>;
     fn retarget(&self, target: CaptureTarget) -> Result<()>;
     fn stop(&self);
     /// Nothing records now (after a game stop): a moment for background work that needs the
@@ -85,6 +97,14 @@ impl Recording for Recorder {
         game_is_foreground: bool,
     ) -> Result<()> {
         Recorder::start_with_foreground(self, game, target, settings, game_is_foreground)
+    }
+    fn start_desktop(
+        &self,
+        target: CaptureTarget,
+        desktop: DesktopStatus,
+        settings: &Settings,
+    ) -> Result<()> {
+        Recorder::start_desktop(self, target, desktop, settings)
     }
     fn retarget(&self, target: CaptureTarget) -> Result<()> {
         Recorder::retarget(self, target)
@@ -116,6 +136,18 @@ pub type ThemeFetch = Arc<dyn Fn(&Game) -> Theme + Send + Sync>;
 /// Probes the encoders again and builds the recorder; `None` when still none works.
 /// Blocks (up to ~40 s); the engine runs it on a thread of its own.
 pub type Reprobe<R> = Arc<dyn Fn() -> Option<R> + Send + Sync>;
+/// Lists the screens desktop capture can record ([`crate::platform::list_screens`] in the
+/// app). Quick; called under `lifecycle`.
+pub type ScreenSource = Arc<dyn Fn() -> Vec<Screen> + Send + Sync>;
+
+/// The screen a desktop-capture session was started on.
+#[derive(Debug, Clone, PartialEq)]
+struct RecordedScreen {
+    id: String,
+    output_index: u32,
+    /// The chosen screen was missing: this is the primary instead.
+    missing: bool,
+}
 
 pub struct Engine<R: Recording> {
     shell: Arc<dyn Shell>,
@@ -140,7 +172,13 @@ pub struct Engine<R: Recording> {
     shut_down: AtomicBool,
     /// The game the watcher last reported as started. Also held while a theme is emitted,
     /// so a theme for a game that has stopped is never emitted after the default theme.
-    current: Mutex<Option<Game>>,
+    /// Shared with the status thread, which names it in a desktop recording's status.
+    current: Arc<Mutex<Option<Game>>>,
+    /// Lists the screens for desktop capture.
+    screens: Mutex<ScreenSource>,
+    /// Desktop capture was started on this screen (and has not been stopped or replaced
+    /// by a game's recording since). Written under `lifecycle`.
+    desktop: Mutex<Option<RecordedScreen>>,
     /// The current game's latest capture target (for a recording started by a re-probe).
     target: Mutex<Option<CaptureTarget>>,
     /// The watcher's last foreground report for the current game (`None` before the first),
@@ -175,11 +213,15 @@ impl<R: Recording> Engine<R> {
     ) -> Arc<Self> {
         let (tx, rx) = mpsc::channel::<RecorderStatus>();
         let forward = shell.clone();
+        let current: Arc<Mutex<Option<Game>>> = Arc::default();
+        let attributed = current.clone();
         let spawned = std::thread::Builder::new()
             .name("overworld-status".into())
             .spawn(move || {
                 let mut last: Option<RecorderStatus> = None;
                 for status in rx {
+                    let game = lock(&attributed).clone();
+                    let status = attributed_status(status, game);
                     log_status(last.as_ref(), &status);
                     forward.status_changed(&status);
                     if let Some(reason) = newly_failed(last.as_ref(), &status) {
@@ -203,7 +245,9 @@ impl<R: Recording> Engine<R> {
             probing: AtomicBool::new(false),
             lifecycle: Mutex::new(()),
             shut_down: AtomicBool::new(false),
-            current: Mutex::new(None),
+            current,
+            screens: Mutex::new(Arc::new(crate::platform::list_screens)),
+            desktop: Mutex::new(None),
             target: Mutex::new(None),
             foreground: Mutex::new(None),
             start_error: Mutex::new(None),
@@ -245,6 +289,11 @@ impl<R: Recording> Engine<R> {
         if self.shut_down.load(Ordering::SeqCst) {
             return;
         }
+        if let Some(recorder) = self.recorder().filter(|_| desktop_wanted(&(self.settings)())) {
+            applog::info("encoder ready; recording the desktop");
+            self.start_desktop_recording(recorder);
+            return;
+        }
         let game = self.current_game();
         let target = lock(&self.target).clone();
         if let (Some(recorder), Some(game), Some(target)) = (self.recorder(), game, target) {
@@ -262,6 +311,13 @@ impl<R: Recording> Engine<R> {
             recorder.status(),
             RecorderStatus::Buffering { .. } | RecorderStatus::Paused { .. }
         );
+        if desktop_wanted(&(self.settings)()) {
+            if !recording {
+                applog::info("encoders chosen for the new FFmpeg; recording the desktop");
+                self.start_desktop_recording(recorder);
+            }
+            return;
+        }
         let game = self.current_game();
         let target = lock(&self.target).clone();
         if let (false, Some(game), Some(target)) = (recording, game, target) {
@@ -308,6 +364,17 @@ impl<R: Recording> Engine<R> {
         *lock(&self.reprobe) = Some(reprobe);
     }
 
+    /// Sets how the screens for desktop capture are listed (the app's default is
+    /// [`crate::platform::list_screens`]; tests use fakes).
+    pub fn set_screen_source(&self, source: ScreenSource) {
+        *lock(&self.screens) = source;
+    }
+
+    /// Whether a desktop-capture session was started and not stopped or replaced since.
+    fn desktop_active(&self) -> bool {
+        lock(&self.desktop).is_some()
+    }
+
     pub fn recorder(&self) -> Option<&R> {
         self.recorder.get()
     }
@@ -336,9 +403,11 @@ impl<R: Recording> Engine<R> {
     }
 
     /// What the header shows: no encoder, a failed start, else the recorder's own status
-    /// (`Idle` while the encoder is still being chosen).
+    /// (`Idle` while the encoder is still being chosen). A desktop recording is attributed
+    /// to the current game, or to the "Desktop" entry without one. The developer switch's
+    /// status does not hide desktop capture, which records under it.
     pub fn status(&self) -> RecorderStatus {
-        if self.detection_off.load(Ordering::SeqCst) {
+        if self.detection_off.load(Ordering::SeqCst) && !desktop_wanted(&(self.settings)()) {
             return RecorderStatus::Failed {
                 message: DETECTION_OFF_MESSAGE.into(),
             };
@@ -356,14 +425,16 @@ impl<R: Recording> Engine<R> {
         if let Some(message) = lock(&self.start_error).clone() {
             return RecorderStatus::Failed { message };
         }
-        self.recorder()
-            .map_or(RecorderStatus::Idle, Recording::status)
+        let status = self
+            .recorder()
+            .map_or(RecorderStatus::Idle, Recording::status);
+        attributed_status(status, self.current_game())
     }
 
     /// Whether a save can be attempted now, else why not, for the message the user sees:
     /// - before first-run setup completes: "Finish setup first";
-    /// - with a game current but recording off (no working encoder, or the start failed):
-    ///   "Recording is off: <why>";
+    /// - with a game current or desktop capture on, but recording off (no working encoder,
+    ///   or the start failed): "Recording is off: <why>";
     /// - with no recorder and no game: `NotRecording`.
     ///
     /// Otherwise the recorder decides (see `Recorder::save_clip`).
@@ -374,7 +445,7 @@ impl<R: Recording> Engine<R> {
         if self.ffmpeg_missing.load(Ordering::SeqCst) && self.recorder().is_none() {
             return Err(AppError::RecordingOff(FFMPEG_MISSING_SAVE_MESSAGE.into()));
         }
-        let game_current = self.current_game().is_some();
+        let game_current = self.current_game().is_some() || desktop_wanted(settings);
         if game_current && self.no_encoder.load(Ordering::SeqCst) {
             return Err(AppError::RecordingOff(format!(
                 "Recording is off: {NO_ENCODER_MESSAGE}"
@@ -408,6 +479,10 @@ impl<R: Recording> Engine<R> {
                     target.pid, target.width, target.height, target.monitor_index
                 ));
                 *lock(&self.target) = Some(target.clone());
+                if desktop_wanted(&(self.settings)()) {
+                    // The whole screen is recorded; the game's window does not matter.
+                    return;
+                }
                 if let Some(recorder) = self.recorder() {
                     let session_failed = matches!(recorder.status(), RecorderStatus::Failed { .. })
                         && lock(&self.start_error).is_none();
@@ -456,7 +531,11 @@ impl<R: Recording> Engine<R> {
             game.name, game.id, target.pid, target.width, target.height
         ));
         if let Some(recorder) = self.recorder() {
-            self.start_recording(recorder, game.clone(), target);
+            if desktop_wanted(&(self.settings)()) {
+                self.desktop_game_started(recorder);
+            } else {
+                self.start_recording(recorder, game.clone(), target);
+            }
         } else if self.ffmpeg_missing.load(Ordering::SeqCst) {
             applog::info("not recording: FFmpeg is needed; recording starts once it is there");
         } else if self.no_encoder.load(Ordering::SeqCst) {
@@ -468,6 +547,174 @@ impl<R: Recording> Engine<R> {
         }
         drop(lifecycle);
         self.request_theme(game);
+    }
+
+    /// A game started while desktop capture is on: the recording goes on and is attributed
+    /// to the game from now on. A desktop recording that is not running (its start failed,
+    /// or its session failed) is started again. The caller holds `lifecycle`.
+    fn desktop_game_started(&self, recorder: &R) {
+        let running = self.desktop_active()
+            && matches!(
+                recorder.status(),
+                RecorderStatus::Buffering { .. } | RecorderStatus::Paused { .. }
+            );
+        if running {
+            applog::info("the desktop recording goes on, attributed to the game");
+            self.publish(self.status());
+        } else {
+            self.start_desktop_recording(recorder);
+        }
+    }
+
+    /// Starts (or restarts) desktop capture of the chosen screen, or the primary screen if
+    /// the chosen one is not connected; shows why if that fails. True if it started. The
+    /// caller holds `lifecycle`.
+    fn start_desktop_recording(&self, recorder: &R) -> bool {
+        if self.shut_down.load(Ordering::SeqCst) {
+            applog::info("not recording: the app is shutting down");
+            return false;
+        }
+        let settings = (self.settings)();
+        if !settings.setup_complete {
+            applog::info("not recording: first-run setup is not complete");
+            return false;
+        }
+        let screens = (lock(&self.screens).clone())();
+        let had_error = lock(&self.start_error).take().is_some();
+        let wanted = settings.desktop_monitor.as_deref();
+        let Some((screen, missing)) = desktop::choose_screen(&screens, wanted) else {
+            applog::error("desktop capture: Windows lists no screen to record");
+            *lock(&self.desktop) = None;
+            *lock(&self.start_error) = Some(NO_SCREEN_MESSAGE.into());
+            self.publish(self.status());
+            return false;
+        };
+        if missing {
+            applog::warn(&format!(
+                "the chosen screen {} is not connected; recording the primary screen meanwhile",
+                wanted.unwrap_or_default()
+            ));
+        }
+        applog::info(&format!(
+            "recording the desktop: {} ({}x{}, output {})",
+            screen.monitor.name, screen.monitor.width, screen.monitor.height, screen.output_index
+        ));
+        let target = desktop::target_for(&screen);
+        let status = DesktopStatus { monitor_missing: missing };
+        if let Err(e) = recorder.start_desktop(target, status, &settings) {
+            let message = format!("Recording could not start: {e}");
+            applog::error(&message);
+            *lock(&self.desktop) = None;
+            *lock(&self.start_error) = Some(message);
+            self.publish(self.status());
+            return false;
+        }
+        *lock(&self.desktop) = Some(RecordedScreen {
+            id: screen.monitor.id,
+            output_index: screen.output_index,
+            missing,
+        });
+        if had_error {
+            self.publish(self.status());
+        }
+        true
+    }
+
+    /// Desktop capture was turned on or off, or another screen chosen: records the screen,
+    /// or (off) the current game's window as before, or nothing without a game. Tells the
+    /// user when a running recording was replaced (its buffer starts again).
+    fn switch_desktop(&self, recorder: &R, on: bool) {
+        let _lifecycle = lock(&self.lifecycle);
+        if self.shut_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let was_recording = matches!(
+            recorder.status(),
+            RecorderStatus::Buffering { .. } | RecorderStatus::Paused { .. }
+        ) && lock(&self.start_error).is_none();
+        let started = if on {
+            applog::info("desktop capture on: recording the whole screen");
+            self.start_desktop_recording(recorder)
+        } else {
+            applog::info("desktop capture off: recording games' windows only");
+            *lock(&self.desktop) = None;
+            let game = self.current_game();
+            let target = lock(&self.target).clone();
+            if let (Some(game), Some(target)) = (game, target) {
+                self.start_recording(recorder, game, target)
+            } else {
+                recorder.stop();
+                recorder.idle();
+                lock(&self.start_error).take();
+                self.publish(self.status());
+                false
+            }
+        };
+        if was_recording && started {
+            self.shell.recording_restarted();
+        }
+    }
+
+    /// Called every few seconds: while desktop capture records, a change of the screens
+    /// (the chosen one unplugged or plugged back in, outputs renumbered) restarts it on the
+    /// right screen; with no screen at its start, it starts once one appears. An empty list
+    /// (Windows may report none for a moment while displays change) changes nothing.
+    pub fn check_desktop_screen(&self) {
+        let _lifecycle = lock(&self.lifecycle);
+        if self.shut_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(recorder) = self.recorder() else { return };
+        let settings = (self.settings)();
+        if !desktop_wanted(&settings) {
+            return;
+        }
+        let screens = (lock(&self.screens).clone())();
+        if screens.is_empty() {
+            return;
+        }
+        let Some(recorded) = lock(&self.desktop).clone() else {
+            if lock(&self.start_error).as_deref() == Some(NO_SCREEN_MESSAGE) {
+                applog::info("a screen to record is there now");
+                self.start_desktop_recording(recorder);
+            }
+            return;
+        };
+        let unchanged = desktop::choose_screen(&screens, settings.desktop_monitor.as_deref())
+            .is_some_and(|(screen, missing)| {
+                screen.monitor.id == recorded.id
+                    && screen.output_index == recorded.output_index
+                    && missing == recorded.missing
+            });
+        if unchanged {
+            return;
+        }
+        applog::info("the screens changed; restarting the desktop recording");
+        let was_recording = matches!(
+            recorder.status(),
+            RecorderStatus::Buffering { .. } | RecorderStatus::Paused { .. }
+        );
+        if self.start_desktop_recording(recorder) && was_recording {
+            self.shell.recording_restarted();
+        }
+    }
+
+    /// The game a save now is filed under, and whether that is not the recorder's own game
+    /// (desktop capture: the game current at this moment, else the "Desktop" entry). `None`
+    /// when nothing is being recorded and no game is current.
+    pub fn clip_game(&self, recorder: &R) -> Option<(Game, bool)> {
+        let desktop = match recorder.status() {
+            RecorderStatus::Buffering { desktop: Some(_), .. } => true,
+            RecorderStatus::Buffering { game, .. } | RecorderStatus::Paused { game } => {
+                return Some((game, false));
+            }
+            _ => self.desktop_active(),
+        };
+        if desktop {
+            Some((self.current_game().unwrap_or_else(desktop::desktop_game), true))
+        } else {
+            self.current_game().map(|game| (game, false))
+        }
     }
 
     /// Starts recording `game`, showing why if that fails; true if it started. The caller
@@ -487,6 +734,8 @@ impl<R: Recording> Engine<R> {
         }
         let had_error = lock(&self.start_error).take().is_some();
         let game_is_foreground = lock(&self.foreground).unwrap_or(true);
+        // A game's recording replaces a desktop one.
+        *lock(&self.desktop) = None;
         if let Err(e) = recorder.start(game, target, &settings, game_is_foreground) {
             let message = format!("Recording could not start: {e}");
             applog::error(&message);
@@ -549,8 +798,22 @@ impl<R: Recording> Engine<R> {
             applog::warn("game stop without a current game ignored");
             return;
         }
+        if desktop_wanted(&(self.settings)()) {
+            applog::info("game stopped; the desktop recording goes on");
+            *lock(&self.target) = None;
+            *lock(&self.foreground) = None;
+            {
+                let mut current = lock(&self.current);
+                *current = None;
+                // Under the lock: a theme fetch finishing now cannot emit after this.
+                self.shell.theme_changed(&theme::default_theme());
+            }
+            self.publish(self.status());
+            return;
+        }
         applog::info("game stopped");
         if let Some(recorder) = self.recorder() {
+            *lock(&self.desktop) = None;
             recorder.stop();
             recorder.idle();
         }
@@ -617,6 +880,10 @@ impl<R: Recording> Engine<R> {
     pub fn on_foreground(&self, game_is_foreground: bool) {
         let _lifecycle = lock(&self.lifecycle);
         *lock(&self.foreground) = Some(game_is_foreground);
+        if self.desktop_active() {
+            // The whole screen is recorded whatever is in front.
+            return;
+        }
         if let Some(recorder) = self.recorder() {
             recorder.set_foreground(game_is_foreground);
         }
@@ -631,10 +898,21 @@ impl<R: Recording> Engine<R> {
     ///
     /// When first-run setup completes while a game is current, that game's recording starts
     /// (nothing is recorded before setup is complete).
+    ///
+    /// Turning desktop capture on or off, or choosing another screen while it is on, switches
+    /// what is recorded at once (see [`Engine::switch_desktop`]); the new session takes all
+    /// the other settings too.
     pub fn settings_changed(&self, previous: &Settings, next: &Settings) {
         let Some(recorder) = self.recorder() else {
             return;
         };
+        let (was_desktop, desktop) = (desktop_wanted(previous), desktop_wanted(next));
+        if was_desktop != desktop
+            || (desktop && previous.desktop_monitor != next.desktop_monitor)
+        {
+            self.switch_desktop(recorder, desktop);
+            return;
+        }
         if next.setup_complete && !previous.setup_complete {
             let _lifecycle = lock(&self.lifecycle);
             let game = self.current_game();
@@ -664,6 +942,20 @@ impl<R: Recording> Engine<R> {
     /// shown and reported like any other. True if a start was attempted.
     fn restart_for_video_settings(&self, recorder: &R) -> bool {
         let _lifecycle = lock(&self.lifecycle);
+        if self.desktop_active() {
+            let recording = matches!(
+                recorder.status(),
+                RecorderStatus::Buffering { .. } | RecorderStatus::Paused { .. }
+            );
+            if !recording || lock(&self.start_error).is_some() || self.shut_down.load(Ordering::SeqCst) {
+                return false;
+            }
+            applog::info("video settings changed; restarting the desktop recording (the buffer starts again)");
+            if self.start_desktop_recording(recorder) {
+                self.shell.recording_restarted();
+            }
+            return true;
+        }
         let game = self.current_game();
         let target = lock(&self.target).clone();
         let (Some(game), Some(target)) = (game, target) else {
@@ -725,6 +1017,34 @@ fn video_settings_changed(previous: &Settings, next: &Settings) -> bool {
     previous.fps != next.fps
         || previous.max_height != next.max_height
         || previous.bitrate != next.bitrate
+}
+
+/// Whether `settings` ask for desktop capture now (nothing records before setup completes).
+fn desktop_wanted(settings: &Settings) -> bool {
+    settings.desktop_capture && settings.setup_complete
+}
+
+/// `status` as the user sees it: a desktop recording is attributed to `current` (the game
+/// detected now), or to the "Desktop" entry when no game is. Other statuses are unchanged.
+fn attributed_status(status: RecorderStatus, current: Option<Game>) -> RecorderStatus {
+    match status {
+        RecorderStatus::Buffering {
+            encoder,
+            audio,
+            mic_live,
+            missing_audio,
+            desktop: Some(desktop),
+            ..
+        } => RecorderStatus::Buffering {
+            game: current.unwrap_or_else(desktop::desktop_game),
+            encoder,
+            audio,
+            mic_live,
+            missing_audio,
+            desktop: Some(desktop),
+        },
+        other => other,
+    }
 }
 
 /// The reason of `status` if it is a failure that `last` was not (so a failure is reported
@@ -930,18 +1250,14 @@ fn choose_encoder(
 }
 
 impl Engine<Recorder> {
-    /// Saves the last `settings.clip_seconds` of the recording: the game it belongs to and
-    /// the saved clip. Refused as [`Engine::check_can_save`] says; `NotRecording` when
+    /// Saves the last `settings.clip_seconds` of the recording: the game it belongs to (for
+    /// desktop capture, the game current now or the "Desktop" entry) and the saved clip. Refused as [`Engine::check_can_save`] says; `NotRecording` when
     /// nothing is recorded.
     pub fn save_clip(&self, settings: &Settings, thumbs_dir: &Path) -> Result<(Game, SavedClip)> {
         self.check_can_save(settings)?;
         let recorder = self.recorder().ok_or(AppError::NotRecording)?;
-        let game = match recorder.status() {
-            RecorderStatus::Buffering { game, .. } | RecorderStatus::Paused { game } => Some(game),
-            _ => self.current_game(),
-        }
-        .ok_or(AppError::NotRecording)?;
-        let saved = recorder.save_clip(settings, thumbs_dir)?;
+        let (game, renamed) = self.clip_game(recorder).ok_or(AppError::NotRecording)?;
+        let saved = recorder.save_clip_as(settings, thumbs_dir, renamed.then_some(game.name.as_str()))?;
         Ok((game, saved))
     }
 }

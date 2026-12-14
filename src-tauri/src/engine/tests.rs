@@ -5,7 +5,10 @@ use std::sync::atomic::AtomicU32;
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::types::{BitratePreset, GameSource, VideoEncoder};
+use crate::desktop::Screen;
+use crate::types::{BitratePreset, GameSource, Monitor, VideoEncoder};
+
+mod desktop;
 
 fn game(id: &str) -> Game {
     Game {
@@ -163,6 +166,31 @@ impl Recording for FakeRecorder {
         *lock(&self.status) = Some(buffering(&game.id));
         Ok(())
     }
+    fn start_desktop(
+        &self,
+        target: CaptureTarget,
+        desktop: DesktopStatus,
+        settings: &Settings,
+    ) -> Result<()> {
+        let missing = if desktop.monitor_missing { " missing" } else { "" };
+        self.note(format!(
+            "start desktop output {} {}x{} fps {}{missing}",
+            target.monitor_index, target.width, target.height, settings.fps
+        ));
+        lock(&self.started_with).push(settings.clone());
+        if self.fail_start.load(Ordering::SeqCst) {
+            return Err(AppError::Ffmpeg("ffmpeg.exe is missing".into()));
+        }
+        *lock(&self.status) = Some(RecorderStatus::Buffering {
+            game: crate::desktop::desktop_game(),
+            encoder: VideoEncoder::Nvenc,
+            audio: true,
+            mic_live: false,
+            missing_audio: vec![],
+            desktop: Some(desktop),
+        });
+        Ok(())
+    }
     fn retarget(&self, target: CaptureTarget) -> Result<()> {
         self.note(format!(
             "retarget pid {} {}x{}",
@@ -209,6 +237,27 @@ struct Fixture {
     shell: Arc<FakeShell>,
     fetches: Arc<Fetches>,
     settings: Arc<Mutex<Settings>>,
+    /// The screens the engine sees (two by default, see [`two_screens`]).
+    screens: Arc<Mutex<Vec<Screen>>>,
+}
+
+/// A screen with output index `output`, device name `\\.\DISPLAY<output + 1>`.
+fn screen(output: u32, width: u32, height: u32, primary: bool) -> Screen {
+    Screen {
+        monitor: Monitor {
+            id: format!(r"\\.\DISPLAY{}", output + 1),
+            name: crate::desktop::display_name(output as usize),
+            width,
+            height,
+            primary,
+        },
+        output_index: output,
+    }
+}
+
+/// Output 0: 2560x1440, the primary; output 1: 1920x1080.
+fn two_screens() -> Vec<Screen> {
+    vec![screen(0, 2560, 1440, true), screen(1, 1920, 1080, false)]
 }
 
 impl Fixture {
@@ -250,11 +299,15 @@ impl Fixture {
             Arc::new(move || lock(&source).clone()),
             fetch,
         );
+        let screens = Arc::new(Mutex::new(two_screens()));
+        let listed = screens.clone();
+        engine.set_screen_source(Arc::new(move || lock(&listed).clone()));
         Fixture {
             engine,
             shell,
             fetches,
             settings,
+            screens,
         }
     }
 
