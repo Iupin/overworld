@@ -386,6 +386,8 @@ struct Attached {
     source: Source,
     /// When the source's last level line was logged, and that line.
     logged: Option<(Instant, String)>,
+    /// Whether the "only the front channels carry sound" note was logged for this capture.
+    front_only_noted: bool,
 }
 
 struct Supervisor {
@@ -493,7 +495,7 @@ impl Supervisor {
         for (slot, kind) in &desired {
             if !self.attached.iter().any(|a| a.slot == *slot && a.source.kind == *kind) {
                 let source = (self.env.spawn)(kind.clone());
-                self.attached.push(Attached { slot: *slot, source, logged: None });
+                self.attached.push(Attached { slot: *slot, source, logged: None, front_only_noted: false });
                 changed = true;
             }
         }
@@ -525,8 +527,15 @@ impl Supervisor {
             if let Some(channels) = attached.source.take_channels() {
                 let mask = info.layout.requested_mask;
                 crate::applog::info(&level::describe_channels(&label, mask, &channels));
-                if let Some(note) = level::assess_channels(&channels) {
-                    crate::applog::warn(&format!("audio channels {label}: {note}"));
+                match level::assess_channels(&channels) {
+                    level::ChannelCheck::Fine => {}
+                    level::ChannelCheck::FrontOnly => {
+                        if !attached.front_only_noted {
+                            attached.front_only_noted = true;
+                            crate::applog::info(&format!("audio channels {label}: {}", level::ChannelCheck::FRONT_ONLY_NOTE));
+                        }
+                    }
+                    level::ChannelCheck::Implausible(why) => crate::applog::warn(&format!("audio channels {label}: {why}")),
                 }
             }
         }

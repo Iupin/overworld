@@ -372,41 +372,54 @@ impl ChannelMeter {
     }
 }
 
-/// What is wrong with a surround capture's window, if anything: data that is not
-/// plausible, or a stereo mix delivered in a surround layout (only the first two
-/// channels carry sound). A silent window proves nothing and is accepted.
-pub fn assess_channels(levels: &ChannelLevels) -> Option<String> {
+/// What a surround capture's window shows about the data Windows delivered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChannelCheck {
+    /// Plausible (a silent window proves nothing and is accepted).
+    Fine,
+    /// Only the front left and right channels carry sound. That is what a stereo game plays on
+    /// a surround device (the normal case there), and also what Windows delivers when it hands
+    /// over a stereo mix in the surround layout: the levels cannot tell the two apart, so this
+    /// is a note for the field log, not a warning.
+    FrontOnly,
+    /// Not plausible data, with why: the surround path does not work on this device.
+    Implausible(String),
+}
+
+impl ChannelCheck {
+    /// The note logged (once per capture) for [`ChannelCheck::FrontOnly`].
+    pub const FRONT_ONLY_NOTE: &'static str = "only the front left and right channels carry sound so far; \
+        expected for a stereo game, and also what Windows delivers if it hands over a stereo mix in the \
+        surround layout. If the game plays in surround, compare a clip with \"Record surround devices \
+        channel by channel\" off";
+}
+
+/// What a surround capture's window shows (see [`ChannelCheck`]).
+pub fn assess_channels(levels: &ChannelLevels) -> ChannelCheck {
     if !levels.finite {
-        return Some("not plausible: the capture delivered NaN or infinite samples".into());
+        return ChannelCheck::Implausible("not plausible: the capture delivered NaN or infinite samples".into());
     }
     let audible = |c: usize| levels.peak.get(c).is_some_and(|p| *p >= SILENT_PEAK);
     let channels = levels.peak.len();
     if !(0..channels).any(audible) {
-        return None;
+        return ChannelCheck::Fine;
     }
     if levels.peak.iter().any(|p| *p > IMPLAUSIBLE_PEAK) {
-        return Some("not plausible: a channel peaks above +12 dBFS".into());
+        return ChannelCheck::Implausible("not plausible: a channel peaks above +12 dBFS".into());
     }
     if channels > 2 {
         let front = audible(0) || audible(1);
         let rest = (2..channels).any(audible);
         if front && !rest {
-            return Some(
-                "only the first two channels carry sound: Windows delivered a stereo mix in the \
-                 surround layout, so the mix-down adds nothing and its headroom makes the capture \
-                 quieter than a stereo capture; consider switching \"Record surround devices \
-                 channel by channel\" off"
-                    .into(),
-            );
+            return ChannelCheck::FrontOnly;
         }
         if !front && rest {
-            return Some(
-                "not plausible: the front left and right channels are silent while others carry sound"
-                    .into(),
+            return ChannelCheck::Implausible(
+                "not plausible: the front left and right channels are silent while others carry sound".into(),
             );
         }
     }
-    None
+    ChannelCheck::Fine
 }
 
 /// The short name of a speaker bit.
@@ -1026,22 +1039,30 @@ mod tests {
     }
 
     #[test]
-    fn channel_assessment_flags_a_stereo_mix_in_a_surround_layout() {
+    fn channel_assessment_notes_front_only_sound_without_blaming_the_capture() {
+        // A stereo game on a 7.1 device (or Windows' stereo mix in the layout): noted, not
+        // warned, and the note neither claims a cause nor a level it cannot know (N11).
         let mut meter = ChannelMeter::new(8);
         let levels = meter
             .feed(&channel_signal(8, METER_WINDOW_FRAMES, |c| if c < 2 { 0.3 } else { 0.0 }))
             .unwrap();
-        let note = assess_channels(&levels).expect("flagged");
-        assert!(note.contains("only the first two channels"), "{note}");
+        assert_eq!(assess_channels(&levels), ChannelCheck::FrontOnly);
+        let note = ChannelCheck::FRONT_ONLY_NOTE;
+        assert!(note.contains("expected for a stereo game"), "{note}");
+        assert!(!note.contains("quieter") && !note.contains("does not work"), "{note}");
+        // A stereo capture has no "rest" to compare: fine.
+        let mut meter = ChannelMeter::new(2);
+        let stereo = meter.feed(&channel_signal(2, METER_WINDOW_FRAMES, |_| 0.3)).unwrap();
+        assert_eq!(assess_channels(&stereo), ChannelCheck::Fine);
     }
 
     #[test]
     fn channel_assessment_accepts_real_surround_and_silence() {
         let mut meter = ChannelMeter::new(8);
         let surround = meter.feed(&channel_signal(8, METER_WINDOW_FRAMES, |c| 0.1 + c as f32 * 0.01)).unwrap();
-        assert_eq!(assess_channels(&surround), None);
+        assert_eq!(assess_channels(&surround), ChannelCheck::Fine);
         let silence = meter.feed(&vec![0.0; METER_WINDOW_FRAMES * 8]).unwrap();
-        assert_eq!(assess_channels(&silence), None, "nothing playing proves nothing");
+        assert_eq!(assess_channels(&silence), ChannelCheck::Fine, "nothing playing proves nothing");
     }
 
     #[test]
@@ -1051,13 +1072,13 @@ mod tests {
         input[7] = f32::NAN;
         let levels = meter.feed(&input).unwrap();
         assert!(!levels.finite);
-        assert!(assess_channels(&levels).unwrap().contains("not plausible"));
+        assert!(matches!(assess_channels(&levels), ChannelCheck::Implausible(why) if why.contains("not plausible")));
         let mut meter = ChannelMeter::new(6);
         let loud = meter.feed(&channel_signal(6, METER_WINDOW_FRAMES, |_| 8.0)).unwrap();
-        assert!(assess_channels(&loud).unwrap().contains("not plausible"));
+        assert!(matches!(assess_channels(&loud), ChannelCheck::Implausible(why) if why.contains("not plausible")));
         let mut meter = ChannelMeter::new(6);
         let no_front = meter.feed(&channel_signal(6, METER_WINDOW_FRAMES, |c| if c < 2 { 0.0 } else { 0.2 })).unwrap();
-        assert!(assess_channels(&no_front).unwrap().contains("not plausible"));
+        assert!(matches!(assess_channels(&no_front), ChannelCheck::Implausible(why) if why.contains("not plausible")));
     }
 
     #[test]

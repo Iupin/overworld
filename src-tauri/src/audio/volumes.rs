@@ -140,34 +140,58 @@ impl SessionWatch {
         self.managers = session_manager(device).map(|m| (id.to_string(), m)).into_iter().collect();
     }
 
-    /// Every session on the watched devices, with its process id. `Err` when a device's
-    /// sessions cannot be listed.
+    /// Every session on the watched devices, with its process id (see [`merge_devices`]).
     fn read(&self) -> Result<Vec<(u32, SessionVolume)>, String> {
+        merge_devices(self.managers.iter().map(|(_, manager)| Self::read_device(manager)))
+    }
+
+    /// The sessions of one device; `Err` when they cannot be listed.
+    fn read_device(manager: &IAudioSessionManager2) -> Result<Vec<(u32, SessionVolume)>, String> {
         let mut found = Vec::new();
-        for (_, manager) in &self.managers {
-            // SAFETY: getters on live interfaces; each session is used only in this loop.
-            unsafe {
-                let sessions = manager
-                    .GetSessionEnumerator()
-                    .map_err(|e| format!("listing the volume mixer sessions failed: {e}"))?;
-                for index in 0..sessions.GetCount().unwrap_or(0) {
-                    let Ok(control) = sessions.GetSession(index) else { continue };
-                    let Ok(control2) = control.cast::<IAudioSessionControl2>() else { continue };
-                    let Ok(pid) = control2.GetProcessId() else { continue };
-                    let Ok(volume) = control.cast::<ISimpleAudioVolume>() else { continue };
-                    let Ok(level) = volume.GetMasterVolume() else { continue };
-                    found.push((
-                        pid,
-                        SessionVolume {
-                            volume: level,
-                            muted: volume.GetMute().map(|m| m.as_bool()).unwrap_or(false),
-                            active: control.GetState().is_ok_and(|s| s == AudioSessionStateActive),
-                        },
-                    ));
-                }
+        // SAFETY: getters on live interfaces; each session is used only in this loop.
+        unsafe {
+            let sessions = manager
+                .GetSessionEnumerator()
+                .map_err(|e| format!("listing the volume mixer sessions failed: {e}"))?;
+            for index in 0..sessions.GetCount().unwrap_or(0) {
+                let Ok(control) = sessions.GetSession(index) else { continue };
+                let Ok(control2) = control.cast::<IAudioSessionControl2>() else { continue };
+                let Ok(pid) = control2.GetProcessId() else { continue };
+                let Ok(volume) = control.cast::<ISimpleAudioVolume>() else { continue };
+                let Ok(level) = volume.GetMasterVolume() else { continue };
+                found.push((
+                    pid,
+                    SessionVolume {
+                        volume: level,
+                        muted: volume.GetMute().map(|m| m.as_bool()).unwrap_or(false),
+                        active: control.GetState().is_ok_and(|s| s == AudioSessionStateActive),
+                    },
+                ));
             }
         }
         Ok(found)
+    }
+}
+
+/// The sessions of every watched device: a device whose sessions cannot be listed is skipped
+/// (N2: one device that keeps failing must not freeze the gain of a process tree, whose
+/// sessions are read on every device); `Err` only when every device failed. No device: none.
+pub fn merge_devices<T>(devices: impl Iterator<Item = Result<Vec<T>, String>>) -> Result<Vec<T>, String> {
+    let mut found = Vec::new();
+    let mut failed = None;
+    let mut read_any = false;
+    for device in devices {
+        match device {
+            Ok(sessions) => {
+                read_any = true;
+                found.extend(sessions);
+            }
+            Err(e) => failed = Some(e),
+        }
+    }
+    match failed {
+        Some(e) if !read_any => Err(e),
+        _ => Ok(found),
     }
 }
 
@@ -435,6 +459,16 @@ mod tests {
 
     fn s(volume: f32, active: bool) -> SessionVolume {
         SessionVolume { volume, muted: false, active }
+    }
+
+    #[test]
+    fn a_device_whose_sessions_cannot_be_listed_is_skipped_unless_all_fail() {
+        let ok = |v: Vec<u32>| Ok::<_, String>(v);
+        let bad = || Err::<Vec<u32>, _>("listing failed".to_string());
+        assert_eq!(merge_devices([ok(vec![1, 2]), bad(), ok(vec![3])].into_iter()), Ok(vec![1, 2, 3]));
+        assert_eq!(merge_devices([bad(), ok(vec![])].into_iter()), Ok(vec![]));
+        assert_eq!(merge_devices([bad(), bad()].into_iter()), Err("listing failed".to_string()));
+        assert_eq!(merge_devices(std::iter::empty::<Result<Vec<u32>, String>>()), Ok(vec![]));
     }
 
     fn start() -> LevelInfo {
