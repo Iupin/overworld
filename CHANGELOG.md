@@ -3,6 +3,27 @@
 All notable changes to Overworld. The release notes shown in the app and on GitHub for each
 version are in `docs/releases/v<version>.md`.
 
+## 1.2.0 — 2026-12-14
+
+### Added
+
+- **Recorded at full level.** The capture of a process tree is multiplied by the inverse of its
+  audio session volume (at most +30 dB, ramped, tracked on its own thread); endpoint loopback
+  undoes the master volume (at most +40 dB) and the session volumes only when every playing
+  session is turned down. With no gain active the path is identical to 1.1.3. A chip shows a
+  muted program. The recording-start log line states device layout, volumes and gains.
+- **Clip loudness.** After a save, a background job brings the mixed track to -23 LUFS with one
+  constant gain (boost at most +15 dB, floor -45 LUFS, true peak at most -1 dBTP); video and
+  separate tracks are copied. The result is checked (box layout, start and end packets, tracks,
+  duration) before it replaces the clip. Remix and Editor export follow the same rule. A
+  `Normalise` action for clips not yet normalised; setting `Normalise clip loudness` (on).
+- **Surround capture (experimental, off).** Process loopback in the device's channel layout
+  with Overworld's own mix-down. Untested on real surround hardware.
+
+### Changed
+
+- A user's own FFmpeg must provide the `streamhash` muxer.
+
 ## 1.1.3 — 2026-12-14
 
 ### Fixed

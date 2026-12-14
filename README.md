@@ -16,7 +16,7 @@ is not included in its installer.
 
 ## Status
 
-**Version 1.1.3**: hardware encoding fixed on AMD graphics cards; the "Clip saved" card shows over full-screen games. 1.1.x added whole desktop capture, quick trim, a screenshot hotkey and import from Medal; 1.0.0 was the first public release. See `CHANGELOG.md` and `docs/releases/`.
+**Version 1.2.0**: games are recorded at their full level whatever the Windows volume mixer says, and each clip's mix is normalised to one loudness in the background. 1.1.x added whole desktop capture, quick trim, a screenshot hotkey, import from Medal and the AMD encoder fix; 1.0.0 was the first public release. See `CHANGELOG.md` and `docs/releases/`.
 
 What has been verified, all on one development machine (an NVIDIA RTX 3080 system on
 Windows 11):
