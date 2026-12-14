@@ -64,6 +64,16 @@ export default function About({ embedded = false }: { embedded?: boolean }) {
             </dd>
           </dl>
           </section>
+          <section className="ow-section" aria-labelledby="about-app-license">
+            <h2 className="ow-section-title" id="about-app-license">
+              Overworld licence
+            </h2>
+            <p className="ow-muted">
+              Overworld's own code is released under the MIT licence. The bundled ffmpeg is a separate program under
+              its own licence, below.
+            </p>
+            <pre className="ow-license">{info.appLicense}</pre>
+          </section>
           <section className="ow-section" aria-labelledby="about-license">
             <h2 className="ow-section-title" id="about-license">
               ffmpeg licence

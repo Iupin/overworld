@@ -659,8 +659,11 @@ The installer is unsigned on purpose; no certificate steps exist in the workflow
 
 ## Licences
 
-**Overworld's own licence has not been chosen yet.** Until a licence is added, no licence is
-granted for the app's own code.
+**Licence.** Overworld's own code is released under the MIT licence: see `LICENSE` at the
+root of the repository. The installer puts a copy at
+`%LOCALAPPDATA%\Overworld\resources\LICENSE.txt`, and the About screen shows it. The MIT
+licence covers Overworld's code only. The bundled ffmpeg is a separate program under the LGPL,
+with its own licence and notice files (below).
 
 **ffmpeg.** The installer includes `ffmpeg.exe`, an LGPL v3 build of ffmpeg from
 FFmpeg-Builds, version `n9.1-7-gb19b76de55-20261130`. Overworld runs it as a separate

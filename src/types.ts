@@ -174,6 +174,8 @@ export interface About {
   ffmpegVersion: string;
   ffmpegLicense: string;
   ffmpegSourceUrl: string;
+  /** Overworld's own licence text (MIT). */
+  appLicense: string;
   /** True when the modes are Monitor / System. */
   legacyCapture: boolean;
 }

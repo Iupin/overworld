@@ -69,6 +69,10 @@ pub const FFMPEG_LICENSE_RESOURCE: &str = "resources/FFMPEG-LICENSE.txt";
 /// Notices of the third-party code compiled into the app (noise suppression), installed
 /// beside the ffmpeg licence.
 pub const THIRD_PARTY_NOTICES_RESOURCE: &str = "resources/THIRD-PARTY-NOTICES.txt";
+/// Overworld's own licence (the repository's LICENSE, MIT), installed beside the notices.
+pub const APP_LICENSE_RESOURCE: &str = "resources/LICENSE.txt";
+/// The same licence, compiled in for the About view.
+pub const APP_LICENSE: &str = include_str!("../../LICENSE");
 const NO_GAME_MESSAGE: &str = "No game is being recorded";
 /// Title of the notification shown when the recorder fails.
 const RECORDING_STOPPED_TITLE: &str = "Recording stopped";
@@ -1529,6 +1533,7 @@ pub fn about(app: &AppHandle) -> Result<About> {
         }),
         ffmpeg_license: ffmpeg_license_text(app.path().resource_dir().ok().as_deref()),
         ffmpeg_source_url: FFMPEG_SOURCE_URL.to_string(),
+        app_license: APP_LICENSE.to_string(),
         legacy_capture: capture == CaptureMode::Monitor,
     })
 }
@@ -2210,9 +2215,14 @@ mod tests {
             serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
         let bundle = &conf["bundle"];
         assert_eq!(bundle["externalBin"], serde_json::json!(["binaries/ffmpeg"]));
+        // Source path -> installed path (under the resource folder).
         assert_eq!(
             bundle["resources"],
-            serde_json::json!([FFMPEG_LICENSE_RESOURCE, THIRD_PARTY_NOTICES_RESOURCE])
+            serde_json::json!({
+                FFMPEG_LICENSE_RESOURCE: FFMPEG_LICENSE_RESOURCE,
+                THIRD_PARTY_NOTICES_RESOURCE: THIRD_PARTY_NOTICES_RESOURCE,
+                "../LICENSE": APP_LICENSE_RESOURCE,
+            })
         );
         assert_eq!(bundle["targets"], serde_json::json!(["nsis"]));
         assert_eq!(bundle["windows"]["nsis"]["installMode"], "currentUser");
@@ -2220,6 +2230,13 @@ mod tests {
         // and installs it as `ffmpeg.exe` beside the app.
         assert_eq!(FFMPEG_DEV, "binaries/ffmpeg-x86_64-pc-windows-msvc.exe");
         assert_eq!(FFMPEG_SIDECAR, "ffmpeg.exe");
+    }
+
+    #[test]
+    fn the_app_licence_is_mit_with_the_owners_handle() {
+        assert!(APP_LICENSE.starts_with("MIT License"));
+        assert!(APP_LICENSE.contains("Copyright (c) 2026 Iupin"));
+        assert!(APP_LICENSE.contains("Permission is hereby granted, free of charge"));
     }
 
     #[test]

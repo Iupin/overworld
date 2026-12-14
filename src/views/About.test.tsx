@@ -14,6 +14,7 @@ const info: AboutInfo = {
   ffmpegVersion: "9.0.1",
   ffmpegLicense: "GNU LESSER GENERAL PUBLIC LICENSE\nVersion 2.1, February 1999",
   ffmpegSourceUrl: "https://ffmpeg.org/releases/ffmpeg-9.0.1.tar.xz",
+  appLicense: "MIT License\n\nCopyright (c) 2026 Iupin",
   legacyCapture: false,
 };
 
@@ -27,6 +28,13 @@ describe("About", () => {
     expect(screen.getByRole("heading", { name: "About" })).toBeInTheDocument();
     expect(await screen.findByText("0.1.0")).toBeInTheDocument();
     expect(screen.getByText("9.0.1")).toBeInTheDocument();
+  });
+
+  it("shows Overworld's own MIT licence", async () => {
+    render(<About />);
+    const section = await screen.findByRole("region", { name: "Overworld licence" });
+    expect(section).toHaveTextContent("MIT License");
+    expect(section).toHaveTextContent("Copyright (c) 2026 Iupin");
   });
 
   it("renders the ffmpeg licence and the source link", async () => {

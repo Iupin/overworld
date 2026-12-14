@@ -161,6 +161,7 @@ describe("App", () => {
       appVersion: "0.1.0",
       ffmpegVersion: "9.0.1",
       ffmpegLicense: "LGPL v2.1",
+      appLicense: "MIT License",
       ffmpegSourceUrl: "https://ffmpeg.org/",
       legacyCapture: false,
     });

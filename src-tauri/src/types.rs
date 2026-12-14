@@ -289,6 +289,8 @@ pub struct About {
     pub ffmpeg_version: String,
     pub ffmpeg_license: String,
     pub ffmpeg_source_url: String,
+    /// Overworld's own licence text (MIT, the repository's LICENSE file).
+    pub app_license: String,
     /// True when the modes are `CaptureMode::Monitor` / `AudioMode::System`.
     pub legacy_capture: bool,
 }

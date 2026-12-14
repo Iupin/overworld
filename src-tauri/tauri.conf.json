@@ -58,7 +58,11 @@
     "targets": ["nsis"],
     "createUpdaterArtifacts": true,
     "externalBin": ["binaries/ffmpeg"],
-    "resources": ["resources/FFMPEG-LICENSE.txt", "resources/THIRD-PARTY-NOTICES.txt"],
+    "resources": {
+      "resources/FFMPEG-LICENSE.txt": "resources/FFMPEG-LICENSE.txt",
+      "resources/THIRD-PARTY-NOTICES.txt": "resources/THIRD-PARTY-NOTICES.txt",
+      "../LICENSE": "resources/LICENSE.txt"
+    },
     "windows": {
       "nsis": {
         "installMode": "currentUser"
