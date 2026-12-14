@@ -5,7 +5,7 @@
 //   handle    ←/→ trims by one source frame, Shift by a second (one undo step per key run)
 //   keyframe  Tab to it (selects and shows it), ←/→ moves it a frame / a second, Delete removes
 
-import { useLayoutEffect, type CSSProperties, type KeyboardEvent } from "react";
+import { useLayoutEffect, useRef, type CSSProperties, type KeyboardEvent } from "react";
 import { formatDb, formatSpeed, formatTime } from "../format";
 import { FilmIcon, ZoomFrameIcon } from "../icons";
 import { GAIN_MAX_DB, GAIN_MIN_DB } from "../model/constants";
@@ -147,6 +147,7 @@ export function KeyframeItems() {
   const fps = useEditorState((s) => s.media.fps);
   useFlushAfterRender();
 
+  const duration = useEditorState((s) => s.media.durationS);
   /** Selects a keyframe and shows it in the preview. */
   const show = (id: string) => {
     const s = store.getState();
@@ -183,10 +184,11 @@ export function KeyframeItems() {
             className={selected ? "ow-tl-kf is-selected" : "ow-tl-kf"}
             role="slider"
             tabIndex={0}
-            aria-label={`Zoom keyframe ${i + 1}, ${formatSpeed(k.scale)}`}
+            aria-label={`Zoom keyframe ${i + 1}, ${scaleWords(k.scale)}`}
             aria-valuemin={0}
+            aria-valuemax={Number(duration.toFixed(2))}
             aria-valuenow={Number(k.t.toFixed(2))}
-            aria-valuetext={`${formatTime(k.t)} of the clip, ${formatSpeed(k.scale)}`}
+            aria-valuetext={`${formatTime(k.t)} of the clip, ${scaleWords(k.scale)}`}
             onFocus={() => show(k.id)}
             onKeyDown={(e) => onKey(e, k.id)}
             onKeyUp={endGesture}
@@ -224,6 +226,12 @@ export function VideoHead() {
   );
 }
 
+/** "zoom 2.5×" written so a screen reader says it well: "zoom 2.5 times" ("no zoom" at 1). */
+export function scaleWords(scale: number): string {
+  if (scale <= 1 + 1e-6) return "no zoom";
+  return `zoom ${Number(scale.toFixed(2))} times`;
+}
+
 export function AudioHead({ track }: { track: EditorTrack }) {
   const store = useEditorStore();
   const edit = useEditorState((s) => s.history.present.audio.find((a) => a.index === track.index));
@@ -234,6 +242,18 @@ export function AudioHead({ track }: { track: EditorTrack }) {
   const endGesture = () => store.dispatch({ type: "endGesture" });
   const setGain = (gainDb: number, gesture?: string) =>
     store.dispatch({ type: "setTrackGain", index: track.index, gainDb, gesture });
+  // A double-click's first click already moved the thumb (a step of its own): the reset takes
+  // that step back first, so the reset is one undo step from where the gain was.
+  const press = useRef<{ steps: number; at: number } | null>(null);
+  const resetGain = () => {
+    const p = press.current;
+    press.current = null;
+    if (p) {
+      const extra = store.getState().history.past.length - p.steps;
+      for (let i = 0; i < extra; i++) store.dispatch({ type: "undo" });
+    }
+    setGain(0);
+  };
 
   return (
     <div className={included ? "ow-tl-head ow-tl-head-audio" : "ow-tl-head ow-tl-head-audio is-off"}>
@@ -267,13 +287,23 @@ export function AudioHead({ track }: { track: EditorTrack }) {
         value={gain}
         aria-label={`${track.label} volume`}
         aria-valuetext={formatDb(gain)}
-        title="Double-click for 0 dB"
+        title="Double-click or Home for 0 dB"
         style={{ "--fill": `${fill}%` } as CSSProperties}
         onChange={(e) => setGain(Number(e.target.value), `gain-${track.index}`)}
         onPointerUp={endGesture}
         onKeyUp={endGesture}
         onBlur={endGesture}
-        onDoubleClick={() => setGain(0)}
+        onPointerDown={() => {
+          const now = performance.now();
+          // The second press of a double-click keeps the first's mark.
+          if (!press.current || now - press.current.at > 600) press.current = { steps: store.getState().history.past.length, at: now };
+        }}
+        onDoubleClick={resetGain}
+        onKeyDown={(e) => {
+          if (e.key !== "Home") return;
+          e.preventDefault(); // not the range's own Home (−60 dB)
+          setGain(0);
+        }}
       />
     </div>
   );

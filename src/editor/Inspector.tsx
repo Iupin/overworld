@@ -12,7 +12,7 @@ import { TrashIcon } from "../components/Icons";
 import { formatSpeed, formatTime } from "./format";
 import { ScissorsIcon } from "./icons";
 import { SCALE_MAX, SCALE_MIN, SPEED_MAX, SPEED_MIN, SPEED_PRESETS } from "./model/constants";
-import { selectSelection, selectTotal, type EditorClipInfo } from "./model/store";
+import { selectSelection, selectSplitBlock, selectTotal, type EditorClipInfo } from "./model/store";
 import { segmentLength, segmentTimelineStarts } from "./model/timeMap";
 import { useEditorState, useEditorStore } from "./model/useEditor";
 import { clampView } from "./model/zoom";
@@ -45,6 +45,7 @@ function useEndGesture() {
 function SegmentPanel({ id }: { id: string }) {
   const store = useEditorStore();
   const segments = useEditorState((s) => s.history.present.segments);
+  const splitBlock = useEditorState(selectSplitBlock);
   const endGesture = useEndGesture();
   const index = segments.findIndex((s) => s.id === id);
   const seg = segments[index];
@@ -108,7 +109,13 @@ function SegmentPanel({ id }: { id: string }) {
       </dl>
 
       <div className="ow-insp-actions">
-        <button type="button" className="ow-button ow-button-small" onClick={() => store.dispatch({ type: "split" })}>
+        <button
+          type="button"
+          className="ow-button ow-button-small"
+          disabled={splitBlock !== null}
+          aria-describedby={splitBlock ? "ow-insp-split-why" : undefined}
+          onClick={() => store.dispatch({ type: "split" })}
+        >
           <ScissorsIcon size={14} />
           Split at playhead
         </button>
@@ -123,6 +130,11 @@ function SegmentPanel({ id }: { id: string }) {
           Delete
         </button>
       </div>
+      {splitBlock && (
+        <p id="ow-insp-split-why" className="ow-panel-note">
+          {splitBlock}
+        </p>
+      )}
     </section>
   );
 }

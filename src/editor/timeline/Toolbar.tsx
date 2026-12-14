@@ -6,6 +6,7 @@ import { TrashIcon } from "../../components/Icons";
 import { formatTime } from "../format";
 import { FitIcon, KeyframeIcon, MagnetIcon, RedoIcon, ScissorsIcon, UndoIcon, ZoomInIcon, ZoomOutIcon } from "../icons";
 import {
+  selectSplitBlock,
   selectCanRedo,
   selectCanUndo,
   selectSelection,
@@ -36,6 +37,7 @@ export default function Toolbar({ snapping, onSnapping, onZoomBy, onFit, onSlide
   const segmentCount = useEditorState((s) => s.history.present.segments.length);
   const pps = useEditorState((s) => s.view.pxPerSecond);
   const playing = useEditorState((s) => s.playing);
+  const splitBlock = useEditorState(selectSplitBlock);
 
   const min = Math.min(minPxPerSecond(total, width > 0 ? width : 800), pps);
   const slider = Math.round(sliderFromPps(pps, min, VIEW_MAX_PX_PER_S) * ZOOM_SLIDER_STEPS);
@@ -43,15 +45,24 @@ export default function Toolbar({ snapping, onSnapping, onZoomBy, onFit, onSlide
 
   return (
     <div className="ow-tl-toolbar" role="toolbar" aria-label="Timeline tools">
-      <button
-        type="button"
-        className="ow-icon-button"
-        aria-label="Split"
-        data-tip="Split at the playhead (S)"
-        onClick={() => dispatch({ type: "split" })}
-      >
-        <ScissorsIcon size={17} />
-      </button>
+      {/* A disabled button gets no hover: the tip sits on a wrapper, the reason is its description. */}
+      <span className="ow-tl-tool-wrap" data-tip={splitBlock ?? "Split at the playhead (S)"}>
+        <button
+          type="button"
+          className="ow-icon-button"
+          aria-label="Split"
+          disabled={splitBlock !== null}
+          aria-describedby={splitBlock ? "ow-tl-split-why" : undefined}
+          onClick={() => dispatch({ type: "split" })}
+        >
+          <ScissorsIcon size={17} />
+        </button>
+      </span>
+      {splitBlock && (
+        <span id="ow-tl-split-why" className="ow-sr-only">
+          {splitBlock}
+        </span>
+      )}
       <button
         type="button"
         className="ow-icon-button is-danger"

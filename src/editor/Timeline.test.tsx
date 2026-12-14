@@ -202,6 +202,21 @@ describe("Timeline", () => {
     expect(lanes().scrollLeft).toBe(0);
   });
 
+  it("snaps a trimmed edge to another segment's source edge (closing a cut)", async () => {
+    await open({
+      ...threeSegments,
+      segments: [
+        { id: "a", start: 0, end: 8, speed: 1 },
+        { id: "b", start: 12, end: 20, speed: 1 },
+      ],
+      zoom: [],
+    });
+    const handle = screen.getByRole("slider", { name: "Start of segment 2" });
+    // segment 2 starts at 0:08 on the timeline; drag its start 3.9 s left: source 8.1, snaps to 8
+    drag(handle, 8 * PPS, 4.1 * PPS, handle);
+    expect(total()).toBe(" / 0:20.00");
+  });
+
   it("nudges a handle by a frame with the arrow keys (not the playhead), one undo step per key run", async () => {
     await open();
     const handle = screen.getByRole("slider", { name: "End of segment 1" });
@@ -272,6 +287,35 @@ describe("Timeline", () => {
     expect(total()).toBe(" / 0:20.00");
   });
 
+  it("splits at the playhead, only inside the selected segment (else disabled, with the reason)", async () => {
+    await open(threeSegments);
+    const first = document.querySelector('[data-segment="a"]') as HTMLElement;
+    fireEvent.pointerDown(first, { button: 0, clientX: 2 * PPS, pointerId: 1 });
+    fireEvent.pointerUp(first, { clientX: 2 * PPS, pointerId: 1 });
+    fireEvent.keyDown(document, { key: "End" }); // the playhead leaves segment 1
+    const split = screen.getByRole("button", { name: "Split" });
+    expect(split).toBeDisabled();
+    expect(split).toHaveAccessibleDescription("Move the playhead into the selected segment to split it");
+    const inspectorSplit = within(inspector()).getByRole("button", { name: "Split at playhead" });
+    expect(inspectorSplit).toBeDisabled();
+    expect(inspector()).toHaveTextContent("Move the playhead into the selected segment to split it");
+    fireEvent.keyDown(document, { key: "s" });
+    expect(document.querySelectorAll("[data-segment]")).toHaveLength(3);
+    // the keyboard menu offers the split only when the playhead is in that segment
+    act(() => first.focus());
+    fireEvent.keyDown(first, { key: "F10", shiftKey: true });
+    expect(screen.queryByRole("menuitem", { name: /Split/ })).not.toBeInTheDocument();
+    fireEvent.keyDown(screen.getByRole("menu", { name: "Segment" }), { key: "Escape" });
+
+    fireEvent.keyDown(document, { key: "Home" });
+    fireEvent.keyDown(document, { key: "ArrowRight", shiftKey: true }); // 1 s, in segment 1
+    expect(split).toBeEnabled();
+    act(() => first.focus());
+    fireEvent.keyDown(first, { key: "F10", shiftKey: true });
+    await userEvent.click(screen.getByRole("menuitem", { name: "Split at playhead" }));
+    expect(document.querySelectorAll("[data-segment]")).toHaveLength(4);
+  });
+
   it("has a context menu on a segment: speed presets, split here, delete", async () => {
     await open(threeSegments);
     const seg = document.querySelector('[data-segment="b"]') as HTMLElement;
@@ -299,7 +343,8 @@ describe("Timeline", () => {
     act(() => kf.focus());
     fireEvent.keyDown(kf, { key: "F10", shiftKey: true });
     await userEvent.click(screen.getByRole("menuitem", { name: "Reset zoom" }));
-    expect(screen.getByRole("slider", { name: /Zoom keyframe 1, 1×/ })).toBeInTheDocument();
+    const reset = screen.getByRole("slider", { name: "Zoom keyframe 1, no zoom" });
+    expect(reset).toHaveAttribute("aria-valuemax", "30");
   });
 
   it("leaves a track out and changes its volume; double-click resets to 0 dB", async () => {
@@ -312,6 +357,14 @@ describe("Timeline", () => {
     expect(volume).toHaveAttribute("aria-valuetext", "−6.0 dB");
     fireEvent.doubleClick(volume);
     expect(volume).toHaveAttribute("aria-valuetext", "0 dB");
+    // the reset is one undo step (back to −6 dB), and Home resets from the keyboard
+    await userEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(volume).toHaveAttribute("aria-valuetext", "−6.0 dB");
+    act(() => volume.focus());
+    fireEvent.keyDown(volume, { key: "Home" });
+    expect(volume).toHaveAttribute("aria-valuetext", "0 dB");
+    await userEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(volume).toHaveAttribute("aria-valuetext", "−6.0 dB");
   });
 
   it("toggles snapping", async () => {

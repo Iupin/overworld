@@ -342,7 +342,12 @@ export default function Timeline() {
         t0: t,
         from: edge === "start" ? seg.start : seg.end,
         speed: seg.speed,
-        candidates: [playheadSource, ...p.zoom.map((k) => k.t)],
+        // The playhead's spot, keyframes, and the other segments' source edges (closing a cut).
+        candidates: [
+          playheadSource,
+          ...p.zoom.map((k) => k.t),
+          ...p.segments.filter((g) => g.id !== id).flatMap((g) => [g.start, g.end]),
+        ],
       });
       previewEdge(store, id, edge);
       return;
@@ -581,9 +586,15 @@ function TimelineMenu({
     const seg = p.segments[i];
     if (!seg) return null;
     const starts = segmentTimelineStarts(p.segments);
-    const inside = target.t !== null && target.t > starts[i] && target.t < starts[i + 1];
-    const at = inside ? target.t! : s.playhead;
-    items.push({ label: "Split here", onSelect: () => dispatch({ type: "splitAt", t: at }) });
+    const within = (t: number) => t > starts[i] + 1e-6 && t < starts[i + 1] - 1e-6;
+    // From the pointer: split where it was clicked. From the keyboard: at the playhead, and only
+    // when the playhead is in this segment (the item says which).
+    if (target.t !== null && within(target.t)) {
+      const at = target.t;
+      items.push({ label: "Split here", onSelect: () => dispatch({ type: "splitAt", t: at }) });
+    } else if (target.t === null && within(s.playhead)) {
+      items.push({ label: "Split at playhead", onSelect: () => dispatch({ type: "splitAt", t: s.playhead }) });
+    }
     for (const speed of SPEED_PRESETS) {
       items.push({
         label: `Speed ${formatSpeed(speed)}`,

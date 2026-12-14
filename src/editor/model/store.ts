@@ -28,7 +28,7 @@ import {
   updateKeyframe,
 } from "./operations";
 import { isUnchanged, newId } from "./project";
-import { sourceToTimeline, timelineLength, timelineToSource } from "./timeMap";
+import { segmentTimelineStarts, sourceToTimeline, timelineLength, timelineToSource } from "./timeMap";
 import { stepFrames, stepSeconds } from "./transport";
 import type { ZoomView } from "./zoom";
 
@@ -107,6 +107,22 @@ export type EditorAction =
   | { type: "setTrackUnavailable"; index: number };
 
 export const selectProject = (s: EditorState) => s.history.present;
+
+export const SPLIT_OUTSIDE_SELECTION = "Move the playhead into the selected segment to split it";
+
+/**
+ * Split always cuts at the playhead. With a segment selected, the playhead must be inside it
+ * (cutting another one would surprise): the reason it can't, or null when it can.
+ */
+export function selectSplitBlock(s: EditorState): string | null {
+  if (s.selection.kind !== "segment") return null;
+  const sel = s.selection;
+  const segs = s.history.present.segments;
+  const i = segs.findIndex((g) => g.id === sel.id);
+  if (i < 0) return null;
+  const starts = segmentTimelineStarts(segs);
+  return s.playhead > starts[i] + TIME_EPS && s.playhead < starts[i + 1] - TIME_EPS ? null : SPLIT_OUTSIDE_SELECTION;
+}
 export const selectTotal = (s: EditorState) => timelineLength(s.history.present.segments);
 export const selectUnchanged = (s: EditorState) => isUnchanged(s.history.present, s.media.durationS);
 export const selectCanUndo = (s: EditorState) => canUndo(s.history);
@@ -165,7 +181,7 @@ export function editorReducer(state: EditorState, action: EditorAction): EditorS
   const duration = state.media.durationS;
   switch (action.type) {
     case "split":
-      return edit(state, splitAt(p, state.playhead));
+      return selectSplitBlock(state) ? state : edit(state, splitAt(p, state.playhead));
     case "splitAt":
       return edit(state, splitAt(p, action.t));
     case "deleteSegment":
