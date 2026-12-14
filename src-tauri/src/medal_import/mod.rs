@@ -1,5 +1,6 @@
 //! "Import from Medal": copies the clips Medal keeps on this PC into the library, under their
-//! game, with Medal's title and date, marked as imported from Medal.
+//! game, with Medal's title and date, marked as imported from Medal. The edits in Medal's
+//! `Edits` folder go in the same way, under the game `edits::resolve` finds for them.
 //!
 //! Copy only: nothing in Medal's folders is ever written, moved, renamed or deleted (see
 //! `copy`); no Medal account or network service is used. Each clip is copied to a temporary
@@ -10,6 +11,7 @@
 
 pub mod copy;
 pub mod discover;
+pub mod edits;
 pub mod flow;
 pub mod folders;
 pub mod games;
@@ -33,7 +35,8 @@ use crate::library::{ImportSource, Library, NewClip};
 use crate::types::{Clip, ClipOrigin, Game, ImportIssue, ImportPreview, ImportProgress, ImportSummary};
 use copy::CopyError;
 use discover::{time_from_file_name, Candidate, Discovery};
-use games::GameChoice;
+use edits::KnownGame;
+use games::{GameChoice, MatchedBy};
 
 /// A file modified more recently than this (seconds) may still be being written by Medal.
 pub const IN_USE_SECONDS: i64 = 60;
@@ -50,6 +53,7 @@ pub const EMPTY_REASON: &str = "The file is empty.";
 pub const UNREADABLE_REASON: &str = "It is not a video Overworld can read.";
 pub const LONG_PATH_REASON: &str = "Its path in the clips folder would be too long.";
 pub const NO_SPACE_REASON: &str = "Not enough free space on the clips folder's drive.";
+pub const CONTAINER_REASON: &str = "Overworld imports MP4 video files only.";
 pub const INTERNAL_REASON: &str = "An error inside Overworld stopped the import here (see the log).";
 
 /// Refusals of features that rely on Overworld's own audio-track layout.
@@ -128,6 +132,9 @@ fn standing(c: &Candidate, library: &Library, now: i64) -> Result<Standing> {
     if library.was_imported(&source_of(c))? {
         return Ok(Standing::AlreadyImported);
     }
+    if !edits::is_mp4(&c.path) {
+        return Ok(Standing::Skip(CONTAINER_REASON));
+    }
     if c.size == 0 {
         return Ok(Standing::Skip(EMPTY_REASON));
     }
@@ -146,8 +153,10 @@ fn issue(c: &Candidate, reason: &str) -> ImportIssue {
 
 
 /// When the clip was recorded: Medal's list, else the time in its file name, else its file time.
+/// An edit: Medal's list, else its file time (its name holds the time of the clip it was cut
+/// from).
 pub fn created_at(c: &Candidate) -> i64 {
-    c.created_at.or_else(|| time_from_file_name(&c.file_name)).unwrap_or(c.mtime)
+    c.created_at.or_else(|| if c.edit { None } else { time_from_file_name(&c.file_name) }).unwrap_or(c.mtime)
 }
 
 /// The clip's name in Overworld: Medal's title unless it is empty or "Untitled", else
@@ -163,8 +172,48 @@ pub fn clip_name(c: &Candidate, game_name: &str, created: i64) -> String {
     }
 }
 
-fn game_key(c: &Candidate) -> (String, Option<String>) {
-    (c.game.clone(), c.game_alt.clone())
+/// What a clip's game is looked up by (the same query gives the same game).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum GameQuery {
+    /// A Medal game name and its other name: a clip's game, an edit's listed or known game.
+    Medal(String, Option<String>),
+    /// An edit's name split into words (step 3); "Medal edits" when nothing matches.
+    Split(String),
+    /// "Medal edits" (step 4).
+    Edits,
+}
+
+fn game_query(c: &Candidate, known: &[KnownGame]) -> GameQuery {
+    if !c.edit {
+        return GameQuery::Medal(c.game.clone(), c.game_alt.clone());
+    }
+    match edits::resolve(&c.file_name, &c.game, known) {
+        edits::Step::Listed => GameQuery::Medal(c.game.clone(), c.game_alt.clone()),
+        edits::Step::Known(g) => GameQuery::Medal(g.name, g.alt),
+        edits::Step::Split(words) => GameQuery::Split(words),
+        edits::Step::Fallback => GameQuery::Edits,
+    }
+}
+
+fn choose_game(q: &GameQuery, installed: &[Game], library: &[(String, String)], search: &mut dyn FnMut(&str) -> Option<u32>) -> GameChoice {
+    let fallback = || GameChoice { game: edits::edits_game(), by: MatchedBy::Unmatched };
+    match q {
+        GameQuery::Medal(name, alt) => games::choose(name, alt.as_deref(), installed, library, search),
+        GameQuery::Split(words) => match games::choose(words, None, installed, library, search) {
+            c if c.by == MatchedBy::Unmatched => fallback(),
+            c => c,
+        },
+        GameQuery::Edits => fallback(),
+    }
+}
+
+/// The games known before any edit is looked at: Medal's game list, the `Clips` folders, the
+/// library's games and (during an import) the installed games.
+fn known_games(d: &Discovery, library: &[(String, String)], installed: &[Game]) -> Vec<KnownGame> {
+    let mut known = d.known_games.clone();
+    known.extend(library.iter().map(|(_, name)| KnownGame::named(name)));
+    known.extend(installed.iter().map(|g| KnownGame::named(&g.name)));
+    known
 }
 
 /// The preview: counts, sizes and what would be skipped. Reads nothing but the listings.
@@ -174,18 +223,22 @@ pub fn preview(d: &Discovery, env: &Environment) -> Result<ImportPreview> {
         folder: d.folder.clone(),
         index_found: d.index_found,
         clips: d.candidates.len() as u32,
+        edits: d.candidates.iter().filter(|c| c.edit).count() as u32,
         cloud_only: d.cloud_only,
         missing: d.missing.len() as u32,
         free_bytes: (env.free_space)(env.clips_dir),
         ..Default::default()
     };
+    // Installed games are looked at during the import only; the store is not searched here.
+    let known = known_games(d, &env.library.game_names()?, &[]);
     let mut games = std::collections::HashSet::new();
     for c in &d.candidates {
         match standing(c, env.library, env.now)? {
             Standing::New => {
                 p.new_clips += 1;
+                p.new_edits += u32::from(c.edit);
                 p.total_bytes += c.size;
-                games.insert(game_key(c));
+                games.insert(game_query(c, &known));
             }
             Standing::AlreadyImported => p.already_imported += 1,
             Standing::Skip(reason) => p.skipped.push(issue(c, reason)),
@@ -272,6 +325,7 @@ pub fn run(d: &Discovery, env: &Environment, r: Run) -> Result<ImportSummary> {
     }
     let mut summary = ImportSummary {
         total: d.candidates.len() as u32,
+        edits: d.candidates.iter().filter(|c| c.edit).count() as u32,
         cloud_only: d.cloud_only,
         missing: d.missing.len() as u32,
         index_found: d.index_found,
@@ -281,7 +335,8 @@ pub fn run(d: &Discovery, env: &Environment, r: Run) -> Result<ImportSummary> {
     report(&progress);
 
     let library_games = env.library.game_names()?;
-    let mut chosen: HashMap<(String, Option<String>), GameChoice> = HashMap::new();
+    let known = known_games(d, &library_games, installed);
+    let mut chosen: HashMap<GameQuery, GameChoice> = HashMap::new();
     let mut artwork: Vec<Game> = Vec::new();
     let background = Background { on: Cell::new(false), set: set_background };
     let mut stop: Option<(usize, Stop)> = None;
@@ -308,10 +363,15 @@ pub fn run(d: &Discovery, env: &Environment, r: Run) -> Result<ImportSummary> {
         background.want(recording());
         let start_bytes = progress.bytes_done;
         let attempt = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let choice = chosen
-                .entry(game_key(c))
-                .or_insert_with(|| games::choose(&c.game, c.game_alt.as_deref(), installed, &library_games, &mut *search))
-                .clone();
+            let query = game_query(c, &known);
+            let choice = match chosen.get(&query) {
+                Some(choice) => choice.clone(),
+                None => {
+                    let choice = choose_game(&query, installed, &library_games, &mut *search);
+                    chosen.insert(query, choice.clone());
+                    choice
+                }
+            };
             let outcome = import_one(c, &choice.game, env, media, cancelled, library_gate, &mut |copied| {
                 // A recording that starts during a long copy lowers it from the next chunk on.
                 background.want(recording());
@@ -336,6 +396,7 @@ pub fn run(d: &Discovery, env: &Environment, r: Run) -> Result<ImportSummary> {
             }
             Ok((choice, Ok(()))) => {
                 summary.imported += 1;
+                summary.imported_edits += u32::from(c.edit);
                 if choice.wants_artwork() && !artwork.iter().any(|g| g.id == choice.game.id) {
                     artwork.push(choice.game.clone());
                 }

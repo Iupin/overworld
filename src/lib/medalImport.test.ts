@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest";
 import type { ImportPreview, ImportSummary } from "../types";
-import { cloudOnlyLine, previewView, summaryView } from "./medalImport";
+import { cloudOnlyLine, editsLine, previewView, summaryView } from "./medalImport";
 
 const preview = (p: Partial<ImportPreview> = {}): ImportPreview => ({
   folder: "D:\\Medal",
   indexFound: true,
   clips: 12,
+  edits: 0,
   newClips: 10,
+  newEdits: 0,
   games: 3,
   totalBytes: 3 * 1024 * 1024 * 1024,
   freeBytes: 100 * 1024 * 1024 * 1024,
@@ -21,6 +23,8 @@ const preview = (p: Partial<ImportPreview> = {}): ImportPreview => ({
 const summary = (s: Partial<ImportSummary> = {}): ImportSummary => ({
   imported: 9,
   total: 12,
+  edits: 0,
+  importedEdits: 0,
   alreadyImported: 2,
   skipped: [],
   failed: [],
@@ -144,5 +148,32 @@ describe("summary without Medal's list", () => {
       "Medal's clip list could not be read, so titles, games and dates came from the folders and files.",
     );
     expect(summaryView(summary()).lines.some((l) => l.includes("clip list"))).toBe(false);
+  });
+});
+
+describe("edits", () => {
+  it("counts the edits on their own line, as part of the clips", () => {
+    expect(editsLine(12, 3, "2 new")).toBe("12 clips, of which 3 edits from Medal's Edits folder (2 new).");
+    expect(editsLine(1, 1, "1 imported")).toBe("1 clip, of which 1 edit from Medal's Edits folder (1 imported).");
+    expect(editsLine(5, 0, "0 new")).toBeNull();
+  });
+
+  it("shows the line in the preview first, and only when there are edits", () => {
+    expect(previewView(preview()).lines.some((l) => l.includes("edit"))).toBe(false);
+    const v = previewView(preview({ edits: 3, newEdits: 2 }));
+    expect(v.lines[0]).toBe("12 clips, of which 3 edits from Medal's Edits folder (2 new).");
+    expect(v.headline).toBe("10 new clips from 3 games (3.0 GB)");
+    const none = previewView(preview({ newClips: 0, edits: 1, newEdits: 0 }));
+    expect(none.lines[0]).toBe("12 clips, of which 1 edit from Medal's Edits folder (0 new).");
+  });
+
+  it("shows the line in the summary after the headline and a cancel", () => {
+    expect(summaryView(summary()).lines.some((l) => l.includes("edit"))).toBe(false);
+    const v = summaryView(summary({ edits: 3, importedEdits: 1 }));
+    expect(v.headline).toBe("Imported 9 of 12 clips");
+    expect(v.lines[0]).toBe("12 clips, of which 3 edits from Medal's Edits folder (1 imported).");
+    const cancelled = summaryView(summary({ edits: 2, importedEdits: 0, cancelled: true, notStarted: 3 }));
+    expect(cancelled.lines[0]).toMatch(/^Cancelled/);
+    expect(cancelled.lines[1]).toBe("12 clips, of which 2 edits from Medal's Edits folder (0 imported).");
   });
 });

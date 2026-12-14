@@ -1,13 +1,21 @@
 // The words of the "Import from Medal" dialog: the preview before an import and the summary
 // after it (see `components/MedalImport.tsx`). The summary is explicit by the owner's wish:
 // "Imported N of M clips", then separate lines for already imported, skipped, failed and the
-// clips only in Medal's cloud (also shown in the preview, with what to do about them).
+// clips only in Medal's cloud (also shown in the preview, with what to do about them). Edits
+// from Medal's Edits folder are part of the clips and counted on a line of their own.
 
 import type { ImportPreview, ImportSummary } from "../types";
 import { formatSize } from "./updateView";
 
 const clips = (n: number) => `${n} ${n === 1 ? "clip" : "clips"}`;
 const games = (n: number) => `${n} ${n === 1 ? "game" : "games"}`;
+const edits = (n: number) => `${n} ${n === 1 ? "edit" : "edits"}`;
+
+/** "N clips, of which K edits from Medal's Edits folder (<detail>)."; null without edits. */
+export function editsLine(total: number, edited: number, detail: string): string | null {
+  if (edited <= 0) return null;
+  return `${clips(total)}, of which ${edits(edited)} from Medal's Edits folder (${detail}).`;
+}
 
 /** Sizes in GB from 1 GB up ("3.0 GB", "120 GB"), else as the update download shows them. */
 export function formatBytes(bytes: number): string {
@@ -47,6 +55,8 @@ export interface PreviewView {
 
 export function previewView(p: ImportPreview): PreviewView {
   const lines: string[] = [];
+  const editLine = editsLine(p.clips, p.edits, `${p.newEdits} new`);
+  if (editLine) lines.push(editLine);
   if (!p.indexFound)
     lines.push("Medal's clip list could not be read, so titles, games and dates come from the folders and files.");
   if (p.alreadyImported > 0)
@@ -84,6 +94,8 @@ export function summaryView(s: ImportSummary): SummaryView {
   if (s.cancelled && s.notStarted > 0)
     lines.push(`Cancelled: ${clips(s.notStarted)} ${s.notStarted === 1 ? "was" : "were"} not imported. Run the import again to bring them in.`);
   else if (s.cancelled) lines.push("Cancelled.");
+  const editLine = editsLine(s.total, s.edits, `${s.importedEdits} imported`);
+  if (editLine) lines.push(editLine);
   if (!s.indexFound)
     lines.push("Medal's clip list could not be read, so titles, games and dates came from the folders and files.");
   if (s.alreadyImported > 0) lines.push(`${s.alreadyImported} already imported.`);

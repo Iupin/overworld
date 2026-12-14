@@ -1,5 +1,5 @@
 //! Finding Medal's clips: its folder (from Medal's settings), the clip files under
-//! `Clips\<Game>\*.mp4`, and what Medal's own list (`store\clips.json`, `store\game.json`)
+//! `Clips\<Game>\*.mp4` and the edits in `Edits` beside it (see `edits`), and what Medal's own list (`store\clips.json`, `store\game.json`)
 //! says about them. Read-only throughout (see `copy::open_read_only`); only `settings.json`,
 //! `clips.json` and `game.json` of Medal's `store` folder are ever opened there.
 //!
@@ -15,6 +15,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::copy::{read_all, unix_seconds};
+use super::edits::{self, KnownGame};
 use crate::error::{AppError, Result};
 
 /// Where Medal keeps its lists, under the user's roaming app-data folder.
@@ -30,15 +31,18 @@ pub struct Candidate {
     pub size: u64,
     /// Modified time, Unix seconds.
     pub mtime: i64,
-    /// The game folder it lies in (Medal names it after the game).
+    /// The game folder it lies in (Medal names it after the game); `Edits` for an edit.
     pub folder: String,
+    /// An edit from Medal's `Edits` folder (its game is worked out by `edits::resolve`).
+    pub edit: bool,
     /// Medal's id of the clip, if its list has it.
     pub uuid: Option<String>,
     /// Medal's title (may be "Untitled" or empty).
     pub title: Option<String>,
     /// When Medal recorded it, Unix seconds, if its list says.
     pub created_at: Option<i64>,
-    /// The game's name in Medal (its list), else the folder name.
+    /// The game's name in Medal (its list), else the folder name; for an edit, the list's
+    /// game or empty.
     pub game: String,
     /// The game's other name in Medal's list, if any (also tried when matching).
     pub game_alt: Option<String>,
@@ -57,6 +61,8 @@ pub struct Discovery {
     pub cloud_only: u32,
     /// Clips Medal lists as on this PC whose file is gone (names only).
     pub missing: Vec<String>,
+    /// Games known from Medal's game list and the `Clips\<Game>` folders (for edits).
+    pub known_games: Vec<KnownGame>,
 }
 
 /// Medal's clips folder as its settings name it (`<appdata>\Medal\store\settings.json` →
@@ -98,10 +104,24 @@ pub fn clips_root(folder: &Path) -> PathBuf {
 /// given, Medal's lists there. `retry_wait` is the pause before reading a list again.
 pub fn discover(folder: &Path, appdata: Option<&Path>, retry_wait: Duration) -> Result<Discovery> {
     let root = clips_root(folder);
-    let files = clip_files(&root)?;
+    let (mut files, folders) = clip_files(&root)?;
+    // `Edits` sits beside `Clips`; when the Clips folder itself was chosen there is none.
+    if root != folder {
+        files.extend(edit_files(&folder.join(edits::EDITS_FOLDER)));
+    }
     let index = appdata.and_then(|a| read_index(&store_dir(a), retry_wait));
 
     let mut discovery = Discovery { folder: folder.to_path_buf(), index_found: index.is_some(), ..Default::default() };
+    // Medal's games first (they carry both names; `edits::match_known` takes the first entry of
+    // a game), then the folders; each once.
+    let mut known: Vec<KnownGame> = index.iter().flat_map(|i| i.games.values()).map(|g| KnownGame { name: g.name.clone(), alt: g.alt.clone() }).collect();
+    known.sort_by(|a, b| (&a.name, &a.alt).cmp(&(&b.name, &b.alt)));
+    let mut folder_names = folders;
+    folder_names.sort();
+    known.extend(folder_names.iter().map(|f| KnownGame::named(f)));
+    let mut seen = std::collections::HashSet::new();
+    known.retain(|g| seen.insert((g.name.clone(), g.alt.clone())));
+    discovery.known_games = known;
     let Some(index) = index else {
         discovery.candidates = files.into_iter().map(|f| f.candidate(None)).collect();
         return Ok(discovery);
@@ -167,13 +187,14 @@ pub fn discover(folder: &Path, appdata: Option<&Path>, retry_wait: Duration) -> 
     Ok(discovery)
 }
 
-/// A `.mp4` file directly in a game folder.
+/// A `.mp4` file directly in a game folder, or a video file directly in `Edits`.
 struct ClipFile {
     path: PathBuf,
     file_name: String,
     folder: String,
     size: u64,
     mtime: i64,
+    edit: bool,
 }
 
 impl ClipFile {
@@ -187,27 +208,35 @@ impl ClipFile {
             title: entry.and_then(|e| e.title.clone()),
             created_at: entry.and_then(|e| e.created_at),
             listed_size: entry.and_then(|e| e.size),
-            game: game.map_or_else(|| self.folder.clone(), |g| g.name.clone()),
+            game: match game {
+                Some(g) => g.name.clone(),
+                None if self.edit => String::new(),
+                None => self.folder.clone(),
+            },
             game_alt: game.and_then(|g| g.alt.clone()),
             path: self.path,
             file_name: self.file_name,
             size: self.size,
             mtime: self.mtime,
             folder: self.folder,
+            edit: self.edit,
         }
     }
 }
 
 /// The `.mp4` files one level down in `root` (`<root>\<Game>\*.mp4`), from directory listings
-/// only (no file is opened). Hidden folders (`.Thumbnails`) are left out.
-fn clip_files(root: &Path) -> Result<Vec<ClipFile>> {
+/// only (no file is opened), and the names of the game folders. Hidden folders
+/// (`.Thumbnails`) are left out.
+fn clip_files(root: &Path) -> Result<(Vec<ClipFile>, Vec<String>)> {
     let entries = fs::read_dir(root).map_err(|e| AppError::InvalidInput(format!("Medal's folder {} cannot be read: {e}", root.display())))?;
     let mut found = Vec::new();
+    let mut folders = Vec::new();
     for dir in entries.flatten() {
         let folder = dir.file_name().to_string_lossy().into_owned();
         if folder.starts_with('.') || !dir.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
+        folders.push(folder.clone());
         let Ok(files) = fs::read_dir(dir.path()) else { continue };
         for file in files.flatten() {
             let path = file.path();
@@ -222,11 +251,41 @@ fn clip_files(root: &Path) -> Result<Vec<ClipFile>> {
                 size: meta.len(),
                 mtime: unix_seconds(meta.modified().ok()),
                 path,
+                edit: false,
             });
         }
     }
     found.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(found)
+    Ok((found, folders))
+}
+
+/// The video files directly in Medal's `Edits` folder (it has no game folders): MP4s and other
+/// video containers (those are skipped with a reason). Subfolders, hidden files and other files
+/// are left out; a missing or unreadable folder has none.
+fn edit_files(dir: &Path) -> Vec<ClipFile> {
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    let mut found = Vec::new();
+    for file in entries.flatten() {
+        let path = file.path();
+        let name = file.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || !(edits::is_mp4(&path) || edits::is_other_video(&path)) {
+            continue;
+        }
+        let Ok(meta) = file.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        found.push(ClipFile {
+            file_name: name,
+            folder: edits::EDITS_FOLDER.to_string(),
+            size: meta.len(),
+            mtime: unix_seconds(meta.modified().ok()),
+            path,
+            edit: true,
+        });
+    }
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    found
 }
 
 /// One clip of Medal's list.
@@ -530,6 +589,88 @@ mod tests {
         let found = discover(medal.folder(), Some(medal.appdata()), Duration::ZERO).unwrap();
         assert!(!found.index_found);
         assert_eq!(found.candidates.len(), 1);
+    }
+
+    #[test]
+    fn edits_are_found_beside_the_clips_and_other_medal_folders_stay_out() {
+        let medal = FakeMedal::new();
+        medal.add_clip(ListedClip::local("Ember Run", "MedalTVEmberRun20261201120000000.mp4"));
+        medal.write_edit("MedalTVMossLantern20261201120000000.mp4", b"edit");
+        medal.write_edit("MedalTVMossLantern20261201130000000.MKV", b"edit mkv");
+        medal.write_edit("notes.txt", b"x");
+        medal.write_edit("MedalTVMossLantern20261201140000000.jpg", b"x");
+        medal.write_edit(".hidden.mp4", b"x");
+        medal.write_file("Edits/project/inner.mp4", b"x");
+        for other in ["Screenshots/Ember Run/s.mp4", "editor/e.mp4", "Video-Editor/v.mp4", "Temp/t.mp4", ".Thumbnails/a.mp4"] {
+            medal.write_file(other, b"x");
+        }
+        medal.write_index();
+        let found = discover(medal.folder(), Some(medal.appdata()), Duration::ZERO).unwrap();
+        let names: Vec<(&str, bool)> = found.candidates.iter().map(|c| (c.file_name.as_str(), c.edit)).collect();
+        assert_eq!(
+            names,
+            [
+                ("MedalTVEmberRun20261201120000000.mp4", false),
+                ("MedalTVMossLantern20261201120000000.mp4", true),
+                ("MedalTVMossLantern20261201130000000.MKV", true),
+            ]
+        );
+        let edit = &found.candidates[1];
+        assert_eq!((edit.folder.as_str(), edit.game.as_str(), edit.uuid.clone()), ("Edits", "", None), "no game until it is worked out");
+
+        // Without the list, too.
+        assert_eq!(discover(medal.folder(), None, Duration::ZERO).unwrap().candidates.len(), 3);
+        // The Clips folder chosen itself: no Edits beside it is looked for.
+        let direct = discover(&medal.folder().join("Clips"), None, Duration::ZERO).unwrap();
+        assert!(direct.candidates.iter().all(|c| !c.edit));
+    }
+
+    #[test]
+    fn a_listed_edit_takes_its_game_title_and_time_from_the_list_and_an_unlisted_one_its_file_time() {
+        let medal = FakeMedal::new();
+        medal.add_game("cat-2", "Moss Lantern", Some("Moss Lantern: Deluxe"));
+        medal.add_clip(ListedClip { title: "Best bits", category: "cat-2", ..ListedClip::edit("MedalTVSomething20261201120000000.mp4") });
+        medal.add_clip(ListedClip { category: "cat-unknown", ..ListedClip::edit("MedalTVOther20261201120000000.mp4") });
+        let loose = medal.write_edit("MedalTVEmberRun20261201130000000.mp4", b"edit");
+        medal.write_index();
+        let found = discover(medal.folder(), Some(medal.appdata()), Duration::ZERO).unwrap();
+        let by = |f: &str| found.candidates.iter().find(|c| c.file_name == f).unwrap().clone();
+        let listed = by("MedalTVSomething20261201120000000.mp4");
+        assert_eq!((listed.game.as_str(), listed.game_alt.as_deref(), listed.title.as_deref()), ("Moss Lantern", Some("Moss Lantern: Deluxe"), Some("Best bits")));
+        assert_eq!(listed.created_at, Some(crate::medal_import::fixture::CREATED));
+        assert!(listed.uuid.is_some());
+        let unknown_game = by("MedalTVOther20261201120000000.mp4");
+        assert_eq!(unknown_game.game, "", "a category Medal's game list lacks is no game");
+        assert!(unknown_game.uuid.is_some());
+        let unlisted = by("MedalTVEmberRun20261201130000000.mp4");
+        assert_eq!((unlisted.created_at, unlisted.uuid.clone()), (None, None));
+        let mtime = unix_seconds(fs::metadata(&loose).unwrap().modified().ok());
+        assert_eq!(crate::medal_import::created_at(&unlisted), mtime, "an edit's date: the list, else its file time (not its name)");
+        assert_eq!((found.cloud_only, found.missing.len()), (0, 0));
+    }
+
+    #[test]
+    fn the_games_already_known_are_medals_game_list_and_the_clips_folders() {
+        let medal = FakeMedal::new();
+        medal.add_game("cat-1", "Ember Run", Some("Ember Run: Remastered"));
+        medal.add_game("cat-9", "Pale Tide", None);
+        medal.add_clip(ListedClip::local("Sky Harbor", "MedalTVSkyHarbor20261201120000000.mp4"));
+        fs::create_dir_all(medal.folder().join("Clips").join("Quiet Valley")).unwrap();
+        medal.write_index();
+        let found = discover(medal.folder(), Some(medal.appdata()), Duration::ZERO).unwrap();
+        let mut known: Vec<(String, Option<String>)> = found.known_games.iter().map(|g| (g.name.clone(), g.alt.clone())).collect();
+        known.sort();
+        assert_eq!(
+            known,
+            [
+                ("Ember Run".to_string(), Some("Ember Run: Remastered".to_string())),
+                ("Pale Tide".to_string(), None),
+                ("Quiet Valley".to_string(), None),
+                ("Sky Harbor".to_string(), None),
+            ]
+        );
+        let blind = discover(medal.folder(), None, Duration::ZERO).unwrap();
+        assert_eq!(blind.known_games.len(), 2, "the folders only");
     }
 
     #[test]

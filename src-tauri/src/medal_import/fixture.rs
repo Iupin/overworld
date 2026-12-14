@@ -21,6 +21,8 @@ pub struct ListedClip {
     pub status: &'static str,
     pub created: f64,
     pub bytes: Vec<u8>,
+    /// In Medal's `Edits` folder (no game folder) rather than `Clips\<folder>`.
+    pub edit: bool,
 }
 
 /// When the fake clips were recorded: 2026-12-01 12:00:00 UTC.
@@ -38,7 +40,13 @@ impl ListedClip {
             status: "local",
             created: CREATED as f64 + 0.5,
             bytes: format!("video of {file_name}").into_bytes(),
+            edit: false,
         }
+    }
+
+    /// An edit in `Edits`, listed by Medal (game `cat-1` unless changed).
+    pub fn edit(file_name: &'static str) -> Self {
+        ListedClip { edit: true, ..Self::local("", file_name) }
     }
 
     pub fn cloud_only(folder: &'static str, file_name: &'static str) -> Self {
@@ -98,7 +106,15 @@ impl FakeMedal {
     }
 
     pub fn clip_path(&self, clip: &ListedClip) -> PathBuf {
+        if clip.edit {
+            return self.folder().join("Edits").join(clip.file_name);
+        }
         self.folder().join("Clips").join(clip.folder).join(clip.file_name)
+    }
+
+    /// An edit file Medal's list does not know, in `Edits`.
+    pub fn write_edit(&self, file_name: &str, bytes: &[u8]) -> PathBuf {
+        self.write_file(&format!("Edits/{file_name}"), bytes)
     }
 
     pub fn add_game(&self, id: &str, name: &str, alt: Option<&str>) {

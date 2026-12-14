@@ -289,6 +289,7 @@ fn the_date_comes_from_the_list_else_the_file_name_else_the_file() {
         size: 1,
         mtime: 5,
         folder: "G".into(),
+        edit: false,
         uuid: None,
         title: None,
         created_at: Some(7),
@@ -487,6 +488,12 @@ fn medals_folders_are_never_changed_by_an_import_a_cancel_or_a_failure() {
     medal.add_clip(ListedClip { bytes: b"BAD".to_vec(), ..ListedClip::local("Ember Run", "MedalTVEmberRun20261201140000000.mp4") });
     medal.add_clip(ListedClip::cloud_only("Ember Run", "MedalTVEmberRun20261201150000000.mp4"));
     medal.write_file(".Thumbnails/MedalTVEmberRun20261201120000000.jpg", b"jpg");
+    // Edits: one to import, one in another container, one unreadable, a project subfolder.
+    medal.add_clip(ListedClip { category: "cat-2", ..ListedClip::edit("MedalTVMossLantern20261201120000000.mp4") });
+    medal.write_edit("MedalTVEmberRun20261201160000000.mp4", &[4u8; 5 * 1024 * 1024]);
+    medal.write_edit("MedalTVEmberRun20261201170000000.mkv", b"mkv");
+    medal.write_edit("MedalTVEmberRun20261201180000000.mp4", b"BAD edit");
+    medal.write_file("Edits/project/inner.mp4", b"x");
     medal.write_index();
     // Medal's files marked read-only: the import needs no write access to them.
     walk(medal.appdata(), &mut |p| {
@@ -510,7 +517,12 @@ fn medals_folders_are_never_changed_by_an_import_a_cancel_or_a_failure() {
     assert_eq!(snapshot(medal.appdata()), before);
     // A full one.
     let full = dest.import(&medal);
-    assert_eq!(full.imported + full.already_imported, 2);
+    assert_eq!(full.imported + full.already_imported, 4, "{full:?}");
+    assert_eq!((full.edits, full.skipped.len()), (4, 3), "{full:?}");
+    assert_eq!(snapshot(medal.appdata()), before);
+    // And a second one, which copies nothing.
+    let again = dest.import(&medal);
+    assert_eq!((again.imported, again.already_imported), (0, 4));
     assert_eq!(snapshot(medal.appdata()), before);
 
     walk(medal.appdata(), &mut |p| {
@@ -606,23 +618,40 @@ fn clips_medal_lists_on_this_pc_whose_file_is_gone_are_counted_not_listed() {
 }
 
 
-/// Every clip found on this PC is in exactly one of the summary's categories.
+/// Every clip found on this PC is in exactly one of the summary's categories, and the edits
+/// are a part of them.
 fn assert_adds_up(s: &ImportSummary) {
     let sum = s.imported + s.already_imported + s.skipped.len() as u32 + s.failed.len() as u32 + s.not_started;
     assert_eq!(sum, s.total, "{s:?}");
+    assert!(s.edits <= s.total && s.imported_edits <= s.imported && s.imported_edits <= s.edits, "{s:?}");
 }
 
+/// The edits alone add up too: imported, already imported (`already`), skipped or failed (by
+/// file name), not started (`not_started`).
+fn assert_edits_add_up(s: &ImportSummary, edit_files: &[&str], already: u32, not_started: u32) {
+    let issues = s.skipped.iter().chain(&s.failed).filter(|i| edit_files.contains(&i.file.as_str())).count() as u32;
+    assert_eq!(s.imported_edits + already + issues + not_started, s.edits, "{s:?}");
+}
+
+const MIXED_EDITS: [&str; 3] =
+    ["MedalTVEmberRun20261201090000000.mp4", "MedalTVMossLantern20261201100000000.mp4", "MedalTVMossLantern20261201110000000.mkv"];
+
 /// Five clips sorted by name: three new (12, 13, 14 h), then an empty one (15 h) and one
-/// imported before (16 h), so an early stop has already-imported and skipped clips after it.
+/// imported before (16 h); after them three edits: one imported before (9 h), one new (10 h)
+/// and one in another container (11 h). So an early stop has already-imported and skipped
+/// clips and edits after it.
 fn mixed(medal: &FakeMedal, dest: &Dest) {
     ember(medal);
     medal.add_clip(ListedClip::local("Ember Run", "MedalTVEmberRun20261201160000000.mp4"));
+    medal.write_edit(MIXED_EDITS[0], b"edit imported before");
     medal.write_index();
-    assert_eq!(dest.import(medal).imported, 1);
+    assert_eq!(dest.import(medal).imported, 2);
     medal.add_clip(ListedClip { bytes: vec![5u8; 4 * 1024 * 1024 * 2 + 7], ..ListedClip::local("Ember Run", "MedalTVEmberRun20261201120000000.mp4") });
     medal.add_clip(ListedClip::local("Ember Run", "MedalTVEmberRun20261201130000000.mp4"));
     medal.add_clip(ListedClip::local("Ember Run", "MedalTVEmberRun20261201140000000.mp4"));
     medal.add_clip(ListedClip { bytes: Vec::new(), ..ListedClip::local("Ember Run", "MedalTVEmberRun20261201150000000.mp4") });
+    medal.write_edit(MIXED_EDITS[1], b"new edit");
+    medal.write_edit(MIXED_EDITS[2], b"other container");
     medal.write_index();
 }
 
@@ -633,8 +662,12 @@ fn the_summary_adds_up_on_every_way_an_import_ends() {
     mixed(&medal, &dest);
     let full = dest.import(&medal);
     assert_adds_up(&full);
-    assert_eq!((full.imported, full.already_imported, full.skipped.len()), (3, 1, 1));
-    assert_adds_up(&dest.import(&medal));
+    assert_edits_add_up(&full, &MIXED_EDITS, 1, 0);
+    assert_eq!((full.imported, full.already_imported, full.skipped.len()), (4, 2, 2));
+    assert_eq!((full.total, full.edits, full.imported_edits), (8, 3, 1));
+    let rerun = dest.import(&medal);
+    assert_adds_up(&rerun);
+    assert_edits_add_up(&rerun, &MIXED_EDITS, 2, 0);
 
     // A cancel between files (before the first).
     let (medal, dest) = (FakeMedal::new(), Dest::new());
@@ -642,7 +675,8 @@ fn the_summary_adds_up_on_every_way_an_import_ends() {
     let early = dest.import_with(&medal, &[], &[], Some(1)).unwrap();
     assert!(early.cancelled);
     assert_adds_up(&early);
-    assert_eq!((early.already_imported, early.skipped.len(), early.not_started), (1, 1, 3));
+    assert_edits_add_up(&early, &MIXED_EDITS, 1, 1);
+    assert_eq!((early.already_imported, early.skipped.len(), early.not_started, early.imported_edits), (2, 2, 4, 0));
 
     // A cancel in the middle of the first (large) file.
     let (medal, dest) = (FakeMedal::new(), Dest::new());
@@ -650,7 +684,18 @@ fn the_summary_adds_up_on_every_way_an_import_ends() {
     let mid = dest.import_with(&medal, &[], &[], Some(2)).unwrap();
     assert!(mid.cancelled);
     assert_adds_up(&mid);
-    assert_eq!((mid.imported, mid.already_imported, mid.skipped.len(), mid.not_started), (0, 1, 1, 3));
+    assert_edits_add_up(&mid, &MIXED_EDITS, 1, 1);
+    assert_eq!((mid.imported, mid.already_imported, mid.skipped.len(), mid.not_started), (0, 2, 2, 4));
+
+    // A cancel after the clips, before the new edit.
+    let (medal, dest) = (FakeMedal::new(), Dest::new());
+    mixed(&medal, &dest);
+    let reports_before_edit = 1 + 2 + 3 + 1 + 1; // start; large clip 2 chunks + done; 2 small clips
+    let late = dest.import_with(&medal, &[], &[], Some(reports_before_edit + 1)).unwrap();
+    assert!(late.cancelled, "{late:?}");
+    assert_adds_up(&late);
+    assert_edits_add_up(&late, &MIXED_EDITS, 1, 1);
+    assert_eq!((late.imported, late.imported_edits, late.not_started), (3, 0, 1), "{late:?}");
 
     // The drive fills up before the first copy.
     let (medal, dest) = (FakeMedal::new(), Dest::new());
@@ -660,7 +705,8 @@ fn the_summary_adds_up_on_every_way_an_import_ends() {
     dest.free_calls.set(0);
     let full_drive = dest.import(&medal);
     assert_adds_up(&full_drive);
-    assert_eq!((full_drive.failed.len(), full_drive.already_imported, full_drive.skipped.len()), (3, 1, 1));
+    assert_edits_add_up(&full_drive, &MIXED_EDITS, 1, 0);
+    assert_eq!((full_drive.failed.len(), full_drive.already_imported, full_drive.skipped.len()), (4, 2, 2));
 }
 
 #[test]
@@ -833,4 +879,143 @@ fn a_failing_library_check_fails_the_name_search_at_once_instead_of_spinning() {
     let row = dir.path().join("Clip (2).mp4");
     let found = free_dest(dir.path(), "Clip", |p| Ok(p == row)).unwrap();
     assert_eq!(found, dir.path().join("Clip (3).mp4"));
+}
+
+#[test]
+fn edits_go_in_under_the_game_each_step_finds() {
+    let (medal, dest) = (FakeMedal::new(), Dest::new());
+    medal.add_game("cat-2", "Moss Lantern", None);
+    medal.add_game("cat-4", "Ember Run", None);
+    // A game folder Medal's list does not name.
+    medal.write_file("Clips/Sky Harbor/MedalTVSkyHarbor20261201120000000.mp4", b"clip");
+    // 1: Medal's list names the game (the file name says another).
+    medal.add_clip(ListedClip { title: "Best bits", category: "cat-2", ..ListedClip::edit("MedalTVEmberRun20261201110000000.mp4") });
+    medal.write_index();
+    // 2: games already known: Medal's game list, a Clips folder, the library, an installed game
+    // (a trim edit's name).
+    medal.write_edit("MedalTVEmberRun20261201120000000.mp4", b"edit 2a");
+    medal.write_edit("MedalTVSkyHarbor20261201120000000.mp4", b"edit 2b");
+    medal.write_edit("MedalTVCinderPath20261201120000000.mp4", b"edit 2c");
+    medal.write_edit("MedalTVPaleTide20261201120000-1796126400-tr-edit.mp4", b"edit 2d");
+    // 3: split into words and found in the store.
+    medal.write_edit("MedalTVXYZQuest20261201120000000.mp4", b"edit 3");
+    // 4: found nowhere; no game name at all.
+    medal.write_edit("MedalTVNoSuchGame20261201120000000.mp4", b"edit 4a");
+    medal.write_edit("MedalTV20261201120000000.mp4", b"edit 4b");
+    // The library already has "Cinder Path".
+    let mine = dest.clips.join("Cinder Path").join("mine.mp4");
+    fs::create_dir_all(mine.parent().unwrap()).unwrap();
+    fs::write(&mine, b"mine").unwrap();
+    dest.library.rescan(&dest.clips, |_| Some(1000)).unwrap();
+    let installed = [Game {
+        id: "epic:pale".into(),
+        name: "Pale Tide".into(),
+        install_dir: PathBuf::from(r"C:\Games\Pale"),
+        source: crate::types::GameSource::Epic,
+        steam_app_id: None,
+    }];
+
+    let s = dest.import_with(&medal, &installed, &[("XYZ Quest", 99)], None).unwrap();
+    assert_adds_up(&s);
+    assert_eq!((s.imported, s.total, s.edits, s.imported_edits), (9, 9, 8, 8), "{s:?}");
+
+    let clips = dest.library.list_clips().unwrap();
+    let game_of = |bytes: &[u8]| {
+        let c = clips.iter().find(|c| fs::read(&c.path).unwrap() == bytes).unwrap_or_else(|| panic!("{bytes:?}"));
+        assert_eq!(c.origin, Some(ClipOrigin::Medal));
+        (c.game_id.clone(), c.game_name.clone())
+    };
+    let pair = |id: &str, name: &str| (id.to_string(), name.to_string());
+    let listed = clips.iter().find(|c| c.name == "Best bits").expect("Medal's title");
+    assert_eq!((listed.game_name.as_str(), listed.created_at), ("Moss Lantern", CREATED));
+    assert_eq!(game_of(b"edit 2a"), pair("folder:ember run", "Ember Run"));
+    assert_eq!(game_of(b"edit 2b"), game_of(b"clip"), "the same game as the folder's clips");
+    assert_eq!(game_of(b"edit 2b"), pair("folder:sky harbor", "Sky Harbor"));
+    assert_eq!(game_of(b"edit 2c"), pair("folder:cinder path", "Cinder Path"));
+    assert_eq!(game_of(b"edit 2d"), pair("epic:pale", "Pale Tide"));
+    assert_eq!(game_of(b"edit 3"), pair("steam:99", "XYZ Quest"));
+    assert_eq!(game_of(b"edit 4a"), pair("folder:medal edits", "Medal edits"));
+    assert_eq!(game_of(b"edit 4b"), pair("folder:medal edits", "Medal edits"));
+
+    // An unlisted edit: Overworld's usual name, dated by its file (not its name).
+    let fallback = clips.iter().find(|c| fs::read(&c.path).unwrap() == b"edit 4a").unwrap();
+    assert!(fallback.path.starts_with(dest.clips.join("Medal edits")), "{}", fallback.path.display());
+    let file_time = copy::unix_seconds(fs::metadata(medal.folder().join("Edits").join("MedalTVNoSuchGame20261201120000000.mp4")).unwrap().modified().ok());
+    assert_eq!(fallback.created_at, file_time);
+    assert!(fallback.name.starts_with("Medal edits 20"), "{}", fallback.name);
+
+    let mut searched = dest.searched.borrow().clone();
+    searched.sort();
+    assert_eq!(searched, ["Ember Run", "Moss Lantern", "No Such Game", "Sky Harbor", "XYZ Quest"], "no search for known or nameless games");
+    let mut art = dest.artwork.borrow().clone();
+    art.sort();
+    assert_eq!(art, ["epic:pale", "folder:cinder path", "steam:99"], "no artwork for Medal's names or Medal edits");
+}
+
+#[test]
+fn edits_are_counted_on_their_own_line_and_other_containers_are_skipped_with_a_reason() {
+    let (medal, dest) = (FakeMedal::new(), Dest::new());
+    ember(&medal);
+    medal.add_clip(ListedClip::local("Ember Run", "MedalTVEmberRun20261201120000000.mp4"));
+    medal.write_index();
+    medal.write_edit("MedalTVEmberRun20261201130000000.mp4", b"edit");
+    medal.write_edit("MedalTVEmberRun20261201140000000.mkv", b"edit mkv");
+    medal.write_edit("MedalTVEmberRun20261201150000000.mp4", b"");
+
+    let p = dest.preview(&medal);
+    assert_eq!((p.clips, p.edits, p.new_clips, p.new_edits, p.games), (4, 3, 2, 1, 1), "{p:?}");
+    assert_eq!(
+        p.skipped,
+        [
+            ImportIssue { file: "MedalTVEmberRun20261201140000000.mkv".into(), reason: CONTAINER_REASON.into() },
+            ImportIssue { file: "MedalTVEmberRun20261201150000000.mp4".into(), reason: EMPTY_REASON.into() },
+        ]
+    );
+    let s = dest.import(&medal);
+    assert_adds_up(&s);
+    assert_eq!((s.imported, s.imported_edits, s.edits, s.total, s.skipped.len()), (2, 1, 3, 4, 2));
+    assert_eq!(dest.library.list_clips().unwrap().iter().filter(|c| c.game_name == "Ember Run").count(), 2, "the edit joins its game");
+
+    let again = dest.preview(&medal);
+    assert_eq!((again.new_clips, again.new_edits, again.already_imported, again.edits), (0, 0, 2, 3));
+    let s = dest.import(&medal);
+    assert_eq!((s.imported, s.imported_edits, s.already_imported, s.edits), (0, 0, 2, 3));
+}
+
+#[test]
+fn a_second_import_copies_no_edit_again_even_ones_deleted_in_overworld() {
+    let (medal, dest) = (FakeMedal::new(), Dest::new());
+    ember(&medal);
+    medal.add_clip(ListedClip { category: "cat-2", ..ListedClip::edit("MedalTVMossLantern20261201120000000.mp4") });
+    medal.write_index();
+    medal.write_edit("MedalTVQuietValley20261201120000000.mp4", b"unlisted edit");
+    assert_eq!(dest.import(&medal).imported_edits, 2);
+    for clip in dest.library.list_clips().unwrap() {
+        dest.library.delete_clip_with(clip.id, |p| Ok(fs::remove_file(p)?)).unwrap();
+    }
+    let again = dest.import(&medal);
+    assert_eq!((again.imported, again.already_imported, again.edits), (0, 2, 2));
+    assert!(dest.library.list_clips().unwrap().is_empty());
+    // Without Medal's list (unreadable) the files are still recognised.
+    medal.write_clips_raw(b"garbage");
+    let blind = dest.import(&medal);
+    assert_eq!((blind.imported, blind.already_imported), (0, 2));
+}
+
+#[test]
+fn an_edit_of_a_game_medal_lists_under_another_name_joins_that_games_clips() {
+    // Medal's list names the game "Cinder Path" with the other name "Ember Run"; its clips lie
+    // in a folder named after the other name, and so are its edits' file names.
+    let (medal, dest) = (FakeMedal::new(), Dest::new());
+    medal.add_game("cat-5", "Cinder Path", Some("Ember Run"));
+    medal.add_clip(ListedClip { category: "cat-5", ..ListedClip::local("Ember Run", "MedalTVEmberRun20261201120000000.mp4") });
+    medal.write_index();
+    medal.write_edit("MedalTVEmberRun20261201130000000.mp4", b"edit");
+    let p = dest.preview(&medal);
+    assert_eq!((p.new_clips, p.games), (2, 1), "{p:?}");
+    let s = dest.import(&medal);
+    assert_eq!((s.imported, s.imported_edits), (2, 1), "{s:?}");
+    let clips = dest.library.list_clips().unwrap();
+    assert!(clips.iter().all(|c| c.game_id == clips[0].game_id), "{clips:?}");
+    assert_eq!(*dest.searched.borrow(), ["Cinder Path", "Ember Run"], "one game, looked up once");
 }

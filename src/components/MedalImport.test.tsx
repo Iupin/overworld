@@ -24,7 +24,9 @@ const preview: ImportPreview = {
   folder: "D:\\Medal",
   indexFound: true,
   clips: 5,
+  edits: 2,
   newClips: 4,
+  newEdits: 1,
   games: 2,
   totalBytes: 2 * 1024 ** 3,
   freeBytes: 50 * 1024 ** 3,
@@ -38,6 +40,8 @@ const preview: ImportPreview = {
 const summary: ImportSummary = {
   imported: 3,
   total: 5,
+  edits: 2,
+  importedEdits: 1,
   alreadyImported: 1,
   skipped: [{ file: "late.mp4", reason: "still being written by Medal" }],
   failed: [{ file: "big.mp4", reason: "could not be copied" }],
@@ -97,6 +101,7 @@ describe("Import from Medal", () => {
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
     const region = await screen.findByRole("region", { name: "Import preview" });
     expect(within(region).getByText("4 new clips from 2 games (2.0 GB)")).toBeInTheDocument();
+    expect(within(region).getByText("5 clips, of which 2 edits from Medal's Edits folder (1 new).")).toBeInTheDocument();
     expect(within(region).getByText(/3 clips are only in Medal's cloud and will not be imported/)).toBeInTheDocument();
     expect(screen.getByText("late.mp4")).toBeInTheDocument();
     expect(screen.getByText("still being written by Medal")).toBeInTheDocument();
@@ -138,6 +143,7 @@ describe("Import from Medal", () => {
     const result = await screen.findByRole("heading", { name: "Imported 3 of 5 clips" });
     expect(result).toBeInTheDocument();
     const lists = screen.getByRole("region", { name: "Import summary" });
+    expect(within(lists).getByText("5 clips, of which 2 edits from Medal's Edits folder (1 imported).")).toBeInTheDocument();
     expect(within(lists).getByText("1 already imported.")).toBeInTheDocument();
     expect(within(lists).getByText("1 skipped:")).toBeInTheDocument();
     expect(within(lists).getByText("1 failed:")).toBeInTheDocument();

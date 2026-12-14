@@ -155,8 +155,9 @@ pub fn start(app: &AppHandle, folder: &Path, expect_list: bool) -> Result<Import
         ));
     }
     applog::info(&format!(
-        "Medal import: {} clip file(s) found, list {}, {} only in Medal's cloud",
+        "Medal import: {} clip file(s) found ({} edits), list {}, {} only in Medal's cloud",
         found.candidates.len(),
+        found.candidates.iter().filter(|c| c.edit).count(),
         if found.index_found { "read" } else { "not read" },
         found.cloud_only
     ));

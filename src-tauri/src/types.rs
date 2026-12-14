@@ -323,10 +323,14 @@ pub struct ImportPreview {
     /// Titles, games and dates come from Medal's clip list; `false`: it could not be read, so
     /// folder names and file times are used.
     pub index_found: bool,
-    /// Clips with a local file (`M` of "Imported N of M clips").
+    /// Clips with a local file (`M` of "Imported N of M clips"), edits included.
     pub clips: u32,
+    /// Of those, the edits from Medal's `Edits` folder.
+    pub edits: u32,
     /// Of those, how many the import would copy now.
     pub new_clips: u32,
+    /// Of the new clips, the edits.
+    pub new_edits: u32,
     /// Games among the clips to copy.
     pub games: u32,
     /// Size of the clips to copy, in bytes.
@@ -371,8 +375,12 @@ pub struct ImportProgress {
 pub struct ImportSummary {
     /// `N` of "Imported N of M clips".
     pub imported: u32,
-    /// `M`: clips with a local file.
+    /// `M`: clips with a local file, edits included.
     pub total: u32,
+    /// Of `total`, the edits from Medal's `Edits` folder.
+    pub edits: u32,
+    /// Of `imported`, the edits.
+    pub imported_edits: u32,
     pub already_imported: u32,
     pub skipped: Vec<ImportIssue>,
     pub failed: Vec<ImportIssue>,

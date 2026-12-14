@@ -187,10 +187,14 @@ export interface ImportPreview {
   folder: string;
   /** Whether Medal's clip list was read (else the folders alone were scanned). */
   indexFound: boolean;
-  /** Clip files found on this PC. */
+  /** Clip files found on this PC, edits included. */
   clips: number;
+  /** Of those, the edits from Medal's Edits folder. */
+  edits: number;
   /** Of those, the ones an import would copy. */
   newClips: number;
+  /** Of the new clips, the edits. */
+  newEdits: number;
   /** Games the new clips belong to. */
   games: number;
   totalBytes: number;
@@ -218,8 +222,12 @@ export interface ImportProgress {
 /** How an import ended (`medalImportStart`). */
 export interface ImportSummary {
   imported: number;
-  /** Clip files found on this PC. */
+  /** Clip files found on this PC, edits included. */
   total: number;
+  /** Of `total`, the edits from Medal's Edits folder. */
+  edits: number;
+  /** Of `imported`, the edits. */
+  importedEdits: number;
   alreadyImported: number;
   skipped: ImportIssue[];
   failed: ImportIssue[];

@@ -479,7 +479,15 @@ that are only in Medal's cloud. It stays until you close it.
 - The import is not started while the clips folder is being moved, and the update install
   waits for it. While a game is being recorded, the copy runs at low priority. A clip in a
   format the player cannot show is still imported; the player then says it cannot be played.
-- Medal's screenshots and edited clips are not imported.
+- **Medal's edits come along.** The videos in Medal's `Edits` folder (beside `Clips`) are
+  imported the same way and with the same mark; the preview and the summary count them on a
+  line of their own ("N clips, of which K edits from Medal's Edits folder"). Their game comes
+  from Medal's list when it names one; else from the file name (`MedalTV<GameName><digits>`),
+  compared with the games already known (Medal's games, its game folders, your library and
+  installed games), then split into words ("EmberRun" → "Ember Run") and looked up like any
+  Medal game. An edit whose game cannot be found goes under **Medal edits**, without
+  artwork. Edits in another format than MP4 are listed as skipped.
+- Medal's screenshots, editor projects and other Medal folders are not imported.
 
 ### Updates
 
@@ -742,7 +750,8 @@ to.
   restarts it as it does after any capture failure. HDR screens are recorded as 8-bit
   standard dynamic range; how they look has not been checked.
 - **Import from Medal** copies only clips whose file is on this PC, not clips Medal keeps only
-  in its cloud (download them in Medal first), and not Medal's screenshots. Imported clips
+  in its cloud (download them in Medal first), and not Medal's screenshots or editor projects;
+  edits in another format than MP4 are skipped. Imported clips
   have no audio switches and cannot be edited in the editor.
 - Multiple monitors and display scaling have not been tested.
 

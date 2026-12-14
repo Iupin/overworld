@@ -80,6 +80,70 @@ fn codec(ffmpeg: &Path, file: &Path) -> String {
         .unwrap_or_else(|| "none".into())
 }
 
+/// The four steps' share of a set of file names, as `(listed game, file name)`.
+fn steps(names: &[(String, String)], known: &[edits::KnownGame]) -> BTreeMap<&'static str, usize> {
+    let mut out = BTreeMap::new();
+    for (listed, file) in names {
+        let step = match edits::resolve(file, listed, known) {
+            edits::Step::Listed => "1 list",
+            edits::Step::Known(_) => "2 known name",
+            edits::Step::Split(_) => "3 split (then installed/library/store)",
+            edits::Step::Fallback => "4 Medal edits",
+        };
+        *out.entry(step).or_insert(0) += 1;
+    }
+    out
+}
+
+/// Counts about the edits (and, as a check of the name rules on real names, the clips' names
+/// treated as if they were edits). Never prints a name.
+fn edit_counts(found: &discover::Discovery) {
+    let edit_list: Vec<&Candidate> = found.candidates.iter().filter(|c| c.edit).collect();
+    let mut exts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut runs: BTreeMap<usize, usize> = BTreeMap::new();
+    for c in &edit_list {
+        let ext = Path::new(&c.file_name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        *exts.entry(ext).or_insert(0) += 1;
+        let stem = Path::new(&c.file_name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        *runs.entry(stem.chars().rev().take_while(char::is_ascii_digit).count()).or_insert(0) += 1;
+    }
+    let installed = crate::detect::watcher::installed_games(&[]);
+    let mut known = found.known_games.clone();
+    known.extend(installed.iter().map(|g| edits::KnownGame::named(&g.name)));
+    let named: Vec<(String, String)> = edit_list.iter().map(|c| (c.game.clone(), c.file_name.clone())).collect();
+    println!(
+        "edits: {} ({} listed in Medal's list); extensions {exts:?}; trailing digit runs {runs:?}; steps {:?}; known games {}",
+        edit_list.len(),
+        edit_list.iter().filter(|c| c.uuid.is_some()).count(),
+        steps(&named, &known),
+        known.len()
+    );
+    // The clips' names as if they were edits without a list entry: with every known game, and
+    // with only the installed games (no Medal list, no folders), checking the split against
+    // the clip's own game.
+    let clips: Vec<&Candidate> = found.candidates.iter().filter(|c| !c.edit).collect();
+    let as_edits: Vec<(String, String)> = clips.iter().map(|c| (String::new(), c.file_name.clone())).collect();
+    let only_installed: Vec<edits::KnownGame> = installed.iter().map(|g| edits::KnownGame::named(&g.name)).collect();
+    let agree = |known: &[edits::KnownGame]| {
+        clips
+            .iter()
+            .filter(|c| match edits::resolve(&c.file_name, "", known) {
+                edits::Step::Known(g) => edits::squash(&g.name) == edits::squash(&c.game) || g.alt.is_some_and(|a| edits::squash(&a) == edits::squash(&c.game)),
+                edits::Step::Split(words) => edits::squash(&words) == edits::squash(&c.game),
+                _ => false,
+            })
+            .count()
+    };
+    println!(
+        "clip names as edits: {}; steps with every known game {:?} ({} give the clip's own game); with installed games only {:?} ({} give it)",
+        clips.len(),
+        steps(&as_edits, &known),
+        agree(&known),
+        steps(&as_edits, &only_installed),
+        agree(&only_installed)
+    );
+}
+
 #[test]
 #[ignore = "reads the Medal install on this PC; the owner's check (see the module docs)"]
 fn real_medal_folder_check() {
@@ -111,6 +175,7 @@ fn real_medal_folder_check() {
     let with_game_alt = found.candidates.iter().filter(|c| c.game_alt.is_some()).count();
     let size_differs = found.candidates.iter().filter(|c| c.listed_size.is_some_and(|s| s != c.size)).count();
     println!("with a title: {titled}; with the list's time: {with_time}; game with another name: {with_game_alt}; listed size differs: {size_differs}");
+    edit_counts(&found);
     let mut games: Vec<&str> = found.candidates.iter().map(|c| c.game.as_str()).collect();
     games.sort_unstable();
     games.dedup();
@@ -198,6 +263,7 @@ fn real_medal_folder_check() {
         summary.cloud_only
     );
     println!("store searches: {searches}, exact matches: {hits}; games given artwork: {}", artwork.get());
+    println!("edits: {} of {} imported", summary.imported_edits, summary.edits);
 
     let clips = library.list_clips().unwrap();
     let mut by_kind: BTreeMap<&str, usize> = BTreeMap::new();
