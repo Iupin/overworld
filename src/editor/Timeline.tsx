@@ -27,6 +27,7 @@ import {
 } from "react";
 import { CheckIcon } from "../components/Icons";
 import ContextMenu, { type MenuItem } from "../components/ContextMenu";
+import { trackDrag, type DragEnd } from "./drag";
 import { formatSpeed, formatTime } from "./format";
 import { SPEED_PRESETS } from "./model/constants";
 import { snapCandidates, snapTime } from "./model/snap";
@@ -50,7 +51,13 @@ import {
   zoomAround,
 } from "./timeline/view";
 
-type Drag =
+/** What a drag changed, to put back on Escape. */
+interface DragStart {
+  playhead: number;
+  scrollS: number;
+}
+
+type Drag = (
   | { kind: "scrub" }
   | {
       kind: "trim";
@@ -65,7 +72,15 @@ type Drag =
     }
   | { kind: "keyframe"; id: string; grab: number; candidates: number[] }
   | { kind: "press"; x0: number; scroll0: number; moved: boolean; onSegment: boolean }
-  | { kind: "thumb"; x0: number; scroll0: number; secondsPerPx: number };
+  | { kind: "thumb"; x0: number; scroll0: number; secondsPerPx: number }
+) & { start?: DragStart };
+
+/** The history gesture a drag's edits carry (closed when it ends, dropped on Escape). */
+function dragGesture(d: Drag): string | null {
+  if (d.kind === "trim") return `trim-${d.id}-${d.edge}`;
+  if (d.kind === "keyframe") return `kf-${d.id}`;
+  return null;
+}
 
 const MOVE_SLOP_PX = 3;
 const WHEEL_ZOOM = 0.0022;
@@ -191,7 +206,7 @@ export default function Timeline() {
           let v = d.from + (t - d.t0) * d.speed;
           const r = snap ? snapTime(v, d.candidates, pps / d.speed) : { t: v, snapped: null };
           v = r.t;
-          const gesture = `trim-${d.id}-${d.edge}`;
+          const gesture = dragGesture(d)!;
           if (d.edge === "start") store.dispatch({ type: "trimStart", id: d.id, start: v, gesture });
           else store.dispatch({ type: "trimEnd", id: d.id, end: v, gesture });
           previewEdge(store, d.id, d.edge);
@@ -205,7 +220,7 @@ export default function Timeline() {
         case "keyframe": {
           const r = snap ? snapTime(t - d.grab, d.candidates, pps) : { t: t - d.grab, snapped: null };
           const tl = Math.min(Math.max(r.t, 0), timelineLength(p.segments));
-          store.dispatch({ type: "moveKeyframe", id: d.id, t: timelineToSource(p.segments, tl), gesture: `kf-${d.id}` });
+          store.dispatch({ type: "moveKeyframe", id: d.id, t: timelineToSource(p.segments, tl), gesture: dragGesture(d)! });
           store.dispatch({ type: "seek", t: tl });
           renderer.setSnap(r.snapped);
           return;
@@ -242,18 +257,20 @@ export default function Timeline() {
     autoScroll.current = requestAnimationFrame(runAutoScroll);
   }, [store, apply]);
 
+  const stopTracking = useRef<(() => void) | null>(null);
+  useEffect(() => () => stopTracking.current?.(), []);
+
   function begin(e: ReactPointerEvent<HTMLElement>, d: Drag) {
+    stopTracking.current?.();
+    const s = store.getState();
+    d.start = { playhead: s.playhead, scrollS: s.view.scrollS };
     drag.current = d;
     renderer.dragging = d.kind !== "press";
     last.current = { clientX: e.clientX, alt: e.altKey };
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // not capturable (a synthetic event): the drag still works within the element
-    }
+    stopTracking.current = trackDrag(e.currentTarget, e.pointerId, { move: onMove, end: onEnd });
   }
 
-  function onMove(e: ReactPointerEvent<HTMLElement>) {
+  function onMove(e: PointerEvent) {
     if (!drag.current) return;
     last.current = { clientX: e.clientX, alt: e.altKey };
     apply(e.clientX, e.altKey);
@@ -262,16 +279,27 @@ export default function Timeline() {
     }
   }
 
-  function onUp(e: ReactPointerEvent<HTMLElement>) {
+  /** Released, lost (capture gone, window blurred, a missed release) or cancelled (Escape). */
+  function onEnd(how: DragEnd, e: PointerEvent | null) {
     const d = drag.current;
+    stopTracking.current = null;
     if (!d) return;
     drag.current = null;
     renderer.dragging = false;
     renderer.setSnap(null);
     if (autoScroll.current !== null) cancelAnimationFrame(autoScroll.current);
     autoScroll.current = null;
-    if (d.kind === "trim" || d.kind === "keyframe") store.dispatch({ type: "endGesture" });
-    if (d.kind === "press" && !d.moved && !d.onSegment && e.type === "pointerup") {
+    const gesture = dragGesture(d);
+    if (how === "cancel") {
+      if (gesture) store.dispatch({ type: "cancelGesture", gesture });
+      if (d.start) {
+        store.dispatch({ type: "seek", t: d.start.playhead });
+        if (d.kind === "press" || d.kind === "thumb") setScroll(d.start.scrollS);
+      }
+      return;
+    }
+    if (gesture) store.dispatch({ type: "endGesture" });
+    if (how === "up" && e && d.kind === "press" && !d.moved && !d.onSegment) {
       const s = store.getState();
       store.dispatch({ type: "seek", t: timeAtX(s.view, xOf(e.clientX)) });
       store.dispatch({ type: "select", selection: { kind: "none" } });
@@ -435,9 +463,6 @@ export default function Timeline() {
             <div
               className="ow-tl-ruler"
               onPointerDown={onRulerDown}
-              onPointerMove={onMove}
-              onPointerUp={onUp}
-              onPointerCancel={onUp}
             >
               <canvas ref={canvas("ruler", { kind: "ruler" })} className="ow-tl-canvas" aria-hidden="true" />
               <PlayheadHead />
@@ -446,9 +471,6 @@ export default function Timeline() {
               ref={viewRef}
               className="ow-tl-view"
               onPointerDown={onLanesDown}
-              onPointerMove={onMove}
-              onPointerUp={onUp}
-              onPointerCancel={onUp}
             >
               <div className="ow-tl-lane ow-tl-lane-zoom" onDoubleClick={onZoomLaneDoubleClick} title="Double-click to add a zoom keyframe">
                 <canvas ref={canvas("zoom", { kind: "zoom" })} className="ow-tl-canvas" aria-hidden="true" />
@@ -468,7 +490,7 @@ export default function Timeline() {
               <div className="ow-tl-playhead" data-tl-playhead="" aria-hidden="true" />
               <div className="ow-tl-snap" data-tl-snap="" hidden aria-hidden="true" />
             </div>
-            <div className="ow-tl-scrollbar" onPointerDown={onTrackDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp}>
+            <div className="ow-tl-scrollbar" onPointerDown={onTrackDown}>
               <div className="ow-tl-thumb" data-tl-thumb="" />
             </div>
           </div>

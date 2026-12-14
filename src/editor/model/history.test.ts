@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canRedo, canUndo, commit, createHistory, endGesture, redo, undo } from "./history";
+import { cancelGesture, canRedo, canUndo, commit, createHistory, endGesture, redo, undo } from "./history";
 
 describe("history", () => {
   it("undoes and redoes committed steps", () => {
@@ -80,5 +80,28 @@ describe("history: a no-op gesture", () => {
     h = endGesture(h);
     expect(canRedo(h)).toBe(true);
     expect(redo(h).present).toEqual({ n: 1 });
+  });
+});
+
+describe("history: a cancelled gesture", () => {
+  it("drops the open gesture's step and gives the redo steps back", () => {
+    let h = createHistory({ n: 0 });
+    h = commit(h, { n: 1 });
+    h = undo(h);
+    h = commit(h, { n: 5 }, "drag");
+    h = commit(h, { n: 7 }, "drag");
+    h = cancelGesture(h, "drag");
+    expect(h.present).toEqual({ n: 0 });
+    expect(h.past).toEqual([]);
+    expect(h.gesture).toBeNull();
+    expect(redo(h).present).toEqual({ n: 1 });
+  });
+
+  it("leaves another gesture, or a closed one, alone", () => {
+    let h = createHistory(0);
+    h = commit(h, 1, "other");
+    expect(cancelGesture(h, "drag")).toBe(h);
+    h = endGesture(h);
+    expect(cancelGesture(h, "other")).toBe(h);
   });
 });

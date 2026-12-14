@@ -177,6 +177,7 @@ describe("Editor", () => {
     await screen.findByRole("group", { name: "Playback" });
     const segment = document.querySelector("[data-segment]") as HTMLElement;
     fireEvent.pointerDown(segment, { button: 0, clientX: 0 });
+    fireEvent.pointerUp(segment, { button: 0, clientX: 0 });
     expect(screen.getByRole("complementary", { name: "Inspector" })).toHaveTextContent("Segment 1");
     await userEvent.click(screen.getByRole("button", { name: "2×" }));
     expect(screen.getByText("/ 0:15.00")).toBeInTheDocument();

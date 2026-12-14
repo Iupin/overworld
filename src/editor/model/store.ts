@@ -11,7 +11,7 @@
 
 import type { EditorMedia, EditProject } from "../types";
 import { clamp, TIME_EPS } from "./constants";
-import { canRedo, canUndo, commit, createHistory, endGesture, redo, undo, type History } from "./history";
+import { cancelGesture, canRedo, canUndo, commit, createHistory, endGesture, redo, undo, type History } from "./history";
 import {
   addKeyframe,
   deleteKeyframe,
@@ -28,7 +28,7 @@ import {
   updateKeyframe,
 } from "./operations";
 import { isUnchanged, newId } from "./project";
-import { timelineLength, timelineToSource } from "./timeMap";
+import { sourceToTimeline, timelineLength, timelineToSource } from "./timeMap";
 import { stepFrames, stepSeconds } from "./transport";
 import type { ZoomView } from "./zoom";
 
@@ -87,6 +87,8 @@ export type EditorAction =
   | { type: "reset" }
   /** Ends a coalesced drag (pointer up). */
   | { type: "endGesture" }
+  /** Drops the open gesture with this key (a drag cancelled with Escape). */
+  | { type: "cancelGesture"; gesture: string }
   | { type: "undo" }
   | { type: "redo" }
   // ---- selection, transport, view ----
@@ -202,14 +204,22 @@ export function editorReducer(state: EditorState, action: EditorAction): EditorS
       return edit(state, resetProject(p, duration));
     case "endGesture":
       return withHistory(state, endGesture(state.history));
+    case "cancelGesture":
+      return withHistory(state, cancelGesture(state.history, action.gesture));
     case "undo":
       return withHistory(state, undo(state.history));
     case "redo":
       return withHistory(state, redo(state.history));
-    case "select":
+    case "select": {
       if (!selectionExists(p, action.selection)) return state;
       if (JSON.stringify(action.selection) === JSON.stringify(state.selection)) return state;
-      return { ...state, selection: action.selection };
+      const selected = { ...state, selection: action.selection };
+      // A keyframe is shown when selected: the playhead goes to it (unless it is in a removed range).
+      const sel = action.selection;
+      const k = sel.kind === "keyframe" ? p.zoom.find((z) => z.id === sel.id) : undefined;
+      if (!k || !p.segments.some((g) => k.t >= g.start - 1e-6 && k.t <= g.end + 1e-6)) return selected;
+      return seekTo(selected, sourceToTimeline(p.segments, k.t));
+    }
     case "seek":
       return seekTo(state, action.t);
     case "step":

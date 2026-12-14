@@ -6,7 +6,8 @@
 // Slider drags are one undo step each (gesture, closed on release).
 
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { useRef, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useRef, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
+import { trackDrag } from "./drag";
 import { TrashIcon } from "../components/Icons";
 import { formatSpeed, formatTime } from "./format";
 import { ScissorsIcon } from "./icons";
@@ -147,7 +148,13 @@ function KeyframePanel({ id, media }: { id: string; media: EditorClipInfo }) {
       </span>
       <p className="ow-insp-at">At {formatTime(k.t)} of the clip</p>
 
-      <MiniMap keyframe={k} media={media} onChange={(cx, cy) => update({ cx, cy }, `insp-pos-${id}`)} onEnd={endGesture} />
+      <MiniMap
+        keyframe={k}
+        media={media}
+        onChange={(cx, cy) => update({ cx, cy }, `insp-pos-${id}`)}
+        onEnd={endGesture}
+        onCancel={() => store.dispatch({ type: "cancelGesture", gesture: `insp-pos-${id}` })}
+      />
 
       <div className="ow-insp-field">
         <div className="ow-insp-label">
@@ -222,19 +229,35 @@ function MiniMap({
   media,
   onChange,
   onEnd,
+  onCancel,
 }: {
   keyframe: ZoomKeyframe;
   media: EditorClipInfo;
   onChange: (cx: number, cy: number) => void;
   onEnd: () => void;
+  /** Escape during a drag: put the view back. */
+  onCancel: () => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const grab = useRef<{ dx: number; dy: number } | null>(null);
+  const stopTracking = useRef<(() => void) | null>(null);
   const view = clampView(keyframe);
   const size = 1 / view.scale;
   const ratio = media.width > 0 && media.height > 0 ? media.width / media.height : 16 / 9;
+  const ends = useRef({ onEnd, onCancel });
+  ends.current = { onEnd, onCancel };
+  useEffect(
+    () => () => {
+      // Gone mid-drag: close the gesture rather than leave it open.
+      if (stopTracking.current) {
+        stopTracking.current();
+        ends.current.onEnd();
+      }
+    },
+    [],
+  );
 
-  const point = (e: ReactPointerEvent) => {
+  const point = (e: { clientX: number; clientY: number }) => {
     const r = box.current?.getBoundingClientRect();
     if (!r || r.width <= 0 || r.height <= 0) return null;
     return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
@@ -244,23 +267,22 @@ function MiniMap({
     const p = point(e);
     if (!p) return;
     const inside = Math.abs(p.x - view.cx) <= size / 2 && Math.abs(p.y - view.cy) <= size / 2;
-    grab.current = inside ? { dx: p.x - view.cx, dy: p.y - view.cy } : { dx: 0, dy: 0 };
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // synthetic event
-    }
+    const g = inside ? { dx: p.x - view.cx, dy: p.y - view.cy } : { dx: 0, dy: 0 };
+    grab.current = g;
+    stopTracking.current?.();
+    stopTracking.current = trackDrag(e.currentTarget, e.pointerId, {
+      move: (ev) => {
+        const q = point(ev);
+        if (q) onChange(q.x - g.dx, q.y - g.dy);
+      },
+      end: (how) => {
+        grab.current = null;
+        stopTracking.current = null;
+        if (how === "cancel") ends.current.onCancel();
+        else ends.current.onEnd();
+      },
+    });
     if (!inside) onChange(p.x, p.y);
-  }
-  function onMove(e: ReactPointerEvent<HTMLDivElement>) {
-    const p = grab.current && point(e);
-    if (!p || !grab.current) return;
-    onChange(p.x - grab.current.dx, p.y - grab.current.dy);
-  }
-  function onUp() {
-    if (!grab.current) return;
-    grab.current = null;
-    onEnd();
   }
 
   return (
@@ -270,9 +292,6 @@ function MiniMap({
       style={{ aspectRatio: String(ratio), ...thumbnailStyle(media.filmstrip, keyframe.t) }}
       aria-hidden="true"
       onPointerDown={onDown}
-      onPointerMove={onMove}
-      onPointerUp={onUp}
-      onPointerCancel={onUp}
     >
       <div
         className="ow-insp-map-view"

@@ -41,6 +41,15 @@ export function endGesture<T>(h: History<T>): History<T> {
   return { past: h.past, present: h.present, future: h.future, gesture: null };
 }
 
+/**
+ * Drops the open gesture `gesture` as if it never happened (a drag cancelled with Escape): the
+ * step it added goes and the redo steps it cleared come back. Any other state is left alone.
+ */
+export function cancelGesture<T>(h: History<T>, gesture: string): History<T> {
+  if (h.gesture === null || h.gesture !== gesture || h.past.length === 0) return h;
+  return { past: h.past.slice(0, -1), present: h.past[h.past.length - 1], future: h.gestureFuture ?? h.future, gesture: null };
+}
+
 export function undo<T>(h: History<T>): History<T> {
   if (h.past.length === 0) return h;
   const present = h.past[h.past.length - 1];

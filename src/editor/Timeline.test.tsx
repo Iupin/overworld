@@ -83,8 +83,8 @@ async function open(project: EditProject | null = null) {
 
 function drag(el: Element, fromX: number, toX: number, target: Element = el) {
   fireEvent.pointerDown(el, { button: 0, clientX: fromX, pointerId: 1 });
-  fireEvent.pointerMove(target, { clientX: (fromX + toX) / 2, pointerId: 1 });
-  fireEvent.pointerMove(target, { clientX: toX, pointerId: 1 });
+  fireEvent.pointerMove(target, { buttons: 1, clientX: (fromX + toX) / 2, pointerId: 1 });
+  fireEvent.pointerMove(target, { buttons: 1, clientX: toX, pointerId: 1 });
   fireEvent.pointerUp(target, { clientX: toX, pointerId: 1 });
 }
 
@@ -146,9 +146,45 @@ describe("Timeline", () => {
     expect(total()).toBe(" / 0:25.00");
     await userEvent.click(screen.getByRole("button", { name: "Undo" }));
     fireEvent.pointerDown(handle, { button: 0, clientX: 30 * PPS, pointerId: 1 });
-    fireEvent.pointerMove(handle, { clientX: 25.1 * PPS, pointerId: 1, altKey: true });
+    fireEvent.pointerMove(handle, { buttons: 1, clientX: 25.1 * PPS, pointerId: 1, altKey: true });
     fireEvent.pointerUp(handle, { clientX: 25.1 * PPS, pointerId: 1 });
     expect(total()).toBe(" / 0:25.10");
+  });
+
+  it("Escape cancels a trim drag: the edit and the playhead go back, nothing to undo, the selection stays", async () => {
+    await open();
+    const handle = screen.getByRole("slider", { name: "End of segment 1" });
+    fireEvent.pointerDown(handle, { button: 0, clientX: 30 * PPS, pointerId: 1 });
+    fireEvent.pointerMove(handle, { buttons: 1, clientX: 20 * PPS, pointerId: 1 });
+    expect(total()).toBe(" / 0:20.00");
+    fireEvent.keyDown(handle, { key: "Escape" });
+    expect(total()).toBe(" / 0:30.00");
+    expect(screen.getByTestId("editor-time")).toHaveTextContent("0:00.00");
+    expect(screen.getByRole("button", { name: "Undo" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /^Segment 1:/ })).toHaveAttribute("aria-pressed", "true");
+    // the pointer no longer trims
+    fireEvent.pointerMove(handle, { buttons: 1, clientX: 10 * PPS, pointerId: 1 });
+    fireEvent.pointerUp(handle, { clientX: 10 * PPS, pointerId: 1 });
+    expect(total()).toBe(" / 0:30.00");
+  });
+
+  it("a drag whose release was missed (capture lost, or a move with no button) ends like a release", async () => {
+    await open(threeSegments);
+    const handle = screen.getByRole("slider", { name: "End of segment 1" });
+    fireEvent.pointerDown(handle, { button: 0, clientX: 10 * PPS, pointerId: 1 });
+    fireEvent.pointerMove(handle, { buttons: 1, clientX: 8 * PPS, pointerId: 1 });
+    fireEvent(handle, new PointerEvent("lostpointercapture", { bubbles: true, pointerId: 1 }));
+    expect(total()).toBe(" / 0:28.00");
+    // hovering afterwards changes nothing
+    fireEvent.pointerMove(handle, { buttons: 0, clientX: 5 * PPS, pointerId: 1 });
+    expect(total()).toBe(" / 0:28.00");
+    // the next drag is its own undo step
+    fireEvent.pointerDown(handle, { button: 0, clientX: 8 * PPS, pointerId: 1 });
+    fireEvent.pointerMove(handle, { buttons: 1, clientX: 7 * PPS, pointerId: 1 });
+    fireEvent.pointerMove(handle, { buttons: 0, clientX: 6 * PPS, pointerId: 1 }); // the release was missed
+    expect(total()).toBe(" / 0:27.00");
+    await userEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(total()).toBe(" / 0:28.00");
   });
 
   it("nudges a handle by a frame with the arrow keys (not the playhead), one undo step per key run", async () => {
