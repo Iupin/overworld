@@ -1910,3 +1910,13 @@ run found:
   innermost one mounted, 150 ms after the toast appears, and a region that becomes innermost
   later does not repeat an old message. The visible toast is no longer a status itself (it would
   be heard twice where there is no modal).
+- **Every clip media URL carries the file's version** (`src/lib/clipUrls.ts`): the thumbnail,
+  the Player's video (`?v=<size>-<length>-<remix counter>`), the card's hover preview and the
+  Editor's video (versioned on the frontend from the library's clip; `EditorMedia` is
+  unchanged). A replacing export leaves new bytes at the original's path, and the webview's
+  media cache may serve data it holds for an unchanged URL. A mix change now also records the
+  rewritten file's size in the library, so the version changes across Player openings after a
+  remix too (a remix back to an earlier selection can give the earlier size again; its bytes
+  are then the same mix).
+- **No modification time in the version:** `Clip` carries none (the shared types are frozen),
+  so a rewrite that keeps both the size and the length would keep its URL. Left as noted.

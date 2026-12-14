@@ -718,3 +718,22 @@ gain).
   keys between segments; the invisible toast after Back or an export; the duplicate Discard;
   double-click on the Zoom lane with a real pointer; stale thumbnails after a replace.
 - **Owner rows** E1–E6 and H1 in `docs/manual-checklist.md`.
+
+## 2026-12-14 — Clip editor: final review fixes (on `shell`)
+
+- **Media URLs (I-1):** one helper versions the thumbnail, the Player's video, the card's hover
+  preview and the Editor's video with `?v=<size>-<length>`; a remix records the new file size.
+- **Cancel by ticket (M-1, M-2):** `editor_export(..., ticket)` / `editor_cancel_export(ticket)`;
+  a cancel before the start, during the render or just before finishing stops that export, a
+  stale cancel never touches a later one; the dialog sends one cancel, with no timer, and says
+  until when Cancel works. Ignored ffmpeg tests drive the editor's export for each case.
+- **Watchdog (M-3–M-5):** the input is opened 3 s before the first cut (new ignored test: a late
+  first cut between key frames, frame-exact with audio in sync); per-job limits: no output for
+  max(10 min, 4 s per source second decoded ahead), CPU floor 100 ms per 5 s, runaway cap at
+  expected × 1.5 + 10 s.
+- **Folder move (M-6):** `[export-folder-moving]` with its own dialog title.
+- **Screen readers (M-7):** polite live regions inside the Player and the editor's dialogs (and
+  the Library's); the toast is announced through the innermost.
+- **M-9:** no mtime on `Clip`; noted. Owner row E7 added; README notes drives without a Recycle Bin.
+- The app was not launched in this round (the owner may be playing); everything was checked by
+  unit tests and the bundled ffmpeg on synthetic clips.
