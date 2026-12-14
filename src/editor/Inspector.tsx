@@ -6,7 +6,7 @@
 // Slider drags are one undo step each (gesture, closed on release).
 
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { useEffect, useRef, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import { trackDrag } from "./drag";
 import { TrashIcon } from "../components/Icons";
 import { formatSpeed, formatTime } from "./format";
@@ -22,8 +22,9 @@ const fillOf = (v: number, min: number, max: number) => ({ "--fill": `${((v - mi
 
 export default function Inspector({ media }: { media: EditorClipInfo }) {
   const selection = useEditorState(selectSelection);
+  const box = useScrollCue();
   return (
-    <aside className="ow-editor-inspector" aria-label="Inspector">
+    <aside ref={box} className="ow-editor-inspector" aria-label="Inspector">
       {selection.kind === "segment" ? (
         <SegmentPanel id={selection.id} />
       ) : selection.kind === "keyframe" ? (
@@ -33,6 +34,34 @@ export default function Inspector({ media }: { media: EditorClipInfo }) {
       )}
     </aside>
   );
+}
+
+/**
+ * Marks a scrolling box with `data-more-above` / `data-more-below` while there is more to see
+ * that way (the CSS fades that edge), so a short window shows the inspector goes on.
+ */
+function useScrollCue() {
+  const ref = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const update = () => {
+      el.toggleAttribute("data-more-above", el.scrollTop > 1);
+      el.toggleAttribute("data-more-below", el.scrollTop + el.clientHeight < el.scrollHeight - 1);
+    };
+    update();
+    el.addEventListener("scroll", update, { passive: true });
+    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(update) : null;
+    ro?.observe(el);
+    const mo = typeof MutationObserver === "function" ? new MutationObserver(update) : null;
+    mo?.observe(el, { childList: true, subtree: true });
+    return () => {
+      el.removeEventListener("scroll", update);
+      ro?.disconnect();
+      mo?.disconnect();
+    };
+  }, []);
+  return ref;
 }
 
 function useEndGesture() {

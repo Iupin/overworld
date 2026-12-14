@@ -1,8 +1,10 @@
 // A short toast for what the Editor did once it is gone (an export finished, the edit was kept
-// as a draft). Shown by the Library; goes away by itself. Styled like the app's toasts, at the
-// bottom centre so it never covers them.
+// as a draft). Shown by the Library; goes away by itself, its time running only while the
+// window is shown (one finished in the tray is still there to see). Styled like the app's
+// toasts, at the bottom centre so it never covers them.
 
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
+import { useDocumentVisible } from "../lib/visibility";
 import { CheckIcon, CloseIcon, InfoIcon } from "../components/Icons";
 
 export interface EditorToastMessage {
@@ -15,11 +17,19 @@ export interface EditorToastMessage {
 export const EDITOR_TOAST_MS = 5000;
 
 export default function EditorToast({ toast, onDone }: { toast: EditorToastMessage | null; onDone: (id: number) => void }) {
+  const visible = useDocumentVisible();
+  const left = useRef({ id: -1, ms: EDITOR_TOAST_MS });
   useEffect(() => {
     if (!toast) return;
-    const timer = window.setTimeout(() => onDone(toast.id), EDITOR_TOAST_MS);
-    return () => window.clearTimeout(timer);
-  }, [toast, onDone]);
+    if (left.current.id !== toast.id) left.current = { id: toast.id, ms: EDITOR_TOAST_MS };
+    if (!visible) return;
+    const started = Date.now();
+    const timer = window.setTimeout(() => onDone(toast.id), left.current.ms);
+    return () => {
+      window.clearTimeout(timer);
+      left.current.ms = Math.max(0, left.current.ms - (Date.now() - started));
+    };
+  }, [toast, onDone, visible]);
 
   if (!toast) return null;
   return (

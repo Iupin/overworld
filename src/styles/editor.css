@@ -167,6 +167,24 @@
   overflow-y: auto;
   padding: 2px;
 }
+/* More above or below: that edge fades out, and the scrollbar stays visible. */
+.ow-editor-inspector[data-more-below] {
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 36px), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 36px), transparent);
+}
+.ow-editor-inspector[data-more-above] {
+  -webkit-mask-image: linear-gradient(to top, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to top, #000 calc(100% - 28px), transparent);
+}
+.ow-editor-inspector[data-more-above][data-more-below] {
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 28px, #000 calc(100% - 36px), transparent);
+  mask-image: linear-gradient(to bottom, transparent, #000 28px, #000 calc(100% - 36px), transparent);
+}
+.ow-editor-inspector[data-more-above],
+.ow-editor-inspector[data-more-below] {
+  scrollbar-width: thin;
+  scrollbar-gutter: stable;
+}
 .ow-editor-speeds {
   display: flex;
   flex-wrap: wrap;
@@ -325,15 +343,18 @@
   gap: var(--ow-space-2);
   min-width: 0;
 }
-.ow-tl-head-audio.is-off .ow-tl-head-label,
-.ow-tl-head-audio.is-off .ow-tl-db,
+/* A left-out track: its text in the muted colour at full strength (real text keeps AA contrast
+   in every theme); only the slider, a control, is dimmed. */
+.ow-tl-head-audio.is-off .ow-tl-head-label {
+  color: var(--ow-text-muted);
+}
 .ow-tl-head-audio.is-off .ow-tl-gain {
   opacity: 0.5;
 }
 .ow-tl-db {
   margin-left: auto;
   font-variant-numeric: tabular-nums;
-  color: var(--ow-text-faint);
+  color: var(--ow-text-muted);
   white-space: nowrap;
 }
 .ow-tl-gain {
