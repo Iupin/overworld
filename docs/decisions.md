@@ -2449,3 +2449,61 @@ Design: `docs/superpowers/specs/2026-12-14-desktop-trim-screenshot-design.md`, s
 - **The export of the same clip** is refused by the backend (`refuse_if_exporting`) only when
   the export started first; the Editor cannot be opened during a trim, so the reverse order
   cannot happen through the UI.
+
+## Screenshot hotkey (2026-12-14)
+
+Design: `docs/superpowers/specs/2026-12-14-desktop-trim-screenshot-design.md`, section 3.
+
+### How it is built
+
+- **Two named hotkeys on one path.** `hotkey.rs` holds a slot per `HotkeyId` (`Clip`,
+  `Screenshot`) with the same parsing, registration, suspension (recording a new hotkey in
+  Settings suspends both) and status (`problem`, `screenshotProblem`). One Raw Input watcher
+  serves both mouse hotkeys. The same combination is refused in both directions
+  (`hotkeyClash`, the previous value kept). On a shared mouse button with different
+  modifiers (`Mouse4` and `Ctrl+Mouse4`) only the one whose modifiers are held, the one with
+  more of them, fires.
+- **What is captured** is decided on the hotkey's path from the engine's state
+  (`Engine::screenshot_target`): the recorded screen during desktop capture (filed under the
+  game a clip would be filed under), the game's window while a game is recorded (also while
+  paused in the background), else nothing. Nothing else runs on that path: the press is queued
+  with its time.
+- **Windows Graphics Capture in our process, one frame.** A free-threaded frame pool of one
+  buffer, the session without the capture border (`IsBorderRequired(false)`, refused silently
+  on Windows 10) and with the pointer only for a screen; the first frame is copied to memory
+  and the session closed. A window's frame is cropped to its client area (the game's picture,
+  as the recorder records it). The Direct3D device is made when the worker starts, so the
+  first press does not pay for it (measured on a test window: about 0.2 s once, then 17–19 ms
+  from the call to the frame in memory; a 3440x1440 screen 25–30 ms).
+- **Fallback:** when WGC is not available for the target (not supported, the item or session
+  cannot be made), FFmpeg takes one frame of the recorder's source (`gfxcapture` of the window
+  on Windows 11, `ddagrab` of the screen otherwise) as PNG into a temporary file. FFmpeg does
+  not exit by itself after a window's frame when the window does not change, so the file is
+  watched and FFmpeg stopped once it holds a whole picture (0.5–0.7 s). A capture that ran
+  but failed (window minimised or gone, no frame within 1.5 s) is reported, not retried with
+  FFmpeg.
+- **Off the hotkey's path, in order.** A capture thread and a writing thread with queues of 2
+  each; a press or frame that does not fit is dropped with a log line. Panics in either are
+  caught. Writing converts, encodes PNG (fast compression) and creates the file with
+  `create_new` (" (2)" … on a taken name), so nothing is overwritten.
+- **HDR.** On a screen in HDR mode the frame is taken as 16-bit float scRGB and mapped as
+  Windows shows SDR content there: the SDR white level (from `DisplayConfigGetDeviceInfo`,
+  200 nits if unknown) becomes white, everything below keeps its exact tone, the sRGB curve is
+  applied. Brighter highlights are scaled down on their brightest channel, so they become
+  white without changing hue.
+- **Not library items.** Rescans only look at `.mp4` files directly in game folders, so
+  `Screenshots` folders are ignored (tested). Moving the clips folder takes folders that hold
+  clips or a `Screenshots` folder with pictures, so screenshots of games without clips move
+  too. A screenshot is refused (with a message) while the clips folder is being moved.
+
+### Deferred / known limits
+
+- **HDR highlights are clipped to white** rather than tone-mapped; an HDR picture format (JXR,
+  or PNG with HDR metadata) is not offered. Not checked on a real HDR screen by the agent.
+- **The FFmpeg fallback's picture** is whatever FFmpeg's `hwdownload,format=bgra` gives; on an
+  HDR screen it is not converted with the SDR white level.
+- **A window that changes its client area while captured** (a resize at that moment) may be
+  cropped to the old size; the whole frame is kept when the rectangles do not fit.
+- **Dropped presses** give no feedback besides the log (a burst of presses during a slow
+  write); each press that is served gets its own sound and card.
+- **Screenshots are not shown in the app** (no gallery); Show in folder opens Explorer.

@@ -209,6 +209,27 @@ ignored by default) and headless Chromium opening and seeking trimmed sample fil
 | T5 | Open the clip's file in another player (so it is in use) and trim it in Overworld | A clear error that the clip could not be replaced; the clip plays as before; no `.overworld-trim-….tmp.mp4` left in the folder | NOT RUN — for the owner (unit-tested with a locked file) |
 | T6 | While a game is recorded, trim an older clip | The game and recording continue smoothly; the trim finishes | NOT RUN — for the owner |
 
+## Screenshot hotkey (2026-12-14)
+
+Design: `docs/superpowers/specs/2026-12-14-desktop-trim-screenshot-design.md`, section 3.
+The agent could not run the app (the installed Overworld was running), so nothing below was
+seen in the app. Covered by unit tests, and by ignored tests that captured a test window of
+their own through Windows Graphics Capture (320x200 PNG, about 17–19 ms a frame after the
+first), the primary screen (about 25–30 ms) and the FFmpeg fallback (about 0.5–0.7 s), on an
+SDR screen.
+
+| # | Step | Expected | Result |
+|---|------|----------|--------|
+| S1 | Settings, Hotkey: set a screenshot hotkey (a key), then try to give it the save hotkey's combination, then give the save hotkey the screenshot hotkey's combination; finally clear it with its button | Empty ("Not set") at first; each clash is refused with "<combination> is already the … hotkey. Choose a different combination for the … hotkey." and the old value stays; clearing empties it and the key no longer takes screenshots | NOT RUN — for the owner (component and unit tests only) |
+| S2 | A real game in **windowed** mode: press the screenshot hotkey | Chime and "Screenshot saved" card over the game; `<clips folder>\<game>\Screenshots\<game> <date> <time>.png` at the game's full resolution, only the game's picture (no title bar, no pointer, no yellow border); the game does not hitch; the recording continues | NOT RUN — for the owner |
+| S3 | The same game **borderless** and in **exclusive full screen** | As S2 (in exclusive full screen the notification comes instead of the card, as for clips); the picture is the game, not black | NOT RUN — for the owner |
+| S4 | Whole desktop recording on (no game): press the screenshot hotkey | The recorded screen at its full resolution, with the pointer, in `Desktop\Screenshots`; a notification "Screenshot saved — Desktop"; in the window "Screenshot saved" with **Show in folder** selecting the file | NOT RUN — for the owner |
+| S5 | **HDR** on in Windows, a game in HDR and one in SDR: take screenshots | Neither looks washed out or too dark compared with the screen; HDR highlights may be white (documented) | NOT RUN — for the owner (no HDR screen here) |
+| S6 | **Two monitors**: the game on the second screen, then desktop recording of the second screen | The game's window / the second screen is captured, not the first | NOT RUN — for the owner (unit tests: target selection) |
+| S7 | A **mouse thumb button** as the screenshot hotkey (and another as the save hotkey) | Each button does its own job; with `Mouse4` and `Ctrl+Mouse4` both set, Ctrl+thumb takes only the one with Ctrl | NOT RUN — for the owner (unit tests: dispatch) |
+| S8 | Press the screenshot hotkey with nothing recorded; then press it fast five times during a game | First: no sound, only "Nothing is being recorded" in the window. Then: some screenshots (each a separate file), no crash; any dropped press is in the log | NOT RUN — for the owner |
+| S9 | Move the clips folder (Settings, Storage, answer yes) after taking screenshots, also for a game without clips | The `Screenshots` folders move with the games; Rescan does not list the pictures as clips | NOT RUN — for the owner (unit tests) |
+
 ## Platform and hardware
 
 | # | Step | Expected | Result |

@@ -308,6 +308,27 @@ If recording stops because of an error while a game is running (for example ffmp
 failing), a notification titled **Recording stopped** says why. It is shown once, not again
 while the problem lasts. The header shows the same message.
 
+### Taking a screenshot
+
+Set a **Screenshot hotkey** in Settings, **Hotkey** (under the save hotkey; it is empty, so
+off, until you set one, and the button next to it clears it). It works like the save hotkey:
+a key combination or a mouse thumb or middle button, and it cannot be the same as the save
+hotkey. Pressing it saves a picture of what is being recorded at that moment, at full
+resolution: the game's window while a game is recorded (without the mouse pointer), or the
+recorded screen while the whole desktop is recorded (with the pointer). The picture is a PNG
+in a `Screenshots` folder in the game's clips folder, named like clips
+(`<clips folder>\<Game>\Screenshots\<Game> YYYY-MM-DD HH-mm-ss.png`), and never replaces
+another file. The same sound and card over the game as for a clip tell you it worked
+("Screenshot saved", or "Screenshot not saved" and why); in the window a "Screenshot saved"
+note has **Show in folder**. When nothing is being recorded, the window only notes "Nothing is
+being recorded".
+
+Overworld takes the picture itself through Windows' screen capture, in its own process; it
+never touches the game. On a screen in HDR mode the picture is made as Windows shows normal
+(SDR) content there, using your "SDR content brightness": the game's ordinary colours look
+right, and HDR highlights brighter than that become white. Screenshots are not part of the
+library (a rescan does not add them); moving the clips folder takes them along.
+
 ### The library
 
 The **Library** shows your clips as a grid with a thumbnail, name, game, date, duration and
@@ -501,6 +522,7 @@ name in that file.
 |---|---|---|---|
 | Clips folder (`clipsDir`) | none, chosen at setup | a writable folder | Changing it asks whether to move existing clips. |
 | Save hotkey (`hotkey`) | `Ctrl+Shift+F8` | a key with Ctrl, Alt, Shift or Win; F1–F24 may be used alone; or a mouse button `Mouse4` (back thumb button), `Mouse5` (forward thumb button) or `MouseMiddle`, alone or after modifiers (`Ctrl+Mouse5`) | If a key combination is already in use, Settings says so and keeps the old one. A mouse button needs its modifiers held; others may be held too (`Mouse4` also saves while Shift is held to sprint). The button still does its usual job in the game or browser. |
+| Screenshot hotkey (`screenshotHotkey`) | none (off) | as the save hotkey, but not the same combination; `null` for none | See "Taking a screenshot". Refused combinations keep the previous one, as for the save hotkey. |
 | Clip length (`clipSeconds`) | 30 | 15–300 seconds | Applies at once, also during a game. |
 | Maximum height (`maxHeight`) | 1440 | 720, 1080, 1440, 2160 | Window capture only. Applies at once: changing it while a game is recorded restarts the recording, and the buffer starts again from then. |
 | Frame rate (`fps`) | 60 | 30, 60 | Applies at once: changing it while a game is recorded restarts the recording, and the buffer starts again from then. |
@@ -533,6 +555,8 @@ with the defaults for that session. A file that can be read but is damaged is ke
   `.overworld-clip-….tmp.mp4` exists in the game's folder (`.overworld-remix-….tmp.mp4` while
   a mix is changed, `.overworld-trim-….tmp.mp4` while a clip is trimmed). Such files left behind by a crash are deleted when Overworld starts.
   Clips of the whole desktop saved while no game was detected go to `<clips folder>\Desktop\`.
+- **Screenshots:** `<clips folder>\<Game>\Screenshots\<Game> YYYY-MM-DD HH-mm-ss.png`, named
+  like clips.
 - **App data:** `%LOCALAPPDATA%\app.overworld.clipper`, which holds:
   - `settings.json`: your settings;
   - `library.db`: the clip library (names, tags, mix choices);
