@@ -523,11 +523,17 @@ html[data-hero-layer="b"] .ow-hero-art > span[data-layer="b"] {
   flex: none;
 }
 
-/* "Whole desktop" and its screen picker, under Save clip. */
+/* The status and, to its right, "Whole desktop" with its screen picker. */
+.ow-status-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--ow-space-2) var(--ow-space-4);
+}
 .ow-desktop {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: flex-start;
   flex-wrap: wrap;
   gap: var(--ow-space-2);
   max-width: 440px;
@@ -557,7 +563,7 @@ html[data-hero-layer="b"] .ow-hero-art > span[data-layer="b"] {
 .ow-desktop-error {
   flex-basis: 100%;
   margin: 0;
-  text-align: right;
+  text-align: left;
   font-size: var(--ow-fs-xs);
 }
 
