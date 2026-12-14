@@ -80,3 +80,54 @@ export const ExportIcon = ({ size }: IconProps) => (
     <path d="M5 13.5V19a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 19 19v-5.5" />
   </Svg>
 );
+
+export const KeyframeIcon = ({ size }: IconProps) => (
+  <Svg size={size}>
+    <path d="m12 4 7 8-7 8-7-8z" />
+    <path d="M12 9v6M9 12h6" />
+  </Svg>
+);
+
+export const MagnetIcon = ({ size }: IconProps) => (
+  <Svg size={size}>
+    <path d="M6 4v8a6 6 0 0 0 12 0V4" />
+    <path d="M6 8h3M15 8h3" />
+    <path d="M9 4v8a3 3 0 0 0 6 0V4" />
+  </Svg>
+);
+
+export const ZoomInIcon = ({ size }: IconProps) => (
+  <Svg size={size}>
+    <circle cx="10.5" cy="10.5" r="6" />
+    <path d="m20 20-5-5M8 10.5h5M10.5 8v5" />
+  </Svg>
+);
+
+export const ZoomOutIcon = ({ size }: IconProps) => (
+  <Svg size={size}>
+    <circle cx="10.5" cy="10.5" r="6" />
+    <path d="m20 20-5-5M8 10.5h5" />
+  </Svg>
+);
+
+export const FitIcon = ({ size }: IconProps) => (
+  <Svg size={size}>
+    <path d="M4 12h16" />
+    <path d="m7 9-3 3 3 3M17 9l3 3-3 3" />
+    <path d="M4 5v2M20 5v2M4 17v2M20 17v2" />
+  </Svg>
+);
+
+export const FilmIcon = ({ size }: IconProps) => (
+  <Svg size={size}>
+    <rect x="3.5" y="5" width="17" height="14" rx="2" />
+    <path d="M7.5 5v14M16.5 5v14M3.5 9.5h4M3.5 14.5h4M16.5 9.5h4M16.5 14.5h4" />
+  </Svg>
+);
+
+export const ZoomFrameIcon = ({ size }: IconProps) => (
+  <Svg size={size}>
+    <rect x="3.5" y="5" width="17" height="14" rx="2" />
+    <rect x="9" y="9" width="8" height="6" rx="1" />
+  </Svg>
+);

@@ -1,0 +1,237 @@
+// Export: name the result, choose whether it replaces the original, see what will be made,
+// then follow the render (progress, time left, Cancel). The editor can't be changed meanwhile
+// (the dialog is modal). Success hands the clip to the owner; a failure shows the backend's
+// message here and leaves the project as it was; a cancel says nothing changed.
+
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { errorMessage } from "../lib/errors";
+import type { Clip } from "../types";
+import { cancelEditorExport, exportEdit, onEditorExportProgress } from "./api";
+import { Dialog } from "./Dialog";
+import { formatTime } from "./format";
+import { ExportIcon } from "./icons";
+import { selectProject, selectTotal, type EditorClipInfo, type EditorStore } from "./model/store";
+import { releasePreviewSource, restorePreviewSource } from "./preview/release";
+
+export interface ExportDialogProps {
+  clip: Clip;
+  media: EditorClipInfo;
+  store: EditorStore;
+  /** Runs before the render starts (saves the draft so nothing is pending). */
+  beforeExport?: () => Promise<unknown>;
+  onClose: () => void;
+  onExported: (clip: Clip, result: { replaced: boolean }) => void;
+}
+
+type Phase = "form" | "running" | "cancelling";
+
+export const editedName = (name: string) => `${name} (edited)`;
+
+/** "about 12 s left", "about 3 min left"; null when unknown. */
+export function formatEta(etaS: number | null): string | null {
+  if (etaS === null || !Number.isFinite(etaS) || etaS < 0) return null;
+  if (etaS < 1) return "almost done";
+  if (etaS < 60) return `about ${Math.ceil(etaS)} s left`;
+  return `about ${Math.round(etaS / 60)} min left`;
+}
+
+/** Another export is running (the backend allows one at a time). */
+function isBusy(e: unknown): boolean {
+  const kind = typeof e === "object" && e !== null && "kind" in e ? String((e as { kind: unknown }).kind) : "";
+  return kind === "exportInProgress" || kind === "busy" || /another export|already (running|exporting)|in progress/i.test(errorMessage(e));
+}
+
+export default function ExportDialog({ clip, media, store, beforeExport, onClose, onExported }: ExportDialogProps) {
+  const [name, setName] = useState(() => editedName(clip.name));
+  const [touched, setTouched] = useState(false);
+  const [replace, setReplace] = useState(false);
+  const [phase, setPhase] = useState<Phase>("form");
+  const [error, setError] = useState<{ title: string; message: string } | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const [progress, setProgress] = useState<{ fraction: number; etaS: number | null } | null>(null);
+  const [invalid, setInvalid] = useState(false);
+  const cancelled = useRef(false);
+  const mounted = useRef(true);
+  const nameRef = useRef<HTMLInputElement>(null);
+  useEffect(
+    () => () => {
+      mounted.current = false;
+    },
+    [],
+  );
+
+  const state = store.getState();
+  const total = selectTotal(state);
+  const project = selectProject(state);
+  const included = media.tracks.filter((t) => project.audio.find((a) => a.index === t.index)?.included ?? true);
+
+  function onReplace(on: boolean) {
+    setReplace(on);
+    if (!touched) setName(on ? clip.name : editedName(clip.name));
+  }
+
+  async function start(e?: FormEvent) {
+    e?.preventDefault();
+    const trimmed = name.trim();
+    if (!trimmed) {
+      setInvalid(true);
+      nameRef.current?.focus();
+      return;
+    }
+    setInvalid(false);
+    setError(null);
+    setNote(null);
+    setProgress(null);
+    setPhase("running");
+    cancelled.current = false;
+    let unlisten: (() => void) | null = null;
+    try {
+      unlisten = await onEditorExportProgress((p) => {
+        if (p.clipId === clip.id && mounted.current) setProgress({ fraction: p.fraction, etaS: p.etaS });
+      }).catch(() => null);
+      await beforeExport?.();
+      // Replacing: the preview lets go of the original so it can go to the Recycle Bin.
+      if (replace) releasePreviewSource(store);
+      const result = await exportEdit(selectProject(store.getState()), trimmed, replace);
+      if (!mounted.current) return;
+      onExported(result, { replaced: replace });
+    } catch (err) {
+      if (replace) restorePreviewSource(store);
+      if (!mounted.current) return;
+      if (cancelled.current) setNote("Export cancelled. Nothing was changed.");
+      else if (isBusy(err))
+        setError({ title: "Another export is running", message: `${errorMessage(err)} Wait for it to finish, then try again.` });
+      else setError({ title: "The export failed", message: errorMessage(err) });
+      setPhase("form");
+    } finally {
+      unlisten?.();
+    }
+  }
+
+  function cancel() {
+    cancelled.current = true;
+    setPhase("cancelling");
+    cancelEditorExport().catch((err) => {
+      if (mounted.current) setError({ title: "Could not cancel", message: errorMessage(err) });
+    });
+  }
+
+  const running = phase !== "form";
+  const percent = Math.round(Math.min(Math.max(progress?.fraction ?? 0, 0), 1) * 100);
+  const eta = formatEta(progress?.etaS ?? null);
+
+  return (
+    <Dialog labelledBy="ow-export-title" onEscape={running ? undefined : onClose} className="ow-export">
+      <h3 id="ow-export-title" className="ow-editor-dialog-title">
+        <ExportIcon size={18} />
+        Export the edit
+      </h3>
+      <form className="ow-export-form" onSubmit={(ev) => void start(ev)} noValidate>
+        <label className="ow-export-field">
+          <span className="ow-export-label">Name</span>
+          <input
+            ref={nameRef}
+            className="ow-input"
+            value={name}
+            disabled={running}
+            data-autofocus
+            aria-invalid={invalid}
+            aria-describedby={invalid ? "ow-export-name-error" : undefined}
+            onChange={(ev) => {
+              setName(ev.target.value);
+              setTouched(true);
+              setInvalid(!ev.target.value.trim());
+            }}
+          />
+        </label>
+        {invalid && (
+          <p id="ow-export-name-error" className="ow-export-invalid" role="alert">
+            Enter a name for the clip.
+          </p>
+        )}
+
+        <label className="ow-export-switch">
+          <input
+            type="checkbox"
+            role="switch"
+            className="ow-switch"
+            checked={replace}
+            disabled={running}
+            onChange={(ev) => onReplace(ev.target.checked)}
+          />
+          <span>Replace the original clip</span>
+        </label>
+        {replace && (
+          <p className="ow-export-warning">
+            The original file is moved to the Recycle Bin once the export has succeeded. Until then it stays as it is.
+          </p>
+        )}
+
+        <dl className="ow-facts-compact ow-export-summary">
+          <dt>New length</dt>
+          <dd>
+            {formatTime(total)}
+            <span className="ow-editor-was"> (was {formatTime(media.durationS)})</span>
+          </dd>
+          <dt>Audio</dt>
+          <dd>
+            {media.tracks.length === 0
+              ? "None (video only)"
+              : included.length === 0
+                ? "No tracks (video only)"
+                : included.map((t) => t.label).join(", ")}
+          </dd>
+          <dt>Tags</dt>
+          <dd>{clip.tags.length > 0 ? `Kept: ${clip.tags.join(", ")}` : "Tags are kept"}</dd>
+        </dl>
+
+        {running && (
+          <div className="ow-export-progress">
+            <div
+              className="ow-export-bar"
+              role="progressbar"
+              aria-label="Export progress"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={percent}
+            >
+              <div className="ow-export-bar-fill" style={{ transform: `scaleX(${percent / 100})` }} />
+            </div>
+            <p className="ow-export-status" role="status">
+              {phase === "cancelling" ? "Cancelling…" : progress ? `${percent}%${eta ? ` · ${eta}` : ""}` : "Starting…"}
+            </p>
+          </div>
+        )}
+
+        {error && (
+          <div className="ow-export-error" role="alert">
+            <strong>{error.title}</strong>
+            <span>{error.message}</span>
+          </div>
+        )}
+        {note && (
+          <p className="ow-export-note" role="status">
+            {note}
+          </p>
+        )}
+
+        <div className="ow-editor-dialog-actions">
+          {running ? (
+            <button type="button" className="ow-button" disabled={phase === "cancelling"} onClick={cancel}>
+              Cancel export
+            </button>
+          ) : (
+            <>
+              <button type="button" className="ow-button" onClick={onClose}>
+                Cancel
+              </button>
+              <button type="submit" className="ow-button ow-button-primary" disabled={!name.trim()}>
+                {replace ? "Export and replace" : "Export"}
+              </button>
+            </>
+          )}
+        </div>
+      </form>
+    </Dialog>
+  );
+}

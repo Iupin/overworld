@@ -4,20 +4,19 @@
 // draft, autosaves changes as a draft and frees the media (editor_close) when it goes.
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { BackIcon } from "../components/Icons";
+import { BackIcon, CloseIcon } from "../components/Icons";
 import { errorMessage } from "../lib/errors";
 import type { Clip } from "../types";
-import { closeEditor, openEditor } from "./api";
-import { formatTime } from "./format";
-import { ExportIcon, RedoIcon, UndoIcon } from "./icons";
+import { openEditor } from "./api";
+import { ConfirmDialog } from "./Dialog";
+import ExportDialog from "./ExportDialog";
+import { ExportIcon } from "./icons";
 import Inspector from "./Inspector";
 import { normalizeProject } from "./model/project";
+import { editorSessions } from "./model/session";
 import {
   createEditorStore,
-  selectCanRedo,
-  selectCanUndo,
   selectProject,
-  selectTotal,
   selectUnchanged,
   type EditorClipInfo,
   type EditorStore,
@@ -25,6 +24,7 @@ import {
 import { useDraftAutosave } from "./model/useDraftAutosave";
 import { EditorProvider, useEditorDispatch, useEditorState, useEditorStore } from "./model/useEditor";
 import EditorPreview from "./preview/EditorPreview";
+import PreviewZoomEditor from "./PreviewZoomEditor";
 import Timeline from "./Timeline";
 import Transport from "./Transport";
 import type { EditProject } from "./types";
@@ -34,19 +34,23 @@ import "../styles/editor.css";
 export interface EditorCloseResult {
   /** The edit is kept as a draft (it differs from the clip); the owner may say so. */
   draftKept: boolean;
+  /** The user left although the edit could not be saved as a draft: why (for a notice). */
+  saveError?: string;
 }
 
 export interface EditorProps {
   clip: Clip;
   /** Back: the owner shows the Player again. */
   onClose: (result: EditorCloseResult) => void;
-  /** Export was pressed (only when something changed). Part 2: the export dialog. */
+  /** Replaces the built-in export dialog (Export pressed, only when something changed). */
   onExport?: (project: EditProject, store: EditorStore) => void;
+  /** An export succeeded: the new clip (or the replaced original, same id). The draft is gone. */
+  onExported?: (clip: Clip, result: { replaced: boolean }) => void;
 }
 
 type Loaded = { media: EditorClipInfo; store: EditorStore; openedWithDraft: boolean };
 
-export default function Editor({ clip, onClose, onExport }: EditorProps) {
+export default function Editor({ clip, onClose, onExport, onExported }: EditorProps) {
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
@@ -61,7 +65,8 @@ export default function Editor({ clip, onClose, onExport }: EditorProps) {
     setError(null);
     openEditor(clip.id).then(
       (media) => {
-        if (cancelled) return;
+        // Left while preparing: free what was prepared (unless another editor holds it).
+        if (cancelled) return editorSessions.closeIfUnused(clip.id);
         const { project: draft, ...info } = media;
         const project = normalizeProject(draft, media);
         setLoaded({ media: info, store: createEditorStore(info, project), openedWithDraft: draft !== null });
@@ -73,20 +78,33 @@ export default function Editor({ clip, onClose, onExport }: EditorProps) {
     };
   }, [clip.id, attempt]);
 
-  // The cached preview media goes with the editor.
-  useEffect(() => () => void closeEditor(clip.id).catch(() => {}), [clip.id]);
-
   const [saveError, setSaveError] = useState<string | null>(null);
-  const autosave = useDraftAutosave(loaded?.store ?? null, loaded?.openedWithDraft ?? false, (e) =>
-    setSaveError(errorMessage(e)),
-  );
+  // Back found that the edit could not be saved: the user stays or leaves without it.
+  const [leaveError, setLeaveError] = useState<string | null>(null);
+  const finalSave = useRef<Promise<unknown> | null>(null);
+  const autosave = useDraftAutosave(loaded?.store ?? null, loaded?.openedWithDraft ?? false, {
+    onError: (e) => setSaveError(errorMessage(e)),
+    onSaved: () => setSaveError(null),
+    onUnmount: (p) => (finalSave.current = p),
+  });
   useEditorShortcuts(loaded?.store ?? null);
+
+  // The cached preview media goes with the editor, after the final draft save (declared after
+  // the autosave hook, so that save has started when this cleanup runs).
+  useEffect(() => {
+    const session = editorSessions.begin(clip.id);
+    return () => session.endAfter(finalSave.current ?? Promise.resolve());
+  }, [clip.id]);
 
   const leave = useCallback(async () => {
     const store = loaded?.store;
     const a = autosave.current;
-    if (a) await a.flush();
+    const saved = a ? await a.flush() : ({ ok: true } as const);
     const unchanged = store ? selectUnchanged(store.getState()) : true;
+    if (!saved.ok && !unchanged) {
+      setLeaveError(errorMessage(saved.error));
+      return;
+    }
     onClose({ draftKept: !unchanged && (a?.hasDraft() ?? false) });
   }, [loaded, autosave, onClose]);
 
@@ -94,11 +112,37 @@ export default function Editor({ clip, onClose, onExport }: EditorProps) {
     <div ref={rootRef} className="ow-editor" role="region" aria-label={`Editing ${clip.name}`} tabIndex={-1}>
       {loaded ? (
         <EditorProvider store={loaded.store}>
-          <Workspace clip={clip} media={loaded.media} onBack={() => void leave()} onExport={onExport} />
-          {saveError && (
-            <p className="ow-error ow-editor-save-error" role="alert">
-              Could not keep the draft: {saveError}
-            </p>
+          <Workspace
+            clip={clip}
+            media={loaded.media}
+            openedWithDraft={loaded.openedWithDraft}
+            onBack={() => void leave()}
+            onExport={onExport}
+            onExported={onExported}
+            beforeExport={async () => autosave.current?.flush()}
+          />
+          {leaveError ? (
+            <div className="ow-confirm ow-confirm-danger ow-editor-save-error" role="alert">
+              <span>Your edit could not be saved as a draft: {leaveError}</span>
+              <div className="ow-row">
+                <button type="button" className="ow-button ow-button-small" onClick={() => setLeaveError(null)}>
+                  Stay
+                </button>
+                <button
+                  type="button"
+                  className="ow-button ow-button-small ow-button-danger-fill"
+                  onClick={() => onClose({ draftKept: false, saveError: leaveError })}
+                >
+                  Leave without saving
+                </button>
+              </div>
+            </div>
+          ) : (
+            saveError && (
+              <p className="ow-error ow-editor-save-error" role="alert">
+                Could not keep the draft: {saveError}
+              </p>
+            )
           )}
         </EditorProvider>
       ) : (
@@ -149,54 +193,61 @@ function Header({ clip, onBack, children }: { clip: Clip; onBack: () => void; ch
 function Workspace({
   clip,
   media,
+  openedWithDraft,
   onBack,
   onExport,
+  onExported,
+  beforeExport,
 }: {
   clip: Clip;
   media: EditorClipInfo;
+  openedWithDraft: boolean;
   onBack: () => void;
   onExport?: EditorProps["onExport"];
+  onExported?: EditorProps["onExported"];
+  beforeExport: () => Promise<unknown>;
 }) {
   const dispatch = useEditorDispatch();
-  const canUndo = useEditorState(selectCanUndo);
-  const canRedo = useEditorState(selectCanRedo);
   const unchanged = useEditorState(selectUnchanged);
-  const project = useEditorState(selectProject);
-  const total = useEditorState(selectTotal);
   const store = useEditorStore();
+  const stageRef = useRef<HTMLDivElement>(null);
+  const [dialog, setDialog] = useState<"export" | "discard" | null>(null);
+  const [draftNotice, setDraftNotice] = useState(openedWithDraft);
+
+  function openExport() {
+    if (onExport) {
+      onExport(selectProject(store.getState()), store);
+      return;
+    }
+    dispatch({ type: "setPlaying", playing: false });
+    setDialog("export");
+  }
 
   return (
     <>
       <Header clip={clip} onBack={onBack}>
-        <span className="ow-editor-length" aria-live="polite">
-          {unchanged ? "No changes" : `New length ${formatTime(total)}`}
-        </span>
+        {draftNotice && !unchanged && (
+          <div className="ow-editor-draft" role="status">
+            <span>Draft restored</span>
+            <button type="button" className="ow-editor-draft-discard" onClick={() => setDialog("discard")}>
+              Discard changes
+            </button>
+            <button
+              type="button"
+              className="ow-icon-button ow-editor-draft-close"
+              aria-label="Dismiss"
+              onClick={() => setDraftNotice(false)}
+            >
+              <CloseIcon size={14} />
+            </button>
+          </div>
+        )}
         <div className="ow-editor-actions">
-          <button
-            type="button"
-            className="ow-icon-button"
-            aria-label="Undo"
-            data-tip="Undo (Ctrl+Z)"
-            disabled={!canUndo}
-            onClick={() => dispatch({ type: "undo" })}
-          >
-            <UndoIcon size={18} />
-          </button>
-          <button
-            type="button"
-            className="ow-icon-button"
-            aria-label="Redo"
-            data-tip="Redo (Ctrl+Y)"
-            disabled={!canRedo}
-            onClick={() => dispatch({ type: "redo" })}
-          >
-            <RedoIcon size={18} />
-          </button>
           <button
             type="button"
             className="ow-button ow-button-quiet"
             disabled={unchanged}
-            onClick={() => dispatch({ type: "reset" })}
+            onClick={() => setDialog("discard")}
           >
             Discard changes
           </button>
@@ -205,7 +256,7 @@ function Workspace({
             className="ow-button ow-button-primary"
             disabled={unchanged}
             data-tip={unchanged ? "Change something first" : undefined}
-            onClick={() => onExport?.(project, store)}
+            onClick={openExport}
           >
             <ExportIcon size={16} />
             Export
@@ -213,13 +264,38 @@ function Workspace({
         </div>
       </Header>
       <div className="ow-editor-body">
-        <div className="ow-editor-stage">
+        <div ref={stageRef} className="ow-editor-stage">
           <EditorPreview media={media} />
           <Transport />
+          <PreviewZoomEditor stage={stageRef} />
         </div>
         <Inspector media={media} />
       </div>
       <Timeline />
+      {dialog === "discard" && (
+        <ConfirmDialog
+          title="Discard your changes?"
+          body="The clip goes back to how it was recorded and the saved draft is removed. Undo can still bring the changes back while the editor is open."
+          confirmLabel="Discard changes"
+          cancelLabel="Keep editing"
+          onCancel={() => setDialog(null)}
+          onConfirm={() => {
+            setDialog(null);
+            setDraftNotice(false);
+            dispatch({ type: "reset" });
+          }}
+        />
+      )}
+      {dialog === "export" && (
+        <ExportDialog
+          clip={clip}
+          media={media}
+          store={store}
+          beforeExport={beforeExport}
+          onClose={() => setDialog(null)}
+          onExported={(result, how) => onExported?.(result, how)}
+        />
+      )}
     </>
   );
 }

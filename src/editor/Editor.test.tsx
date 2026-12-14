@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { Clip } from "../types";
 import type { EditorMedia, EditProject } from "./types";
@@ -117,6 +117,10 @@ describe("Editor", () => {
     fireEvent.keyDown(document, { key: "z", ctrlKey: true, shiftKey: true });
     expect(exportButton()).toBeEnabled();
     await userEvent.click(screen.getByRole("button", { name: "Discard changes" }));
+    const confirm = screen.getByRole("alertdialog", { name: "Discard your changes?" });
+    expect(exportButton()).toBeEnabled(); // nothing discarded until confirmed
+    await userEvent.click(within(confirm).getByRole("button", { name: "Discard changes" }));
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
     expect(exportButton()).toBeDisabled();
     fireEvent.keyDown(document, { key: "y", ctrlKey: true });
     expect(exportButton()).toBeDisabled(); // reset cleared redo
@@ -208,7 +212,52 @@ describe("Editor", () => {
     expect(saveEditorDraft).toHaveBeenCalledTimes(1);
     expect(vi.mocked(saveEditorDraft).mock.calls[0][0].segments).toHaveLength(2);
     unmount();
-    expect(closeEditor).toHaveBeenCalledWith(7);
+    await waitFor(() => expect(closeEditor).toHaveBeenCalledWith(7));
+  });
+
+  it("does not leave silently when the draft cannot be saved: Stay keeps the edit, Leave says why", async () => {
+    vi.mocked(saveEditorDraft).mockRejectedValue({ kind: "io", message: "disk full" });
+    const onClose = vi.fn();
+    render(<Editor clip={clip} onClose={onClose} />);
+    await screen.findByRole("group", { name: "Playback" });
+    fireEvent.keyDown(document, { key: "End" });
+    fireEvent.keyDown(document, { key: "ArrowLeft", shiftKey: true });
+    fireEvent.keyDown(document, { key: "s" });
+    await userEvent.click(screen.getByRole("button", { name: "Back" }));
+    const alert = await screen.findByText(/Your edit could not be saved as a draft: disk full/);
+    expect(onClose).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Stay" }));
+    expect(alert).not.toBeInTheDocument();
+    expect(document.querySelectorAll("[data-segment]")).toHaveLength(2);
+    await userEvent.click(screen.getByRole("button", { name: "Back" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Leave without saving" }));
+    expect(onClose).toHaveBeenCalledWith({ draftKept: false, saveError: "disk full" });
+  });
+
+  it("clears the draft error once a later save succeeds", async () => {
+    vi.mocked(saveEditorDraft).mockRejectedValueOnce({ kind: "io", message: "disk full" });
+    const onClose = vi.fn();
+    render(<Editor clip={clip} onClose={onClose} />);
+    await screen.findByRole("group", { name: "Playback" });
+    fireEvent.keyDown(document, { key: "End" });
+    fireEvent.keyDown(document, { key: "ArrowLeft", shiftKey: true });
+    fireEvent.keyDown(document, { key: "s" });
+    // The autosave (after its delay) fails and says so.
+    expect(await screen.findByText(/Could not keep the draft: disk full/, undefined, { timeout: 3000 })).toBeInTheDocument();
+    // Back saves again, which works: the error goes and the draft is kept.
+    await userEvent.click(screen.getByRole("button", { name: "Back" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledWith({ draftKept: true }));
+    expect(screen.queryByText(/Could not keep the draft/)).not.toBeInTheDocument();
+  });
+
+  it("frees the media of an open that finishes after leaving", async () => {
+    let resolveOpen!: (m: EditorMedia) => void;
+    vi.mocked(openEditor).mockReturnValue(new Promise((r) => (resolveOpen = r)));
+    const { unmount } = render(<Editor clip={clip} onClose={() => {}} />);
+    unmount();
+    await waitFor(() => expect(closeEditor).toHaveBeenCalledTimes(1));
+    resolveOpen(media());
+    await waitFor(() => expect(closeEditor).toHaveBeenCalledTimes(2));
   });
 
   it("closes without a draft when nothing changed", async () => {

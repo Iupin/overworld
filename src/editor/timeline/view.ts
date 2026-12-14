@@ -1,0 +1,86 @@
+// The timeline's horizontal view: pixels per second and the time at the left edge, and the
+// maths of zooming, scrolling and keeping the playhead in sight. `width` is the lanes' visible
+// width in CSS pixels; times are timeline seconds.
+
+import { clamp } from "../model/constants";
+import { VIEW_MAX_PX_PER_S, VIEW_MIN_PX_PER_S, type TimelineView } from "../model/store";
+
+/** Room left after the end of the timeline when scrolled or fitted to the end. */
+export const END_PAD_PX = 24;
+/** The playhead turns the page when it comes this close to the right edge. */
+const FOLLOW_MARGIN_PX = 24;
+/** While dragging, the view scrolls when the pointer is within this of an edge... */
+const EDGE_ZONE_PX = 40;
+/** ...by up to this many pixels per frame. */
+const EDGE_MAX_STEP_PX = 22;
+
+export const xAtTime = (view: TimelineView, t: number) => (t - view.scrollS) * view.pxPerSecond;
+export const timeAtX = (view: TimelineView, x: number) => view.scrollS + x / view.pxPerSecond;
+
+/** The zoom that shows the whole timeline: also the furthest one can zoom out. */
+export function minPxPerSecond(total: number, width: number): number {
+  return clamp((width - END_PAD_PX) / Math.max(total, 0.1), VIEW_MIN_PX_PER_S, VIEW_MAX_PX_PER_S);
+}
+
+export const fitView = (total: number, width: number): TimelineView => ({
+  pxPerSecond: minPxPerSecond(total, width),
+  scrollS: 0,
+});
+
+export function maxScroll(total: number, width: number, pxPerSecond: number): number {
+  return Math.max(0, total - (width - END_PAD_PX) / pxPerSecond);
+}
+
+export function clampScroll(scrollS: number, total: number, width: number, pxPerSecond: number): number {
+  return clamp(scrollS, 0, maxScroll(total, width, pxPerSecond));
+}
+
+/** A new zoom keeping the time under `anchorX` where it is; bounded by the fit and the maximum. */
+export function zoomAround(
+  view: TimelineView,
+  pxPerSecond: number,
+  anchorX: number,
+  total: number,
+  width: number,
+): TimelineView {
+  const pps = clamp(pxPerSecond, minPxPerSecond(total, width), VIEW_MAX_PX_PER_S);
+  const anchor = timeAtX(view, anchorX);
+  return { pxPerSecond: pps, scrollS: clampScroll(anchor - anchorX / pps, total, width, pps) };
+}
+
+/**
+ * While playing: when the playhead nears the right edge (or is behind the view), the scroll
+ * that turns the page so it sits near the left; null when it is in view.
+ */
+export function followPlayhead(view: TimelineView, t: number, width: number, total: number): number | null {
+  const x = xAtTime(view, t);
+  if (x >= 0 && x <= width - FOLLOW_MARGIN_PX) return null;
+  const next = clampScroll(t - (width * 0.1) / view.pxPerSecond, total, width, view.pxPerSecond);
+  return next === view.scrollS ? null : next;
+}
+
+/** After a jump (Home, End, a step): the scroll that centres `t` when it is out of view, else null. */
+export function revealTime(view: TimelineView, t: number, width: number, total: number): number | null {
+  const x = xAtTime(view, t);
+  if (x >= 0 && x <= width - END_PAD_PX) return null;
+  const next = clampScroll(t - width / 2 / view.pxPerSecond, total, width, view.pxPerSecond);
+  return next === view.scrollS ? null : next;
+}
+
+/** Pixels to scroll this frame while dragging at `x`: negative near the left edge, positive near the right. */
+export function edgeScrollStep(x: number, width: number): number {
+  if (x < EDGE_ZONE_PX) return (-EDGE_MAX_STEP_PX * (EDGE_ZONE_PX - Math.max(x, 0))) / EDGE_ZONE_PX;
+  if (x > width - EDGE_ZONE_PX) return (EDGE_MAX_STEP_PX * (Math.min(x, width) - (width - EDGE_ZONE_PX))) / EDGE_ZONE_PX;
+  return 0;
+}
+
+/** The zoom slider runs 0..1 on a log scale between `min` and `max` px/s. */
+export function sliderFromPps(pps: number, min: number, max: number): number {
+  if (max <= min) return 0;
+  return clamp(Math.log(pps / min) / Math.log(max / min), 0, 1);
+}
+
+export function ppsFromSlider(v: number, min: number, max: number): number {
+  if (max <= min) return min;
+  return min * Math.pow(max / min, clamp(v, 0, 1));
+}

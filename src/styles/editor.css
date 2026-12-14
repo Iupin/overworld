@@ -187,47 +187,247 @@
   color: var(--ow-text-faint);
 }
 
-/* ---- Timeline region (placeholder: a scrub bar with the segments) ---- */
+/* ---- Timeline: toolbar, then a header column beside the ruler, lanes and scrollbar. Items
+   in the lanes sit at left 0 and are placed by transform (timeline/renderer.ts); canvases fill
+   their lane. Heads and lanes share heights (border included) so rows line up exactly. ---- */
 .ow-editor-timeline {
-  min-height: 120px;
-  padding: var(--ow-space-4);
+  --ow-tl-head-w: 200px;
+  --ow-tl-ruler-h: 26px;
+  --ow-tl-zoom-h: 30px;
+  --ow-tl-video-h: 58px;
+  --ow-tl-audio-h: 48px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--ow-space-1);
+  min-width: 0;
+  padding: var(--ow-space-2) var(--ow-space-3) var(--ow-space-2);
   border-radius: var(--ow-radius-lg);
   border: 1px solid var(--ow-hairline);
   background: var(--ow-glass-strong);
   box-shadow: var(--ow-glass-sheen);
+  user-select: none;
 }
-.ow-tl-scrub {
+
+.ow-tl-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 34px;
+  min-width: 0;
+}
+.ow-tl-toolbar .ow-icon-button {
+  width: 32px;
+  height: 32px;
+}
+.ow-tl-sep {
+  flex: none;
+  width: 1px;
+  height: 18px;
+  margin: 0 var(--ow-space-2);
+  background: var(--ow-hairline-strong);
+}
+.ow-tl-toggle[aria-pressed="true"] {
+  background: var(--ow-accent-soft);
+  color: var(--ow-accent);
+}
+.ow-tl-toggle[aria-pressed="true"]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ow-accent) 26%, transparent);
+  color: var(--ow-accent);
+}
+.ow-tl-length {
+  margin-left: auto;
+  padding: 0 var(--ow-space-3);
+  font-size: var(--ow-fs-xs);
+  color: var(--ow-text-muted);
+  white-space: nowrap;
+}
+.ow-tl-length strong {
+  margin-left: 4px;
+  color: var(--ow-text);
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.ow-tl-zoom {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.ow-tl-zoom-slider {
+  flex: none;
+  width: 128px;
+  min-width: 0;
+}
+
+.ow-tl {
+  display: grid;
+  grid-template-columns: var(--ow-tl-head-w) minmax(0, 1fr);
+  min-width: 0;
+}
+
+/* ---- header column ---- */
+.ow-tl-heads {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-right: 1px solid var(--ow-hairline);
+}
+.ow-tl-corner {
+  height: var(--ow-tl-ruler-h);
+  flex: none;
+  border-bottom: 1px solid var(--ow-hairline);
+}
+.ow-tl-head {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: var(--ow-space-2);
+  flex: none;
+  min-width: 0;
+  padding: 0 var(--ow-space-3) 0 var(--ow-space-1);
+  border-bottom: 1px solid var(--ow-hairline);
+  font-size: var(--ow-fs-xs);
+  color: var(--ow-text-muted);
+}
+.ow-tl-head > svg {
+  flex: none;
+  color: var(--ow-text-faint);
+}
+.ow-tl-head-zoom {
+  height: var(--ow-tl-zoom-h);
+}
+.ow-tl-head-video {
+  height: var(--ow-tl-video-h);
+}
+.ow-tl-head-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--ow-text);
+}
+.ow-tl-head-meta {
+  margin-left: auto;
+  color: var(--ow-text-faint);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ow-tl-head-audio {
+  height: var(--ow-tl-audio-h);
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  gap: 3px;
+}
+.ow-tl-head-row {
+  display: flex;
+  align-items: center;
+  gap: var(--ow-space-2);
+  min-width: 0;
+}
+.ow-tl-head-audio.is-off .ow-tl-head-label,
+.ow-tl-head-audio.is-off .ow-tl-db,
+.ow-tl-head-audio.is-off .ow-tl-gain {
+  opacity: 0.5;
+}
+.ow-tl-db {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  color: var(--ow-text-faint);
+  white-space: nowrap;
+}
+.ow-tl-gain {
+  width: 100%;
+  min-width: 0;
+  height: 16px;
+}
+/* A smaller switch for the lane headers. */
+.ow-switch.ow-tl-switch {
+  width: 30px;
+  height: 18px;
+}
+.ow-switch.ow-tl-switch::after,
+.ow-switch.ow-tl-switch:hover:not(:disabled)::after {
+  left: 3px;
+  width: 10px;
+  height: 10px;
+}
+.ow-switch.ow-tl-switch:checked::after,
+.ow-switch.ow-tl-switch:checked:hover:not(:disabled)::after {
+  left: 15px;
+}
+
+/* ---- ruler, lanes, scrollbar ---- */
+.ow-tl-main {
   position: relative;
   display: flex;
-  gap: 2px;
-  height: 56px;
-  cursor: pointer;
-  touch-action: none;
-  border-radius: var(--ow-radius-sm);
+  flex-direction: column;
+  min-width: 0;
 }
-.ow-tl-scrub:focus-visible {
-  outline: none;
-  box-shadow: var(--ow-focus-ring);
+.ow-tl-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
 }
-.ow-tl-scrub-segment {
+.ow-tl-ruler {
   position: relative;
-  flex-basis: 0;
-  min-width: 2px;
-  border-radius: var(--ow-radius-sm);
+  flex: none;
+  height: var(--ow-tl-ruler-h);
+  overflow: hidden;
+  border-bottom: 1px solid var(--ow-hairline);
+  cursor: col-resize;
+  touch-action: none;
+}
+.ow-tl-view {
+  position: relative;
+  overflow: hidden;
+  touch-action: none;
+}
+.ow-tl-lane {
+  box-sizing: border-box;
+  position: relative;
+  border-bottom: 1px solid var(--ow-hairline);
+}
+.ow-tl-lane-zoom {
+  height: var(--ow-tl-zoom-h);
+}
+.ow-tl-lane-video {
+  height: var(--ow-tl-video-h);
+}
+.ow-tl-lane-audio {
+  height: var(--ow-tl-audio-h);
+}
+.ow-tl-items {
+  position: absolute;
+  inset: 0;
+}
+
+/* Segment blocks: the filmstrip is drawn under them; they carry the outline and the badge. */
+.ow-tl-seg {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 0;
+  box-sizing: border-box;
+  border-radius: 6px;
   border: 1px solid var(--ow-accent-line);
-  background: var(--ow-accent-soft);
-  transition:
-    background-color var(--ow-dur-fast) linear,
-    border-color var(--ow-dur-fast) linear;
+  outline: none;
+  cursor: pointer;
+  transition: border-color var(--ow-dur-fast) linear, box-shadow var(--ow-dur-fast) linear;
 }
-.ow-tl-scrub-segment:hover {
-  background: color-mix(in srgb, var(--ow-accent) 26%, transparent);
+.ow-tl-seg:hover {
+  border-color: color-mix(in srgb, var(--ow-accent) 75%, transparent);
 }
-.ow-tl-scrub-segment.is-selected {
+.ow-tl-seg.is-selected {
   border-color: var(--ow-accent);
-  box-shadow: inset 0 0 0 1px var(--ow-accent);
+  box-shadow: inset 0 0 0 1px var(--ow-accent), 0 0 0 1px color-mix(in srgb, var(--ow-accent) 35%, transparent);
 }
-.ow-tl-scrub-speed {
+.ow-tl-seg:focus-visible {
+  box-shadow: inset 0 0 0 1px var(--ow-accent), var(--ow-focus-ring);
+}
+.ow-tl-badge {
   position: absolute;
   top: 4px;
   left: 6px;
@@ -237,18 +437,445 @@
   color: var(--ow-on-accent);
   font-size: var(--ow-fs-2xs);
   font-weight: 700;
+  line-height: 16px;
   font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  box-shadow: var(--ow-shadow-1);
 }
-.ow-tl-scrub-playhead {
+.ow-tl-seg.is-narrow .ow-tl-badge {
+  display: none;
+}
+
+/* Trim handles: inside the block at each edge (so neighbours' handles never overlap). */
+.ow-tl-handle {
   position: absolute;
-  top: -6px;
-  bottom: -6px;
+  top: 3px;
+  bottom: 3px;
+  left: 0;
+  width: 9px;
+  z-index: 2;
+  outline: none;
+  cursor: ew-resize;
+}
+.ow-tl-handle.is-end {
+  margin-left: -9px;
+}
+.ow-tl-handle::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 3px;
+  width: 3px;
+  height: 22px;
+  border-radius: 2px;
+  background: var(--ow-accent);
+  opacity: 0;
+  transform: translateY(-50%);
+  transition: opacity var(--ow-dur-fast) linear;
+}
+.ow-tl-seg-group:hover .ow-tl-handle::after,
+.ow-tl-handle.is-selected::after {
+  opacity: 0.85;
+}
+.ow-tl-handle:hover::after {
+  opacity: 1;
+  background: var(--ow-text);
+}
+.ow-tl-handle:focus-visible::after {
+  opacity: 1;
+  box-shadow: var(--ow-focus-ring);
+}
+
+/* Keyframe diamonds. */
+.ow-tl-kf {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  width: 18px;
+  height: 18px;
+  margin: -9px 0 0 -9px;
+  z-index: 2;
+  outline: none;
+  cursor: grab;
+}
+.ow-tl-kf::before {
+  content: "";
+  position: absolute;
+  inset: 4px;
+  border-radius: 2px;
+  border: 1.5px solid var(--ow-accent);
+  background: var(--ow-glass-solid);
+  transform: rotate(45deg);
+  transition: background-color var(--ow-dur-fast) linear;
+}
+.ow-tl-kf:hover::before {
+  background: var(--ow-accent-soft);
+}
+.ow-tl-kf.is-selected::before {
+  background: var(--ow-accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ow-accent) 30%, transparent);
+}
+.ow-tl-kf:focus-visible::before {
+  box-shadow: var(--ow-focus-ring);
+}
+.ow-tl-kf:active {
+  cursor: grabbing;
+}
+
+/* Omitted tracks are dimmed. */
+.ow-tl-lane-audio.is-off {
+  background: repeating-linear-gradient(
+    -45deg,
+    transparent 0 6px,
+    color-mix(in srgb, var(--ow-text) 3%, transparent) 6px 12px
+  );
+}
+
+/* Playhead: a line over the lanes and a grip in the ruler, placed at the same x. */
+.ow-tl-playhead {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
   width: 2px;
   margin-left: -1px;
-  border-radius: 1px;
+  z-index: 4;
   background: var(--ow-text);
-  box-shadow: 0 0 0 1px rgb(0 0 0 / 0.35);
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 0.3);
   pointer-events: none;
+}
+.ow-tl-playhead-head {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  width: 13px;
+  height: 15px;
+  margin-left: -6.5px;
+  z-index: 2;
+  background: var(--ow-text);
+  clip-path: polygon(0 0, 100% 0, 100% 55%, 50% 100%, 0 55%);
+  outline: none;
+  cursor: grab;
+}
+.ow-tl-playhead-head:focus-visible {
+  background: var(--ow-accent);
+}
+.ow-tl-snap {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 0;
+  z-index: 3;
+  border-left: 1px dashed var(--ow-accent);
+  pointer-events: none;
+}
+.ow-tl-snap[hidden] {
+  display: none;
+}
+
+.ow-tl-scrollbar {
+  position: relative;
+  flex: none;
+  height: 12px;
+  margin-top: 2px;
+  cursor: pointer;
+  touch-action: none;
+}
+.ow-tl-thumb {
+  position: absolute;
+  top: 3px;
+  left: 0;
+  height: 6px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--ow-text) 22%, transparent);
+  transition: background-color var(--ow-dur-fast) linear;
+}
+.ow-tl-scrollbar:hover .ow-tl-thumb {
+  background: color-mix(in srgb, var(--ow-text) 36%, transparent);
+}
+.ow-tl-scrollbar.is-full .ow-tl-thumb {
+  background: color-mix(in srgb, var(--ow-text) 9%, transparent);
+}
+.ow-tl-menu-check {
+  display: inline-grid;
+  place-items: center;
+  width: 14px;
+  color: var(--ow-accent);
+}
+
+/* Many tracks: lower lanes so the preview keeps its room. */
+.ow-tl:has(.ow-tl-head-audio ~ .ow-tl-head-audio ~ .ow-tl-head-audio ~ .ow-tl-head-audio) {
+  --ow-tl-audio-h: 40px;
+}
+
+/* ---- Inspector panels ---- */
+.ow-insp {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ow-space-3);
+}
+.ow-insp-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ow-space-2);
+}
+.ow-insp-field-row {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) 4.5ch;
+  align-items: center;
+  gap: var(--ow-space-2);
+}
+.ow-insp-label {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  font-size: var(--ow-fs-sm);
+  color: var(--ow-text-muted);
+}
+.ow-insp-axis {
+  font-size: var(--ow-fs-xs);
+  font-weight: 650;
+  color: var(--ow-text-muted);
+}
+.ow-insp-value {
+  font-size: var(--ow-fs-sm);
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  color: var(--ow-text);
+  text-align: right;
+}
+.ow-insp-range {
+  width: 100%;
+  min-width: 0;
+}
+.ow-insp-facts dd {
+  font-variant-numeric: tabular-nums;
+}
+.ow-insp-at {
+  margin: 0;
+  font-size: var(--ow-fs-sm);
+  color: var(--ow-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.ow-insp-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ow-space-2);
+}
+.ow-insp-actions .ow-button {
+  gap: 6px;
+}
+.ow-insp-map {
+  position: relative;
+  width: 100%;
+  overflow: hidden;
+  border-radius: var(--ow-radius-sm);
+  border: 1px solid var(--ow-hairline-strong);
+  background-color: #000;
+  background-repeat: no-repeat;
+  cursor: move;
+  touch-action: none;
+}
+.ow-insp-map.is-full {
+  cursor: default;
+}
+.ow-insp-map-view {
+  position: absolute;
+  box-sizing: border-box;
+  border: 2px solid var(--ow-accent);
+  border-radius: 3px;
+  box-shadow: 0 0 0 999px rgb(0 0 0 / 0.5);
+  pointer-events: none;
+}
+.ow-insp-map.is-full .ow-insp-map-view {
+  border-style: dashed;
+  box-shadow: none;
+}
+
+/* ---- Header: the restored-draft notice ---- */
+.ow-editor-draft {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ow-space-2);
+  height: 30px;
+  padding: 0 4px 0 var(--ow-space-3);
+  border-radius: var(--ow-radius-pill);
+  border: 1px solid var(--ow-accent-line);
+  background: var(--ow-accent-soft);
+  font-size: var(--ow-fs-xs);
+  white-space: nowrap;
+}
+.ow-editor-draft-discard {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ow-accent);
+  font: inherit;
+  font-weight: 650;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.ow-editor-draft-close.ow-icon-button {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+}
+
+/* ---- Zoom editing in the preview ---- */
+.ow-editor-frame.is-zoom-editing {
+  cursor: grab;
+  touch-action: none;
+}
+.ow-editor-frame.is-panning {
+  cursor: grabbing;
+}
+.ow-zoom-hint {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--ow-accent) 70%, transparent);
+  pointer-events: none;
+  animation: ow-fade-in var(--ow-dur) linear;
+}
+.ow-zoom-hint-chip {
+  position: absolute;
+  top: var(--ow-space-3);
+  left: var(--ow-space-3);
+  padding: 3px 10px;
+  border-radius: var(--ow-radius-pill);
+  background: rgb(0 0 0 / 0.6);
+  color: #fff;
+  font-size: var(--ow-fs-xs);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- Dialogs over the editor (export, confirmations) ---- */
+.ow-editor-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: grid;
+  place-items: center;
+  padding: var(--ow-space-6);
+  background: rgb(0 0 0 / 0.45);
+  animation: ow-fade-in var(--ow-dur-fast) linear;
+}
+.ow-editor-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ow-space-3);
+  width: min(460px, 100%);
+  max-height: 100%;
+  overflow-y: auto;
+  padding: var(--ow-space-5);
+  border-radius: var(--ow-radius-lg);
+  border: 1px solid var(--ow-hairline-strong);
+  background: var(--ow-glass-solid);
+  box-shadow: var(--ow-shadow-3);
+  outline: none;
+  animation: ow-pop-in var(--ow-dur) var(--ow-ease);
+}
+.ow-editor-dialog-title {
+  display: flex;
+  align-items: center;
+  gap: var(--ow-space-2);
+  margin: 0;
+  font-size: var(--ow-fs-lg);
+  font-weight: 650;
+}
+.ow-editor-dialog-text {
+  margin: 0;
+  color: var(--ow-text-muted);
+  font-size: var(--ow-fs-sm);
+}
+.ow-editor-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--ow-space-2);
+  margin-top: var(--ow-space-1);
+}
+.ow-export-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ow-space-3);
+}
+.ow-export-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ow-export-label {
+  font-size: var(--ow-fs-sm);
+  color: var(--ow-text-muted);
+}
+.ow-export-invalid {
+  margin: -6px 0 0;
+  font-size: var(--ow-fs-xs);
+  color: var(--ow-warn);
+}
+.ow-export-switch {
+  display: flex;
+  align-items: center;
+  gap: var(--ow-space-3);
+  font-size: var(--ow-fs-sm);
+  font-weight: 600;
+  cursor: pointer;
+}
+.ow-export-warning {
+  margin: -4px 0 0;
+  padding: var(--ow-space-2) var(--ow-space-3);
+  border-radius: var(--ow-radius-sm);
+  border: 1px solid var(--ow-warn-line);
+  background: var(--ow-warn-soft);
+  color: var(--ow-text);
+  font-size: var(--ow-fs-xs);
+}
+.ow-export-summary {
+  padding: var(--ow-space-3);
+  border-radius: var(--ow-radius-sm);
+  background: color-mix(in srgb, var(--ow-text) 4%, transparent);
+}
+.ow-export-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ow-export-bar {
+  height: 8px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--ow-text) 14%, transparent);
+}
+.ow-export-bar-fill {
+  height: 100%;
+  background: var(--ow-accent);
+  transform-origin: 0 50%;
+  transition: transform var(--ow-dur) linear;
+}
+.ow-export-status,
+.ow-export-note {
+  margin: 0;
+  font-size: var(--ow-fs-xs);
+  color: var(--ow-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.ow-export-error {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--ow-space-2) var(--ow-space-3);
+  border-radius: var(--ow-radius-sm);
+  border: 1px solid var(--ow-warn-line);
+  background: var(--ow-warn-soft);
+  font-size: var(--ow-fs-sm);
+  overflow-wrap: anywhere;
+}
+.ow-export-error strong {
+  color: var(--ow-warn);
 }
 
 @media (max-width: 1100px) {
@@ -263,4 +890,19 @@
   .ow-editor-body {
     grid-template-columns: minmax(0, 1fr) 220px;
   }
+}
+
+/* A track the preview could not load (the export still has it). */
+.ow-tl-unavailable {
+  flex: none;
+  padding: 0 5px;
+  border-radius: var(--ow-radius-pill);
+  border: 1px solid var(--ow-warn-line);
+  color: var(--ow-warn);
+  font-size: 10px;
+  line-height: 14px;
+  white-space: nowrap;
+}
+.ow-tl-head-row:has(.ow-tl-unavailable) .ow-tl-db {
+  display: none;
 }

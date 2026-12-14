@@ -1,107 +1,345 @@
-// PLACEHOLDER for the inspector (part 2 replaces this file: speed slider, zoom scale/position
-// controls, richer clip facts). For now it shows what is selected, with the speed presets.
+// The inspector at the right of the preview: what is selected, and its controls.
+//   Segment   speed presets and a slider, source in/out, resulting length, Split, Delete
+//   Keyframe  scale slider, position (a mini-map of the frame with the view as a draggable
+//             rectangle, and X/Y sliders), Reset, Delete
+//   Nothing   the clip's facts: resolution, frame rate, original and edited length, tracks
+// Slider drags are one undo step each (gesture, closed on release).
 
+import { convertFileSrc } from "@tauri-apps/api/core";
+import { useRef, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
+import { TrashIcon } from "../components/Icons";
 import { formatSpeed, formatTime } from "./format";
-import { SPEED_PRESETS } from "./model/constants";
-import { selectProject, selectSelection, selectTotal, type EditorClipInfo } from "./model/store";
-import { segmentLength } from "./model/timeMap";
-import { useEditorDispatch, useEditorState } from "./model/useEditor";
+import { ScissorsIcon } from "./icons";
+import { SCALE_MAX, SCALE_MIN, SPEED_MAX, SPEED_MIN, SPEED_PRESETS } from "./model/constants";
+import { selectSelection, selectTotal, type EditorClipInfo } from "./model/store";
+import { segmentLength, segmentTimelineStarts } from "./model/timeMap";
+import { useEditorState, useEditorStore } from "./model/useEditor";
+import { clampView } from "./model/zoom";
+import type { EditorFilmstrip, ZoomKeyframe } from "./types";
+
+const fillOf = (v: number, min: number, max: number) => ({ "--fill": `${((v - min) / (max - min)) * 100}%` }) as CSSProperties;
 
 export default function Inspector({ media }: { media: EditorClipInfo }) {
-  const dispatch = useEditorDispatch();
-  const project = useEditorState(selectProject);
   const selection = useEditorState(selectSelection);
-  const total = useEditorState(selectTotal);
+  return (
+    <aside className="ow-editor-inspector" aria-label="Inspector">
+      {selection.kind === "segment" ? (
+        <SegmentPanel id={selection.id} />
+      ) : selection.kind === "keyframe" ? (
+        <KeyframePanel id={selection.id} media={media} />
+      ) : (
+        <ClipPanel media={media} />
+      )}
+    </aside>
+  );
+}
 
-  let body;
-  if (selection.kind === "segment") {
-    const index = project.segments.findIndex((s) => s.id === selection.id);
-    const seg = project.segments[index];
-    body = (
-      <section className="ow-panel" aria-label="Segment">
-        <span className="ow-panel-title" aria-hidden="true">
-          Segment {index + 1}
-        </span>
-        <dl className="ow-facts-compact">
-          <dt>From</dt>
-          <dd>
-            {formatTime(seg.start)} to {formatTime(seg.end)} of the clip
-          </dd>
-          <dt>Length</dt>
-          <dd>{formatTime(segmentLength(seg))}</dd>
-        </dl>
-        <div className="ow-editor-speeds" role="group" aria-label="Speed">
+function useEndGesture() {
+  const store = useEditorStore();
+  return () => store.dispatch({ type: "endGesture" });
+}
+
+// ---- segment ----
+
+function SegmentPanel({ id }: { id: string }) {
+  const store = useEditorStore();
+  const segments = useEditorState((s) => s.history.present.segments);
+  const endGesture = useEndGesture();
+  const index = segments.findIndex((s) => s.id === id);
+  const seg = segments[index];
+  if (!seg) return null;
+  const starts = segmentTimelineStarts(segments);
+  const setSpeed = (speed: number, gesture?: string) => store.dispatch({ type: "setSpeed", id, speed, gesture });
+
+  return (
+    <section className="ow-panel ow-insp" aria-label="Segment">
+      <span className="ow-panel-title" aria-hidden="true">
+        Segment {index + 1} of {segments.length}
+      </span>
+
+      <div className="ow-insp-field">
+        <div className="ow-insp-label">
+          <span id="ow-insp-speed">Speed</span>
+          <output className="ow-insp-value">{formatSpeed(seg.speed)}</output>
+        </div>
+        <div className="ow-editor-speeds" role="group" aria-label="Speed presets">
           {SPEED_PRESETS.map((speed) => (
             <button
               key={speed}
               type="button"
               className="ow-button ow-button-small"
-              aria-pressed={seg.speed === speed}
-              onClick={() => dispatch({ type: "setSpeed", id: seg.id, speed })}
+              aria-pressed={Math.abs(seg.speed - speed) < 1e-9}
+              onClick={() => setSpeed(speed)}
             >
               {formatSpeed(speed)}
             </button>
           ))}
         </div>
-      </section>
-    );
-  } else if (selection.kind === "keyframe") {
-    const k = project.zoom.find((z) => z.id === selection.id);
-    body = k && (
-      <section className="ow-panel" aria-label="Zoom keyframe">
-        <span className="ow-panel-title" aria-hidden="true">
-          Zoom keyframe
-        </span>
-        <dl className="ow-facts-compact">
-          <dt>At</dt>
-          <dd>{formatTime(k.t)} of the clip</dd>
-          <dt>Scale</dt>
-          <dd>{formatSpeed(k.scale)}</dd>
-          <dt>Centre</dt>
-          <dd>
-            {Math.round(k.cx * 100)}%, {Math.round(k.cy * 100)}%
-          </dd>
-        </dl>
-      </section>
-    );
-  } else {
-    body = (
-      <section className="ow-panel" aria-label="Clip">
-        <span className="ow-panel-title" aria-hidden="true">
-          Clip
-        </span>
-        <dl className="ow-facts-compact">
-          <dt>Length</dt>
-          <dd>
-            {formatTime(total)}
-            {Math.abs(total - media.durationS) > 0.005 && (
-              <span className="ow-editor-was"> (was {formatTime(media.durationS)})</span>
-            )}
-          </dd>
-          <dt>Segments</dt>
-          <dd>{project.segments.length}</dd>
-          <dt>Video</dt>
-          <dd>
-            {media.width}×{media.height}, {Math.round(media.fps)} fps
-          </dd>
-          <dt>Audio</dt>
-          <dd>
-            {media.tracks.length === 0
-              ? "None"
-              : media.tracks
-                  .filter((t) => project.audio.find((a) => a.index === t.index)?.included)
-                  .map((t) => t.label)
-                  .join(", ") || "All tracks left out"}
-          </dd>
-        </dl>
-        <p className="ow-panel-note">Select a segment in the timeline to change its speed.</p>
-      </section>
-    );
+        <input
+          type="range"
+          className="ow-range ow-insp-range"
+          min={SPEED_MIN}
+          max={SPEED_MAX}
+          step={0.05}
+          value={seg.speed}
+          aria-labelledby="ow-insp-speed"
+          aria-valuetext={formatSpeed(seg.speed)}
+          style={fillOf(seg.speed, SPEED_MIN, SPEED_MAX)}
+          onChange={(e) => setSpeed(Number(e.target.value), `insp-speed-${id}`)}
+          onPointerUp={endGesture}
+          onKeyUp={endGesture}
+          onBlur={endGesture}
+        />
+      </div>
+
+      <dl className="ow-facts-compact ow-insp-facts">
+        <dt>Source in</dt>
+        <dd>{formatTime(seg.start)}</dd>
+        <dt>Source out</dt>
+        <dd>{formatTime(seg.end)}</dd>
+        <dt>Source length</dt>
+        <dd>{formatTime(seg.end - seg.start)}</dd>
+        <dt>On the timeline</dt>
+        <dd>
+          {formatTime(segmentLength(seg))}
+          <span className="ow-editor-was"> at {formatTime(starts[index])}</span>
+        </dd>
+      </dl>
+
+      <div className="ow-insp-actions">
+        <button type="button" className="ow-button ow-button-small" onClick={() => store.dispatch({ type: "split" })}>
+          <ScissorsIcon size={14} />
+          Split at playhead
+        </button>
+        <button
+          type="button"
+          className="ow-button ow-button-small ow-button-danger"
+          disabled={segments.length <= 1}
+          title={segments.length <= 1 ? "The last segment can't be deleted" : undefined}
+          onClick={() => store.dispatch({ type: "deleteSegment", id })}
+        >
+          <TrashIcon size={14} />
+          Delete
+        </button>
+      </div>
+    </section>
+  );
+}
+
+// ---- keyframe ----
+
+function KeyframePanel({ id, media }: { id: string; media: EditorClipInfo }) {
+  const store = useEditorStore();
+  const zoom = useEditorState((s) => s.history.present.zoom);
+  const endGesture = useEndGesture();
+  const index = zoom.findIndex((k) => k.id === id);
+  const k = zoom[index];
+  if (!k) return null;
+  const update = (values: Partial<Pick<ZoomKeyframe, "scale" | "cx" | "cy">>, gesture?: string) =>
+    store.dispatch({ type: "updateKeyframe", id, values, gesture });
+  const view = clampView(k);
+  const half = 0.5 / view.scale;
+
+  return (
+    <section className="ow-panel ow-insp" aria-label="Zoom keyframe">
+      <span className="ow-panel-title" aria-hidden="true">
+        Zoom keyframe {index + 1} of {zoom.length}
+      </span>
+      <p className="ow-insp-at">At {formatTime(k.t)} of the clip</p>
+
+      <MiniMap keyframe={k} media={media} onChange={(cx, cy) => update({ cx, cy }, `insp-pos-${id}`)} onEnd={endGesture} />
+
+      <div className="ow-insp-field">
+        <div className="ow-insp-label">
+          <span id="ow-insp-scale">Scale</span>
+          <output className="ow-insp-value">{formatSpeed(view.scale)}</output>
+        </div>
+        <input
+          type="range"
+          className="ow-range ow-insp-range"
+          min={SCALE_MIN}
+          max={SCALE_MAX}
+          step={0.05}
+          value={view.scale}
+          aria-labelledby="ow-insp-scale"
+          aria-valuetext={formatSpeed(view.scale)}
+          style={fillOf(view.scale, SCALE_MIN, SCALE_MAX)}
+          onChange={(e) => update({ scale: Number(e.target.value) }, `insp-scale-${id}`)}
+          onPointerUp={endGesture}
+          onKeyUp={endGesture}
+          onBlur={endGesture}
+        />
+      </div>
+      {(["cx", "cy"] as const).map((axis) => (
+        <div className="ow-insp-field ow-insp-field-row" key={axis}>
+          <span id={`ow-insp-${axis}`} className="ow-insp-axis">
+            {axis === "cx" ? "X" : "Y"}
+          </span>
+          <input
+            type="range"
+            className="ow-range ow-insp-range"
+            min={0}
+            max={100}
+            step={0.5}
+            value={Math.round(view[axis] * 1000) / 10}
+            disabled={view.scale <= 1}
+            aria-labelledby={`ow-insp-${axis}`}
+            aria-valuetext={`${Math.round(view[axis] * 100)}%`}
+            style={fillOf(view[axis], 0, 1)}
+            onChange={(e) => {
+              const v = Math.min(Math.max(Number(e.target.value) / 100, half), 1 - half);
+              update({ [axis]: v }, `insp-${axis}-${id}`);
+            }}
+            onPointerUp={endGesture}
+            onKeyUp={endGesture}
+            onBlur={endGesture}
+          />
+          <output className="ow-insp-value">{Math.round(view[axis] * 100)}%</output>
+        </div>
+      ))}
+      {view.scale <= 1 && <p className="ow-panel-note">Raise the scale to move the view; or drag and use the wheel in the preview.</p>}
+
+      <div className="ow-insp-actions">
+        <button type="button" className="ow-button ow-button-small" onClick={() => update({ scale: 1, cx: 0.5, cy: 0.5 })}>
+          Reset
+        </button>
+        <button
+          type="button"
+          className="ow-button ow-button-small ow-button-danger"
+          onClick={() => store.dispatch({ type: "deleteKeyframe", id })}
+        >
+          <TrashIcon size={14} />
+          Delete
+        </button>
+      </div>
+    </section>
+  );
+}
+
+/** The frame in small, with the keyframe's view as a rectangle to drag. */
+function MiniMap({
+  keyframe,
+  media,
+  onChange,
+  onEnd,
+}: {
+  keyframe: ZoomKeyframe;
+  media: EditorClipInfo;
+  onChange: (cx: number, cy: number) => void;
+  onEnd: () => void;
+}) {
+  const box = useRef<HTMLDivElement>(null);
+  const grab = useRef<{ dx: number; dy: number } | null>(null);
+  const view = clampView(keyframe);
+  const size = 1 / view.scale;
+  const ratio = media.width > 0 && media.height > 0 ? media.width / media.height : 16 / 9;
+
+  const point = (e: ReactPointerEvent) => {
+    const r = box.current?.getBoundingClientRect();
+    if (!r || r.width <= 0 || r.height <= 0) return null;
+    return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
+  };
+  function onDown(e: ReactPointerEvent<HTMLDivElement>) {
+    if (e.button !== 0 || view.scale <= 1) return;
+    const p = point(e);
+    if (!p) return;
+    const inside = Math.abs(p.x - view.cx) <= size / 2 && Math.abs(p.y - view.cy) <= size / 2;
+    grab.current = inside ? { dx: p.x - view.cx, dy: p.y - view.cy } : { dx: 0, dy: 0 };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // synthetic event
+    }
+    if (!inside) onChange(p.x, p.y);
+  }
+  function onMove(e: ReactPointerEvent<HTMLDivElement>) {
+    const p = grab.current && point(e);
+    if (!p || !grab.current) return;
+    onChange(p.x - grab.current.dx, p.y - grab.current.dy);
+  }
+  function onUp() {
+    if (!grab.current) return;
+    grab.current = null;
+    onEnd();
   }
 
   return (
-    <aside className="ow-editor-inspector" aria-label="Inspector">
-      {body}
-    </aside>
+    <div
+      ref={box}
+      className={view.scale > 1 ? "ow-insp-map" : "ow-insp-map is-full"}
+      style={{ aspectRatio: String(ratio), ...thumbnailStyle(media.filmstrip, keyframe.t) }}
+      aria-hidden="true"
+      onPointerDown={onDown}
+      onPointerMove={onMove}
+      onPointerUp={onUp}
+      onPointerCancel={onUp}
+    >
+      <div
+        className="ow-insp-map-view"
+        style={{
+          left: `${(view.cx - size / 2) * 100}%`,
+          top: `${(view.cy - size / 2) * 100}%`,
+          width: `${size * 100}%`,
+          height: `${size * 100}%`,
+        }}
+      />
+    </div>
+  );
+}
+
+/** The filmstrip tile at source time `t` as a CSS background, when there is a filmstrip. */
+function thumbnailStyle(strip: EditorFilmstrip | null, t: number): CSSProperties {
+  if (!strip || strip.count <= 0 || strip.columns <= 0) return {};
+  const tile = Math.min(Math.max(Math.floor(t / strip.intervalS), 0), strip.count - 1);
+  const col = tile % strip.columns;
+  const row = Math.floor(tile / strip.columns);
+  return {
+    backgroundImage: `url("${convertFileSrc(strip.path)}")`,
+    backgroundSize: `${strip.columns * 100}% ${strip.rows * 100}%`,
+    backgroundPosition: `${strip.columns > 1 ? (col / (strip.columns - 1)) * 100 : 0}% ${strip.rows > 1 ? (row / (strip.rows - 1)) * 100 : 0}%`,
+  };
+}
+
+// ---- nothing selected ----
+
+function ClipPanel({ media }: { media: EditorClipInfo }) {
+  const total = useEditorState(selectTotal);
+  const segments = useEditorState((s) => s.history.present.segments.length);
+  const keyframes = useEditorState((s) => s.history.present.zoom.length);
+  const audio = useEditorState((s) => s.history.present.audio);
+  const included = media.tracks.filter((t) => audio.find((a) => a.index === t.index)?.included ?? true);
+
+  return (
+    <section className="ow-panel ow-insp" aria-label="Clip">
+      <span className="ow-panel-title" aria-hidden="true">
+        Clip
+      </span>
+      <dl className="ow-facts-compact ow-insp-facts">
+        <dt>Resolution</dt>
+        <dd>
+          {media.width}×{media.height}
+        </dd>
+        <dt>Frame rate</dt>
+        <dd>{Number(media.fps.toFixed(2))} fps</dd>
+        <dt>Original length</dt>
+        <dd>{formatTime(media.durationS)}</dd>
+        <dt>Edited length</dt>
+        <dd>{formatTime(total)}</dd>
+        <dt>Segments</dt>
+        <dd>
+          {segments}
+          {keyframes > 0 && <span className="ow-editor-was"> · {keyframes} zoom {keyframes === 1 ? "keyframe" : "keyframes"}</span>}
+        </dd>
+        <dt>Audio</dt>
+        <dd>
+          {media.tracks.length === 0
+            ? "None"
+            : included.length === 0
+              ? "All tracks left out"
+              : `${included.map((t) => t.label).join(", ")}${included.length < media.tracks.length ? ` (${media.tracks.length - included.length} left out)` : ""}`}
+        </dd>
+      </dl>
+      <p className="ow-panel-note">Select a segment or a zoom keyframe in the timeline to change it.</p>
+    </section>
   );
 }
