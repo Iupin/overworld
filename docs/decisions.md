@@ -1903,3 +1903,10 @@ run found:
   being moved now starts with `[export-folder-moving]` (it carried `[export-busy]`, so the dialog
   titled it "Another export is running"); the dialog titles it "The clips folder is being
   moved". `[export-busy]` stays for a second export.
+- **The editor's toast is announced inside the open modal.** Chromium leaves content outside an
+  open `aria-modal` dialog (the Player) out of the accessibility tree, and a status node inserted
+  already holding its text is often not read. Every modal (the Player, the editor's dialogs) and
+  the Library keep an empty polite live region (`LiveRegion`); `announce()` writes to the
+  innermost one mounted, 150 ms after the toast appears, and a region that becomes innermost
+  later does not repeat an old message. The visible toast is no longer a status itself (it would
+  be heard twice where there is no modal).

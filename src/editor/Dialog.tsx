@@ -3,6 +3,7 @@
 // returns where it was on close. Plus a confirmation built on it.
 
 import { useEffect, useRef, type KeyboardEvent, type ReactNode } from "react";
+import LiveRegion from "../components/LiveRegion";
 import { useSuspendEditorShortcuts } from "./useEditorShortcuts";
 
 const FOCUSABLE = 'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
@@ -72,6 +73,7 @@ export function Dialog({ labelledBy, describedBy, onEscape, role = "dialog", cla
         tabIndex={-1}
         onKeyDown={onKeyDown}
       >
+        <LiveRegion />
         {children}
       </div>
     </div>

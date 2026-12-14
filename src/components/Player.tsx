@@ -23,6 +23,7 @@ import { formatDuration } from "../lib/filter";
 import type { Clip } from "../types";
 import { ScissorsIcon } from "../editor/icons";
 import { AppIcon, BackIcon, FolderIcon, GamepadIcon, MicIcon, SpeakerIcon, TrashIcon } from "./Icons";
+import LiveRegion from "./LiveRegion";
 
 interface Props {
   clip: Clip;
@@ -246,6 +247,8 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
       onPointerUp={onBackgroundPointerUp}
       onClick={onBackgroundClick}
     >
+      {/* Announcements (e.g. the editor's toast) while this modal hides everything else. */}
+      <LiveRegion />
       <div className="ow-player-head">
         <button
           type="button"

@@ -24,4 +24,16 @@ describe("EditorToast", () => {
     act(() => vi.advanceTimersByTime(1));
     expect(onDone).toHaveBeenCalledWith(1);
   });
+
+  it("is announced through an always-present polite region (the toast itself is not one)", () => {
+    vi.useFakeTimers();
+    const view = render(<EditorToast toast={null} onDone={() => {}} />);
+    const region = document.querySelector("[aria-live=polite]");
+    expect(region).toHaveTextContent("");
+    view.rerender(<EditorToast toast={{ id: 2, title: "Clip replaced", body: "Run" }} onDone={() => {}} />);
+    expect(document.querySelector("[aria-live=polite]")).toBe(region); // the same element, changing its text
+    act(() => vi.advanceTimersByTime(200));
+    expect(region).toHaveTextContent("Clip replaced. Run");
+    expect(document.querySelector("[role=status]")).toBeNull();
+  });
 });

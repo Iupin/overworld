@@ -465,6 +465,18 @@ describe("Library", () => {
     expect(screen.getByText("Clip replaced")).toBeInTheDocument();
   });
 
+  it("announces the editor's toast inside the Player (a modal), where a screen reader still hears it", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.click(screen.getByRole("button", { name: "More actions for Chase" }));
+    await user.click(screen.getByRole("menuitem", { name: "Edit" }));
+    await user.click(screen.getByRole("button", { name: "Export and replace" }));
+    const player = screen.getByRole("dialog", { name: "Renamed" });
+    await waitFor(() => expect(player.querySelector("[aria-live=polite]")).toHaveTextContent("Clip replaced. Renamed"));
+    // The visible toast does not announce a second time.
+    expect(screen.getByText("Clip replaced").closest("[role=status]")).toBeNull();
+  });
+
   // ---- the clip menu ----
 
   const menuItems = () => within(screen.getByRole("menu")).getAllByRole("menuitem").map((i) => i.textContent);
