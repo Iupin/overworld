@@ -19,12 +19,11 @@ import {
   drawWaveformLane,
   drawZoomLane,
   FALLBACK_PALETTE,
-  snapPx,
   type DrawFrame,
   type Palette,
 } from "./draw";
-import { easeOut, keyframeTimelineTime, layoutSegments, tweenLayout, type SegBox } from "./layout";
-import { END_PAD_PX, followPlayhead, revealTime } from "./view";
+import { easeOut, keyframeTimelineTime, layoutSegments, PeakPyramid, tweenLayout, type SegBox } from "./layout";
+import { followPlayhead, pxAt, revealTime, scrollbarGeometry } from "./view";
 
 /** How long the lanes take to re-flow after an edit. */
 export const RIPPLE_MS = 170;
@@ -70,6 +69,11 @@ export class TimelineRenderer {
   private imageReady = false;
   private snapT: number | null = null;
   private stops: (() => void)[] = [];
+  /** Per track, built once: the waveform's max pyramid. */
+  private pyramids = new Map<number, PeakPyramid>();
+  /** The device pixel ratio the canvases were last sized for. */
+  private dpr = 0;
+  private canvasSizes: ResizeObserver | null = null;
   /** A pointer drag is in progress (the drag scrolls the view itself). */
   dragging = false;
 
@@ -93,20 +97,48 @@ export class TimelineRenderer {
         if (visible) this.invalidate();
       }),
     );
-    // A theme change restyles the canvases too (once now and once after the cross-fade).
+    // A theme change restyles the canvases too (once now and once after the cross-fade): one
+    // timer, re-armed on each change.
     if (typeof MutationObserver === "function") {
+      let timer: ReturnType<typeof setTimeout> | null = null;
       const mo = new MutationObserver(() => {
         this.paletteStale = true;
         this.invalidate();
-        const timer = setTimeout(() => {
+        if (timer !== null) clearTimeout(timer);
+        timer = setTimeout(() => {
+          timer = null;
           this.paletteStale = true;
           this.invalidate();
         }, 760);
-        this.stops.push(() => clearTimeout(timer));
       });
       mo.observe(document.documentElement, { attributes: true, attributeFilter: ["style", "class", "data-theme"] });
-      this.stops.push(() => mo.disconnect());
+      this.stops.push(() => {
+        mo.disconnect();
+        if (timer !== null) clearTimeout(timer);
+      });
     }
+    // A canvas whose height changes (lanes get lower with more tracks) is redrawn at its size.
+    if (typeof ResizeObserver === "function") {
+      const ro = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          for (const c of this.canvases.values()) if (c.el === entry.target) c.cssH = entry.contentRect.height;
+        }
+        this.invalidate();
+      });
+      for (const c of this.canvases.values()) ro.observe(c.el);
+      this.canvasSizes = ro;
+      this.stops.push(() => {
+        ro.disconnect();
+        this.canvasSizes = null;
+      });
+    }
+    // Moved to a screen with another pixel ratio: redraw crisp at the new one.
+    const onResize = () => {
+      if ((window.devicePixelRatio || 1) !== this.dpr) this.invalidate();
+    };
+    window.addEventListener("resize", onResize);
+    this.stops.push(() => window.removeEventListener("resize", onResize));
+    this.watchDpr();
     const strip = this.last.media.filmstrip;
     if (strip && typeof Image === "function") {
       const img = new Image();
@@ -118,6 +150,20 @@ export class TimelineRenderer {
       img.src = this.toUrl(strip.path);
       this.image = img;
     }
+  }
+
+  /** A media query for the current ratio fires when it changes (no resize event on some moves). */
+  private watchDpr(): void {
+    if (typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+    if (!mq || typeof mq.addEventListener !== "function") return;
+    const onChange = () => {
+      mq.removeEventListener("change", onChange);
+      this.invalidate();
+      this.watchDpr();
+    };
+    mq.addEventListener("change", onChange);
+    this.stops.push(() => mq.removeEventListener("change", onChange));
   }
 
   stop(): void {
@@ -134,10 +180,13 @@ export class TimelineRenderer {
 
   registerCanvas(key: string, el: HTMLCanvasElement | null, spec: CanvasKind): void {
     if (!el) {
+      const old = this.canvases.get(key);
+      if (old) this.canvasSizes?.unobserve(old.el);
       this.canvases.delete(key);
       return;
     }
     this.canvases.set(key, { el, spec, cssH: el.clientHeight });
+    this.canvasSizes?.observe(el);
     this.invalidate();
   }
 
@@ -230,6 +279,7 @@ export class TimelineRenderer {
   }
 
   private paint(now: number): void {
+    this.dpr = window.devicePixelRatio || 1;
     if (this.tween) {
       const f = Math.min(1, (now - this.tween.startedAt) / RIPPLE_MS);
       this.shown = tweenLayout(this.tween.from, this.target, easeOut(f));
@@ -247,8 +297,7 @@ export class TimelineRenderer {
   }
 
   private x(t: number): number {
-    const v = this.last.view;
-    return snapPx((t - v.scrollS) * v.pxPerSecond, window.devicePixelRatio || 1);
+    return pxAt(this.last.view, t, window.devicePixelRatio || 1);
   }
 
   private positionItems(): void {
@@ -300,16 +349,11 @@ export class TimelineRenderer {
     const thumb = this.root?.querySelector<HTMLElement>("[data-tl-thumb]");
     const track = thumb?.parentElement;
     if (!thumb || !track || this.width <= 0) return;
-    const v = this.last.view;
     const total = timelineLength(this.last.history.present.segments);
-    const visible = (this.width - END_PAD_PX) / v.pxPerSecond;
-    const extent = Math.max(total, v.scrollS + visible);
-    const trackW = track.clientWidth;
-    const w = Math.max(24, (Math.min(visible, extent) / extent) * trackW);
-    const left = extent > visible ? (v.scrollS / (extent - visible)) * (trackW - w) : 0;
-    thumb.style.width = `${w}px`;
-    thumb.style.transform = `translateX(${Math.max(0, Math.min(left, trackW - w))}px)`;
-    track.classList.toggle("is-full", extent <= visible + 1e-6);
+    const g = scrollbarGeometry(this.last.view, total, this.width, track.clientWidth);
+    thumb.style.width = `${g.thumbW}px`;
+    thumb.style.transform = `translateX(${g.left}px)`;
+    track.classList.toggle("is-full", g.full);
   }
 
   private readPalette(): void {
@@ -366,8 +410,13 @@ export class TimelineRenderer {
           const index = c.spec.index;
           const track = s.media.tracks.find((t) => t.index === index);
           const edit = p.audio.find((a) => a.index === index);
+          let peaks = this.pyramids.get(index);
+          if (!peaks) {
+            peaks = new PeakPyramid(track?.peaks ?? []);
+            this.pyramids.set(index, peaks);
+          }
           drawWaveformLane(f, this.shown, {
-            peaks: track?.peaks ?? [],
+            peaks,
             gainDb: edit?.gainDb ?? 0,
             included: edit?.included ?? true,
             selectedId,

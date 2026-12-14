@@ -14,8 +14,42 @@ const EDGE_ZONE_PX = 40;
 /** ...by up to this many pixels per frame. */
 const EDGE_MAX_STEP_PX = 22;
 
+// The one mapping between timeline time and lane pixels. The ruler, the lanes' items and
+// canvases, the playhead, hit-testing, snapping and the scrollbar all go through these.
 export const xAtTime = (view: TimelineView, t: number) => (t - view.scrollS) * view.pxPerSecond;
 export const timeAtX = (view: TimelineView, x: number) => view.scrollS + x / view.pxPerSecond;
+
+/** Rounds a CSS pixel position to the device pixel grid. */
+export const snapPx = (x: number, dpr: number) => Math.round(x * dpr) / dpr;
+
+/** `xAtTime` on the device pixel grid: where things are drawn and placed. */
+export const pxAt = (view: TimelineView, t: number, dpr: number) => snapPx(xAtTime(view, t), dpr);
+
+export interface ScrollbarGeometry {
+  /** Seconds in view, and the scrollable extent (the timeline, or further when scrolled past). */
+  visible: number;
+  extent: number;
+  thumbW: number;
+  /** The thumb's left edge in the track. */
+  left: number;
+  /** Seconds of scroll per pixel of thumb travel. */
+  secondsPerPx: number;
+  /** Everything is in view (no thumb needed). */
+  full: boolean;
+}
+
+export const SCROLLBAR_MIN_THUMB_PX = 24;
+
+/** The scrollbar for a view of `width` lane pixels over `total` seconds, in a `trackW` track. */
+export function scrollbarGeometry(view: TimelineView, total: number, width: number, trackW: number): ScrollbarGeometry {
+  const visible = Math.max(0, width - END_PAD_PX) / view.pxPerSecond;
+  const extent = Math.max(total, view.scrollS + visible);
+  const thumbW = extent > 0 ? Math.max(SCROLLBAR_MIN_THUMB_PX, (Math.min(visible, extent) / extent) * trackW) : trackW;
+  const room = Math.max(0, trackW - thumbW);
+  const travel = Math.max(0, extent - visible);
+  const left = travel > 0 ? Math.max(0, Math.min((view.scrollS / travel) * room, room)) : 0;
+  return { visible, extent, thumbW, left, secondsPerPx: room > 0 ? travel / room : 0, full: extent <= visible + 1e-6 };
+}
 
 /** The zoom that shows the whole timeline: also the furthest one can zoom out. */
 export function minPxPerSecond(total: number, width: number): number {

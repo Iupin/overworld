@@ -6,6 +6,7 @@
 import type { EditSegment } from "../types";
 import { TIME_EPS } from "../model/constants";
 import type { TimelineView } from "../model/store";
+import { xAtTime } from "./view";
 
 export interface SegBox {
   id: string;
@@ -81,7 +82,7 @@ export function filmstripSlots(
   strip: FilmstripInfo,
 ): FilmstripSlot[] {
   const pps = view.pxPerSecond;
-  const x0 = (box.t0 - view.scrollS) * pps;
+  const x0 = xAtTime(view, box.t0);
   const x1 = x0 + box.len * pps;
   const left = Math.max(x0, 0);
   const right = Math.min(x1, width);
@@ -109,6 +110,60 @@ export function peakBetween(peaks: readonly number[], s0: number, s1: number, ra
   let max = 0;
   for (let i = i0; i < i1; i++) if (peaks[i] > max) max = peaks[i];
   return max;
+}
+
+/**
+ * The peaks with a max pyramid over them (each level the max of pairs of the one below), so the
+ * loudest peak of any range takes a few steps however long the range: a waveform column of a
+ * long clip at fit, or a fast segment, costs the same as a short one.
+ */
+export class PeakPyramid {
+  private readonly tree: Float32Array[];
+
+  constructor(
+    peaks: readonly number[],
+    private readonly rate = PEAKS_PER_SECOND,
+  ) {
+    const tree: Float32Array[] = [Float32Array.from(peaks)];
+    while (tree[tree.length - 1].length > 1) {
+      const below = tree[tree.length - 1];
+      const level = new Float32Array(Math.ceil(below.length / 2));
+      for (let j = 0; j < level.length; j++) {
+        const a = below[2 * j];
+        const b = 2 * j + 1 < below.length ? below[2 * j + 1] : 0;
+        level[j] = a > b ? a : b;
+      }
+      tree.push(level);
+    }
+    this.tree = tree;
+  }
+
+  get levels(): number {
+    return this.tree.length;
+  }
+
+  /** The highest peak in source range [s0, s1] (at least the sample at s0); as `peakBetween`. */
+  max(s0: number, s1: number): number {
+    const n = this.tree[0].length;
+    let i0 = Math.max(0, Math.floor(s0 * this.rate));
+    if (i0 >= n) return 0;
+    let i1 = Math.min(n, Math.max(i0 + 1, Math.ceil(s1 * this.rate)));
+    let m = 0;
+    for (let l = 0; i0 < i1; l++) {
+      const level = this.tree[l];
+      if (i0 & 1) {
+        if (level[i0] > m) m = level[i0];
+        i0++;
+      }
+      if (i1 & 1) {
+        i1--;
+        if (level[i1] > m) m = level[i1];
+      }
+      i0 >>= 1;
+      i1 >>= 1;
+    }
+    return m;
+  }
 }
 
 export const dbToAmplitude = (db: number) => Math.pow(10, db / 20);

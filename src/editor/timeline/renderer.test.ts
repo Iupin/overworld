@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createEditorStore } from "../model/store";
 import type { EditorMedia, EditProject } from "../types";
 import { TimelineRenderer } from "./renderer";
@@ -33,6 +33,9 @@ function manualFrames() {
   const queue = new Map<number, () => void>();
   let id = 0;
   return {
+    get pending() {
+      return queue.size;
+    },
     request: (cb: () => void) => (queue.set(++id, cb), id),
     cancel: (n: number) => void queue.delete(n),
     run() {
@@ -120,5 +123,47 @@ describe("TimelineRenderer", () => {
     r2.flush();
     expect(root2.querySelectorAll('[data-tl-seg="b"]')[0]).toHaveStyle({ transform: "translateX(20px)" });
     r2.stop();
+  });
+
+  it("keeps one theme timer however often the page's style changes", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = createEditorStore(media, project);
+      const r = new TimelineRenderer(store, undefined, manualFrames());
+      r.start();
+      const base = vi.getTimerCount();
+      for (let i = 0; i < 30; i++) {
+        document.documentElement.style.setProperty("--x", String(i));
+        await Promise.resolve(); // the observer reports
+      }
+      expect(vi.getTimerCount() - base).toBeLessThanOrEqual(1);
+      r.stop();
+      expect(vi.getTimerCount()).toBe(base);
+    } finally {
+      document.documentElement.style.removeProperty("--x");
+      vi.useRealTimers();
+    }
+  });
+
+  it("redraws when the device pixel ratio changes (moved to another screen)", () => {
+    const store = createEditorStore(media, project);
+    const frames = manualFrames();
+    const r = new TimelineRenderer(store, undefined, frames);
+    r.setRoot(lanes());
+    r.start();
+    r.flush();
+    frames.run();
+    expect(frames.pending).toBe(0);
+    window.dispatchEvent(new Event("resize")); // same ratio: nothing to do
+    expect(frames.pending).toBe(0);
+    const before = window.devicePixelRatio;
+    Object.defineProperty(window, "devicePixelRatio", { configurable: true, value: (before || 1) * 2 });
+    try {
+      window.dispatchEvent(new Event("resize"));
+      expect(frames.pending).toBe(1);
+    } finally {
+      Object.defineProperty(window, "devicePixelRatio", { configurable: true, value: before });
+      r.stop();
+    }
   });
 });

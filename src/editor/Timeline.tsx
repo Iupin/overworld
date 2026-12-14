@@ -42,12 +42,12 @@ import Toolbar from "./timeline/Toolbar";
 import {
   clampScroll,
   edgeScrollStep,
-  END_PAD_PX,
   fitView,
   maxScroll,
   minPxPerSecond,
   ppsFromSlider,
   revealRange,
+  scrollbarGeometry,
   timeAtX,
   xAtTime,
   zoomAround,
@@ -438,27 +438,17 @@ export default function Timeline() {
   function onTrackDown(e: ReactPointerEvent<HTMLDivElement>) {
     if (e.button !== 0) return;
     const s = store.getState();
-    const w = widthNow();
     const track = e.currentTarget;
-    const trackW = track.clientWidth || 1;
-    const visible = (w - END_PAD_PX) / s.view.pxPerSecond;
-    const extent = Math.max(selectTotal(s), s.view.scrollS + visible);
+    const g = scrollbarGeometry(s.view, selectTotal(s), widthNow(), track.clientWidth || 1);
     const thumb = (e.target as HTMLElement).closest("[data-tl-thumb]");
     if (!thumb) {
       // A click beside the thumb pages towards it.
-      const thumbRect = track.querySelector("[data-tl-thumb]")?.getBoundingClientRect();
-      const dir = thumbRect && e.clientX < thumbRect.left ? -1 : 1;
-      setScroll(s.view.scrollS + dir * visible * 0.9);
+      const dir = e.clientX - track.getBoundingClientRect().left < g.left ? -1 : 1;
+      setScroll(s.view.scrollS + dir * g.visible * 0.9);
       return;
     }
     e.preventDefault();
-    const thumbW = (thumb as HTMLElement).offsetWidth || 24;
-    begin(e, {
-      kind: "thumb",
-      x0: e.clientX,
-      scroll0: s.view.scrollS,
-      secondsPerPx: Math.max(0, extent - visible) / Math.max(1, trackW - thumbW),
-    });
+    begin(e, { kind: "thumb", x0: e.clientX, scroll0: s.view.scrollS, secondsPerPx: g.secondsPerPx });
   }
 
   // ---- context menu ----

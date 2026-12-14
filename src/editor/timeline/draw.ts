@@ -1,13 +1,17 @@
 // Canvas drawing for the timeline: the ruler, the video lane's filmstrip, the audio lanes'
 // waveforms and the zoom lane's scale curve. Each draws only what is visible in [0, width),
-// in CSS pixels on a context already scaled to the device pixel ratio. Positions go through
-// `snapPx` so canvas edges and the DOM blocks over them land on the same device pixel.
+// in CSS pixels on a context already scaled to the device pixel ratio. Positions come from the
+// view's one time-to-pixel mapping (`pxAt`, view.ts), so canvas edges and the DOM blocks over
+// them land on the same device pixel. Nothing is allocated per redraw.
 
 import type { EditorFilmstrip, ZoomKeyframe } from "../types";
 import type { TimelineView } from "../model/store";
 import { zoomAt } from "../model/zoom";
-import { dbToAmplitude, filmstripSlots, peakBetween, type SegBox } from "./layout";
-import { formatRulerLabel, rulerTicks } from "./ruler";
+import { dbToAmplitude, filmstripSlots, type PeakPyramid, type SegBox } from "./layout";
+import { formatRulerLabel, placeRulerLabels, rulerTicks } from "./ruler";
+import { pxAt, snapPx, xAtTime } from "./view";
+
+export { snapPx };
 
 export interface Palette {
   accent: string;
@@ -31,9 +35,6 @@ export const FALLBACK_PALETTE: Palette = {
   font: "system-ui, sans-serif",
 };
 
-/** Rounds a CSS pixel position to the device pixel grid. */
-export const snapPx = (x: number, dpr: number) => Math.round(x * dpr) / dpr;
-
 /** Segment blocks are inset this much from the lane's top and bottom, and rounded this much. */
 export const BLOCK_INSET = 3;
 export const BLOCK_RADIUS = 6;
@@ -49,8 +50,8 @@ export interface DrawFrame {
 
 /** The visible span of a box in lane pixels, device-snapped; null when off screen. */
 export function boxSpan(box: SegBox, view: TimelineView, width: number, dpr: number): { x0: number; x1: number } | null {
-  const x0 = snapPx((box.t0 - view.scrollS) * view.pxPerSecond, dpr);
-  const x1 = snapPx((box.t0 + box.len - view.scrollS) * view.pxPerSecond, dpr);
+  const x0 = pxAt(view, box.t0, dpr);
+  const x1 = pxAt(view, box.t0 + box.len, dpr);
   if (x1 <= 0 || x0 >= width) return null;
   return { x0, x1 };
 }
@@ -73,7 +74,7 @@ export function drawRuler(f: DrawFrame, total: number): void {
   const ticks = rulerTicks(pps, view.scrollS, to);
 
   // Past the end of the edit: shaded, so the end is plain to see.
-  const xEnd = snapPx((total - view.scrollS) * pps, dpr);
+  const xEnd = pxAt(view, total, dpr);
   if (xEnd < width) {
     ctx.fillStyle = palette.text;
     ctx.globalAlpha = 0.04;
@@ -84,18 +85,25 @@ export function drawRuler(f: DrawFrame, total: number): void {
   const line = 1 / dpr;
   ctx.fillStyle = palette.faint;
   for (const t of ticks.minor) {
-    const x = snapPx((t - view.scrollS) * pps, dpr);
+    const x = pxAt(view, t, dpr);
     if (x < -1 || x > width + 1) continue;
     ctx.fillRect(x, height - 5, line, 5);
   }
   ctx.fillStyle = palette.muted;
   ctx.font = `600 10.5px ${palette.font}`;
   ctx.textBaseline = "top";
-  for (const t of ticks.major) {
-    const x = snapPx((t - view.scrollS) * pps, dpr);
-    if (x < -80 || x > width + 1) continue;
-    ctx.fillRect(x, height - 10, line, 10);
-    ctx.fillText(formatRulerLabel(t, ticks.step), x + 4, 4);
+  const xs = ticks.major.map((t) => pxAt(view, t, dpr));
+  const labels = ticks.major.map((t) => formatRulerLabel(t, ticks.step));
+  const at = placeRulerLabels(
+    xs,
+    labels.map((l) => ctx.measureText(l).width),
+    width,
+  );
+  for (let i = 0; i < xs.length; i++) {
+    const x = xs[i];
+    if (x >= -1 && x <= width + 1) ctx.fillRect(x, height - 10, line, 10);
+    const lx = at[i];
+    if (lx !== null) ctx.fillText(labels[i], snapPx(lx, dpr), 2);
   }
 }
 
@@ -125,20 +133,14 @@ export function drawVideoLane(f: DrawFrame, boxes: readonly SegBox[], film: Film
     ctx.fillRect(span.x0, y0, span.x1 - span.x0, h);
     ctx.globalAlpha = 1;
     if (film.image && strip && slotW > 0) {
+      const xBox = xAtTime(view, box.t0);
       for (const slot of filmstripSlots(box, view, width, slotW, strip)) {
         const col = slot.tile % strip.columns;
         const row = Math.floor(slot.tile / strip.columns);
-        ctx.drawImage(
-          film.image,
-          col * strip.tileWidth,
-          row * strip.tileHeight,
-          strip.tileWidth,
-          strip.tileHeight,
-          snapPx(span.x0 + (slot.x - (box.t0 - view.scrollS) * view.pxPerSecond), dpr),
-          y0,
-          slotW,
-          h,
-        );
+        // Both edges on the device grid: neighbouring tiles meet on a pixel, no seam.
+        const dx0 = snapPx(span.x0 + (slot.x - xBox), dpr);
+        const dx1 = snapPx(span.x0 + (slot.x - xBox) + slotW, dpr);
+        ctx.drawImage(film.image, col * strip.tileWidth, row * strip.tileHeight, strip.tileWidth, strip.tileHeight, dx0, y0, dx1 - dx0, h);
       }
       // A light veil keeps the block's badge and outline readable over any picture.
       ctx.fillStyle = palette.surface;
@@ -153,11 +155,14 @@ export function drawVideoLane(f: DrawFrame, boxes: readonly SegBox[], film: Film
 // ---- audio lanes ----
 
 export interface WaveformInput {
-  peaks: readonly number[];
+  peaks: PeakPyramid;
   gainDb: number;
   included: boolean;
   selectedId: string | null;
 }
+
+/** Column heights, reused across redraws (grown when a wider lane needs more). */
+let columns = new Float32Array(2048);
 
 export function drawWaveformLane(f: DrawFrame, boxes: readonly SegBox[], wave: WaveformInput): void {
   const { ctx, width, height, view, palette, dpr } = f;
@@ -181,22 +186,25 @@ export function drawWaveformLane(f: DrawFrame, boxes: readonly SegBox[], wave: W
     ctx.globalAlpha = (wave.included ? 0.1 : 0.05) + (box.id === wave.selectedId ? 0.06 : 0);
     ctx.fillRect(span.x0, y0, span.x1 - span.x0, y1 - y0);
 
-    // One column per device pixel: the loudest peak of the source it covers, stretched by speed.
+    // One column per device pixel: the loudest peak of the source it covers (from the pyramid,
+    // a few steps whatever the range), stretched by speed.
     const from = Math.max(span.x0, 0);
     const to = Math.min(span.x1, width);
-    const xBox = (box.t0 - view.scrollS) * pps;
-    const heights: number[] = [];
-    for (let x = from; x < to; x += step) {
+    const xBox = xAtTime(view, box.t0);
+    const n = Math.max(0, Math.ceil((to - from) / step));
+    if (columns.length < n) columns = new Float32Array(Math.max(n, columns.length * 2));
+    for (let i = 0; i < n; i++) {
+      const x = from + i * step;
       const sA = box.start + ((x - xBox) / pps) * box.speed;
       const sB = box.start + ((x + step - xBox) / pps) * box.speed;
-      heights.push(Math.min(1, peakBetween(wave.peaks, sA, Math.min(sB, box.end)) * gain) * half);
+      columns[i] = Math.min(1, wave.peaks.max(sA, Math.min(sB, box.end)) * gain) * half;
     }
     ctx.globalAlpha = wave.included ? 0.85 : 0.4;
     ctx.beginPath();
     ctx.moveTo(from, mid);
-    heights.forEach((hh, i) => ctx.lineTo(from + i * step, mid - Math.max(hh, step / 2)));
+    for (let i = 0; i < n; i++) ctx.lineTo(from + i * step, mid - Math.max(columns[i], step / 2));
     ctx.lineTo(to, mid);
-    for (let i = heights.length - 1; i >= 0; i--) ctx.lineTo(from + i * step, mid + Math.max(heights[i], step / 2));
+    for (let i = n - 1; i >= 0; i--) ctx.lineTo(from + i * step, mid + Math.max(columns[i], step / 2));
     ctx.closePath();
     ctx.fill();
     ctx.restore();
@@ -225,7 +233,7 @@ export function drawZoomLane(f: DrawFrame, boxes: readonly SegBox[], keyframes: 
     if (!span) continue;
     const from = Math.max(span.x0, 0);
     const to = Math.min(span.x1, width);
-    const xBox = (box.t0 - view.scrollS) * pps;
+    const xBox = xAtTime(view, box.t0);
     ctx.beginPath();
     for (let x = from; x <= to; x += 2) {
       const s = Math.min(box.start + ((x - xBox) / pps) * box.speed, box.end);

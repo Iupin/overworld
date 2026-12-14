@@ -549,9 +549,10 @@
   position: absolute;
   bottom: 0;
   left: 0;
-  width: 13px;
-  height: 15px;
-  margin-left: -6.5px;
+  /* In the ruler's lower part, under the labels (drawn at the top), so it never covers one. */
+  width: 11px;
+  height: 11px;
+  margin-left: -5.5px;
   z-index: 2;
   background: var(--ow-text);
   clip-path: polygon(0 0, 100% 0, 100% 55%, 50% 100%, 0 55%);

@@ -8,6 +8,7 @@ import {
   keyframeTimelineTime,
   layoutSegments,
   peakBetween,
+  PeakPyramid,
   tweenLayout,
 } from "./layout";
 
@@ -118,5 +119,22 @@ describe("edgePreviewTime", () => {
     // b: source 6..8 at 0.5x; the last frame is at source 8 - 1/30, timeline 4 + (2 - 1/30) / 0.5
     expect(edgePreviewTime(segs, "b", "end", 30)).toBeCloseTo(4 + (2 - 1 / 30) / 0.5, 9);
     expect(edgePreviewTime(segs, "zz", "end", 30)).toBeNull();
+  });
+});
+
+describe("PeakPyramid", () => {
+  it("gives the same maximum as a scan, for any range, in a few steps", () => {
+    let seed = 7;
+    const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+    const peaks = Array.from({ length: 1237 }, () => rnd());
+    const pyr = new PeakPyramid(peaks);
+    for (let n = 0; n < 400; n++) {
+      const a = rnd() * 13;
+      const b = a + rnd() * (n % 2 ? 0.05 : 9);
+      expect(pyr.max(a, b)).toBe(Math.fround(peakBetween(peaks, a, b)));
+    }
+    expect(pyr.max(99, 100)).toBe(0);
+    expect(new PeakPyramid([]).max(0, 1)).toBe(0);
+    expect(pyr.levels).toBeLessThanOrEqual(12);
   });
 });

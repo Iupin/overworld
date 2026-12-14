@@ -8,7 +8,9 @@ import {
   maxScroll,
   minPxPerSecond,
   ppsFromSlider,
+  pxAt,
   revealRange,
+  scrollbarGeometry,
   revealTime,
   sliderFromPps,
   timeAtX,
@@ -99,5 +101,24 @@ describe("revealRange", () => {
   });
   it("shows the start of a range wider than the view", () => {
     expect(revealRange(view, 30, 80, 224, 100)).toBeCloseTo(30);
+  });
+});
+
+describe("one time-to-pixel mapping", () => {
+  it("pxAt is xAtTime snapped to the device pixel grid", () => {
+    const view = { pxPerSecond: 33.3, scrollS: 1.1 };
+    expect(pxAt(view, 5, 1)).toBe(Math.round(xAtTime(view, 5)));
+    expect(pxAt(view, 5, 1.5)).toBe(Math.round(xAtTime(view, 5) * 1.5) / 1.5);
+  });
+  it("scrollbarGeometry: thumb size and place, and seconds per pixel of thumb travel", () => {
+    // 100 s at 10 px/s in a 224 px view: 20 s visible
+    const g = scrollbarGeometry({ pxPerSecond: 10, scrollS: 40 }, 100, 224, 500);
+    expect(g.visible).toBeCloseTo(20);
+    expect(g.extent).toBe(100);
+    expect(g.thumbW).toBeCloseTo(100);
+    expect(g.left).toBeCloseTo(200); // 40 / 80 of 400
+    expect(g.secondsPerPx).toBeCloseTo(0.2);
+    expect(g.full).toBe(false);
+    expect(scrollbarGeometry({ pxPerSecond: 10, scrollS: 0 }, 10, 224, 500).full).toBe(true);
   });
 });

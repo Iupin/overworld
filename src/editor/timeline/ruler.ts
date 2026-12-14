@@ -88,3 +88,24 @@ export function formatRulerLabel(t: number, step: number): string {
   const ss = String(s).padStart(2, "0") + (d > 0 ? `.${String(frac).padStart(d, "0")}` : "");
   return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${ss}` : `${m}:${ss}`;
 }
+
+/** Labels sit this far right of their tick, and at least this far inside the lane's edges. */
+export const LABEL_OFFSET_PX = 4;
+const LABEL_EDGE_PX = 2;
+const LABEL_GAP_PX = 8;
+
+/**
+ * Where to draw each major tick's label (lane pixels), or null to leave it out, so that none is
+ * cut at an edge: the label of a tick just off the left edge sticks to the edge (unless it would
+ * run into the next label), and one that would be cut at the right is left out.
+ */
+export function placeRulerLabels(xs: readonly number[], widths: readonly number[], laneWidth: number): (number | null)[] {
+  return xs.map((x, i) => {
+    const at = Math.max(x + LABEL_OFFSET_PX, LABEL_EDGE_PX);
+    const w = widths[i] ?? 0;
+    if (at + w > laneWidth - LABEL_EDGE_PX) return null;
+    const next = xs[i + 1];
+    if (next !== undefined && at + w + LABEL_GAP_PX > next + LABEL_OFFSET_PX) return null;
+    return at;
+  });
+}
