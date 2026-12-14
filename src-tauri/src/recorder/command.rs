@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use super::buffer::{concat_input, Segment};
-use crate::encoder::{ffmpeg_name, has_quality_mode, RateControl};
+use crate::encoder::{ffmpeg_name, has_quality_mode, InputPath, RateControl};
 use crate::types::{BitratePreset, CaptureMode, CaptureTarget, VideoEncoder};
 
 /// One video process (research Decisions (a)/(b)). `epoch` is E in whole Unix seconds.
@@ -16,6 +16,8 @@ pub struct VideoSpec {
     pub bitrate: BitratePreset,
     /// Capped constant quality, or constant bitrate (see [`codec_args`]).
     pub rate_control: RateControl,
+    /// How the capture's frames reach the encoder (see [`video_filters`]).
+    pub path: InputPath,
     pub epoch: u64,
     pub buffer_dir: PathBuf,
     pub start_number: u64,
@@ -119,6 +121,7 @@ pub fn video_args(spec: &VideoSpec) -> Vec<String> {
     args.extend(strings(&["-map", "0:v:0", "-fps_mode", "passthrough"]));
     args.extend(encoder_args(
         &spec.encoder,
+        spec.path,
         fps,
         b,
         quality_level(spec.bitrate.clone()),
@@ -138,18 +141,46 @@ pub fn video_args(spec: &VideoSpec) -> Vec<String> {
     args
 }
 
-/// `-vf <filters>` and the [`codec_args`] of research Decisions (a).
-fn encoder_args(encoder: &VideoEncoder, fps: u32, b: u32, q: u32, mode: RateControl) -> Vec<String> {
-    let chain = match encoder {
-        VideoEncoder::Nvenc | VideoEncoder::Amf => "",
-        VideoEncoder::Qsv => ",hwmap=derive_device=qsv,format=qsv,vpp_qsv=format=nv12",
-        VideoEncoder::Cpu => {
-            ",hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=tv,format=nv12"
-        }
-    };
-    let mut args = vec!["-vf".to_string(), format!("fps={fps}{chain}")];
+/// `-vf <filters>` ([`video_filters`]) and the [`codec_args`] of research Decisions (a).
+fn encoder_args(
+    encoder: &VideoEncoder,
+    path: InputPath,
+    fps: u32,
+    b: u32,
+    q: u32,
+    mode: RateControl,
+) -> Vec<String> {
+    let mut args = vec!["-vf".to_string(), video_filters(encoder, path, fps)];
     args.extend(codec_args(encoder, fps, b, q, mode));
     args
+}
+
+/// The CPU encoder's chain: the capture's D3D11 BGRA frames downloaded to memory and
+/// converted to NV12, BT.709 limited range.
+const DOWNLOAD_CHAIN: &str =
+    ",hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=tv,format=nv12";
+
+/// The video filters after the capture: `fps=<fps>`, then what brings the capture's D3D11
+/// BGRA frames to `encoder` on `path`. Also run by the encoder probe.
+///
+/// - [`InputPath::Direct`]: NVENC and AMF take the D3D11 frames as they are; QSV maps them
+///   to its own device and converts them to NV12 there (research Decisions (a)).
+/// - [`InputPath::GpuConvert`] (AMF): `vpp_amf` converts them to NV12 on the GPU, BT.709
+///   limited range like the CPU chain (unverified on AMD hardware).
+/// - [`InputPath::Download`]: the CPU encoder's chain, then the hardware encoder.
+///
+/// The CPU encoder always downloads; a path an encoder does not have (GPU conversion for
+/// NVENC or QSV) means Direct.
+pub fn video_filters(encoder: &VideoEncoder, path: InputPath, fps: u32) -> String {
+    let chain = match (encoder, path) {
+        (VideoEncoder::Cpu, _) | (_, InputPath::Download) => DOWNLOAD_CHAIN,
+        (VideoEncoder::Amf, InputPath::GpuConvert) => {
+            ",vpp_amf=format=nv12:color_profile=bt709:out_color_range=studio"
+        }
+        (VideoEncoder::Qsv, _) => ",hwmap=derive_device=qsv,format=qsv,vpp_qsv=format=nv12",
+        (VideoEncoder::Nvenc | VideoEncoder::Amf, _) => "",
+    };
+    format!("fps={fps}{chain}")
 }
 
 /// ENCODER ARGS of research Decisions (a) from `-c:v` on, with `60` = `fps`, `<B>` = `b`
@@ -519,7 +550,7 @@ fn path_arg(p: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encoder::RateControl;
+    use crate::encoder::{InputPath, RateControl};
     use crate::types::BitratePreset::{High, Low, Medium};
     use crate::types::VideoEncoder::{Amf, Cpu, Nvenc, Qsv};
 
@@ -545,6 +576,7 @@ mod tests {
             max_height: 1440,
             bitrate: Medium,
             rate_control: RateControl::Quality,
+            path: InputPath::Direct,
             epoch: EPOCH,
             buffer_dir: PathBuf::from(r"C:\Users\Ünï Name\AppData\Local\Overworld\buffer"),
             start_number: 1000,
@@ -819,6 +851,52 @@ mod tests {
         assert_eq!(
             codec_part(&cpu),
             words("-c:v h264_mf -hw_encoding 0 -b:v 20000k -g 60")
+        );
+    }
+
+    const CPU_CHAIN: &str =
+        "hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=tv,format=nv12";
+
+    #[test]
+    fn each_input_path_has_its_filter_chain_and_keeps_the_codec_arguments() {
+        let gpu_convert = "fps=60,vpp_amf=format=nv12:color_profile=bt709:out_color_range=studio";
+        let qsv = "fps=60,hwmap=derive_device=qsv,format=qsv,vpp_qsv=format=nv12";
+        for (encoder, path, filters) in [
+            (Nvenc, InputPath::Direct, "fps=60".to_string()),
+            (Nvenc, InputPath::Download, format!("fps=60,{CPU_CHAIN}")),
+            (Amf, InputPath::Direct, "fps=60".to_string()),
+            (Amf, InputPath::GpuConvert, gpu_convert.to_string()),
+            (Amf, InputPath::Download, format!("fps=60,{CPU_CHAIN}")),
+            (Qsv, InputPath::Direct, qsv.to_string()),
+            (Qsv, InputPath::Download, format!("fps=60,{CPU_CHAIN}")),
+            (Cpu, InputPath::Download, format!("fps=60,{CPU_CHAIN}")),
+            // The CPU encoder always downloads, whatever path it is given.
+            (Cpu, InputPath::Direct, format!("fps=60,{CPU_CHAIN}")),
+        ] {
+            let mut spec = spec_with(encoder.clone(), Medium, RateControl::Quality);
+            spec.path = path;
+            let args = video_args(&spec);
+            assert_eq!(after(&args, "-vf"), filters, "{encoder:?} {path:?}");
+            let mut direct = spec_with(encoder.clone(), Medium, RateControl::Quality);
+            direct.path = InputPath::Direct;
+            assert_eq!(codec_part(&args), codec_part(&video_args(&direct)), "{encoder:?} {path:?}");
+            assert_eq!(video_filters(&encoder, path, 60), filters);
+        }
+    }
+
+    #[test]
+    fn the_amf_window_command_on_the_download_path() {
+        let mut spec = video_spec(CaptureMode::Window, Amf, 1920, 1080);
+        spec.path = InputPath::Download;
+        let args = video_args(&spec).join(" ");
+        assert!(
+            args.contains(&format!(
+                "-i gfxcapture=hwnd=197874:max_framerate=60:capture_cursor=0 -map 0:v:0 -fps_mode passthrough \
+                 -vf fps=60,{CPU_CHAIN} -c:v h264_amf -usage transcoding -quality balanced -rc qvbr \
+                 -qvbr_quality_level 28 -b:v 20000k -maxrate 20000k -bufsize 40000k -g 60 -bf 0 \
+                 -header_spacing 60 -force_key_frames"
+            )),
+            "{args}"
         );
     }
 

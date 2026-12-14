@@ -21,20 +21,123 @@ use crate::error::{AppError, Result};
 pub const STOP_GRACE: Duration = Duration::from_secs(2);
 /// How many trailing stderr lines a running capture keeps for error messages.
 const STDERR_LINES: usize = 20;
+/// How many of the first error lines, and of the first lines naming an encoder, a capture
+/// keeps besides its last lines (an encoder's own error often comes well before the end).
+const FIRST_LINES: usize = 6;
+/// Longest line kept, in bytes (a longer one is cut).
+const LINE_BYTES: usize = 400;
+/// Longest [`StderrLog::summary`], in bytes.
+pub(crate) const SUMMARY_CHARS: usize = 2_000;
 const POLL: Duration = Duration::from_millis(20);
 
 /// A long-running capture process (video or audio).
 pub struct FfmpegChild {
     child: Option<Child>,
     started: Instant,
-    stderr: Arc<Mutex<VecDeque<String>>>,
+    stderr: Arc<Mutex<StderrLog>>,
+}
+
+/// What a capture keeps of its stderr: the last [`STDERR_LINES`] lines, and the first
+/// [`FIRST_LINES`] error lines and lines naming an encoder (see [`is_notable`]).
+#[derive(Debug, Default)]
+pub(crate) struct StderrLog {
+    tail: VecDeque<String>,
+    errors: Vec<String>,
+    encoder: Vec<String>,
+}
+
+/// Lines naming an encoder: ffmpeg's stream mapping and the encoders' own messages.
+const ENCODER_MARKERS: [&str; 4] = ["h264_amf", "amf", "nvenc", "qsv"];
+
+/// Whether `line` says something went wrong or names a hardware encoder.
+pub(crate) fn is_notable(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    is_error_line(&lower) || ENCODER_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+fn is_error_line(lower: &str) -> bool {
+    ["error", "fail", "invalid", "impossible", "unknown encoder", "could not"]
+        .iter()
+        .any(|m| lower.contains(m))
+}
+
+impl StderrLog {
+    pub(crate) fn push(&mut self, line: String) {
+        let line = cut(line, LINE_BYTES);
+        let lower = line.to_ascii_lowercase();
+        if is_error_line(&lower) {
+            if self.errors.len() < FIRST_LINES {
+                self.errors.push(line.clone());
+            }
+        } else if is_notable(&line) && self.encoder.len() < FIRST_LINES {
+            self.encoder.push(line.clone());
+        }
+        if self.tail.len() == STDERR_LINES {
+            self.tail.pop_front();
+        }
+        self.tail.push_back(line);
+    }
+
+    /// The last lines, joined by newlines.
+    pub(crate) fn tail(&self) -> String {
+        self.tail.iter().cloned().collect::<Vec<_>>().join("\n")
+    }
+
+    /// Every kept line once: the first error and encoder lines, then the last lines, joined
+    /// by newlines (what a failure is judged by).
+    pub(crate) fn text(&self) -> String {
+        let mut lines: Vec<&str> = Vec::new();
+        for line in self.errors.iter().chain(&self.encoder).chain(&self.tail) {
+            if !lines.contains(&line.as_str()) {
+                lines.push(line);
+            }
+        }
+        lines.join("\n")
+    }
+
+    /// For the log: the first error lines and encoder lines that are not among the last
+    /// `last` non-empty lines, then those last lines; joined by ` | `, at most
+    /// [`SUMMARY_CHARS`] bytes (cut with `...`).
+    pub(crate) fn summary(&self, last: usize) -> String {
+        let tail: Vec<&str> = self.tail.iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+        let tail = &tail[tail.len().saturating_sub(last)..];
+        let mut early: Vec<&str> = Vec::new();
+        for line in self.errors.iter().chain(&self.encoder).map(|l| l.trim()) {
+            if !tail.contains(&line) && !early.contains(&line) {
+                early.push(line);
+            }
+        }
+        let tail = tail.join(" | ");
+        let text = if early.is_empty() {
+            tail
+        } else {
+            format!("first lines: {} || last lines: {tail}", early.join(" | "))
+        };
+        if text.len() <= SUMMARY_CHARS {
+            text
+        } else {
+            format!("{}...", cut(text, SUMMARY_CHARS))
+        }
+    }
+}
+
+/// `s` cut to at most `max` bytes at a character boundary.
+fn cut(mut s: String, max: usize) -> String {
+    if s.len() > max {
+        let mut end = max;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+    s
 }
 
 impl FfmpegChild {
     /// Starts `ffmpeg args` with stdin piped (for `q`), stdout discarded and stderr kept.
     pub fn spawn(ffmpeg: &Path, args: &[String]) -> Result<FfmpegChild> {
         let mut child = spawn_hidden(ffmpeg, args, None, Stdio::piped())?;
-        let stderr = Arc::new(Mutex::new(VecDeque::new()));
+        let stderr = Arc::new(Mutex::new(StderrLog::default()));
         if let Some(pipe) = child.stderr.take() {
             let tail = stderr.clone();
             // Detached: it ends when the child's stderr closes, i.e. when the child exits.
@@ -70,8 +173,18 @@ impl FfmpegChild {
 
     /// The last lines ffmpeg wrote to stderr, joined.
     pub fn stderr_tail(&self) -> String {
-        let lines = self.stderr.lock().unwrap_or_else(|p| p.into_inner());
-        lines.iter().cloned().collect::<Vec<_>>().join("\n")
+        self.stderr.lock().unwrap_or_else(|p| p.into_inner()).tail()
+    }
+
+    /// The first error and encoder lines and the last lines, each once (see
+    /// [`StderrLog::text`]).
+    pub fn stderr_text(&self) -> String {
+        self.stderr.lock().unwrap_or_else(|p| p.into_inner()).text()
+    }
+
+    /// One bounded line for the log (see [`StderrLog::summary`]).
+    pub fn stderr_summary(&self, last: usize) -> String {
+        self.stderr.lock().unwrap_or_else(|p| p.into_inner()).summary(last)
     }
 
     /// Writes `q`, waits up to [`STOP_GRACE`], then kills; always reaps the process.
@@ -236,17 +349,13 @@ fn wait_until(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
     }
 }
 
-fn keep_tail(pipe: ChildStderr, tail: &Mutex<VecDeque<String>>) {
+fn keep_tail(pipe: ChildStderr, log: &Mutex<StderrLog>) {
     for line in BufReader::new(pipe)
         .split(b'\n')
         .map_while(std::result::Result::ok)
     {
         let line = String::from_utf8_lossy(&line).trim_end().to_string();
-        let mut lines = tail.lock().unwrap_or_else(|p| p.into_inner());
-        if lines.len() == STDERR_LINES {
-            lines.pop_front();
-        }
-        lines.push_back(line);
+        log.lock().unwrap_or_else(|p| p.into_inner()).push(line);
     }
 }
 
@@ -372,6 +481,73 @@ mod tests {
         .iter()
         .map(|s| s.to_string())
         .collect()
+    }
+
+    /// The end of the field report's video ffmpeg (an AMD machine), with the encoder's
+    /// own error line early on and a few info lines before it.
+    fn amf_failure() -> Vec<&'static str> {
+        vec![
+            "Input #0, lavfi, from 'gfxcapture=hwnd=1:max_framerate=60:capture_cursor=0':",
+            "  Stream #0:0: Video: wrapped_avframe, d3d11(pc, gbr/bt709/iec61966-2-1, progressive), 1920x1080",
+            "Stream mapping:",
+            "  Stream #0:0 -> #0:0 (wrapped_avframe (native) -> h264 (h264_amf))",
+            "Press [q] to stop, [?] for help",
+            "[h264_amf @ 000001] AMF failed to submit surface: AMF_INVALID_FORMAT",
+            "[vost#0:0/h264_amf @ 000002] Error submitting video frame to the encoder",
+            "[vost#0:0/h264_amf @ 000002] Task finished with error: Unknown error occurred",
+            "[vost#0:0/h264_amf @ 000002] Terminating thread with error: Unknown error occurred",
+            "[out#0/segment @ 000003] video:0KiB audio:0KiB subtitle:0KiB other streams:0KiB global headers:0KiB muxing overhead: unknown",
+            "[out#0/segment @ 000003] Output file is empty, nothing was encoded",
+            "frame=    0 fps=0.0 q=0.0 Lsize=N/A time=N/A bitrate=N/A speed=N/A elapsed=0:00:00.80",
+            "Conversion failed!",
+        ]
+    }
+
+    #[test]
+    fn the_summary_keeps_the_first_error_and_encoder_lines_and_the_last_lines() {
+        let mut stderr = StderrLog::default();
+        for line in amf_failure() {
+            stderr.push(line.to_string());
+        }
+        // Push the encoder's line out of the 20-line tail.
+        for i in 0..30 {
+            stderr.push(format!("[segment @ 0] info line {i}"));
+        }
+        let summary = stderr.summary(6);
+        assert!(summary.contains("AMF failed to submit surface"), "{summary}");
+        assert!(summary.contains("-> h264 (h264_amf)"), "the encoder line: {summary}");
+        assert!(summary.contains("info line 29") && !summary.contains("info line 23"), "{summary}");
+        let text = stderr.text();
+        assert!(text.contains("AMF failed to submit surface") && text.contains("info line 10"), "{text}");
+    }
+
+    #[test]
+    fn the_summary_is_bounded_and_lines_are_not_repeated() {
+        let mut stderr = StderrLog::default();
+        for i in 0..200 {
+            stderr.push(format!("[h264_nvenc @ 0] error {i}: {}", "x".repeat(1000)));
+        }
+        let summary = stderr.summary(6);
+        assert!(summary.len() <= SUMMARY_CHARS + 3, "{}", summary.len());
+        let mut short = StderrLog::default();
+        short.push("[vost#0:0/h264_amf] Task finished with error: Unknown error occurred".into());
+        let summary = short.summary(6);
+        assert_eq!(summary.matches("Task finished").count(), 1, "{summary}");
+    }
+
+    #[test]
+    fn notable_lines_are_errors_and_lines_naming_an_encoder() {
+        for line in [
+            "[AMF @ 0] DLL amfrt64.dll failed to open",
+            "[vf#0:0 @ 0] Error reinitializing filters!",
+            "  Stream #0:0 -> #0:0 (wrapped_avframe (native) -> h264 (h264_qsv))",
+            "      encoder         : Lavc63.24.100 h264_nvenc",
+        ] {
+            assert!(is_notable(line), "{line}");
+        }
+        for line in ["Press [q] to stop, [?] for help", "  Duration: N/A, start: 0.000000", "Stream mapping:"] {
+            assert!(!is_notable(line), "{line}");
+        }
     }
 
     #[test]

@@ -1000,11 +1000,7 @@ pub fn save_clip_flow(app: &AppHandle) -> Result<Clip> {
     let result = state
         .map_err(SaveFailure::NotSaved)
         .and_then(|state| save_and_add(&state));
-    if let Some(wav) = save_sound(sound_on, &result) {
-        if !platform::play_wav(wav) {
-            applog::warn("the save sound could not be played");
-        }
-    }
+    let sound = play_feedback_sound(save_sound(sound_on, &result));
     let shown_in_game = in_game.is_some_and(|context| {
         let (kind, title, message) = notice_content(&result);
         let notice = InGameNotice {
@@ -1022,6 +1018,7 @@ pub fn save_clip_flow(app: &AppHandle) -> Result<Clip> {
         };
         notice::show(app, notice, context.hwnd)
     });
+    applog::info(&feedback_log(&save_outcome(&result), sound, shown_in_game));
     match result {
         Ok(clip) => {
             let _ = app.emit(events::CLIP_SAVED, &clip);
@@ -1074,6 +1071,52 @@ pub(crate) fn in_game_context(app: &AppHandle, state: &AppState) -> Option<InGam
         theme: notice_theme(&game.id, live, &state.paths.theme_cache_dir),
         game,
     })
+}
+
+/// What happened to a save's or screenshot's sound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SoundOutcome {
+    /// Sounds are switched off in Settings.
+    Off,
+    /// Windows accepted it (`PlaySoundW` returned true). It plays in the "System sounds"
+    /// session of the Windows volume mixer, so that session's volume, mute and output
+    /// device decide whether it is heard.
+    Started,
+    /// `PlaySoundW` returned false.
+    Refused,
+}
+
+/// The info line logged for each save and screenshot: its outcome, what happened to its
+/// sound, and whether the in-game card showed (else a Windows notification was sent).
+pub(crate) fn feedback_log(outcome: &str, sound: SoundOutcome, card_shown: bool) -> String {
+    let sound = match sound {
+        SoundOutcome::Off => "off",
+        SoundOutcome::Started => "started (Windows system sounds)",
+        SoundOutcome::Refused => "refused by Windows",
+    };
+    let shown = if card_shown { "in-game card" } else { "Windows notification" };
+    format!("{outcome}; sound: {sound}; notice: {shown}")
+}
+
+/// Plays a save's or screenshot's sound, if any (`PlaySoundW`, in the System Sounds session
+/// of the Windows volume mixer), and says what happened to it.
+pub(crate) fn play_feedback_sound(wav: Option<&'static [u8]>) -> SoundOutcome {
+    match wav {
+        None => SoundOutcome::Off,
+        Some(wav) if platform::play_wav(wav) => SoundOutcome::Started,
+        Some(_) => SoundOutcome::Refused,
+    }
+}
+
+/// A save's outcome for the log.
+fn save_outcome(result: &std::result::Result<Clip, SaveFailure>) -> String {
+    match result {
+        Ok(clip) => format!("clip saved ({}, {:.1} s)", clip.game_name, clip.duration_ms as f64 / 1000.0),
+        Err(SaveFailure::NotAdded { error, .. }) => {
+            format!("clip saved but not added to the library ({error})")
+        }
+        Err(SaveFailure::NotSaved(error)) => format!("clip not saved ({error})"),
+    }
 }
 
 /// The card's theme: the live theme when it is the game's (what the main window shows), else
@@ -2622,6 +2665,20 @@ mod tests {
         assert_eq!(save_sound(true, &not_added), Some(chime::SAVED_WAV));
         assert_eq!(save_sound(false, &saved), None);
         assert_eq!(save_sound(false, &failed), None);
+    }
+
+    #[test]
+    fn each_save_logs_its_outcome_and_what_happened_to_its_sound() {
+        let failed: std::result::Result<Clip, SaveFailure> = Err(SaveFailure::NotSaved(AppError::NotRecording));
+        let line = feedback_log(&save_outcome(&failed), SoundOutcome::Started, false);
+        assert!(line.starts_with("clip not saved ("), "{line}");
+        assert!(line.ends_with("; sound: started (Windows system sounds); notice: Windows notification"), "{line}");
+        assert_eq!(
+            feedback_log("screenshot saved", SoundOutcome::Off, true),
+            "screenshot saved; sound: off; notice: in-game card"
+        );
+        assert!(feedback_log("x", SoundOutcome::Refused, true).contains("sound: refused by Windows"));
+        assert_eq!(play_feedback_sound(None), SoundOutcome::Off, "sounds off: nothing is played");
     }
 
     /// `tauri.conf.json` installs the notices and the licence at the paths the app reads, and

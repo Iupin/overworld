@@ -185,12 +185,8 @@ fn finish(app: &AppHandle, press: Press, frame: Result<Frame>) {
         Err(e) => applog::warn(&format!("screenshot not saved: {e}")),
     }
     let message = result.as_ref().err().map(failure_message);
-    if sound_on {
-        let wav = if result.is_ok() { chime::SAVED_WAV } else { chime::FAILED_WAV };
-        if !platform::play_wav(wav) {
-            applog::warn("the screenshot sound could not be played");
-        }
-    }
+    let wav = if result.is_ok() { chime::SAVED_WAV } else { chime::FAILED_WAV };
+    let sound = crate::app::play_feedback_sound(sound_on.then_some(wav));
     let shown_in_game = in_game.is_some_and(|context| {
         let notice = InGameNotice {
             id: 0,
@@ -204,6 +200,11 @@ fn finish(app: &AppHandle, press: Press, frame: Result<Frame>) {
         };
         notice::show(app, notice, context.hwnd)
     });
+    let outcome = match &result {
+        Ok(_) => "screenshot saved".to_string(),
+        Err(e) => format!("screenshot not saved ({e})"),
+    };
+    applog::info(&crate::app::feedback_log(&outcome, sound, shown_in_game));
     match result {
         Ok(path) => {
             let _ = app.emit(

@@ -1,8 +1,10 @@
 //! Hardware encoder selection by test encode: NVENC, AMF, QSV, then CPU.
 //!
 //! An encoder is chosen only by a working probe encode through the bundled ffmpeg, never by
-//! card name. The result is cached in a small JSON file keyed by the GPU driver version, so
-//! the probes run again only after a driver change.
+//! card name. A hardware encoder is probed with the kind of frames the capture gives it
+//! (D3D11 BGRA frames on the GPU), on each of its input paths in turn ([`InputPath`]). The
+//! result (encoder, path, rate control) is cached in a small JSON file keyed by the GPU
+//! driver version and app version, so the probes run again only after a change.
 
 use std::fs;
 use std::io::Write;
@@ -20,7 +22,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
-use crate::recorder::command::{bitrate_kbps, codec_args, quality_level};
+use crate::recorder::command::{bitrate_kbps, codec_args, quality_level, video_filters};
 use crate::types::VideoEncoder::{Amf, Cpu, Nvenc, Qsv};
 use crate::types::{BitratePreset, VideoEncoder};
 
@@ -65,6 +67,78 @@ fn modes_to_try(e: &VideoEncoder) -> &'static [RateControl] {
         &[RateControl::Quality, RateControl::Constant]
     } else {
         &[RateControl::Constant]
+    }
+}
+
+/// How the capture's frames reach a hardware encoder. The capture (`gfxcapture`,
+/// `ddagrab`) hands out D3D11 BGRA frames on the GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InputPath {
+    /// The D3D11 frames go to the encoder as they are (QSV: through its own `vpp_qsv`
+    /// conversion). The fastest path, and the only one in 1.1.2 and earlier.
+    Direct,
+    /// AMF only: converted to NV12 on the GPU by `vpp_amf`, then encoded.
+    GpuConvert,
+    /// Downloaded to system memory and converted to NV12 by the CPU encoder's chain, then
+    /// encoded by the hardware encoder: what the probes of 1.1.2 and earlier fed it. The CPU
+    /// encoder always takes this path.
+    Download,
+}
+
+impl InputPath {
+    /// For the log: "direct", "GPU conversion", "download".
+    pub fn label(self) -> &'static str {
+        match self {
+            InputPath::Direct => "direct",
+            InputPath::GpuConvert => "GPU conversion",
+            InputPath::Download => "download",
+        }
+    }
+}
+
+/// The paths `e` is tried in, fastest first.
+pub fn paths_for(e: &VideoEncoder) -> &'static [InputPath] {
+    use InputPath::{Direct, Download, GpuConvert};
+    match e {
+        Amf => &[Direct, GpuConvert, Download],
+        Nvenc | Qsv => &[Direct, Download],
+        Cpu => &[Download],
+    }
+}
+
+/// What the recorder runs after `(e, path)` kept failing to encode anything while
+/// recording: the next path of the same encoder, then the CPU encoder; `None` after the CPU
+/// encoder.
+pub fn next_step(e: &VideoEncoder, path: InputPath) -> Option<(VideoEncoder, InputPath)> {
+    if *e == Cpu {
+        return None;
+    }
+    let paths = paths_for(e);
+    let next = paths.iter().position(|p| *p == path).and_then(|i| paths.get(i + 1));
+    Some(match next {
+        Some(p) => (e.clone(), *p),
+        None => (Cpu, InputPath::Download),
+    })
+}
+
+/// An encoder choice: the encoder, how frames reach it, and how it controls the bitrate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Choice {
+    pub encoder: VideoEncoder,
+    pub path: InputPath,
+    pub mode: RateControl,
+}
+
+impl Choice {
+    /// For the log: `h264_amf (download path, Quality rate control)`.
+    pub fn describe(&self) -> String {
+        format!(
+            "{} ({} path, {:?} rate control)",
+            ffmpeg_name(self.encoder.clone()),
+            self.path.label(),
+            self.mode
+        )
     }
 }
 
@@ -115,60 +189,73 @@ pub fn is_encoder_rejection(output: &str) -> bool {
     opened && !output.contains("OpenEncodeSessionEx") && !output.starts_with("no result within")
 }
 
-/// A selection: the encoder, its mode, and whether the result may be cached (not when the
-/// quality mode failed for a reason other than a rejection: it is probed again next time).
+/// A selection and whether it may be cached (not when the quality mode of the chosen
+/// encoder and path failed for a reason other than a rejection: it is probed again next
+/// time).
 struct Selection {
-    encoder: VideoEncoder,
-    mode: RateControl,
+    choice: Choice,
     cacheable: bool,
 }
 
-fn select_detailed<R: Into<ProbeResult>>(probe: impl Fn(VideoEncoder, RateControl) -> R) -> Option<Selection> {
+fn select_detailed<R: Into<ProbeResult>>(
+    probe: impl Fn(VideoEncoder, InputPath, RateControl) -> R,
+) -> Option<Selection> {
     for e in CANDIDATES {
-        let mut cacheable = true;
-        for &mode in modes_to_try(&e) {
-            match probe(e.clone(), mode).into() {
-                ProbeResult::Works => return Some(Selection { encoder: e, mode, cacheable }),
-                ProbeResult::Rejected => {}
-                ProbeResult::Failed => cacheable &= mode != RateControl::Quality,
+        for &path in paths_for(&e) {
+            let mut cacheable = true;
+            for &mode in modes_to_try(&e) {
+                match probe(e.clone(), path, mode).into() {
+                    ProbeResult::Works => {
+                        let choice = Choice { encoder: e, path, mode };
+                        return Some(Selection { choice, cacheable });
+                    }
+                    ProbeResult::Rejected => {}
+                    ProbeResult::Failed => cacheable &= mode != RateControl::Quality,
+                }
             }
         }
     }
     None
 }
 
-/// The first candidate, in [`CANDIDATES`] order, for which `probe` works in one of its
-/// modes, with that mode. An encoder whose quality mode fails is tried with constant bitrate
-/// before the next encoder is tried. `probe` returns a `bool` or the `Result` of
-/// [`probe_with_reason`].
+/// The first candidate, in [`CANDIDATES`] order, for which `probe` works on one of its
+/// paths ([`paths_for`], fastest first) in one of its modes. Per encoder each path is tried
+/// in the quality mode, then with constant bitrate, before the next path; every path of an
+/// encoder before the next encoder, so a hardware encoder on a slower path beats the CPU
+/// encoder. `probe` returns a `bool` or the `Result` of [`probe_with_reason`].
 pub fn select<R: Into<ProbeResult>>(
-    probe: impl Fn(VideoEncoder, RateControl) -> R,
-) -> Option<(VideoEncoder, RateControl)> {
-    select_detailed(probe).map(|s| (s.encoder, s.mode))
+    probe: impl Fn(VideoEncoder, InputPath, RateControl) -> R,
+) -> Option<Choice> {
+    select_detailed(probe).map(|s| s.choice)
 }
 
-/// ffmpeg arguments (without the program) for a short test encode with `e` in `mode`
-/// (docs/research/2026-12-ffmpeg-capture.md, Decisions (g)), using the recorder's own
-/// encoder arguments (Medium at 1280x720, 60 fps), so a mode the encoder rejects fails
-/// here. The capture filters are left out: the probe's frames come from memory. Exit
-/// code 0 means it works.
-pub fn probe_args(e: VideoEncoder, mode: RateControl) -> Vec<String> {
-    let mut args: Vec<String> = [
-        "-hide_banner",
-        "-v",
-        "error",
-        "-f",
-        "lavfi",
-        "-i",
-        "color=c=black:s=1280x720:r=60",
-        "-frames:v",
-        "30",
-        "-pix_fmt",
-        "nv12",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
+/// The filter chain that turns the probe's frames into what the capture hands the
+/// recorder: D3D11 BGRA frames on the GPU.
+const GPU_FRAMES: &str = "format=bgra,hwupload";
+
+/// ffmpeg arguments (without the program) for a short test encode with `e` on `path` in
+/// `mode` (docs/research/2026-12-ffmpeg-capture.md, Decisions (g)), using the recorder's
+/// own filters and encoder arguments (Medium at 1280x720, 60 fps), so a path or mode that
+/// fails while recording fails here. Exit code 0 means it works.
+///
+/// A hardware encoder gets what the capture gives it: D3D11 BGRA frames on a D3D11 device
+/// of the default adapter (`-init_hw_device d3d11va`, `format=bgra,hwupload`), then the
+/// recorder's filter chain for `path` ([`video_filters`]). No screen is captured. The CPU
+/// encoder's probe is unchanged: NV12 frames from memory.
+pub fn probe_args(e: VideoEncoder, path: InputPath, mode: RateControl) -> Vec<String> {
+    let mut args: Vec<String> = ["-hide_banner", "-v", "error"].map(String::from).to_vec();
+    if e != Cpu {
+        args.extend(["-init_hw_device", "d3d11va=probe", "-filter_hw_device", "probe"].map(String::from));
+    }
+    args.extend(
+        ["-f", "lavfi", "-i", "color=c=black:s=1280x720:r=60", "-frames:v", "30"].map(String::from),
+    );
+    if e == Cpu {
+        args.extend(["-pix_fmt", "nv12"].map(String::from));
+    } else {
+        args.push("-vf".into());
+        args.push(format!("{GPU_FRAMES},{}", video_filters(&e, path, 60)));
+    }
     let preset = BitratePreset::Medium;
     let cap = bitrate_kbps(preset.clone(), 1280, 720, 60);
     args.extend(codec_args(&e, 60, cap, quality_level(preset), mode));
@@ -176,17 +263,22 @@ pub fn probe_args(e: VideoEncoder, mode: RateControl) -> Vec<String> {
     args
 }
 
-/// Runs the probe encode for `e` with `ffmpeg`, without a console window. True only if
-/// ffmpeg exits with code 0 within 10 s; a probe that runs longer is killed.
-pub fn probe_with_ffmpeg(ffmpeg: &Path, e: VideoEncoder, mode: RateControl) -> bool {
-    succeeds_within(ffmpeg, &probe_args(e, mode), PROBE_TIMEOUT)
+/// Runs the probe encode for `e` on `path` with `ffmpeg`, without a console window. True
+/// only if ffmpeg exits with code 0 within 10 s; a probe that runs longer is killed.
+pub fn probe_with_ffmpeg(ffmpeg: &Path, e: VideoEncoder, path: InputPath, mode: RateControl) -> bool {
+    succeeds_within(ffmpeg, &probe_args(e, path, mode), PROBE_TIMEOUT)
 }
 
 /// [`probe_with_ffmpeg`] with the reason a probe failed: `Err` holds the exit code and the
 /// last lines ffmpeg wrote to stderr, a timeout, or why ffmpeg could not be started. For
 /// the log, so that a field report of an AMD or Intel machine can be diagnosed.
-pub fn probe_with_reason(ffmpeg: &Path, e: VideoEncoder, mode: RateControl) -> Result<(), String> {
-    run_probe(ffmpeg, &probe_args(e, mode), PROBE_TIMEOUT, None)
+pub fn probe_with_reason(
+    ffmpeg: &Path,
+    e: VideoEncoder,
+    path: InputPath,
+    mode: RateControl,
+) -> Result<(), String> {
+    run_probe(ffmpeg, &probe_args(e, path, mode), PROBE_TIMEOUT, None)
 }
 
 /// [`probe_with_reason`] that kills its ffmpeg and returns `Err("cancelled")` within one poll
@@ -194,19 +286,26 @@ pub fn probe_with_reason(ffmpeg: &Path, e: VideoEncoder, mode: RateControl) -> R
 pub fn probe_with_reason_cancellable(
     ffmpeg: &Path,
     e: VideoEncoder,
+    path: InputPath,
     mode: RateControl,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    run_probe(ffmpeg, &probe_args(e, mode), PROBE_TIMEOUT, Some(cancel))
+    run_probe(ffmpeg, &probe_args(e, path, mode), PROBE_TIMEOUT, Some(cancel))
 }
 
 /// How many trailing non-empty stderr lines a failure reason keeps.
 const REASON_LINES: usize = 6;
 
-/// `exit code <n>; <last stderr lines joined by " | ">` (`no exit code` when the process
-/// ended without one, `no output` when stderr was empty).
+/// `exit code <n>; <stderr>` (`no exit code` when the process ended without one, `no
+/// output` when stderr was empty), where `<stderr>` is the last lines joined by ` | `,
+/// preceded by the first error lines and lines naming an encoder when those come earlier
+/// (an encoder's own error, such as AMF's missing runtime, is often not among the last).
 pub fn failure_reason(code: Option<i32>, stderr: &str) -> String {
-    let tail = crate::applog::last_lines(stderr, REASON_LINES);
+    let mut log = crate::recorder::child::StderrLog::default();
+    for line in stderr.lines() {
+        log.push(line.trim_end().to_string());
+    }
+    let tail = log.summary(REASON_LINES);
     let code = code.map_or_else(|| "no exit code".to_string(), |c| format!("exit code {c}"));
     if tail.is_empty() {
         format!("{code}; no output")
@@ -291,60 +390,64 @@ struct EncoderCache {
     /// Absent in caches of earlier versions, which probed constant bitrate only.
     #[serde(default = "constant_bitrate")]
     rate_control: RateControl,
+    /// Absent in caches of 1.1.2 and earlier, whose probe fed frames from memory: such a
+    /// cache is not trusted and the encoders are probed again (see [`cached_or_select`]).
+    #[serde(default)]
+    path: Option<InputPath>,
 }
 
 fn constant_bitrate() -> RateControl {
     RateControl::Constant
 }
 
-/// The cached encoder if `cache_file` holds one for `driver_version`; otherwise runs
-/// [`select`] and caches a found encoder. A corrupt or unreadable cache counts as absent.
-/// "No encoder works" is not cached, so it is probed again next time. An empty
-/// `driver_version` (driver unknown) never uses or writes the cache: it would match every
-/// other machine state whose driver is also unknown. Pass [`cache_key`] as
-/// `driver_version` so an app update probes again.
+/// The cached choice if `cache_file` holds one with a path for `driver_version`; otherwise
+/// runs [`select`] and caches a found choice. A corrupt or unreadable cache, and one
+/// written before paths existed, count as absent. "No encoder works" is not cached, so it
+/// is probed again next time. An empty `driver_version` (driver unknown) never uses or
+/// writes the cache: it would match every other machine state whose driver is also
+/// unknown. Pass [`cache_key`] as `driver_version` so an app update probes again.
 ///
-/// Constant bitrate chosen because the quality probe failed for another reason than a
-/// rejection (a timeout, the session limit) is not cached, so the quality mode is probed
-/// again next time.
+/// Constant bitrate chosen because the quality probe of the same encoder and path failed
+/// for another reason than a rejection (a timeout, the session limit) is not cached, so the
+/// quality mode is probed again next time.
 pub fn cached_or_select<R: Into<ProbeResult>>(
     cache_file: &Path,
     driver_version: &str,
-    probe: impl Fn(VideoEncoder, RateControl) -> R,
-) -> Option<(VideoEncoder, RateControl)> {
+    probe: impl Fn(VideoEncoder, InputPath, RateControl) -> R,
+) -> Option<Choice> {
     if driver_version.is_empty() {
         return select(probe);
     }
     if let Some(cache) = read_cache(cache_file) {
-        if cache.driver_version == driver_version {
-            return Some((cache.encoder, cache.rate_control));
+        if let (true, Some(path)) = (cache.driver_version == driver_version, cache.path) {
+            return Some(Choice { encoder: cache.encoder, path, mode: cache.rate_control });
         }
     }
     let chosen = select_detailed(probe)?;
     if chosen.cacheable {
-        let cache = EncoderCache {
-            driver_version: driver_version.to_owned(),
-            encoder: chosen.encoder.clone(),
-            rate_control: chosen.mode,
-        };
         // A cache that cannot be written only costs a re-probe next start.
-        let _ = write_cache(cache_file, &cache);
+        let _ = write_cache(cache_file, &cache_of(driver_version, &chosen.choice));
     }
-    Some((chosen.encoder, chosen.mode))
+    Some(chosen.choice)
 }
 
-/// Writes `encoder` in `mode` as the cached choice for `driver_version` (after a later
-/// quality re-probe succeeded). Nothing for an unknown driver.
-pub fn cache_choice(cache_file: &Path, driver_version: &str, encoder: VideoEncoder, mode: RateControl) {
+/// Writes `choice` as the cached choice for `driver_version`: after a later quality
+/// re-probe succeeded, or after a slower path (or the CPU encoder) proved itself while
+/// recording where the chosen path encoded nothing. Nothing for an unknown driver.
+pub fn cache_choice(cache_file: &Path, driver_version: &str, choice: &Choice) {
     if driver_version.is_empty() {
         return;
     }
-    let cache = EncoderCache {
+    let _ = write_cache(cache_file, &cache_of(driver_version, choice));
+}
+
+fn cache_of(driver_version: &str, choice: &Choice) -> EncoderCache {
+    EncoderCache {
         driver_version: driver_version.to_owned(),
-        encoder,
-        rate_control: mode,
-    };
-    let _ = write_cache(cache_file, &cache);
+        encoder: choice.encoder.clone(),
+        rate_control: choice.mode,
+        path: Some(choice.path),
+    }
 }
 
 fn read_cache(cache_file: &Path) -> Option<EncoderCache> {
@@ -419,52 +522,104 @@ pub fn gpu_driver_version() -> String {
     entries.join(";")
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::path::PathBuf;
 
+    use InputPath::{Direct, Download, GpuConvert};
     use RateControl::{Constant, Quality};
 
-    /// A probe that accepts exactly the listed encoder/mode pairs.
-    fn accepts(pairs: &[(VideoEncoder, RateControl)]) -> impl Fn(VideoEncoder, RateControl) -> bool + '_ {
-        move |e, r| pairs.contains(&(e, r))
+    fn choice(encoder: VideoEncoder, path: InputPath, mode: RateControl) -> Choice {
+        Choice { encoder, path, mode }
+    }
+
+    /// A probe that accepts exactly the listed encoder/path/mode triples.
+    fn accepts(
+        triples: &[(VideoEncoder, InputPath, RateControl)],
+    ) -> impl Fn(VideoEncoder, InputPath, RateControl) -> bool + '_ {
+        move |e, p, r| triples.contains(&(e, p, r))
     }
 
     #[test]
     fn select_picks_first_working() {
-        assert_eq!(select(accepts(&[(Amf, Quality), (Qsv, Constant)])), Some((Amf, Quality)));
+        assert_eq!(
+            select(accepts(&[(Amf, Direct, Quality), (Qsv, Direct, Constant)])),
+            Some(choice(Amf, Direct, Quality))
+        );
     }
 
     #[test]
     fn select_none_when_all_fail() {
-        assert_eq!(select(|_, _| false), None);
+        assert_eq!(select(|_, _, _| false), None);
     }
 
     #[test]
-    fn select_order_tries_the_quality_mode_then_constant_bitrate_per_encoder() {
+    fn each_encoder_has_its_input_paths_in_order() {
+        assert_eq!(paths_for(&Nvenc), [Direct, Download]);
+        assert_eq!(paths_for(&Amf), [Direct, GpuConvert, Download]);
+        assert_eq!(paths_for(&Qsv), [Direct, Download]);
+        assert_eq!(paths_for(&Cpu), [Download]);
+    }
+
+    #[test]
+    fn select_order_is_encoder_then_path_then_mode() {
         let calls = RefCell::new(Vec::new());
-        let chosen = select(|e, r| {
-            calls.borrow_mut().push((e, r));
+        let chosen = select(|e, p, r| {
+            calls.borrow_mut().push((e, p, r));
             false
         });
         assert_eq!(chosen, None);
         assert_eq!(
             calls.into_inner(),
-            vec![(Nvenc, Quality), (Nvenc, Constant), (Amf, Quality), (Amf, Constant), (Qsv, Constant), (Cpu, Constant)]
+            vec![
+                (Nvenc, Direct, Quality),
+                (Nvenc, Direct, Constant),
+                (Nvenc, Download, Quality),
+                (Nvenc, Download, Constant),
+                (Amf, Direct, Quality),
+                (Amf, Direct, Constant),
+                (Amf, GpuConvert, Quality),
+                (Amf, GpuConvert, Constant),
+                (Amf, Download, Quality),
+                (Amf, Download, Constant),
+                (Qsv, Direct, Constant),
+                (Qsv, Download, Constant),
+                (Cpu, Download, Constant),
+            ]
         );
     }
 
     #[test]
-    fn an_encoder_that_rejects_the_quality_mode_keeps_constant_bitrate_before_any_other_encoder() {
+    fn a_hardware_encoder_on_a_slower_path_beats_the_cpu_encoder() {
+        // The field report: AMF fails with capture frames and works with frames in memory.
+        let chosen = select(|e, p, _| (e == Amf && p == Download) || e == Cpu);
+        assert_eq!(chosen, Some(choice(Amf, Download, Quality)));
+    }
+
+    #[test]
+    fn an_encoder_that_rejects_the_quality_mode_keeps_constant_bitrate_before_any_other_path() {
         let calls = RefCell::new(Vec::new());
-        let chosen = select(|e, r| {
-            calls.borrow_mut().push((e.clone(), r));
+        let chosen = select(|e, p, r| {
+            calls.borrow_mut().push((e.clone(), p, r));
             (e == Nvenc && r == Constant) || e == Amf
         });
-        assert_eq!(chosen, Some((Nvenc, Constant)));
-        assert_eq!(calls.into_inner(), vec![(Nvenc, Quality), (Nvenc, Constant)]);
+        assert_eq!(chosen, Some(choice(Nvenc, Direct, Constant)));
+        assert_eq!(calls.into_inner(), vec![(Nvenc, Direct, Quality), (Nvenc, Direct, Constant)]);
+    }
+
+    #[test]
+    fn the_runtime_steps_go_through_the_remaining_paths_then_the_cpu_encoder() {
+        assert_eq!(next_step(&Amf, Direct), Some((Amf, GpuConvert)));
+        assert_eq!(next_step(&Amf, GpuConvert), Some((Amf, Download)));
+        assert_eq!(next_step(&Amf, Download), Some((Cpu, Download)));
+        assert_eq!(next_step(&Nvenc, Direct), Some((Nvenc, Download)));
+        assert_eq!(next_step(&Nvenc, Download), Some((Cpu, Download)));
+        assert_eq!(next_step(&Qsv, Direct), Some((Qsv, Download)));
+        assert_eq!(next_step(&Qsv, Download), Some((Cpu, Download)));
+        assert_eq!(next_step(&Cpu, Download), None);
     }
 
     /// stderr of the bundled ffmpeg when NVENC refuses its parameters (measured).
@@ -501,32 +656,47 @@ mod tests {
     fn a_transient_quality_probe_failure_is_not_cached() {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path().join("encoder.json");
-        let flaky = |e: VideoEncoder, r: RateControl| -> std::result::Result<(), String> {
-            match (e, r) {
-                (Nvenc, Quality) => Err("no result within 10 s; no exit code; no output".into()),
-                (Nvenc, Constant) => Ok(()),
+        let flaky = |e: VideoEncoder, p: InputPath, r: RateControl| -> std::result::Result<(), String> {
+            match (e, p, r) {
+                (Nvenc, Direct, Quality) => Err("no result within 10 s; no exit code; no output".into()),
+                (Nvenc, Direct, Constant) => Ok(()),
                 _ => Err(NVENC_REJECTS.into()),
             }
         };
-        assert_eq!(cached_or_select(&cache, "1.0", flaky), Some((Nvenc, Constant)));
+        assert_eq!(cached_or_select(&cache, "1.0", flaky), Some(choice(Nvenc, Direct, Constant)));
         assert!(!cache.exists(), "a timeout is no rejection: probe the quality mode again");
         // The next start probes again, and the quality mode works this time.
-        assert_eq!(cached_or_select(&cache, "1.0", |_, _| true), Some((Nvenc, Quality)));
+        assert_eq!(cached_or_select(&cache, "1.0", |_, _, _| true), Some(choice(Nvenc, Direct, Quality)));
+    }
+
+    #[test]
+    fn a_failed_path_is_cached_with_the_path_that_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("encoder.json");
+        let amd = |e: VideoEncoder, p: InputPath, _: RateControl| -> std::result::Result<(), String> {
+            match (e, p) {
+                (Amf, Download) => Ok(()),
+                (Amf, _) => Err("exit code -1; [vost#0:0/h264_amf] Task finished with error: Unknown error occurred".into()),
+                _ => Err("exit code -40; Unknown encoder".into()),
+            }
+        };
+        assert_eq!(cached_or_select(&cache, "1.0", amd), Some(choice(Amf, Download, Quality)));
+        assert_eq!(cached_or_select(&cache, "1.0", |_, _, _| true), Some(choice(Amf, Download, Quality)));
     }
 
     #[test]
     fn a_rejected_quality_mode_is_cached_as_constant_bitrate() {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path().join("encoder.json");
-        let old_gpu = |e: VideoEncoder, r: RateControl| -> std::result::Result<(), String> {
-            match (e, r) {
-                (Nvenc, Quality) => Err(NVENC_REJECTS.into()),
-                (Nvenc, Constant) => Ok(()),
+        let old_gpu = |e: VideoEncoder, p: InputPath, r: RateControl| -> std::result::Result<(), String> {
+            match (e, p, r) {
+                (Nvenc, Direct, Quality) => Err(NVENC_REJECTS.into()),
+                (Nvenc, Direct, Constant) => Ok(()),
                 _ => Err("not here".into()),
             }
         };
-        assert_eq!(cached_or_select(&cache, "1.0", old_gpu), Some((Nvenc, Constant)));
-        assert_eq!(cached_or_select(&cache, "1.0", |_, _| true), Some((Nvenc, Constant)));
+        assert_eq!(cached_or_select(&cache, "1.0", old_gpu), Some(choice(Nvenc, Direct, Constant)));
+        assert_eq!(cached_or_select(&cache, "1.0", |_, _, _| true), Some(choice(Nvenc, Direct, Constant)));
     }
 
     #[test]
@@ -540,58 +710,80 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path().join("encoder.json");
         let calls = Cell::new(0);
-        let probe = |e: VideoEncoder, _: RateControl| {
+        let probe = |e: VideoEncoder, _: InputPath, _: RateControl| {
             calls.set(calls.get() + 1);
             e == Qsv
         };
-        assert_eq!(cached_or_select(&cache, "31.0.15.5222", probe), Some((Qsv, Constant)));
+        assert_eq!(cached_or_select(&cache, "31.0.15.5222", probe), Some(choice(Qsv, Direct, Constant)));
         let after_first = calls.get();
         assert!(after_first > 0);
-        assert_eq!(cached_or_select(&cache, "31.0.15.5222", probe), Some((Qsv, Constant)));
-        assert_eq!(
-            calls.get(),
-            after_first,
-            "probe must not run again for the same driver"
-        );
+        assert_eq!(cached_or_select(&cache, "31.0.15.5222", probe), Some(choice(Qsv, Direct, Constant)));
+        assert_eq!(calls.get(), after_first, "probe must not run again for the same driver");
     }
 
     #[test]
-    fn the_cache_keeps_the_rate_control_mode() {
+    fn the_cache_keeps_the_rate_control_mode_and_the_path() {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path().join("encoder.json");
-        let pairs = [(Nvenc, Constant)];
-        assert_eq!(cached_or_select(&cache, "1.0", accepts(&pairs)), Some((Nvenc, Constant)));
-        assert_eq!(cached_or_select(&cache, "1.0", |_, _| true), Some((Nvenc, Constant)));
+        let triples = [(Nvenc, Download, Constant)];
+        assert_eq!(cached_or_select(&cache, "1.0", accepts(&triples)), Some(choice(Nvenc, Download, Constant)));
+        assert_eq!(cached_or_select(&cache, "1.0", |_, _, _| true), Some(choice(Nvenc, Download, Constant)));
         let other = dir.path().join("other.json");
-        assert_eq!(cached_or_select(&other, "1.0", |_, _| true), Some((Nvenc, Quality)));
-        assert_eq!(cached_or_select(&other, "1.0", |_, _| false), Some((Nvenc, Quality)));
+        assert_eq!(cached_or_select(&other, "1.0", |_, _, _| true), Some(choice(Nvenc, Direct, Quality)));
+        assert_eq!(cached_or_select(&other, "1.0", |_, _, _| false), Some(choice(Nvenc, Direct, Quality)));
+        let json = std::fs::read_to_string(&cache).unwrap();
+        assert!(json.contains(r#""path":"download""#), "{json}");
     }
 
     #[test]
-    fn a_cache_without_a_mode_means_constant_bitrate() {
+    fn a_cache_without_a_path_is_probed_again() {
+        // Every cache of 1.1.2 and earlier: written by a probe that fed frames from memory,
+        // so it says nothing about the capture frames the recorder feeds.
+        for old in [
+            r#"{"driverVersion":"1.0","encoder":"amf","rateControl":"quality"}"#,
+            r#"{"driverVersion":"1.0","encoder":"nvenc"}"#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = dir.path().join("encoder.json");
+            std::fs::write(&cache, old).unwrap();
+            let calls = Cell::new(0);
+            let chosen = cached_or_select(&cache, "1.0", |e, p, _| {
+                calls.set(calls.get() + 1);
+                e == Amf && p == Download
+            });
+            assert!(calls.get() > 0, "an old cache is not trusted: {old}");
+            assert_eq!(chosen, Some(choice(Amf, Download, Quality)));
+            // Replaced by a cache with the path.
+            assert_eq!(cached_or_select(&cache, "1.0", |_, _, _| false), Some(choice(Amf, Download, Quality)));
+        }
+    }
+
+    #[test]
+    fn cache_choice_writes_the_path_and_mode() {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path().join("encoder.json");
-        std::fs::write(&cache, br#"{"driverVersion":"1.0","encoder":"nvenc"}"#).unwrap();
-        assert_eq!(cached_or_select(&cache, "1.0", |_, _| true), Some((Nvenc, Constant)));
+        cache_choice(&cache, "1.0", &choice(Amf, GpuConvert, Constant));
+        assert_eq!(cached_or_select(&cache, "1.0", |_, _, _| true), Some(choice(Amf, GpuConvert, Constant)));
+        // Another driver ignores it; an unknown driver writes nothing.
+        let other = dir.path().join("none.json");
+        cache_choice(&other, "", &choice(Cpu, Download, Constant));
+        assert!(!other.exists());
     }
 
     #[test]
     fn cache_invalidated_on_driver_change() {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path().join("encoder.json");
-        assert_eq!(cached_or_select(&cache, "1.0", |e, _| e == Nvenc), Some((Nvenc, Quality)));
+        assert_eq!(cached_or_select(&cache, "1.0", |e, _, _| e == Nvenc), Some(choice(Nvenc, Direct, Quality)));
         let calls = Cell::new(0);
-        let chosen = cached_or_select(&cache, "2.0", |e, _| {
+        let chosen = cached_or_select(&cache, "2.0", |e, _, _| {
             calls.set(calls.get() + 1);
             e == Cpu
         });
-        assert!(
-            calls.get() > 0,
-            "probe must run again after a driver change"
-        );
-        assert_eq!(chosen, Some((Cpu, Constant)));
+        assert!(calls.get() > 0, "probe must run again after a driver change");
+        assert_eq!(chosen, Some(choice(Cpu, Download, Constant)));
         // The new result replaces the old one.
-        assert_eq!(cached_or_select(&cache, "2.0", |_, _| false), Some((Cpu, Constant)));
+        assert_eq!(cached_or_select(&cache, "2.0", |_, _, _| false), Some(choice(Cpu, Download, Constant)));
     }
 
     #[test]
@@ -600,14 +792,14 @@ mod tests {
         let cache = dir.path().join("encoder.json");
         std::fs::write(&cache, b"{ not json \xff").unwrap();
         let calls = Cell::new(0);
-        let chosen = cached_or_select(&cache, "1.0", |e, _| {
+        let chosen = cached_or_select(&cache, "1.0", |e, _, _| {
             calls.set(calls.get() + 1);
             e == Amf
         });
         assert!(calls.get() > 0);
-        assert_eq!(chosen, Some((Amf, Quality)));
+        assert_eq!(chosen, Some(choice(Amf, Direct, Quality)));
         // The corrupt file was replaced by a valid cache.
-        assert_eq!(cached_or_select(&cache, "1.0", |_, _| false), Some((Amf, Quality)));
+        assert_eq!(cached_or_select(&cache, "1.0", |_, _, _| false), Some(choice(Amf, Direct, Quality)));
     }
 
     #[test]
@@ -616,15 +808,15 @@ mod tests {
         // A directory where the cache file should be: unreadable and unwritable.
         let cache = dir.path().join("encoder.json");
         std::fs::create_dir(&cache).unwrap();
-        assert_eq!(cached_or_select(&cache, "1.0", |e, _| e == Nvenc), Some((Nvenc, Quality)));
+        assert_eq!(cached_or_select(&cache, "1.0", |e, _, _| e == Nvenc), Some(choice(Nvenc, Direct, Quality)));
     }
 
     #[test]
     fn none_result_is_not_cached() {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path().join("encoder.json");
-        assert_eq!(cached_or_select(&cache, "1.0", |_, _| false), None);
-        assert_eq!(cached_or_select(&cache, "1.0", |e, _| e == Cpu), Some((Cpu, Constant)));
+        assert_eq!(cached_or_select(&cache, "1.0", |_, _, _| false), None);
+        assert_eq!(cached_or_select(&cache, "1.0", |e, _, _| e == Cpu), Some(choice(Cpu, Download, Constant)));
     }
 
     #[test]
@@ -632,13 +824,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path().join("encoder.json");
         let calls = Cell::new(0);
-        let probe = |e: VideoEncoder, _: RateControl| {
+        let probe = |e: VideoEncoder, _: InputPath, _: RateControl| {
             calls.set(calls.get() + 1);
             e == Nvenc
         };
-        assert_eq!(cached_or_select(&cache, "", probe), Some((Nvenc, Quality)));
+        assert_eq!(cached_or_select(&cache, "", probe), Some(choice(Nvenc, Direct, Quality)));
         assert!(!cache.exists(), "no cache for an unknown driver");
-        assert_eq!(cached_or_select(&cache, "", probe), Some((Nvenc, Quality)));
+        assert_eq!(cached_or_select(&cache, "", probe), Some(choice(Nvenc, Direct, Quality)));
         assert_eq!(calls.get(), 2, "probed both times");
     }
 
@@ -646,8 +838,8 @@ mod tests {
     fn empty_driver_key_ignores_an_existing_cache() {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path().join("encoder.json");
-        std::fs::write(&cache, br#"{"driverVersion":"","encoder":"amf"}"#).unwrap();
-        assert_eq!(cached_or_select(&cache, "", |e, _| e == Cpu), Some((Cpu, Constant)));
+        std::fs::write(&cache, br#"{"driverVersion":"","encoder":"amf","path":"direct"}"#).unwrap();
+        assert_eq!(cached_or_select(&cache, "", |e, _, _| e == Cpu), Some(choice(Cpu, Download, Constant)));
     }
 
     #[test]
@@ -677,8 +869,18 @@ mod tests {
     }
 
     #[test]
+    fn failure_reason_keeps_an_early_error_line() {
+        let mut stderr = String::from("[AMF @ 0] DLL amfrt64.dll failed to open\n");
+        for i in 0..10 {
+            stderr.push_str(&format!("info {i}\n"));
+        }
+        let reason = failure_reason(Some(-1), &stderr);
+        assert!(reason.contains("amfrt64.dll") && reason.contains("info 9") && !reason.contains("info 3"), "{reason}");
+    }
+
+    #[test]
     fn probe_reason_for_a_missing_ffmpeg_says_it_could_not_start() {
-        let result = probe_with_reason(Path::new(r"C:\does\not\exist\ffmpeg.exe"), Nvenc, Quality);
+        let result = probe_with_reason(Path::new(r"C:\does\not\exist\ffmpeg.exe"), Nvenc, Direct, Quality);
         let reason = result.unwrap_err();
         assert!(reason.contains("could not start ffmpeg"), "{reason}");
     }
@@ -687,7 +889,7 @@ mod tests {
     #[ignore = "needs the bundled ffmpeg"]
     fn probe_reason_for_a_missing_encoder_names_it() {
         // An argument the bundled ffmpeg rejects stands in for an unusable encoder.
-        let args: Vec<String> = probe_args(Nvenc, Quality)
+        let args: Vec<String> = probe_args(Nvenc, Direct, Quality)
             .into_iter()
             .map(|a| if a == "h264_nvenc" { "no_such_encoder".into() } else { a })
             .collect();
@@ -705,36 +907,55 @@ mod tests {
         assert_eq!(ffmpeg_name(Cpu), "h264_mf");
     }
 
-    const PROBE_INPUT: &str =
+    /// The probe's input for a hardware encoder: D3D11 BGRA frames on the GPU, like the
+    /// capture's (`gfxcapture` and `ddagrab` hand the encoder D3D11 BGRA frames).
+    const GPU_INPUT: &str = "-hide_banner -v error -init_hw_device d3d11va=probe -filter_hw_device probe \
+        -f lavfi -i color=c=black:s=1280x720:r=60 -frames:v 30";
+    /// The CPU encoder's probe input: NV12 frames in memory (unchanged).
+    const CPU_INPUT: &str =
         "-hide_banner -v error -f lavfi -i color=c=black:s=1280x720:r=60 -frames:v 30 -pix_fmt nv12";
+    const DOWNLOAD: &str = "hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=tv,format=nv12";
 
     #[test]
-    fn probes_run_the_real_encoder_arguments_of_each_mode() {
+    fn probes_feed_gpu_frames_through_the_recorders_filters_and_codec_arguments() {
         // Medium at 1280x720@60: 8889 kbit/s.
-        for (e, r, codec) in [
-            (Nvenc, Quality, "-c:v h264_nvenc -preset p4 -tune hq -rc vbr -cq 28 -b:v 0 -maxrate 8889k -bufsize 17778k -g 60 -forced-idr 1"),
-            (Nvenc, Constant, "-c:v h264_nvenc -preset p4 -tune hq -rc cbr -b:v 8889k -maxrate 8889k -bufsize 17778k -g 60 -forced-idr 1"),
-            (Amf, Quality, "-c:v h264_amf -usage transcoding -quality balanced -rc qvbr -qvbr_quality_level 28 -b:v 8889k -maxrate 8889k -bufsize 17778k -g 60 -bf 0 -header_spacing 60"),
-            (Amf, Constant, "-c:v h264_amf -usage transcoding -quality balanced -rc cbr -b:v 8889k -maxrate 8889k -bufsize 17778k -g 60 -bf 0 -header_spacing 60"),
-            (Qsv, Constant, "-c:v h264_qsv -preset medium -b:v 8889k -maxrate 8889k -bufsize 17778k -g 60 -forced_idr 1 -look_ahead 0"),
+        let nvenc_q = "-c:v h264_nvenc -preset p4 -tune hq -rc vbr -cq 28 -b:v 0 -maxrate 8889k -bufsize 17778k -g 60 -forced-idr 1";
+        let nvenc_c = "-c:v h264_nvenc -preset p4 -tune hq -rc cbr -b:v 8889k -maxrate 8889k -bufsize 17778k -g 60 -forced-idr 1";
+        let amf_q = "-c:v h264_amf -usage transcoding -quality balanced -rc qvbr -qvbr_quality_level 28 -b:v 8889k -maxrate 8889k -bufsize 17778k -g 60 -bf 0 -header_spacing 60";
+        let amf_c = "-c:v h264_amf -usage transcoding -quality balanced -rc cbr -b:v 8889k -maxrate 8889k -bufsize 17778k -g 60 -bf 0 -header_spacing 60";
+        let qsv = "-c:v h264_qsv -preset medium -b:v 8889k -maxrate 8889k -bufsize 17778k -g 60 -forced_idr 1 -look_ahead 0";
+        let gpu_convert = "vpp_amf=format=nv12:color_profile=bt709:out_color_range=studio";
+        let qsv_chain = "hwmap=derive_device=qsv,format=qsv,vpp_qsv=format=nv12";
+        for (e, p, r, filters, codec) in [
+            (Nvenc, Direct, Quality, "fps=60".to_string(), nvenc_q),
+            (Nvenc, Direct, Constant, "fps=60".to_string(), nvenc_c),
+            (Nvenc, Download, Quality, format!("fps=60,{DOWNLOAD}"), nvenc_q),
+            (Amf, Direct, Quality, "fps=60".to_string(), amf_q),
+            (Amf, Direct, Constant, "fps=60".to_string(), amf_c),
+            (Amf, GpuConvert, Quality, format!("fps=60,{gpu_convert}"), amf_q),
+            (Amf, GpuConvert, Constant, format!("fps=60,{gpu_convert}"), amf_c),
+            (Amf, Download, Quality, format!("fps=60,{DOWNLOAD}"), amf_q),
+            (Amf, Download, Constant, format!("fps=60,{DOWNLOAD}"), amf_c),
+            (Qsv, Direct, Constant, format!("fps=60,{qsv_chain}"), qsv),
+            (Qsv, Download, Constant, format!("fps=60,{DOWNLOAD}"), qsv),
         ] {
-            assert_eq!(probe_args(e.clone(), r).join(" "), format!("{PROBE_INPUT} {codec} -f null -"), "{e:?} {r:?}");
+            assert_eq!(
+                probe_args(e.clone(), p, r).join(" "),
+                format!("{GPU_INPUT} -vf format=bgra,hwupload,{filters} {codec} -f null -"),
+                "{e:?} {p:?} {r:?}"
+            );
         }
     }
 
     #[test]
-    fn cpu_probe_adds_hw_encoding_0() {
-        let expected = format!("{PROBE_INPUT} -c:v h264_mf -hw_encoding 0 -b:v 8889k -g 60 -f null -");
-        assert_eq!(probe_args(Cpu, Constant).join(" "), expected);
+    fn cpu_probe_is_unchanged_and_adds_hw_encoding_0() {
+        let expected = format!("{CPU_INPUT} -c:v h264_mf -hw_encoding 0 -b:v 8889k -g 60 -f null -");
+        assert_eq!(probe_args(Cpu, Download, Constant).join(" "), expected);
     }
 
     #[test]
     fn probe_with_missing_ffmpeg_is_false() {
-        assert!(!probe_with_ffmpeg(
-            Path::new(r"C:\does\not\exist\ffmpeg.exe"),
-            Nvenc,
-            Quality
-        ));
+        assert!(!probe_with_ffmpeg(Path::new(r"C:\does\not\exist\ffmpeg.exe"), Nvenc, Direct, Quality));
     }
 
     fn bundled_ffmpeg() -> PathBuf {
@@ -745,17 +966,44 @@ mod tests {
 
     #[test]
     #[ignore = "needs the bundled ffmpeg and an NVIDIA GPU"]
-    fn bundled_ffmpeg_probes_nvenc_and_cpu() {
+    fn bundled_ffmpeg_probes_nvenc_on_both_paths_and_cpu() {
         let ffmpeg = bundled_ffmpeg();
-        assert!(
-            ffmpeg.is_file(),
-            "bundled ffmpeg missing at {}",
-            ffmpeg.display()
-        );
-        for r in [RateControl::Quality, RateControl::Constant] {
-            assert!(probe_with_ffmpeg(&ffmpeg, Nvenc, r), "h264_nvenc {r:?} probe failed");
+        assert!(ffmpeg.is_file(), "bundled ffmpeg missing at {}", ffmpeg.display());
+        for p in [Direct, Download] {
+            for r in [Quality, Constant] {
+                let result = probe_with_reason(&ffmpeg, Nvenc, p, r);
+                assert!(result.is_ok(), "h264_nvenc {p:?} {r:?}: {result:?}");
+            }
         }
-        assert!(probe_with_ffmpeg(&ffmpeg, Cpu, RateControl::Constant), "h264_mf probe failed");
+        assert!(probe_with_ffmpeg(&ffmpeg, Cpu, Download, Constant), "h264_mf probe failed");
+    }
+
+    #[test]
+    #[ignore = "needs the bundled ffmpeg"]
+    fn a_broken_filter_chain_fails_the_probe() {
+        // GPU frames handed to a software filter without a download: the graph cannot be
+        // built, so the probe must fail (proves a path's chain is really exercised).
+        let args: Vec<String> = probe_args(Nvenc, Direct, Quality)
+            .into_iter()
+            .map(|a| if a.starts_with("format=bgra,hwupload,") { format!("{a},format=nv12") } else { a })
+            .collect();
+        let reason = run_probe(&bundled_ffmpeg(), &args, PROBE_TIMEOUT, None).unwrap_err();
+        assert!(reason.contains("Impossible to convert"), "{reason}");
+        println!("{reason}");
+    }
+
+    #[test]
+    #[ignore = "needs the bundled ffmpeg on a machine without AMD graphics"]
+    fn amf_probes_fail_cleanly_without_amd_graphics() {
+        for p in paths_for(&Amf) {
+            let reason = probe_with_reason(&bundled_ffmpeg(), Amf, *p, Quality).unwrap_err();
+            assert!(reason.starts_with("exit code"), "{p:?}: {reason}");
+            if *p != Download {
+                // The root cause, well before the last lines, is kept.
+                assert!(reason.contains("amfrt64.dll"), "{p:?}: {reason}");
+            }
+            println!("{p:?}: {reason}");
+        }
     }
 
     #[test]
@@ -763,22 +1011,10 @@ mod tests {
     fn endless_ffmpeg_is_killed_at_timeout() {
         let ffmpeg = bundled_ffmpeg();
         // No frame limit: this encode would run forever.
-        let args: Vec<String> = [
-            "-hide_banner",
-            "-v",
-            "error",
-            "-re",
-            "-f",
-            "lavfi",
-            "-i",
-            "color",
-            "-f",
-            "null",
-            "-",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect();
+        let args: Vec<String> = ["-hide_banner", "-v", "error", "-re", "-f", "lavfi", "-i", "color", "-f", "null", "-"]
+            .into_iter()
+            .map(String::from)
+            .collect();
         let started = Instant::now();
         assert!(!succeeds_within(&ffmpeg, &args, Duration::from_secs(1)));
         assert!(started.elapsed() < Duration::from_secs(5));

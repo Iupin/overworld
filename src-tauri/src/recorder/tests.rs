@@ -92,6 +92,8 @@ fn recorder_with_source(
         rate_control: RateControl::Quality,
         modes,
         quality_reprobe: None,
+        path: crate::encoder::InputPath::Direct,
+        remember: None,
     };
     let recorder = Recorder::with_parts(deps, source, audio, move |s| {
         lock(&sink).push(s)
@@ -378,6 +380,8 @@ fn start_with_a_missing_ffmpeg_fails_and_leaves_nothing() {
         rate_control: RateControl::Constant,
         modes: (CaptureMode::Window, AudioMode::Process),
         quality_reprobe: None,
+        path: crate::encoder::InputPath::Direct,
+        remember: None,
     };
     let recorder = Recorder::with_parts(deps, RecordSource::Lavfi, Arc::new(NoAudio), |_| {});
     let result = recorder.start(game("Hades"), target(), &settings(30, root.path(), false));
@@ -398,7 +402,7 @@ fn start_with_a_missing_ffmpeg_fails_and_leaves_nothing() {
 fn switching_ffmpeg_uses_the_new_exe_and_its_encoder_choice_from_the_next_start() {
     let root = tempfile::tempdir().unwrap();
     let (recorder, old_reprobes) = reprobing_recorder(root.path(), true, false);
-    recorder.inner.cpu_fallback.store(true, Ordering::SeqCst);
+    *lock(&recorder.inner.stepped) = Some((VideoEncoder::Cpu, crate::encoder::InputPath::Download));
     recorder.inner.constant_fallback.store(true, Ordering::SeqCst);
     assert_eq!(recorder.encoder_choice(), (VideoEncoder::Cpu, RateControl::Constant));
 
@@ -419,7 +423,9 @@ fn switching_ffmpeg_uses_the_new_exe_and_its_encoder_choice_from_the_next_start(
         ffmpeg: new_exe.clone(),
         encoder: VideoEncoder::Qsv,
         rate_control: RateControl::Quality,
+        path: crate::encoder::InputPath::Direct,
         quality_reprobe: None,
+        remember: None,
     }));
     assert_eq!(recorder.ffmpeg(), new_exe);
     assert_eq!(recorder.encoder_choice(), (VideoEncoder::Qsv, RateControl::Quality));
@@ -475,6 +481,8 @@ fn reprobing_recorder_with(
         encoder: VideoEncoder::Nvenc,
         rate_control: RateControl::Constant,
         modes: (CaptureMode::Window, AudioMode::Process),
+        path: crate::encoder::InputPath::Direct,
+        remember: None,
         quality_reprobe: Some(Arc::new(move |cancel: &AtomicBool| {
             counter.fetch_add(1, Ordering::SeqCst);
             if hold {
@@ -1904,4 +1912,63 @@ fn a_new_recorder_starts_with_its_own_encoder_again() {
     recorder.start(game("Hades"), target(), &s).unwrap();
     assert_eq!(encoder_of(&recorder.status()), Some(VideoEncoder::Nvenc));
     recorder.stop();
+}
+
+/// The field report's machine in miniature: the hardware encoder encodes nothing on its
+/// direct path and records on the download path. The session steps down within a few
+/// seconds (no window-to-monitor or backoff cycles), keeps the hardware encoder, remembers
+/// the download path once it has recorded, and the next session starts on it at once.
+#[test]
+#[ignore = "runs the bundled ffmpeg for about 9 s"]
+fn a_path_that_encodes_nothing_steps_down_fast_and_the_working_path_is_remembered() {
+    use crate::encoder::{Choice, InputPath};
+    let root = tempfile::tempdir().unwrap();
+    let remembered: Arc<Mutex<Vec<Choice>>> = Arc::default();
+    let sink = remembered.clone();
+    let statuses: Statuses = Arc::default();
+    let seen = statuses.clone();
+    let deps = RecorderDeps {
+        ffmpeg: ffmpeg_exe(),
+        buffer_root: root.path().join("buffer"),
+        encoder: VideoEncoder::Amf,
+        rate_control: RateControl::Quality,
+        path: InputPath::Direct,
+        remember: Some(Arc::new(move |choice: &Choice| lock(&sink).push(choice.clone()))),
+        modes: (CaptureMode::Window, AudioMode::Process),
+        quality_reprobe: None,
+    };
+    let recorder = Recorder::with_parts(deps, RecordSource::LavfiOnlyDownload, Arc::new(ToneAudio), move |s| {
+        lock(&seen).push(s)
+    });
+    let mut pids = Pids::default();
+    let s = settings(30, &root.path().join("clips"), false);
+    let begun = Instant::now();
+    recorder.start(game("Skyward Test"), target(), &s).unwrap();
+    // Direct twice (1 s apart), GPU conversion twice, then download records.
+    assert!(
+        wait_for(&recorder, &mut pids, 8, |r| r
+            .buffer_dir()
+            .is_some_and(|d| !super::folder::video_segments(&d).is_empty())),
+        "no recording on the download path: {:?}",
+        recorder.status()
+    );
+    let stepped_after = begun.elapsed();
+    assert!(stepped_after < Duration::from_secs(6), "stepped down after {stepped_after:?}");
+    record_for(&recorder, &mut pids, 3.5);
+    assert_eq!(
+        *lock(&remembered),
+        [Choice { encoder: VideoEncoder::Amf, path: InputPath::Download, mode: RateControl::Quality }]
+    );
+    // Still the hardware encoder in the header, never Failed, never the CPU encoder.
+    assert!(lock(&statuses).iter().all(|st| encoder_of(st).is_none_or(|e| e == VideoEncoder::Amf)
+        && !matches!(st, RecorderStatus::Failed { .. })));
+    assert_eq!(recorder.encoder_choice(), (VideoEncoder::Amf, RateControl::Quality));
+    // The next session of this run starts on the download path: its first process lasts.
+    recorder.start(game("Skyward Test"), target(), &s).unwrap();
+    let first = recorder.pids().0;
+    record_for(&recorder, &mut pids, 1.5);
+    assert!(first.is_some() && recorder.pids().0 == first);
+    recorder.stop();
+    pids.assert_all_gone();
+    println!("stepped to the download path after {stepped_after:?}");
 }

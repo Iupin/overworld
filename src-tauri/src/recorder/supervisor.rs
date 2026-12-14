@@ -22,9 +22,11 @@ use super::folder::{
     video_lists, video_segments, AUDIO_LIST,
 };
 use super::save::next_backoff;
-use super::RecordSource;
+use super::{RecordSource, RememberChoice, Stepped};
 use crate::audio::{self, slot_labels, SourceReport};
-use crate::encoder::{has_quality_mode, is_encoder_rejection, RateControl};
+use crate::encoder::{
+    ffmpeg_name, has_quality_mode, is_encoder_rejection, next_step, Choice, InputPath, RateControl,
+};
 use crate::error::{AppError, Result};
 use crate::types::{
     AudioMode, AudioSettings, CaptureMode, CaptureTarget, DesktopStatus, Game, RecorderStatus,
@@ -39,6 +41,13 @@ const EARLY_EXITS_FOR_FALLBACK: u32 = 2;
 /// one kept failing, or to constant bitrate after the quality mode was rejected) proves it:
 /// the recorder then keeps that fallback for the rest of the app run.
 const FALLBACK_PROVEN: Duration = Duration::from_secs(3);
+/// A hardware-encoder video run that ends sooner than this having encoded nothing failed in
+/// the encoder or its input path, not in the capture (see [`pipeline_failed`]).
+const PIPELINE_FAILURE_WINDOW: Duration = Duration::from_secs(5);
+/// Such failures in a row (same encoder and path) before the next path is tried.
+const PIPELINE_FAILURES_FOR_STEP: u32 = 2;
+/// The wait before the same path is tried again after one such failure.
+const PIPELINE_RETRY: Duration = Duration::from_secs(1);
 /// A process that ran this long has its restart backoff reset.
 const STABLE_RUN: Duration = Duration::from_secs(30);
 /// Segments kept beyond the clip length.
@@ -156,10 +165,15 @@ pub(crate) struct SessionConfig {
     pub settings: Settings,
     /// The session's folder; each epoch gets a folder inside it.
     pub dir: PathBuf,
-    /// Shared with the recorder: set once a session has fallen back to the CPU encoder and
-    /// that works, so later sessions of this app run start with it (see
-    /// [`Session::fall_back_to_cpu`]). Never written to the encoder cache.
-    pub cpu_fallback: Arc<AtomicBool>,
+    /// How the capture's frames reach the encoder.
+    pub path: InputPath,
+    /// Shared with the recorder: set once a session has stepped to another path or to the
+    /// CPU encoder and that works, so later sessions of this app run start with it (see
+    /// [`Session::step_down`] and [`Session::fall_back_to_cpu`]).
+    pub stepped: Arc<Mutex<Option<Stepped>>>,
+    /// Writes a step that proved itself after zero-frame failures to the encoder cache, so
+    /// later app starts begin with it (see [`StepTrial::Remember`]).
+    pub remember: Option<RememberChoice>,
     /// How the hardware encoder controls the bitrate in this session.
     pub rate_control: RateControl,
     /// Shared with the recorder: set once a session's encoder rejected its quality mode and
@@ -217,9 +231,11 @@ pub(crate) struct Session {
     lists_size: u64,
     /// Slot labels of the audio segments in the current epoch (`None`: none recorded).
     epoch_audio_layout: Option<Vec<String>>,
-    /// The session switched to the CPU encoder after the hardware one kept failing, and the
-    /// CPU run has not yet lasted [`FALLBACK_PROVEN`].
-    cpu_trial: bool,
+    /// The session switched to another path or to the CPU encoder, and the new run has not
+    /// yet lasted [`FALLBACK_PROVEN`].
+    step_trial: Option<StepTrial>,
+    /// Video runs in a row that failed in the encoder or its path (see [`pipeline_failed`]).
+    pipeline_failures: u32,
     /// The session switched to constant bitrate after the quality mode was rejected, and
     /// the constant-bitrate run has not yet lasted [`FALLBACK_PROVEN`].
     constant_trial: bool,
@@ -272,7 +288,8 @@ impl Session {
             last_housekeeping: Instant::now(),
             lists_size: 0,
             epoch_audio_layout: None,
-            cpu_trial: false,
+            step_trial: None,
+            pipeline_failures: 0,
             constant_trial: false,
         };
         // Audio first: its pipe must exist before its ffmpeg starts.
@@ -361,6 +378,7 @@ impl Session {
         }
         self.video_restarts = VideoRestarts::default();
         self.video_restart_at = None;
+        self.pipeline_failures = 0;
         // A new target may explain an early exit: a constant-bitrate run from now on proves
         // nothing about the quality mode.
         self.constant_trial = false;
@@ -440,31 +458,30 @@ impl Session {
         let now = Instant::now();
         if let Some(run) = &mut self.video {
             if let Some(exit) = run.child.exited() {
-                let message = format!("{exit}: {}", run.child.stderr_tail());
+                let message = format!("{exit}: {}", run.child.stderr_text());
                 let age = run.child.age();
                 crate::applog::warn(&format!(
-                    "video ffmpeg exited after {:.1} s ({:?} capture): {exit}: {}",
+                    "video ffmpeg exited after {:.1} s ({:?} capture, {} on the {} path): {exit}: {}",
                     age.as_secs_f64(),
                     self.mode,
-                    crate::applog::last_lines(&run.child.stderr_tail(), 6)
+                    ffmpeg_name(self.cfg.encoder.clone()),
+                    self.cfg.path.label(),
+                    run.child.stderr_summary(6)
                 ));
                 self.video = None;
                 lock(&self.view).video_pid = None;
                 self.on_video_exit(age, &message);
             }
         }
-        if self.cpu_trial
+        if self.step_trial.is_some()
             && self
                 .video
                 .as_ref()
                 .is_some_and(|run| run.child.age() >= FALLBACK_PROVEN)
         {
-            self.cpu_trial = false;
-            self.cfg.cpu_fallback.store(true, Ordering::SeqCst);
-            crate::applog::warn(
-                "the CPU encoder works where the hardware encoder failed: using the CPU \
-                 encoder for the rest of this run (the encoder choice on disk is unchanged)",
-            );
+            if let Some(trial) = self.step_trial.take() {
+                self.prove_step(trial);
+            }
         }
         if self.cfg.rate_control == RateControl::Quality
             && has_quality_mode(&self.cfg.encoder)
@@ -526,6 +543,16 @@ impl Session {
             self.fall_back_to_constant_bitrate(message);
             return;
         }
+        if pipeline_failed(&self.cfg.encoder, age, message) {
+            self.pipeline_failures += 1;
+            if self.pipeline_failures >= PIPELINE_FAILURES_FOR_STEP {
+                self.step_down(message);
+            } else {
+                self.video_restart_at = Some(Instant::now() + PIPELINE_RETRY);
+            }
+            return;
+        }
+        self.pipeline_failures = 0;
         let window_capture =
             self.mode == CaptureMode::Window && self.cfg.source == RecordSource::Capture;
         let next = self.video_restarts.on_exit(window_capture, age);
@@ -551,20 +578,56 @@ impl Session {
         }
     }
 
-    /// The hardware encoder's retries are used up: tries this session once more with the
-    /// CPU encoder (the probe encodes CPU frames, while recording feeds GPU frames, which
-    /// can fail on some hybrid-GPU laptops). Capture starts over in the configured mode,
-    /// with fresh retries; if the CPU encoder also gives up, the session fails as before.
+    /// The hardware encoder's retries are used up (runs that encoded frames, or capture
+    /// errors, kept ending): tries this session once more with the CPU encoder. Capture
+    /// starts over in the configured mode, with fresh retries; if the CPU encoder also gives
+    /// up, the session fails as before. Kept for this app run only once it works: such
+    /// failures may be passing (a driver reset after minutes of recording), so nothing is
+    /// written to the encoder cache.
     fn fall_back_to_cpu(&mut self, message: &str) {
         crate::applog::warn(&format!(
-            "video with {} keeps failing ({}); retrying with the CPU encoder ({})",
-            crate::encoder::ffmpeg_name(self.cfg.encoder.clone()),
+            "video with {} on the {} path keeps failing ({}); retrying with the CPU encoder ({})",
+            ffmpeg_name(self.cfg.encoder.clone()),
+            self.cfg.path.label(),
             crate::applog::last_lines(message, 3),
-            crate::encoder::ffmpeg_name(VideoEncoder::Cpu)
+            ffmpeg_name(VideoEncoder::Cpu)
         ));
+        self.switch_to(VideoEncoder::Cpu, InputPath::Download, StepTrial::ThisRun);
+    }
+
+    /// The encoder encoded nothing on its path [`PIPELINE_FAILURES_FOR_STEP`] times in a row
+    /// (see [`pipeline_failed`]): tries the encoder's next path at once, then the CPU encoder
+    /// ([`next_step`]). What works is remembered on disk once proven
+    /// ([`StepTrial::Remember`]).
+    fn step_down(&mut self, message: &str) {
+        let Some((encoder, path)) = next_step(&self.cfg.encoder, self.cfg.path) else {
+            self.fail(format!("video capture keeps failing ({message})"));
+            return;
+        };
+        let next = if encoder == VideoEncoder::Cpu {
+            format!("the CPU encoder ({})", ffmpeg_name(encoder.clone()))
+        } else {
+            format!("{} on the {} path", ffmpeg_name(encoder.clone()), path.label())
+        };
+        crate::applog::warn(&format!(
+            "video with {} on the {} path encoded nothing {} times in a row (each run ended \
+             within {} s: the encoder or its input failed, not the capture); trying {next}",
+            ffmpeg_name(self.cfg.encoder.clone()),
+            self.cfg.path.label(),
+            self.pipeline_failures,
+            PIPELINE_FAILURE_WINDOW.as_secs(),
+        ));
+        self.switch_to(encoder, path, StepTrial::Remember);
+    }
+
+    /// Records with `encoder` on `path` from now on, with fresh retries and capture back in
+    /// its configured mode; `trial` says what happens once it proves itself.
+    fn switch_to(&mut self, encoder: VideoEncoder, path: InputPath, trial: StepTrial) {
         self.stop_video();
-        self.cfg.encoder = VideoEncoder::Cpu;
-        self.cpu_trial = true;
+        self.cfg.encoder = encoder;
+        self.cfg.path = path;
+        self.step_trial = Some(trial);
+        self.pipeline_failures = 0;
         self.constant_trial = false;
         self.video_restarts = VideoRestarts::default();
         self.video_restart_at = None;
@@ -573,6 +636,31 @@ impl Session {
             self.paused = false;
         }
         self.start_video_or_retry();
+    }
+
+    /// The step has recorded for [`FALLBACK_PROVEN`]: later sessions of this app run start
+    /// with it, and after zero-frame failures it is written to the encoder cache too.
+    fn prove_step(&mut self, trial: StepTrial) {
+        let choice = Choice {
+            encoder: self.cfg.encoder.clone(),
+            path: self.cfg.path,
+            mode: self.cfg.rate_control,
+        };
+        *lock(&self.cfg.stepped) = Some((choice.encoder.clone(), choice.path));
+        match (trial, &self.cfg.remember) {
+            (StepTrial::Remember, Some(remember)) => {
+                crate::applog::warn(&format!(
+                    "{} works where the earlier path encoded nothing: using it from now on",
+                    choice.describe()
+                ));
+                remember(&choice);
+            }
+            _ => crate::applog::warn(&format!(
+                "{} works where the earlier choice failed: using it for the rest of this run \
+                 (the encoder choice on disk is unchanged)",
+                choice.describe()
+            )),
+        }
     }
 
     /// The hardware encoder refused its quality mode when it opened (an older GPU or driver
@@ -684,6 +772,7 @@ impl Session {
             max_height: self.cfg.settings.max_height,
             bitrate: self.cfg.settings.bitrate.clone(),
             rate_control: self.cfg.rate_control,
+            path: self.cfg.path,
             epoch: self.epoch,
             buffer_dir: self.dir.clone(),
             start_number,
@@ -707,6 +796,13 @@ impl Session {
     fn test_codec(&self) -> TestCodec {
         if self.cfg.encoder == VideoEncoder::Cpu {
             return TestCodec::Works;
+        }
+        #[cfg(test)]
+        if self.cfg.source == RecordSource::LavfiOnlyDownload {
+            return match self.cfg.path {
+                InputPath::Download => TestCodec::Works,
+                _ => TestCodec::Missing,
+            };
         }
         #[cfg(test)]
         if self.cfg.source == RecordSource::LavfiQualityRejected {
@@ -897,6 +993,68 @@ fn quality_rejected(
         && is_encoder_rejection(message)
 }
 
+/// How a session that switched encoder or path treats the switch once it has recorded for
+/// [`FALLBACK_PROVEN`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum StepTrial {
+    /// After runs that encoded nothing ([`pipeline_failed`]): the encoder or path cannot
+    /// encode the capture's frames on this machine, so the step is written to the encoder
+    /// cache (for this driver and app version) as well as used for this app run.
+    Remember,
+    /// After the ordinary retries ran out ([`Session::fall_back_to_cpu`]): this app run only.
+    ThisRun,
+}
+
+/// Whether a video run of `encoder` that ended after `age` with `message` (exit, and the
+/// first error and encoder lines and the last lines of stderr) failed in the encoder or its
+/// input path: a hardware encoder, ended within [`PIPELINE_FAILURE_WINDOW`], encoded no
+/// frame ([`encoded_nothing`]) and no capture error ([`capture_failed`]). The field report
+/// of an AMD machine: `h264_amf` given the capture's D3D11 frames ends after 0.8 s with
+/// "Output file is empty, nothing was encoded", in window and monitor capture alike.
+fn pipeline_failed(encoder: &VideoEncoder, age: Duration, message: &str) -> bool {
+    *encoder != VideoEncoder::Cpu
+        && age < PIPELINE_FAILURE_WINDOW
+        && encoded_nothing(message)
+        && !capture_failed(message)
+}
+
+/// Whether ffmpeg's output says no frame was encoded: its final `frame=` count is 0, or one
+/// of its messages for an output that got nothing (also when no encoder could be opened).
+fn encoded_nothing(message: &str) -> bool {
+    let frames = message
+        .lines()
+        .rev()
+        .find_map(|line| line.trim_start().strip_prefix("frame="))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|count| count.parse::<u64>().ok());
+    if let Some(frames) = frames {
+        return frames == 0;
+    }
+    [
+        "Output file is empty, nothing was encoded",
+        "Nothing was written into output file",
+        "Could not open encoder",
+        "Error while opening encoder",
+        "Error selecting an encoder",
+    ]
+    .iter()
+    .any(|marker| message.contains(marker))
+}
+
+/// Whether ffmpeg's output shows the capture failing: an error line of `gfxcapture` or
+/// `ddagrab`, or ffmpeg's demuxing error (the window closed, the desktop could not be
+/// duplicated). Such failures keep the ordinary retries and the monitor fallback.
+fn capture_failed(message: &str) -> bool {
+    message.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        let capture = lower.contains("[gfxcapture") || lower.contains("[ddagrab") || lower.contains("[in#0");
+        let bad = ["error", "fail", "closed", "lost", "invalid", "denied"]
+            .iter()
+            .any(|m| lower.contains(m));
+        (capture && bad) || lower.contains("error during demuxing")
+    })
+}
+
 /// What the test source's encoder does.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum TestCodec {
@@ -1059,6 +1217,56 @@ mod tests {
         }
     }
 
+    /// The field report (an AMD machine), as the session sees it: exit, first error and
+    /// encoder lines, last lines.
+    const AMF_NOTHING_ENCODED: &str = "ffmpeg exited with code -1: \
+        [vost#0:0/h264_amf @ 0] Task finished with error: Unknown error occurred\n\
+        [vost#0:0/h264_amf @ 0] Terminating thread with error: Unknown error occurred\n\
+        [out#0/segment @ 0] video:0KiB audio:0KiB subtitle:0KiB other streams:0KiB global headers:0KiB muxing overhead: unknown\n\
+        [out#0/segment @ 0] Output file is empty, nothing was encoded\n\
+        frame=    0 fps=0.0 q=0.0 Lsize=N/A time=N/A bitrate=N/A speed=N/A elapsed=0:00:00.80\n\
+        Conversion failed!";
+
+    #[test]
+    fn a_hardware_run_that_encoded_nothing_at_once_is_a_pipeline_failure() {
+        let early = Duration::from_millis(800);
+        for encoder in [VideoEncoder::Amf, VideoEncoder::Nvenc, VideoEncoder::Qsv] {
+            assert!(pipeline_failed(&encoder, early, AMF_NOTHING_ENCODED), "{encoder:?}");
+        }
+        // A vpp_amf that cannot start, and an encoder that is missing altogether.
+        let filter = "ffmpeg exited with code -1: [AMF @ 0] DLL amfrt64.dll failed to open\n\
+            [vf#0:0 @ 0] Error reinitializing filters!\n\
+            [vost#0:0/h264_amf @ 0] [enc:h264_amf @ 0] Could not open encoder before EOF\n\
+            frame=    0 fps=0.0 q=0.0 Lsize=       0KiB time=N/A bitrate=N/A speed=N/A elapsed=0:00:00.00";
+        assert!(pipeline_failed(&VideoEncoder::Amf, early, filter));
+        let missing = "ffmpeg exited with code -40: [vost#0:0 @ 0] Unknown encoder 'x'\n\
+            [vost#0:0 @ 0] Error selecting an encoder";
+        assert!(pipeline_failed(&VideoEncoder::Nvenc, early, missing));
+    }
+
+    #[test]
+    fn capture_errors_late_failures_frames_and_the_cpu_encoder_keep_the_old_behaviour() {
+        let early = Duration::from_millis(800);
+        // The window closed, or the desktop could not be duplicated: a capture failure.
+        let closed = format!("[gfxcapture @ 0] Capture item closed\n{AMF_NOTHING_ENCODED}");
+        assert!(!pipeline_failed(&VideoEncoder::Amf, early, &closed));
+        let demux = format!("[in#0/lavfi @ 0] Error during demuxing: I/O error\n{AMF_NOTHING_ENCODED}");
+        assert!(!pipeline_failed(&VideoEncoder::Amf, early, &demux));
+        let ddagrab = format!("[ddagrab @ 0] AcquireNextFrame failed: 887a0026\n{AMF_NOTHING_ENCODED}");
+        assert!(!pipeline_failed(&VideoEncoder::Amf, early, &ddagrab));
+        // Frames were encoded before it ended.
+        let frames = AMF_NOTHING_ENCODED
+            .replace("frame=    0", "frame=  412")
+            .replace("Output file is empty, nothing was encoded", "");
+        assert!(!pipeline_failed(&VideoEncoder::Amf, early, &frames));
+        // Too late to be the encoder failing to start.
+        assert!(!pipeline_failed(&VideoEncoder::Amf, PIPELINE_FAILURE_WINDOW, AMF_NOTHING_ENCODED));
+        // The CPU encoder has nowhere to step down to.
+        assert!(!pipeline_failed(&VideoEncoder::Cpu, early, AMF_NOTHING_ENCODED));
+        // A run killed without a word says nothing about frames.
+        assert!(!pipeline_failed(&VideoEncoder::Amf, early, "ffmpeg exited with code 1: "));
+    }
+
     #[test]
     fn each_video_run_gets_its_own_list() {
         let mut args: Vec<String> = [
@@ -1092,6 +1300,7 @@ mod tests {
             max_height: 1440,
             bitrate: BitratePreset::Medium,
             rate_control: RateControl::Quality,
+            path: InputPath::Direct,
             epoch: 1_797_000_000,
             buffer_dir: PathBuf::from(r"C:\b"),
             start_number: 4,

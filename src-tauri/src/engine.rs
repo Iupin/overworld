@@ -1337,6 +1337,8 @@ fn choose_recorder(engine: &Arc<Engine<Recorder>>, init: RecorderInit) -> Option
         buffer_root: init.buffer_root,
         encoder: setup.encoder,
         rate_control: setup.rate_control,
+        path: setup.path,
+        remember: setup.remember,
         modes,
         quality_reprobe: setup.quality_reprobe,
     };
@@ -1355,28 +1357,29 @@ fn choose_encoder(
         applog::warn("GPU driver version unknown: probing encoders without the cache");
     }
     let ffmpeg = init.ffmpeg.clone();
-    // Encoders whose quality probe failed for a reason other than a rejection.
-    let transient = Mutex::new(Vec::<&str>::new());
-    let chosen = encoder::cached_or_select(&init.encoder_cache, &key, |e, mode| {
-        let result = encoder::probe_with_reason(&ffmpeg, e.clone(), mode);
+    // Encoders and paths whose quality probe failed for a reason other than a rejection.
+    let transient = Mutex::new(Vec::<(&str, encoder::InputPath)>::new());
+    let chosen = encoder::cached_or_select(&init.encoder_cache, &key, |e, path, mode| {
+        let result = encoder::probe_with_reason(&ffmpeg, e.clone(), path, mode);
         if let Err(reason) = &result {
             let rejected = encoder::is_encoder_rejection(reason);
             let what = match (mode, rejected) {
                 (RateControl::Quality, true) => "its quality mode (trying constant bitrate next)",
                 (RateControl::Quality, false) => {
-                    lock(&transient).push(encoder::ffmpeg_name(e.clone()));
+                    lock(&transient).push((encoder::ffmpeg_name(e.clone()), path));
                     "its quality mode, not as a rejection (trying constant bitrate now, the quality mode again later)"
                 }
                 (RateControl::Constant, _) => "constant bitrate",
             };
             applog::warn(&format!(
-                "encoder {} failed in {what}: {reason}",
-                encoder::ffmpeg_name(e)
+                "encoder {} on the {} path failed in {what}: {reason}",
+                encoder::ffmpeg_name(e),
+                path.label()
             ));
         }
         result
     });
-    let Some((chosen, rate_control)) = chosen else {
+    let Some(chosen) = chosen else {
         applog::error(&format!(
             "no working video encoder (ffmpeg: {}); probing again when a game starts",
             init.ffmpeg.display()
@@ -1388,18 +1391,20 @@ fn choose_encoder(
         (engine.settings)().force_legacy_capture,
     );
     applog::info(&format!(
-        "encoder chosen: {} with {rate_control:?} rate control (driver {driver:?}); capture {:?}, audio {:?}",
-        encoder::ffmpeg_name(chosen.clone()),
+        "encoder chosen: {} (driver {driver:?}); capture {:?}, audio {:?}",
+        chosen.describe(),
         modes.0,
         modes.1
     ));
-    let retry_quality = rate_control == RateControl::Constant
-        && lock(&transient).contains(&encoder::ffmpeg_name(chosen.clone()));
+    let retry_quality = chosen.mode == RateControl::Constant
+        && lock(&transient).contains(&(encoder::ffmpeg_name(chosen.encoder.clone()), chosen.path));
     let quality_reprobe: Option<crate::recorder::QualityReprobe> = retry_quality.then(|| {
-        let (ffmpeg, cache, encoder) = (init.ffmpeg.clone(), init.encoder_cache.clone(), chosen.clone());
+        let (ffmpeg, cache, key) = (init.ffmpeg.clone(), init.encoder_cache.clone(), key.clone());
+        let quality = encoder::Choice { mode: RateControl::Quality, ..chosen.clone() };
         Arc::new(move |cancel: &std::sync::atomic::AtomicBool| match encoder::probe_with_reason_cancellable(
             &ffmpeg,
-            encoder.clone(),
+            quality.encoder.clone(),
+            quality.path,
             RateControl::Quality,
             cancel,
         ) {
@@ -1410,25 +1415,44 @@ fn choose_encoder(
             Ok(()) => {
                 applog::info(&format!(
                     "{} works in its quality mode now: using it from the next recording",
-                    encoder::ffmpeg_name(encoder.clone())
+                    encoder::ffmpeg_name(quality.encoder.clone())
                 ));
-                encoder::cache_choice(&cache, &key, encoder.clone(), RateControl::Quality);
+                encoder::cache_choice(&cache, &key, &quality);
                 true
             }
             Err(reason) => {
                 applog::warn(&format!(
                     "{} still fails in its quality mode: {reason}",
-                    encoder::ffmpeg_name(encoder.clone())
+                    encoder::ffmpeg_name(quality.encoder.clone())
                 ));
                 false
             }
         }) as crate::recorder::QualityReprobe
     });
+    let remember: crate::recorder::RememberChoice = {
+        let (cache, key) = (init.encoder_cache.clone(), key.clone());
+        Arc::new(move |choice: &encoder::Choice| {
+            if key.is_empty() {
+                applog::info(&format!(
+                    "not remembering {}: the graphics driver is unknown, so nothing is cached",
+                    choice.describe()
+                ));
+                return;
+            }
+            encoder::cache_choice(&cache, &key, choice);
+            applog::info(&format!(
+                "remembered {} for this graphics driver and app version: later starts begin with it",
+                choice.describe()
+            ));
+        })
+    };
     let setup = crate::recorder::EncoderSetup {
         ffmpeg: init.ffmpeg.clone(),
-        encoder: chosen,
-        rate_control,
+        encoder: chosen.encoder,
+        rate_control: chosen.mode,
+        path: chosen.path,
         quality_reprobe,
+        remember: Some(remember),
     };
     Some((setup, modes))
 }

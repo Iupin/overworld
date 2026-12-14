@@ -24,7 +24,7 @@ use std::thread::JoinHandle;
 
 pub use save::{next_backoff, remix_clip};
 
-use crate::encoder::RateControl;
+use crate::encoder::{Choice, InputPath, RateControl};
 use crate::error::{AppError, Result};
 use crate::types::{
     AudioMode, AudioSettings, CaptureMode, CaptureTarget, ClipTrack, DesktopStatus, Game,
@@ -40,6 +40,10 @@ pub struct RecorderDeps {
     pub encoder: VideoEncoder,
     /// The mode the encoder passed its probe in.
     pub rate_control: RateControl,
+    /// The path the encoder passed its probe on.
+    pub path: InputPath,
+    /// See [`EncoderSetup::remember`].
+    pub remember: Option<RememberChoice>,
     pub modes: (CaptureMode, AudioMode),
     /// Set when constant bitrate was chosen only because the quality probe failed for a
     /// reason other than a rejection (a timeout, the session limit): probes the quality mode
@@ -56,8 +60,19 @@ pub struct EncoderSetup {
     pub ffmpeg: PathBuf,
     pub encoder: VideoEncoder,
     pub rate_control: RateControl,
+    pub path: InputPath,
     pub quality_reprobe: Option<QualityReprobe>,
+    /// Writes a choice to the encoder cache of this FFmpeg and graphics driver: called when a
+    /// session stepped to another path (or the CPU encoder) after the chosen one encoded
+    /// nothing, and that step has proved itself.
+    pub remember: Option<RememberChoice>,
 }
+
+/// See [`EncoderSetup::remember`]. Must return quickly (it writes a small file).
+pub type RememberChoice = Arc<dyn Fn(&Choice) + Send + Sync>;
+
+/// An encoder and path a session stepped to and proved in this app run.
+pub type Stepped = (VideoEncoder, InputPath);
 
 /// Where the encoder choice stands.
 enum Setup {
@@ -122,6 +137,10 @@ pub enum RecordSource {
     /// its quality mode (tests only).
     #[cfg(test)]
     LavfiQualityRejected,
+    /// As `Lavfi`, but a hardware encoder records on the download path and fails at once on
+    /// any other (tests only).
+    #[cfg(test)]
+    LavfiOnlyDownload,
 }
 
 pub struct Recorder {
@@ -146,9 +165,9 @@ struct Inner {
     /// before `state`, never while waiting on a process, a thread or a save.
     notify: Mutex<()>,
     sessions: AtomicU64,
-    /// Set by a session whose hardware encoder failed and whose CPU fallback works: later
-    /// sessions of this app run start with the CPU encoder.
-    cpu_fallback: Arc<AtomicBool>,
+    /// Set by a session that stepped to another path or to the CPU encoder after the chosen
+    /// one failed, once that works: later sessions of this app run start with it.
+    stepped: Arc<Mutex<Option<Stepped>>>,
     /// Set by a session whose encoder rejected its quality mode and whose constant-bitrate
     /// fallback works: later sessions of this app run start with constant bitrate.
     constant_fallback: Arc<AtomicBool>,
@@ -209,7 +228,9 @@ impl Recorder {
                     ffmpeg: deps.ffmpeg.clone(),
                     encoder: deps.encoder.clone(),
                     rate_control: deps.rate_control,
+                    path: deps.path,
                     quality_reprobe: deps.quality_reprobe.clone(),
+                    remember: deps.remember.clone(),
                 })),
                 deps,
                 source,
@@ -223,7 +244,7 @@ impl Recorder {
                 control: Mutex::new(()),
                 notify: Mutex::new(()),
                 sessions: AtomicU64::new(0),
-                cpu_fallback: Arc::new(AtomicBool::new(false)),
+                stepped: Arc::new(Mutex::new(None)),
                 constant_fallback: Arc::new(AtomicBool::new(false)),
                 quality_proven: Arc::new(AtomicBool::new(false)),
                 quality_restored: Arc::new(AtomicBool::new(false)),
@@ -303,8 +324,8 @@ impl Recorder {
     }
 
     /// The encoders of the new FFmpeg were chosen (`None`: none works with it). What the
-    /// previous FFmpeg proved (CPU and constant-bitrate fallbacks, the quality re-probe) no
-    /// longer applies.
+    /// previous FFmpeg proved (path steps, CPU and constant-bitrate fallbacks, the quality
+    /// re-probe) no longer applies.
     pub fn finish_ffmpeg_switch(&self, chosen: Option<EncoderSetup>) {
         let inner = &self.inner;
         let _control = lock(&inner.control);
@@ -314,7 +335,8 @@ impl Recorder {
             Some(chosen) => Setup::Ready(chosen),
             None => Setup::NoEncoder(setup.ffmpeg().to_path_buf()),
         };
-        for flag in [&inner.cpu_fallback, &inner.constant_fallback, &inner.quality_proven, &inner.quality_restored] {
+        *lock(&inner.stepped) = None;
+        for flag in [&inner.constant_fallback, &inner.quality_proven, &inner.quality_restored] {
             flag.store(false, Ordering::SeqCst);
         }
     }
@@ -325,18 +347,22 @@ impl Recorder {
     }
 
     /// The encoder and rate-control mode the next session would record with (the CPU
-    /// after a proven hardware failure). The editor's export encodes with the same; the CPU
-    /// at constant bitrate while no encoder is chosen for the current FFmpeg.
+    /// after a proven hardware failure). The editor's export encodes with the same (its
+    /// frames are in memory, so it needs no path); the CPU at constant bitrate while no
+    /// encoder is chosen for the current FFmpeg.
     pub fn encoder_choice(&self) -> (VideoEncoder, RateControl) {
         let Setup::Ready(setup) = &*lock(&self.inner.setup) else {
             return (VideoEncoder::Cpu, RateControl::Constant);
         };
-        let encoder = if self.inner.cpu_fallback.load(Ordering::SeqCst) {
-            VideoEncoder::Cpu
-        } else {
-            setup.encoder.clone()
-        };
+        let (encoder, _) = self.encoder_and_path(setup);
         (encoder, self.rate_control_after(setup.rate_control))
+    }
+
+    /// The encoder and path of `setup`, or the step a session proved in this app run.
+    fn encoder_and_path(&self, setup: &EncoderSetup) -> Stepped {
+        lock(&self.inner.stepped)
+            .clone()
+            .unwrap_or_else(|| (setup.encoder.clone(), setup.path))
     }
 
     /// The mode the next session records in (see [`Recorder::rate_control_after`]).
@@ -369,7 +395,12 @@ impl Recorder {
             Setup::Ready(EncoderSetup { quality_reprobe: Some(reprobe), .. }) => reprobe.clone(),
             _ => return,
         };
-        if inner.quality_restored.load(Ordering::SeqCst) || lock(&inner.state).session.is_some() {
+        // After a step the probed encoder and path no longer apply (and a re-probe that
+        // works would write them back to the cache over the step).
+        if inner.quality_restored.load(Ordering::SeqCst)
+            || lock(&inner.stepped).is_some()
+            || lock(&inner.state).session.is_some()
+        {
             return;
         }
         let mut slot = lock(&inner.reprobe);
@@ -429,11 +460,7 @@ impl Recorder {
             .buffer_root
             .join(format!("session-{}-{id}", std::process::id()));
         let (tx, rx) = std::sync::mpsc::channel();
-        let encoder = if inner.cpu_fallback.load(Ordering::SeqCst) {
-            VideoEncoder::Cpu
-        } else {
-            setup.encoder.clone()
-        };
+        let (encoder, path) = self.encoder_and_path(&setup);
         let rate_control = self.rate_control_after(setup.rate_control);
         let (capture_mode, audio_mode) = if desktop.is_some() {
             (CaptureMode::Monitor, AudioMode::System)
@@ -451,7 +478,9 @@ impl Recorder {
             target,
             settings: settings.clone(),
             dir: dir.clone(),
-            cpu_fallback: inner.cpu_fallback.clone(),
+            path,
+            stepped: inner.stepped.clone(),
+            remember: setup.remember.clone(),
             rate_control,
             constant_fallback: inner.constant_fallback.clone(),
             quality_proven: inner.quality_proven.clone(),
