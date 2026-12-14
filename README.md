@@ -573,8 +573,10 @@ recording, so clips start again from that moment. Switching to a different micro
 does not.
 
 The header shows a microphone symbol while the microphone is being recorded. It shows
-`Missing: <source>` when a source has failed (for example an unplugged microphone), and
-`No game audio` when no audio is being recorded at all. The other sources keep recording.
+`Missing: <source>` when a source has failed (for example an unplugged microphone),
+`No game audio` when no audio is being recorded at all, and `<name> is muted in the Windows
+volume mixer` while the game or a chosen application is muted there. The other sources keep
+recording.
 
 ## Settings reference
 
@@ -602,6 +604,32 @@ name in that file.
 | Manually added games (`manualGames`) | none | exe paths | |
 | Ignored executables (`ignoredExes`) | none | exe names | Never treated as games. Stored as the file name only, in lower case, with `.exe` added if missing; a full path you paste is shortened to its file name. |
 | Whole desktop (`desktopCapture`) | off | true, false | Records a whole screen, game or no game (see "Recording the whole desktop"). Switched in the header; applies at once. |
+**Recorded at full level.** Windows can make what a recorder captures quieter than what you
+hear, or quieter than the game really is. Overworld undoes that while it records, so the
+`Game`, `System sound` and application tracks are the sound at its full level:
+
+- **The game's slider in the Windows volume mixer** (and each chosen application's) is undone:
+  a game turned down to 50 % so that voice chat is easier to hear is still recorded at 100 %.
+  The boost is at most +30 dB; if a program has several sounds at different volumes, the
+  loudest is used, so nothing is boosted above its full level. Changes are followed within a
+  quarter of a second and faded in, so nothing clicks. Not when the whole desktop is recorded:
+  that records every program together, and there it is not undone.
+- **The Windows master volume** is undone when the whole desktop is recorded (and on Windows 10
+  or with legacy capture), where it would otherwise make the clip quieter (at 50 % about 10 dB).
+  At most +40 dB. It does not affect a game recorded on its own. Not on the rare output device
+  whose volume is a hardware control (the log says `hardware volume`).
+- **Surround output devices** (5.1, 7.1, and "virtual 7.1" headsets that show up in Windows as
+  7.1) are recorded in their own channels and mixed down to stereo by Overworld, which keeps
+  the centre (dialogue) and front channels at their level. Windows' own mix-down makes them
+  10 to 16 dB quieter. The low-frequency (LFE) channel is left out. Stereo devices are recorded
+  as before. *Not yet tested on a real surround device; the log shows what was found.*
+- **A muted program cannot be recorded.** If the game or a chosen application is muted in the
+  volume mixer (or its slider is at zero), its sound is silence for every recorder; the header
+  then shows `<name> is muted in the Windows volume mixer` until it is unmuted.
+- A limiter keeps these tracks below full scale, so the extra level never clips. It does
+  nothing to sound that is already below full scale. Your microphone and its volume, noise
+  suppression and gate are not affected.
+
 | Screen (`desktopMonitor`) | none (the primary screen) | a screen's device name, e.g. `\\.\DISPLAY2` | The screen the whole desktop is recorded from. Kept while that screen is unplugged. |
 | Legacy capture (`forceLegacyCapture`) | off | true, false | Only in the settings file, for testing. Forces the Windows 10 path (monitor capture, all system sound). Needs an app restart. |
 
@@ -760,6 +788,24 @@ to.
   (for example a separate background service) is not recorded. A chosen launcher that started
   the game is not recorded through the process that started the game, since that would
   record the game twice; the game's sound is in the Game track. A chosen program started by
+**Clips are quieter than what I hear.** Open the log (see "The log file") and look for the
+lines starting `audio level` written when the recording started (and when a volume changed).
+Each names the source and shows:
+
+- `output "<device>" N ch (mask 0x…) 48000 Hz, spatial sound on/off`: your output device's
+  format. `8 ch` or `6 ch` means a surround device: the line then also says `captured 8 ch,
+  mixed down to stereo by Overworld`. A virtual-surround headset that shows `2 ch` and
+  `spatial sound on` uses Windows spatial sound (Windows Sonic, Dolby Atmos, DTS) instead;
+  please report the log, as that case has not been measured.
+- `master 50 % (-10.5 dB)`: the Windows volume. With `master compensation +10.5 dB` it is undone
+  (whole-desktop recording); a game recorded on its own is not affected by it.
+- `sessions [50 %, …]` and `mixer compensation +6.0 dB`: the program's slider in the volume
+  mixer and how much was added back. `MUTED in the Windows volume mixer` means its sound cannot
+  be recorded; unmute it.
+
+If those look right and clips are still quiet, the game itself is quiet; please report it with
+the log attached.
+
   another chosen program is recorded in the track of the one that started it.
 - **Monitor capture** (Windows 10, or the fallback when window capture fails for a game)
   records the whole monitor at its native size, with no height cap. It pauses while the
@@ -967,7 +1013,10 @@ an otherwise idle machine; some have tight timing limits.
 cargo test --manifest-path src-tauri/Cargo.toml --lib recorder:: -- --ignored
 
 # Audio: Windows audio capture through the named pipe (one at a time). Includes a test that opens
-# the default microphone and output for half a second, playing silence only.
+# the default microphone and output for half a second, playing silence only, and the full-level
+# tests (audio::fulllevel_tests): they play a quiet tone (-56 dBFS) from a child process, change
+# that tone's own volume-mixer slider and, for a few seconds each, the master volume (read first,
+# restored and checked afterwards, also if the test fails).
 cargo test --manifest-path src-tauri/Cargo.toml --lib audio:: -- --ignored --test-threads=1 --nocapture
 
 # Cost of noise suppression per second of audio (release build)

@@ -20,6 +20,8 @@ pub mod playout;
 mod pipe;
 #[cfg(test)]
 mod isolation_tests;
+#[cfg(test)]
+mod fulllevel_tests;
 pub mod sources;
 mod volumes;
 

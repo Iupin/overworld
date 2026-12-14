@@ -203,6 +203,14 @@ impl Ring {
     }
 }
 
+#[cfg(test)]
+impl Ring {
+    /// Moves everything the ring holds into `out` (the full-level tests read rings directly).
+    pub fn drain_for_test(&mut self, out: &mut Vec<f32>) {
+        out.extend(self.samples.drain(..));
+    }
+}
+
 /// A ring shared between a capture thread and the writer.
 pub type SharedRing = Arc<Mutex<Ring>>;
 

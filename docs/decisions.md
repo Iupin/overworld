@@ -2968,3 +2968,59 @@ back by Windows anyway). An unusual game might react to a topmost window appeari
 the game when a clip is saved" turns the card off, and saves get the Windows notification as
 before. Not yet checked with a real full-screen game (owner rows N6, N6b, N6c in the manual
 checklist).
+
+## Recording at full level (2026-12-14)
+
+**Decision (the owner's, design `docs/superpowers/specs/2026-12-14-audio-loudness-design.md`
+section A).** Overworld undoes, while it records, the losses Windows adds before its capture
+taps the sound, so the game, system and application tracks are the sound at full level:
+
+- **Volume mixer slider.** Each loopback source reads the sessions of what it captures
+  (`IAudioSessionManager2` on every active output device; sessions whose process is in the
+  captured tree) every 250 ms and multiplies the capture by the inverse of the volume. Only
+  playing sessions count when any plays; among them the highest volume is undone (never
+  over-boost); cap +30 dB; a slider at zero or a mute is reported (status `mutedAudio`, the
+  banner chip) and not boosted. In System mode with a game window (Windows 10, legacy capture)
+  the game's tree is used, and the whole endpoint mix is boosted by it (the other programs in it
+  with it: the slider exists to make the game quieter than the rest, so they come out relatively
+  louder than heard; accepted, since the game at full level is the point). Whole-desktop
+  recordings have no game process (target pid 0), so there no slider is undone.
+- **Master volume.** System mode only (measured: process loopback ignores it), from
+  `GetMasterVolumeLevel` in dB (the scalar is audio-tapered), cap +40 dB; skipped on endpoints
+  reporting `ENDPOINT_HARDWARE_SUPPORT_VOLUME` (their loopback may be tapped before the volume;
+  not measured). Master mute needs nothing: the loopback ignores it (measured).
+- **Ramp.** Linear over 50 ms from wherever the gain is; the first reading applies from the
+  first sample.
+- **Surround.** The default output device's mix format is read when a loopback starts; with more
+  than two channels the capture is opened with that channel count and mask and mixed down in
+  Overworld: L = FL + 0.707·FC + 0.707·(BL, SL) (+ the top/centre positions likewise), LFE
+  dropped, no normalisation (research §6). Windows' own mix-down is normalised and costs
+  10.6–16.5 dB on front/centre content (research §2). If opening with that many channels fails,
+  the capture falls back to stereo and the log says so. Stereo devices take the old path
+  unchanged.
+- **Safety limiter.** Every non-microphone slot is summed without the old ±1 clamp and goes
+  through a zero-latency peak limiter (ceiling 0.97 = −0.26 dBFS as the save-time limiter;
+  instant attack on the louder channel, both channels alike; 100 ms release). Below the ceiling
+  it leaves samples bit-identical. The microphone slot keeps its clamp and chain.
+- **Log.** Each source logs `audio level <slot> (…)` when it starts and whenever its line
+  changes, at most every 5 s.
+
+**Why the surround path is believed to work, and what is unverified.** Microsoft's documentation
+of process loopback (`AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS`, the ApplicationLoopback sample) says
+nothing about the channel layout of the tap; the sample uses a fixed stereo format with
+`AUTOCONVERTPCM` and notes that `GetMixFormat` "can also" be used. Measured on the stereo
+development device (research §2): requesting 6 or 8 channels from process loopback gave the
+stereo mix plus empty channels, i.e. the tap carries the device's mix format and Windows
+converts from it. On a 7.1 device the device format is 8 channels, so the 8-channel request
+should get the game's channels before any mix-down; this is inferred, not observed. Not covered:
+a virtual-surround headset that presents itself as a **stereo** device with Windows spatial
+sound (Windows Sonic, Dolby Atmos, DTS): there the endpoint is stereo and the spatial renderer
+does the work; the log line shows `spatial sound on` so such a report can be recognised. The
+fallback if the real device disproves the inference: a measured make-up gain for surround
+devices.
+
+**Cost if wrong.** A wrong surround guess makes surround users' clips no better (or, with a
+device whose mask is unusual, a channel dropped); the log line shows the layout found. The
+compensations are bounded by their caps and the limiter, and a user who wants the game quieter in
+clips has no switch for it (the design's choice: always full level; the per-source volumes of
+the Editor apply on top).
