@@ -277,7 +277,16 @@ impl<H: Host> Manager<H> {
         match outcome {
             Ok(info) => {
                 let was_missing = self.current_path().is_none();
-                applog::info(&format!("FFmpeg {} installed at {}", info.version, info.path.display()));
+                if info.tested {
+                    applog::info(&format!("FFmpeg {} installed at {}", info.version, info.path.display()));
+                } else {
+                    applog::warn(&format!(
+                        "FFmpeg {} installed at {}: an UNTESTED build (the publisher's newest of the series, from {})",
+                        info.version,
+                        info.path.display(),
+                        info.source_url.as_deref().unwrap_or("?")
+                    ));
+                }
                 self.change(|m| m.installed(info.clone()));
                 self.host.available(&info, was_missing);
             }

@@ -19,12 +19,12 @@ what was verified and how, see `docs/work-log.md`.
 
 ## Recording and ffmpeg
 
-### ffmpeg is the recording engine, bundled as a sidecar
+### FFmpeg is the recording engine (no longer shipped: see "FFmpeg is downloaded on first start")
 
-**Decision.** Overworld records with ffmpeg. It ships its own `ffmpeg.exe` as a Tauri sidecar
-binary and only ever runs that copy, never one found on PATH. In an installed build that is
-`ffmpeg.exe` beside `overworld.exe`; in a development build it is
-`src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe`. The path is logged at start-up.
+**Decision.** Overworld records with FFmpeg, run as separate processes, never one found on PATH.
+Until 2026-12-14 it shipped its own `ffmpeg.exe` as a Tauri sidecar beside `overworld.exe`. That
+part is superseded: the installer contains no FFmpeg, and the app runs the copy it downloaded into
+its data folder (or a file the user chose). The path is logged at start-up.
 
 **Why.** One code path covers NVIDIA, AMD and Intel; the vendor difference is one encoder name and
 its options. The vendor-specific code is ffmpeg's, which is widely used. That gives the most
@@ -33,12 +33,14 @@ Windows Media Foundation directly (fewer quality controls, and the rolling buffe
 would have to be hand-built), and the NVIDIA and AMD SDKs directly (two engines, one untestable
 here). Running only our own copy means behaviour does not depend on whatever ffmpeg the user has.
 
-**Cost.** The installer grows: the pinned `ffmpeg.exe` is 138,398,208 bytes, and the installer is
-about 48 MiB. ffmpeg runs as separate processes that the app must supervise.
+**Cost.** FFmpeg runs as separate processes that the app must supervise. (When it was in the installer, the
+pinned `ffmpeg.exe`, 138,398,208 bytes, made the installer about 48 MiB.)
 
-### The pinned ffmpeg build is an LGPL build from FFmpeg-Builds
+### The pinned FFmpeg build is an LGPL build from FFmpeg-Builds
 
-**Decision.** The bundled binary is the FFmpeg-Builds (formerly BtbN/FFmpeg-Builds) build
+**Decision.** (Written when FFmpeg was in the installer; the build is unchanged, but it is now downloaded by
+the app, see "FFmpeg is downloaded on first start", and the licence file is no longer committed.)
+The pinned binary is the FFmpeg-Builds (formerly BtbN/FFmpeg-Builds) build
 `n9.1-7-gb19b76de55-20261130`, win64-lgpl-9.1 (LGPL v3). `scripts/fetch-ffmpeg.ps1` downloads
 it, checks the SHA-256 of the zip, and extracts two files, each checked against its own SHA-256:
 `ffmpeg.exe` to `src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe` (git-ignored) and the
@@ -90,15 +92,15 @@ encoder, forced to software). `libopenh264` is not used, even though the build c
 encoder works, the app reports that no encoder is available.
 
 **Why.** The design originally named `libx264`, but `libx264` is GPL and absent from the LGPL
-build. `h264_mf` ran in real time at 1280x720 and played in Edge (ffmpeg research 2). The bundled
-`libopenh264` is compiled from source, so Cisco's free H.264 patent licence, which covers only
+build. `h264_mf` ran in real time at 1280x720 and played in Edge (ffmpeg research 2). The
+`libopenh264` in the FFmpeg build is compiled from source, so Cisco's free H.264 patent licence, which covers only
 Cisco's own binaries, does not apply to it. Leaving it out keeps that legal question out of the
 code.
 
 **Cost.** `h264_mf` produces Constrained Baseline H.264, which is less efficient than High
 profile. CPU encoding at 1440p and above was not measured and is expected to be heavy. The
-bundled binary still contains `libopenh264` and an AAC encoder whether or not they are used; see
-"Owed before public release".
+FFmpeg build still contains `libopenh264` and an AAC encoder whether or not they are used; since
+2026-12-14 Overworld no longer distributes it (see "FFmpeg is downloaded on first start").
 
 ### A recording is two ffmpeg processes sharing one epoch
 
@@ -211,7 +213,7 @@ High (`command::quality_level`).
 | CPU (`h264_mf`) | unchanged | unchanged |
 
 Everything else stays: 1-second keyframes and segments, the preset's B-frames on NVENC, `-bf 0`
-on AMF, the join. QSV keeps constant bitrate because the bundled ffmpeg's `-h encoder=h264_qsv`
+on AMF, the join. QSV keeps constant bitrate because the pinned FFmpeg build's `-h encoder=h264_qsv`
 names no capped quality mode (only `look_ahead`, `vcm`, AVBR options); its ICQ mode has no cap and
 its QVBR mode is selected by an undocumented combination of options, which would need an Intel
 machine to confirm.
@@ -252,7 +254,7 @@ the same encoder at once, before the retries, the monitor-capture fallback and t
 session keeps constant bitrate); the cache on disk is not changed, so the next app run tries the
 quality mode once more.
 
-**AMF level direction (unverified).** The bundled ffmpeg's help (`-h encoder=h264_amf`) says only
+**AMF level direction (unverified).** The pinned FFmpeg build's help (`-h encoder=h264_amf`) says only
 "`-qvbr_quality_level` Sets the QVBR quality level (from -1 to 51) (default -1)" and does not say
 which way the scale runs; no local AMF documentation states it either. We assume it runs like
 `-cq` / QP (lower number = higher quality, larger file), hence 23 / 28 / 32 for High / Medium /
@@ -261,7 +263,7 @@ and detail; if the order is inverted, `command::quality_level` must be reversed 
 
 **Why.** Constant bitrate spends the same bits on a menu as on a firefight. The research measured
 19 % smaller Medium clips (14 % Low, 21 % High) at equal VMAF, with no encoder cost and no change
-for playback or sharing. A quick check with the bundled ffmpeg and NVENC (RTX 3080, 4 s of
+for playback or sharing. A quick check with the pinned FFmpeg build and NVENC (RTX 3080, 4 s of
 1080p60 synthetic video through the real arguments, segments and join, every frame decoded):
 an easy scene was 37 % smaller (6.28 MB vs 10.02 MB); a full-screen noise scene, where both modes
 sit at the cap, was 0.8 % larger (12.25 MB vs 12.15 MB).
@@ -413,8 +415,8 @@ change holds only what was recorded since.
 
 **Cost.** The rolling buffer is cleared by every such change. A save already in progress finishes
 on the old footage: the replacing start ends the old session, whose buffer is handed to the save
-and deleted when it is done ("Saves survive a stop" above); tested end to end with the bundled
-ffmpeg (`a_save_in_progress_finishes_on_the_old_footage_when_video_settings_restart_the_recording`).
+and deleted when it is done ("Saves survive a stop" above); tested end to end with the pinned
+FFmpeg build (`a_save_in_progress_finishes_on_the_old_footage_when_video_settings_restart_the_recording`).
 A height change also restarts a monitor-capture recording, where the height cap does not apply
 (the engine does not know the capture mode). The header shows the encoder, not the frame rate or
 size, so it looks the same after a restart.
@@ -511,7 +513,7 @@ running, failed), its slot gets zeros. The pipe is created before the audio ffmp
 until the first bytes arrive, and exits at once if the pipe does not exist (ffmpeg research 4.3).
 So the pipe is created first, and the writer starts writing as soon as ffmpeg connects and never
 stops. Writing silence where a source is quiet is what keeps audio and video in sync through
-silence. Measured with the bundled ffmpeg, 3 s of wall-clock capture gave 2.987 to 3.009 s of
+silence. Measured with the pinned FFmpeg build, 3 s of wall-clock capture gave 2.987 to 3.009 s of
 audio across runs.
 
 **Cost.** The slot layout is fixed for the life of a capture. Adding or removing a source type
@@ -818,10 +820,10 @@ writes to a uniquely named temporary file in the game folder, then picks the fin
 process-wide lock and renames.
 
 **Why.** Game names often contain `:` or `™`, and saving must never fail on a name. Unicode output
-paths were verified with the bundled ffmpeg. Two overlapping saves must not land on the same name.
+paths were verified with the pinned FFmpeg build. Two overlapping saves must not land on the same name.
 
 **Cost.** None found. Paths over 260 characters work: a 411-character clip path saved, played and
-probed correctly with the bundled ffmpeg.
+probed correctly with the pinned FFmpeg build.
 
 ### Library rescan matching rules
 
@@ -1003,7 +1005,7 @@ recording stopped when it happens, not when a save fails.
 **Decision.** The app writes `overworld.log` in its data folder
 (`%LOCALAPPDATA%\app.overworld.clipper` normally). At 1 MiB it is renamed to `overworld.log.1`
 (replacing an older one), so it never takes much more than 2 MiB. Each line has a time and a level.
-It records start-up (version, Windows build, data folder), the bundled ffmpeg path, the encoder
+It records start-up (version, Windows build, data folder), the FFmpeg in use (version, standard or own, path), the encoder
 chosen and each rejected encoder with its reason, game starts, stops and target changes, recorder
 status changes and failures, ffmpeg exits with their last 6 error lines, audio failures, the
 window-to-monitor fallback, hotkey registration, and library and folder-move problems. It never
@@ -1295,13 +1297,17 @@ would stop the app from starting.
 
 **Cost.** Until the endpoint is set, installed copies never learn about new versions.
 
-### ffmpeg stays a separate executable with its licence shipped
+### FFmpeg stays a separate executable (licence no longer shipped: superseded 2026-12-14)
+
+**Superseded** by "FFmpeg is downloaded on first start": Overworld no longer distributes FFmpeg, so
+it ships neither the binary nor its licence file; About states FFmpeg's licence and links to the
+FFmpeg project and the publisher. The original entry follows.
 
 **Decision.** ffmpeg is never linked into the app; it runs as a separate process. The LGPL v3
 licence text from the pinned archive is committed as `src-tauri/resources/FFMPEG-LICENSE.txt` (kept
 byte-for-byte by `.gitattributes`, since its SHA-256 is pinned), installed as `<install
 folder>\resources\FFMPEG-LICENSE.txt`, and shown on the About page with the version reported by the
-bundled ffmpeg and a link to the matching source. If the file cannot be read, About still names the
+shipped ffmpeg and a link to the matching source. If the file cannot be read, About still names the
 licence and the source. `build.rs` stops the build with a pointer to the fetch script when the
 sidecar or the licence file is missing.
 
@@ -1318,10 +1324,10 @@ the LGPL text; whether to also ship the GPL v3 text is for the legal check below
 These are stated plainly so that users and contributors are not surprised.
 
 - **Nothing has been tested with a real game.** All testing so far is automated: unit tests, live
-  tests against the bundled ffmpeg, and an end-to-end test with real window and audio capture of a
+  tests against the pinned FFmpeg build, and an end-to-end test with real window and audio capture of a
   test window. The manual checklist with a real game is still to be run.
 - **AMD (AMF) and Intel (QSV) encoding is untested on hardware.** Their ffmpeg arguments are built
-  from documentation. The option names parse in the bundled ffmpeg, but encoding could not be tried
+  from documentation. The option names parse in the pinned FFmpeg build, but encoding could not be tried
   because the development machine has only an NVIDIA card. The QSV filter chain was never run. An
   AMD test by a volunteer is planned after release; the log records the reasons for any rejection.
 - **Windows 10 behaviour is untested.** The Windows 10 path (monitor capture, whole-system audio)
@@ -1353,10 +1359,9 @@ These are stated plainly so that users and contributors are not surprised.
 - A choice of licence for the app itself.
 - A repository for releases; then the updater endpoint in `tauri.conf.json` and the
   `TAURI_SIGNING_PRIVATE_KEY` secret (the key pair exists).
-- A legal check on the H.264 and AAC encoders contained in the bundled ffmpeg binary. The binary
-  contains `libopenh264` and an AAC encoder whether or not the app uses them.
-- A mirror of the pinned ffmpeg archive in a location the project controls (optional but
-  advised).
+- ~~A legal check on the H.264 and AAC encoders in the FFmpeg binary the installer contained.~~
+  Settled differently: FFmpeg is no longer distributed (see "FFmpeg is downloaded on first
+  start"); README "Codecs and patents" states which encoders are driven and who provides them.
 - Test reports from an AMD card, an Intel GPU and Windows 10.
 - A complete third-party notices file: `THIRD-PARTY-NOTICES.txt` lists only the noise
   suppression crates (nnnoiseless and its dependencies); the app's other Rust and npm
@@ -1723,7 +1728,7 @@ is in `app.rs` (`editor_*` functions) and `commands.rs`.
   opens prepare once and close never races a preparation. Only `editor-cache` is added to the
   webview's asset scope (at runtime, like the thumbnails, so `OVERWORLD_DATA_DIR` works);
   `editor-drafts` is not.
-- Measured (bundled ffmpeg, synthetic 1080p60 clips, 2 tracks): 60 s clip 0.60 s, 5-minute clip
+- Measured (pinned FFmpeg build, synthetic 1080p60 clips, 2 tracks): 60 s clip 0.60 s, 5-minute clip
   1.77 s; a cached open returns in milliseconds.
 
 ### Drafts
@@ -1788,7 +1793,7 @@ export fails or is cancelled.
 ### Not verified
 
 No export or preview ran inside the app or on a recorded game clip (the app was not launched in
-this work); everything was measured with the bundled ffmpeg on synthetic clips laid out like the
+this work); everything was measured with the pinned FFmpeg build on synthetic clips laid out like the
 recorder's. AMD and Intel hardware encoders were not tried (the CPU fallback was, by asking for
 QSV on a machine without it).
 
@@ -2068,3 +2073,118 @@ once.
   also compiled in an AVIF/AV1 encoder (rav1e) and other unused codecs. 63 packages left
   `Cargo.lock`. Cost: artwork in any other format (for example WebP) now fails to decode, and
   for files that need a palette it counts as no image.
+
+## FFmpeg is downloaded on first start (2026-12-14)
+
+### The decision
+
+- **Overworld does not ship FFmpeg any more** (owner's decision). The installer contains no
+  `ffmpeg.exe` and no FFmpeg licence file; `tauri.conf.json` has no `externalBin`, and the unit
+  test `bundle_config_matches_the_paths_the_app_uses_and_ships_no_ffmpeg` fails if either comes
+  back. The app downloads FFmpeg from its publisher onto the user's PC, so the project does not
+  redistribute FFmpeg or the codecs in it.
+- **Where:** `<data folder>\ffmpeg\ffmpeg.exe` (`OVERWORLD_DATA_DIR` honoured), with
+  `ffmpeg.json` (kind managed/custom, source URL, version, SHA-256, date, tested). Never the
+  install folder: an update or uninstall does not touch it, and per-user installs have no
+  writable shared place anyway.
+- `scripts/fetch-ffmpeg.ps1` stays, for tests and development only. Debug builds use its copy
+  only with `OVERWORLD_FFMPEG_DEV=1`; the lookup and the URL overrides
+  (`OVERWORLD_FFMPEG_URL`, `_SHA256`, `_FALLBACK_URL`, `_CHECKSUMS_URL`, `_PICK`) are compiled out
+  of release builds. `build.rs` no longer requires any fetched file.
+
+### Pinned first, then the publisher's newest build of the same series
+
+- **Pinned:** `https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-9.1.zip`
+  (178,485,182 bytes), zip SHA-256 `b6542fbb6d391bab3c52f77210e2403b3804b90241c3099f8497d8f4ca772536`,
+  `ffmpeg.exe` SHA-256 `4924d3c588793824472614caa2f081bdf59c76bcec7fd9f2943b5a70858f6722`. The same
+  build the app was tested with (it is the one `fetch-ffmpeg.ps1` pinned); month-end builds are kept
+  by the publisher.
+- **Fallback, only when the pinned asset answers 404 or 410:** `releases/download/latest/ffmpeg-n9.1-latest-win64-lgpl-9.1.zip`,
+  verified against the line for that exact file name in the publisher's
+  `releases/download/latest/checksums.sha256`. No line, no install. The build is marked untested
+  (`tested: false`), the UI and About say so, and the log warns. Any other failure (network,
+  5xx, stall) is not a reason to fall back: the user retries.
+- **Why not always the newest:** the capability check catches missing parts, but not changed
+  behaviour; the pinned build is the one every live test ran against.
+- **Transport:** reqwest (already a dependency), HTTPS only, at most 10 redirects and only to
+  `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com` and
+  `github-releases.githubusercontent.com` (loopback only with the debug override); no referer, a
+  generic user agent (`Overworld-FFmpeg-download`), no cookies or credentials; 20 s connect, 45 s
+  without a byte counts as a stall; 400 MiB cap; Content-Length checked; free space checked first
+  (zip + 150 MiB for the exe + 64 MiB margin) with a plain message. A stalled or broken download
+  keeps its `.part` and Retry resumes it with a Range request (a server that ignores the range
+  starts over); any other failure, a cancel or a restart deletes it.
+- **Verify, extract, check, install:** the zip's SHA-256 is checked first. Only
+  `<root>/bin/ffmpeg.exe` is extracted; an entry with `..`, an absolute path or a backslash makes
+  the whole archive refused, as do zero or two `ffmpeg.exe` entries and a declared or actual size
+  over 300 MiB. For the pinned build the exe's own SHA-256 is checked too. Then the capability
+  check, then `rename` into place (same folder, so atomic), then the sidecar. Temp files
+  (`download.zip.part`, `ffmpeg.exe.new`, `*.tmp`) are deleted on every path and at start-up.
+- New dependencies: `sha2` 0.11 (MIT OR Apache-2.0) and `zip` 9 with only `deflate-flate2`
+  (MIT). The notices file gained 7 crates (sha2, digest, block-buffer, crypto-common, const-oid,
+  hybrid-array, typenum; all MIT OR Apache-2.0); no other new crates.
+
+### The capability check
+
+`-version` must say "ffmpeg version"; then `-encoders`, `-decoders`, `-muxers`, `-demuxers` and
+`-filters` are listed (60 s timeout each) and must contain:
+
+- encoders `aac`, `flac`, `mjpeg`, `pcm_s16le`, and at least one of `h264_nvenc`, `h264_amf`,
+  `h264_qsv`, `h264_mf` (which one works is still the encoder probe's job);
+- decoders `h264`, `aac`, `pcm_f32le`;
+- muxers `segment`, `mpegts`, `mp4`, `image2`, `flac`, `s16le`, `null`;
+- demuxers `lavfi`, `f32le`, `mov`, `mpegts`;
+- filters `gfxcapture`, `ddagrab`, `color`, `fps`, `format`, `hwdownload`, `scale`, `crop`,
+  `split`, `trim`, `setpts`, `settb`, `concat`, `zoompan`, `tile`, `aresample`, `asplit`, `pan`,
+  `amix`, `alimiter`, `anull`, `volume`, `atrim`, `asetpts`, `atempo`, `apad`.
+
+What is missing is reported item by item ("encoder aac, filter zoompan") in the UI and the log.
+The same check applies to the user's own file.
+
+### The user's own file
+
+"Use my own ffmpeg.exe" (setup, the FFmpeg dialog, Settings → Recording) checks the file,
+stores its path in settings (`ffmpegCustomPath`, changed only through the FFmpeg commands) and
+runs it in place. "Download the standard build" clears it and uses the managed copy, downloading
+it if needed. At start-up a vanished or failing own file is not silently replaced: FFmpeg is
+missing, with a notice saying why.
+
+### Without FFmpeg, and when it arrives
+
+- Detection still runs; the engine's status is "FFmpeg is needed to record" (header, tray
+  tooltip), a save is refused with a plain reason (failure sound and notice), no encoder probe
+  runs and nothing is cached as a failure. Remix, editor and export are refused with the
+  `ffmpegMissing` error kind, which the UI shows as "needs FFmpeg" with a button; clip cards
+  without a thumbnail say "Thumbnail needs FFmpeg". A rescan or folder move still lists clips,
+  without durations.
+- When FFmpeg arrives (download or own file), the encoder probe runs on its own thread and
+  recording starts, also for a game already running; the clips that lack a thumbnail, duration
+  or track list get them; the editor that was refused reopens by itself. No restart.
+- First run: setup's step 1 starts the download at once; "Finish later" continues in the
+  background. An existing install (setup complete, no FFmpeg: an update from a version whose installer contained it,
+  or a deleted folder) gets the same panel as a dialog once (marker file `ffmpeg\offered`), and
+  the download starts with it, never silently without the dialog.
+
+### Replacing FFmpeg while it is in use: wait (like the updater)
+
+The install of a finished download waits ("FFmpeg is recording a game. It is replaced when the
+game closes.") while a game is recorded, a clip saves, an export runs, the clips folder moves,
+or any lease is held (encoder probe, remix, editor open, rescan, thumbnail backfill), polling
+every 0.5 s; Cancel still works. Switching to the user's own file is refused at such times with
+the reason. **Why not stop and restart recording:** Windows cannot replace a running exe, and
+stopping would throw away the rolling buffer the user may be about to save; a download that
+finishes mid-game is rare (first start, or after an update from an older version) and waiting
+costs nothing.
+
+**Known limitation:** after a switch while no game runs, the recorder uses the new path from its
+next session, but its quality re-probe closure keeps the path it was created with until restart.
+
+### Open owner decisions
+
+- **AAC through Windows instead of FFmpeg's encoder.** Windows Media Foundation has an AAC
+  encoder (`aac_mf`); using it would leave FFmpeg's own AAC encoder unused. Not done: untested,
+  and it changes every clip's audio.
+- **The publisher dropping n9.1.** If FFmpeg-Builds stops publishing the n9.1 series, neither
+  the pinned nor the fallback URL works; users then need an Overworld update with a new pin (or
+  their own file). A mirror the project controls was considered and not made: it would be
+  redistribution again.

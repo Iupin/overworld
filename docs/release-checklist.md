@@ -19,8 +19,10 @@ users when it is published as the latest release with exactly the files listed b
    starts, the hotkey saves a clip that plays with sound, the microphone and an allowed app are in
    their own tracks, quitting the game stops recording, and the installer's SmartScreen prompt
    behaves as the README says.
-2. **Encoders, legally.** The bundled `ffmpeg.exe` contains H.264 encoders and an AAC encoder;
-   a separate check of their distribution is under way. Apply its result before publishing.
+2. **FFmpeg is not shipped.** The installer contains no FFmpeg; the app downloads the pinned
+   FFmpeg-Builds n9.1 LGPL build on first start (`src-tauri/src/ffmpeg/source.rs`). Before
+   publishing, check that the pinned asset still downloads (`curl -sIL <PINNED_URL>` answers
+   200 after the redirects) and that README "Codecs and patents" still describes the encoders.
 3. **The repository must be public.** It is (since 2026-12-14). The update check and the
    installer download are anonymous: a private repository answers 404 and no copy of Overworld
    could ever update.
@@ -33,7 +35,8 @@ users when it is published as the latest release with exactly the files listed b
 
 1. Check out `main` with the 1.0.0 version (`src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`
    and `package.json` all say `1.0.0`) and a clean working tree.
-2. If `src-tauri/binaries/` has no ffmpeg yet:
+2. For the tests only (the build does not need it and bundles nothing from it): if
+   `src-tauri/binaries/` has no FFmpeg yet,
    `powershell -ExecutionPolicy Bypass -File scripts/fetch-ffmpeg.ps1`.
 3. Build the signed installer. In PowerShell, from the repository root:
 
@@ -47,6 +50,8 @@ users when it is published as the latest release with exactly the files listed b
 
    The variable holds the key file's **path**; the build reads the key itself. It writes
    `src-tauri\target\release\bundle\nsis\Overworld_1.0.0_x64-setup.exe` and its `.sig`.
+   The installer must contain no FFmpeg: `7z l` on it lists no `ffmpeg.exe` (and the unit test
+   `bundle_config_matches_the_paths_the_app_uses_and_ships_no_ffmpeg` guards the config).
 4. Collect the release files:
 
    ```powershell
@@ -87,7 +92,11 @@ workflow runs only by hand (see Part C).
    <https://github.com/Iupin/overworld/releases/download/v1.0.0/Overworld_1.0.0_x64-setup.exe>.
 3. Download the installer from the release page, install it on a clean Windows user account,
    click through SmartScreen ("More info", "Run anyway"), finish setup, and check:
-   - About shows version 1.0.0, the MIT licence and the ffmpeg licence;
+   - setup's first step downloads FFmpeg (about 178 MB) with progress, and recording works
+     afterwards without a restart;
+   - About shows version 1.0.0, the MIT licence, and the FFmpeg section (version, "Standard
+     download", its path under `%LOCALAPPDATA%\app.overworld.clipper\ffmpeg`, its source and
+     the LGPL statement);
    - "What's new in 1.0.0" appears once after setup (the release description), and About's
      "What's new in this version" shows it again;
    - pressing the update button says "You're up to date — version 1.0.0".

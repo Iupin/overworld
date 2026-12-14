@@ -28,11 +28,19 @@ The first public release.
   start-up and every 6 hours that only mark the button; in-app download with progress,
   signature check, silent per-user install and restart; installs wait while a game is being
   recorded, a clip is saved or an export runs; "What's new" after an update and from About.
-- **Licence:** Overworld's code is MIT-licensed (`LICENSE`); the bundled FFmpeg stays under
-  the LGPL with its own notice files.
+- **FFmpeg on first start:** the installer contains no FFmpeg. Setup downloads it (about
+  178 MB, once) from the FFmpeg-Builds project on GitHub, checks it against a built-in
+  SHA-256 and checks that it has everything Overworld uses; "Use my own ffmpeg.exe" instead;
+  "Finish later" keeps the app usable for browsing. Recording, editing and thumbnails start
+  as soon as FFmpeg is there, without a restart. About names the FFmpeg in use and its
+  licence.
+- **Licence:** Overworld's code is MIT-licensed (`LICENSE`). FFmpeg is not part of Overworld;
+  it stays under the LGPL by its authors.
 
 ### Known limitations
 
 - The installer is not code-signed; Windows SmartScreen warns on install.
 - AMD and Intel encoders are untested on hardware; Windows 10 is untested.
 - No in-game card over exclusive full screen.
+- An internet connection is needed once, for the FFmpeg download (or choose your own
+  `ffmpeg.exe`).

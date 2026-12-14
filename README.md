@@ -10,7 +10,9 @@ library you can rename clips, tag them, filter and sort them, and change which s
 a clip's mix.
 
 Overworld is built with Rust and Tauri v2, with a React and TypeScript interface. It records
-with a bundled copy of ffmpeg.
+and edits with FFmpeg, a separate open-source program that Overworld downloads from its
+publisher the first time it starts (see "FFmpeg" below). FFmpeg is not part of Overworld and
+is not included in its installer.
 
 ## Status
 
@@ -20,14 +22,16 @@ What has been verified, all on one development machine (an NVIDIA RTX 3080 syste
 Windows 11):
 
 - Unit tests: 465 Rust tests and 205 interface tests pass.
-- Live tests against the bundled ffmpeg: recording, saving, re-mixing, restarts, saves while
+- Live tests against the pinned FFmpeg build: recording, saving, re-mixing, restarts, saves while
   stopping, long and non-ASCII paths, and audio capture through Windows.
 - An end-to-end test with real window capture and real audio capture. It uses a small test
   window of its own, not a game. It passed 7 times out of 7: recording started about 2 s
   after the window appeared, clips had 60 fps with no dropped frames, and recording stopped
   about 1.3 s after the window closed, with no ffmpeg process left behind.
-- The installer was built, installed for the current user, and the installed app started,
-  found its bundled ffmpeg and chose the NVIDIA encoder.
+- An earlier installer (which still contained FFmpeg) was built, installed for the current
+  user, and the installed app started and chose the NVIDIA encoder. The 1.0.0 installer
+  without FFmpeg, and the first-start download through it, were tested with a debug build
+  and a fresh data folder (see the work log), not by installing.
 
 What has **not** been verified:
 
@@ -84,7 +88,15 @@ To uninstall, use Windows Settings, Apps, Installed apps.
 
 ## First launch
 
-The first time Overworld starts, it shows a setup screen with four choices:
+The first time Overworld starts, setup has two steps.
+
+**Step 1: FFmpeg.** Overworld starts downloading FFmpeg at once (about 178 MB, see "FFmpeg"
+below) and shows the progress, the speed and the time left. You can **Cancel**, **Retry**,
+choose **Use my own ffmpeg.exe**, or choose **Finish later**: the download then continues in
+the background, and until FFmpeg is there you can browse your clips but nothing is recorded.
+An internet connection is needed once, for this download.
+
+**Step 2** has four choices:
 
 - **Clips folder.** Where clips are saved. Required. The folder must be writable.
 - **Save hotkey.** The default is **Ctrl+Shift+F8**. Click the field, then press the key
@@ -98,9 +110,75 @@ Click **Finish**. You can change all of these later in Settings. Setup does not 
 Nothing is recorded until setup is finished; a game that is already running is recorded from
 then on.
 
+If you updated from a version that included FFmpeg in its installer, Overworld shows the
+FFmpeg step once as a dialog and starts the download (nothing is downloaded without showing
+it).
+
 Overworld then lives in the system tray. Closing the window hides it to the tray. The tray
 menu has **Open**, **Save clip** and **Quit**. By default Overworld starts with Windows,
 minimised to the tray.
+
+## FFmpeg
+
+Overworld records, saves, re-mixes, exports and makes thumbnails with **FFmpeg**, a separate
+open-source program by the FFmpeg project (<https://ffmpeg.org/>), licensed under the LGPL by
+its authors. Overworld does not include it: it downloads a Windows build of it from the
+FFmpeg-Builds project on GitHub (<https://github.com/FFmpeg-Builds/FFmpeg-Builds>) the first
+time it starts.
+
+- **What is downloaded.** One zip file of about 178 MB, the LGPL build
+  `ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-9.1.zip` (FFmpeg `n9.1-7-gb19b76de55-20261130`), the
+  build Overworld was tested with. Its SHA-256 is built into Overworld and checked before
+  anything is used. Only `ffmpeg.exe` (about 138 MB) is taken from the zip; the zip is
+  deleted. Overworld then checks that this FFmpeg has every encoder, decoder, format and
+  filter it uses, and only then puts it in place.
+- **If that build is no longer published**, Overworld downloads the publisher's newest build
+  of the same series (`ffmpeg-n9.1-latest-win64-lgpl-9.1.zip`), checks it against the
+  checksum file the publisher publishes beside it, and runs the same check. It says that an
+  untested build is in use. If the publisher no longer offers the n9.1 series at all, a new
+  version of Overworld is needed (or use your own file).
+- **Where it is stored.** `%LOCALAPPDATA%\app.overworld.clipper\ffmpeg\ffmpeg.exe`, with
+  `ffmpeg.json` beside it (where it was downloaded from, its version, SHA-256 and date). Never
+  in the install folder. The download is written to a temporary file in the same folder and
+  moved into place only after all checks; temporary files left by a crash are deleted at the
+  next start. FFmpeg is not replaced while it is in use: a download that finishes during a
+  recording, save, export or clips-folder move waits until that ends.
+- **Your own ffmpeg.exe.** In setup, in the FFmpeg dialog and in Settings, Recording,
+  **Use my own ffmpeg.exe** lets you choose a file instead. It gets the same check, is used
+  where it is (not copied), and is remembered. **Download the standard build** goes back to
+  the download. If your file is gone or fails the check at a later start, Overworld says so
+  and recording stays off until you choose again or download the standard build.
+- **Offline PCs.** Download the zip above on another PC, unpack `bin\ffmpeg.exe` and choose
+  it with **Use my own ffmpeg.exe**. The setup step can also be finished later.
+- **Without FFmpeg** games are still detected, but nothing is recorded: the header and the
+  tray icon's tooltip say "FFmpeg is needed to record", the hotkey plays the failure sound
+  with the reason, and the editor, mix changes, exports and new thumbnails say they need
+  FFmpeg. A quiet banner offers the download. When FFmpeg arrives, recording (also of a game
+  that is already running), the encoder test and the missing thumbnails start without a
+  restart.
+- **Removing it.** Uninstalling Overworld does not remove its data folder. Delete
+  `%LOCALAPPDATA%\app.overworld.clipper\ffmpeg` (with Overworld closed) to remove FFmpeg; the
+  next start offers the download again.
+- **Network.** The download is a plain HTTPS request to GitHub (and the GitHub download hosts
+  it redirects to) with a generic client name; nothing about you or your PC is sent. It
+  happens in setup, when you press **Download FFmpeg** or **Retry**, and once for an install
+  updated from a version that included FFmpeg; never in the background otherwise.
+
+### Codecs and patents
+
+Overworld contains no audio or video codec. It drives these encoders and decoders, none of
+which it provides:
+
+- **Video encoding (H.264):** the hardware encoders of your graphics card's vendor (NVIDIA
+  NVENC, AMD AMF, Intel Quick Sync), reached through FFmpeg and the vendor's driver; or, on
+  the CPU, Windows' own H.264 encoder (Windows Media Foundation, part of Windows).
+- **Audio encoding (AAC):** FFmpeg's built-in AAC encoder.
+- **Decoding** (thumbnails, the editor, re-mixing): FFmpeg's H.264 and AAC decoders.
+
+H.264 and AAC are covered by patents that are licensed through patent pools in some
+countries. Overworld grants no patent licence, and neither does FFmpeg's licence. Whether you
+need one depends on where you are and what you do with your recordings; you are responsible
+for that in your own jurisdiction.
 
 ## Everyday use
 
@@ -402,15 +480,15 @@ with the defaults for that session. A file that can be read but is damaged is ke
   - `encoder.json`: which encoder worked, and whether in its quality mode or at a constant
     bitrate, so it is not tested again at every start;
   - `overworld.log` and `overworld.log.1`: the log;
+  - `ffmpeg\`: the downloaded `ffmpeg.exe` and its `ffmpeg.json` (see "FFmpeg");
   - `whats-new.json`: the release notes of the version just installed by an update, and the
     last version whose "What's new" you have seen;
   - `pending-repoints.json` and `move-in-progress.json`: present only if moving the clips
     folder was interrupted or partly failed. Overworld uses them to repair the library.
 - **Rolling recording:** `%TEMP%\overworld-buffer`. It holds about the clip length plus 5
   seconds of recording, and it is deleted when the game exits.
-- **The app itself:** `%LOCALAPPDATA%\Overworld`, including `ffmpeg.exe`,
-  `resources\FFMPEG-LICENSE.txt`, `resources\THIRD-PARTY-NOTICES.txt` and
-  `resources\LICENSE.txt`.
+- **The app itself:** `%LOCALAPPDATA%\Overworld`, including
+  `resources\THIRD-PARTY-NOTICES.txt` and `resources\LICENSE.txt` (no FFmpeg).
 
 ### The log file
 
@@ -427,6 +505,12 @@ share it if that concerns you.
 
 ## Troubleshooting
 
+**The FFmpeg download fails or stalls.** The message says why. A stalled download continues
+where it stopped when you press **Retry**. "Not enough free space" means the drive of the data
+folder needs about 400 MB free during the download. If a firewall blocks GitHub, download the
+zip elsewhere and use **Use my own ffmpeg.exe** (see "FFmpeg"). A download that did not match
+its checksum or lacked something Overworld needs is never used.
+
 **The hotkey does nothing, or Settings says it is already in use.** Another program has
 registered the same combination. Overlays from graphics drivers and recording tools often
 do. Choose a different combination in Settings. If a combination is taken, Overworld keeps
@@ -440,7 +524,7 @@ encoders again when the next game starts and at the next app start. Please repor
 the log attached.
 
 **A "Recording stopped" notification.** The recording of the running game stopped because
-of an error, and the notification says why. The log has the details (ffmpeg's last lines).
+of an error, and the notification says why. The log has the details (FFmpeg's last lines).
 Recording starts again when the game restarts. If the hardware encoder refuses its quality
 mode when it opens (some older graphics cards or drivers), Overworld first switches that recording
 to a constant bitrate on the same encoder (the log says `retrying with constant bitrate`).
@@ -519,9 +603,13 @@ The app makes network requests for these things only:
   For a game you added by hand, that name is the exe's file name.
 - **Update checks and updates, from GitHub.** A plain download of
   `https://github.com/Iupin/overworld/releases/latest/download/latest.json` (about half a minute
-  after start-up, every 6 hours, and when you press the update button), and the installer it
-  names when you press **Update now**. Nothing about you, your PC or your settings is sent; the
+  after start-up, every 6 hours while the app runs, when the window is shown after a long
+  time, and when you press the update button), and the installer it names when you press
+  **Update now**. Nothing about you, your PC or your settings is sent; the
   only identification is the updater's generic client name.
+- **FFmpeg, from GitHub.** The one-time download of FFmpeg from the FFmpeg-Builds project's
+  releases (see "FFmpeg"), in setup or when you press Download or Retry. A plain download with
+  a generic client name.
 - **Release notes, from GitHub's API**, for "What's new" when the notes were not stored by an
   update (for example after a manual install): one request for the running version's release.
 
@@ -537,13 +625,14 @@ Artwork is cached, so a game's artwork is normally downloaded once.
 - The Microsoft C++ build tools and the WebView2 runtime, as described in Tauri's Windows
   prerequisites.
 - Node.js and npm. The release workflow uses Node.js 22.
-- PowerShell, for the ffmpeg fetch script.
+- PowerShell, for the FFmpeg fetch script (tests and development only).
 
 ### Steps
 
 From the repository root:
 
-1. Fetch the pinned ffmpeg build and its licence:
+1. For the tests (and for development runs that should not download), fetch the pinned
+   FFmpeg build:
 
    ```powershell
    .\scripts\fetch-ffmpeg.ps1
@@ -552,11 +641,12 @@ From the repository root:
    If PowerShell's execution policy blocks the script, run
    `powershell -ExecutionPolicy Bypass -File .\scripts\fetch-ffmpeg.ps1` instead.
 
-   The script downloads the pinned archive, checks its SHA-256, and installs
-   `src-tauri\binaries\ffmpeg-x86_64-pc-windows-msvc.exe` (not committed) and
-   `src-tauri\resources\FFMPEG-LICENSE.txt` (committed). It does nothing if both files are
-   already present with the right hashes. The build stops with a message if either file is
-   missing.
+   The script downloads the pinned archive, checks its SHA-256 and writes
+   `src-tauri\binaries\ffmpeg-x86_64-pc-windows-msvc.exe` (not committed). It does nothing if
+   the file is already present with the right hash. This copy is for development only: the
+   installer contains no FFmpeg, and a debug build uses this copy only with
+   `OVERWORLD_FFMPEG_DEV=1` (otherwise it downloads FFmpeg into its data folder like the
+   installed app).
 
 2. Install the npm packages:
 
@@ -638,6 +728,19 @@ Four switches exist only in debug builds (they are compiled out of release build
 
 Use them with `OVERWORLD_DATA_DIR` and `OVERWORLD_NO_DETECTION=1`.
 
+### Testing the FFmpeg download (debug builds only)
+
+These switches exist only in debug builds (compiled out of release builds):
+
+- `OVERWORLD_FFMPEG_DEV=1`: use the copy from `scripts\fetch-ffmpeg.ps1` instead of a download;
+- `OVERWORLD_FFMPEG_URL` (and `OVERWORLD_FFMPEG_SHA256`, the zip's SHA-256): another address
+  for the pinned zip, e.g. from a local test server on `127.0.0.1` (the only plain-HTTP host
+  allowed then);
+- `OVERWORLD_FFMPEG_FALLBACK_URL` and `OVERWORLD_FFMPEG_CHECKSUMS_URL`: the newest-build zip
+  and its checksum file;
+- `OVERWORLD_FFMPEG_PICK`: a path that "Use my own ffmpeg.exe" takes instead of opening the
+  file dialog (for scripted tests).
+
 ### The save sounds
 
 `src-tauri/sounds/saved.wav` and `failed.wav` are synthesised by `src-tauri/src/chime.rs`;
@@ -646,12 +749,12 @@ that the committed files match.
 
 ### Live tests (ignored by default)
 
-Some tests run the bundled ffmpeg, Windows audio capture or real window capture. They are
-marked `#[ignore]` and do not run in a normal `cargo test`. Fetch ffmpeg first. Run them on
+Some tests run the pinned FFmpeg build, Windows audio capture or real window capture. They
+are marked `#[ignore]` and do not run in a normal `cargo test`. Fetch FFmpeg first. Run them on
 an otherwise idle machine; some have tight timing limits.
 
 ```powershell
-# Recorder: rolling buffer, saves, restarts, re-mix (bundled ffmpeg with a test pattern; no capture)
+# Recorder: rolling buffer, saves, restarts, re-mix (the fetched FFmpeg with a test pattern; no capture)
 cargo test --manifest-path src-tauri/Cargo.toml --lib recorder:: -- --ignored
 
 # Audio: Windows audio capture through the named pipe (one at a time). Includes a test that opens
@@ -671,7 +774,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib e2e -- --ignored --nocaptu
 
 The end-to-end test starts a small animated window (`src-tauri/examples/e2e_window.rs`),
 registers it as the only game, records about 10 seconds, saves a clip into a temporary
-folder, closes the window and checks that recording stops and no ffmpeg is left. It never
+folder, closes the window and checks that recording stops and no FFmpeg process is left. It never
 looks for installed games and sends nothing to Steam.
 
 ## Releasing (maintainers)
@@ -700,20 +803,15 @@ The installer is unsigned on purpose; no certificate steps exist.
 **Licence.** Overworld's own code is released under the MIT licence: see `LICENSE` at the
 root of the repository. The installer puts a copy at
 `%LOCALAPPDATA%\Overworld\resources\LICENSE.txt`, and the About screen shows it. The MIT
-licence covers Overworld's code only. The bundled ffmpeg is a separate program under the LGPL,
-with its own licence and notice files (below).
+licence covers Overworld's code only.
 
-**ffmpeg.** The installer includes `ffmpeg.exe`, an LGPL v3 build of ffmpeg from
-FFmpeg-Builds, version `n9.1-7-gb19b76de55-20261130`. Overworld runs it as a separate
-program and does not link to it. Under the LGPL you may use, study, change and share ffmpeg,
-and replace the bundled `ffmpeg.exe` with your own build. The licence text is installed as
-`%LOCALAPPDATA%\Overworld\resources\FFMPEG-LICENSE.txt` and shown on the About screen. The
-matching ffmpeg source is
-<https://github.com/FFmpeg/FFmpeg/tree/b19b76de5528db185d0887a931957afbb16d3194>. The pinned
-download address and hashes are in `scripts/fetch-ffmpeg.ps1`.
-
-A legal check of the H.264 and AAC encoders contained in the bundled ffmpeg binary is still
-owed before the first public release.
+**FFmpeg.** Overworld does not include or distribute FFmpeg. It downloads FFmpeg from its
+publisher onto your PC (see "FFmpeg" above) and runs it as a separate program; it does not
+link to it. FFmpeg is licensed under the LGPL version 3 by its authors; its licence and source
+are available from the FFmpeg project (<https://ffmpeg.org/>) and the build's publisher
+(<https://github.com/FFmpeg-Builds/FFmpeg-Builds>), and the About screen links to both. The
+pinned download address and hashes are in `src-tauri/src/ffmpeg/source.rs` (and, for the
+developer copy, `scripts/fetch-ffmpeg.ps1`). See also "Codecs and patents".
 
 **Third-party notices.** `THIRD-PARTY-NOTICES.txt` lists every third-party Rust crate in the
 program and every npm package in its interface. For each one it gives the version, licence,
