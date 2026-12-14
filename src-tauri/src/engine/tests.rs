@@ -1169,3 +1169,26 @@ fn shutdown_stops_without_idle_work() {
     f.engine.shutdown();
     assert_eq!(f.calls()[1..], ["stop"]);
 }
+
+/// After the user switched FFmpeg and its encoders were chosen again, a game that is running
+/// but not recorded (its start failed during the switch) is recorded; one that records is
+/// left alone.
+#[test]
+fn after_an_ffmpeg_switch_a_running_game_that_is_not_recorded_starts_recording() {
+    let f = Fixture::new().with_recorder();
+    let recorder = f.engine.recorder().unwrap();
+    recorder.fail_start.store(true, Ordering::SeqCst);
+    f.engine.on_detect(started("steam:1", 7));
+    assert!(matches!(f.engine.status(), RecorderStatus::Failed { .. }));
+    recorder.fail_start.store(false, Ordering::SeqCst);
+    f.engine.encoder_changed();
+    assert_eq!(f.calls(), ["start steam:1 pid 7 fps 60", "start steam:1 pid 7 fps 60"]);
+    assert_eq!(f.engine.status(), buffering("steam:1"));
+    // Already recording: not restarted.
+    f.engine.encoder_changed();
+    assert_eq!(f.calls().len(), 2);
+    // No game: nothing starts.
+    f.engine.on_detect(DetectEvent::GameStopped);
+    f.engine.encoder_changed();
+    assert!(!f.calls().iter().skip(3).any(|c| c.starts_with("start")), "{:?}", f.calls());
+}

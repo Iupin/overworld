@@ -96,10 +96,16 @@ fn load_with(
             }
         }
     };
-    Ok(serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+    let mut settings: Settings = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
         keep_as_bad(file);
         Settings::default()
-    }))
+    });
+    // Only a full path is ever used for the user's own FFmpeg (a hand-edited bare name
+    // would be checked in one folder and run from PATH; an empty one would turn FFmpeg off).
+    if settings.ffmpeg_custom_path.as_deref().is_some_and(|p| !p.is_absolute()) {
+        settings.ffmpeg_custom_path = None;
+    }
+    Ok(settings)
 }
 
 /// Moves `file` to `<name>.bad`; if it cannot be moved (e.g. another program holds it
@@ -250,6 +256,20 @@ mod tests {
             }
         );
         assert!(validate(&s).is_ok());
+    }
+
+    /// A hand-edited own-FFmpeg path that is empty or not absolute is dropped on load: it
+    /// would be checked in one place and run from another (PATH), or turn FFmpeg off.
+    #[test]
+    fn load_drops_an_empty_or_relative_ffmpeg_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = settings_file(&dir);
+        for value in ["", "ffmpeg.exe", r"tools\\ffmpeg.exe", r"\\ffmpeg.exe"] {
+            fs::write(&file, format!(r#"{{"ffmpegCustomPath": "{value}"}}"#)).unwrap();
+            assert_eq!(load(&file).ffmpeg_custom_path, None, "{value:?}");
+        }
+        fs::write(&file, r#"{"ffmpegCustomPath": "C:\\Tools\\ffmpeg.exe"}"#).unwrap();
+        assert_eq!(load(&file).ffmpeg_custom_path, Some(PathBuf::from(r"C:\Tools\ffmpeg.exe")));
     }
 
     #[test]

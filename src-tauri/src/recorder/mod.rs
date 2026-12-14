@@ -49,6 +49,41 @@ pub struct RecorderDeps {
     pub quality_reprobe: Option<QualityReprobe>,
 }
 
+/// The FFmpeg new sessions, saves and exports run and the encoder chosen with it. Replaced
+/// as a whole when the user switches FFmpeg (see [`Recorder::begin_ffmpeg_switch`]).
+#[derive(Clone)]
+pub struct EncoderSetup {
+    pub ffmpeg: PathBuf,
+    pub encoder: VideoEncoder,
+    pub rate_control: RateControl,
+    pub quality_reprobe: Option<QualityReprobe>,
+}
+
+/// Where the encoder choice stands.
+enum Setup {
+    Ready(EncoderSetup),
+    /// The user switched to this FFmpeg; its encoders are being chosen.
+    Switching(PathBuf),
+    /// No encoder works with this FFmpeg.
+    NoEncoder(PathBuf),
+}
+
+impl Setup {
+    fn ffmpeg(&self) -> &Path {
+        match self {
+            Setup::Ready(s) => &s.ffmpeg,
+            Setup::Switching(p) | Setup::NoEncoder(p) => p,
+        }
+    }
+}
+
+/// Why no recording starts while the encoders of a newly chosen FFmpeg are being chosen.
+pub const SWITCHING_MESSAGE: &str =
+    "Overworld is checking the encoders of the new FFmpeg. Recording starts in a moment.";
+/// Why no recording starts when no encoder works with the newly chosen FFmpeg.
+pub const NO_ENCODER_WITH_THIS_FFMPEG: &str =
+    "No video encoder works with this FFmpeg. Choose another one in Settings > Recording.";
+
 /// See [`RecorderDeps::quality_reprobe`]. Blocks for up to one probe (about 10 s at most);
 /// must give up within a moment once its flag is set (a recording is starting).
 pub type QualityReprobe = Arc<dyn Fn(&AtomicBool) -> bool + Send + Sync>;
@@ -94,10 +129,11 @@ pub struct Recorder {
 }
 
 struct Inner {
+    /// The buffer root and capture modes (its FFmpeg and encoder fields are only the
+    /// initial [`Inner::setup`]).
     deps: RecorderDeps,
-    /// The `ffmpeg.exe` new sessions and saves run: `deps.ffmpeg` until the user switches
-    /// to another one ([`Recorder::set_ffmpeg`]).
-    ffmpeg: Mutex<PathBuf>,
+    /// The FFmpeg and encoder new sessions, saves and exports use. Written under `control`.
+    setup: Mutex<Setup>,
     source: RecordSource,
     audio: Arc<dyn AudioBackend>,
     on_status: Box<dyn Fn(RecorderStatus) + Send + Sync>,
@@ -169,7 +205,12 @@ impl Recorder {
         remove_stale_sessions(&deps.buffer_root);
         Recorder {
             inner: Arc::new(Inner {
-                ffmpeg: Mutex::new(deps.ffmpeg.clone()),
+                setup: Mutex::new(Setup::Ready(EncoderSetup {
+                    ffmpeg: deps.ffmpeg.clone(),
+                    encoder: deps.encoder.clone(),
+                    rate_control: deps.rate_control,
+                    quality_reprobe: deps.quality_reprobe.clone(),
+                })),
                 deps,
                 source,
                 audio,
@@ -228,38 +269,68 @@ impl Recorder {
         result
     }
 
-    /// Uses `ffmpeg` from the next session and save on (the user switched FFmpeg; the app
-    /// only switches while nothing records).
-    pub fn set_ffmpeg(&self, ffmpeg: &Path) {
-        *lock(&self.inner.ffmpeg) = ffmpeg.to_path_buf();
+    /// The user switched to `ffmpeg` (the app only switches while nothing records): until
+    /// [`Recorder::finish_ffmpeg_switch`] no session starts ([`SWITCHING_MESSAGE`]), so the
+    /// encoder chosen with the previous FFmpeg never runs against this one.
+    pub fn begin_ffmpeg_switch(&self, ffmpeg: &Path) {
+        let _control = lock(&self.inner.control);
+        self.cancel_reprobe();
+        *lock(&self.inner.setup) = Setup::Switching(ffmpeg.to_path_buf());
+    }
+
+    /// The encoders of the new FFmpeg were chosen (`None`: none works with it). What the
+    /// previous FFmpeg proved (CPU and constant-bitrate fallbacks, the quality re-probe) no
+    /// longer applies.
+    pub fn finish_ffmpeg_switch(&self, chosen: Option<EncoderSetup>) {
+        let inner = &self.inner;
+        let _control = lock(&inner.control);
+        self.cancel_reprobe();
+        let mut setup = lock(&inner.setup);
+        *setup = match chosen {
+            Some(chosen) => Setup::Ready(chosen),
+            None => Setup::NoEncoder(setup.ffmpeg().to_path_buf()),
+        };
+        for flag in [&inner.cpu_fallback, &inner.constant_fallback, &inner.quality_proven, &inner.quality_restored] {
+            flag.store(false, Ordering::SeqCst);
+        }
     }
 
     /// The `ffmpeg.exe` the next session runs.
     pub fn ffmpeg(&self) -> PathBuf {
-        lock(&self.inner.ffmpeg).clone()
+        lock(&self.inner.setup).ffmpeg().to_path_buf()
     }
 
     /// The encoder and rate-control mode the next session would record with (the CPU
-    /// after a proven hardware failure). The editor's export encodes with the same.
+    /// after a proven hardware failure). The editor's export encodes with the same; the CPU
+    /// at constant bitrate while no encoder is chosen for the current FFmpeg.
     pub fn encoder_choice(&self) -> (VideoEncoder, RateControl) {
+        let Setup::Ready(setup) = &*lock(&self.inner.setup) else {
+            return (VideoEncoder::Cpu, RateControl::Constant);
+        };
         let encoder = if self.inner.cpu_fallback.load(Ordering::SeqCst) {
             VideoEncoder::Cpu
         } else {
-            self.inner.deps.encoder.clone()
+            setup.encoder.clone()
         };
-        (encoder, self.next_rate_control())
+        (encoder, self.rate_control_after(setup.rate_control))
     }
 
-    /// The mode the next session records in: constant bitrate after a proven fallback, the
-    /// quality mode after a successful re-probe, else the probed mode.
+    /// The mode the next session records in (see [`Recorder::rate_control_after`]).
+    #[cfg(test)]
     fn next_rate_control(&self) -> RateControl {
+        self.encoder_choice().1
+    }
+
+    /// Constant bitrate after a proven fallback, the quality mode after a successful
+    /// re-probe, else `probed`.
+    fn rate_control_after(&self, probed: RateControl) -> RateControl {
         let inner = &self.inner;
         if inner.constant_fallback.load(Ordering::SeqCst) {
             RateControl::Constant
         } else if inner.quality_restored.load(Ordering::SeqCst) {
             RateControl::Quality
         } else {
-            inner.deps.rate_control
+            probed
         }
     }
 
@@ -270,8 +341,9 @@ impl Recorder {
     pub fn reprobe_when_idle(&self) {
         let inner = &self.inner;
         let _control = lock(&inner.control);
-        let Some(reprobe) = inner.deps.quality_reprobe.clone() else {
-            return;
+        let reprobe = match &*lock(&inner.setup) {
+            Setup::Ready(EncoderSetup { quality_reprobe: Some(reprobe), .. }) => reprobe.clone(),
+            _ => return,
         };
         if inner.quality_restored.load(Ordering::SeqCst) || lock(&inner.state).session.is_some() {
             return;
@@ -314,6 +386,18 @@ impl Recorder {
         game_is_foreground: bool,
     ) -> Result<()> {
         let inner = &self.inner;
+        let ready = match &*lock(&inner.setup) {
+            Setup::Ready(setup) => Ok(setup.clone()),
+            Setup::Switching(_) => Err(SWITCHING_MESSAGE),
+            Setup::NoEncoder(_) => Err(NO_ENCODER_WITH_THIS_FFMPEG),
+        };
+        let setup = match ready {
+            Ok(setup) => setup,
+            Err(message) => {
+                self.set_status(RecorderStatus::Idle);
+                return Err(AppError::RecordingOff(message.into()));
+            }
+        };
         let id = inner.sessions.fetch_add(1, Ordering::SeqCst) + 1;
         let dir = inner
             .deps
@@ -323,11 +407,11 @@ impl Recorder {
         let encoder = if inner.cpu_fallback.load(Ordering::SeqCst) {
             VideoEncoder::Cpu
         } else {
-            inner.deps.encoder.clone()
+            setup.encoder.clone()
         };
-        let rate_control = self.next_rate_control();
+        let rate_control = self.rate_control_after(setup.rate_control);
         let cfg = SessionConfig {
-            ffmpeg: lock(&inner.ffmpeg).clone(),
+            ffmpeg: setup.ffmpeg.clone(),
             encoder,
             capture_mode: inner.deps.modes.0.clone(),
             audio_mode: inner.deps.modes.1.clone(),
@@ -443,7 +527,7 @@ impl Recorder {
         let _guard = SaveGuard(&view);
         #[cfg(test)]
         let gate = self.take_save_gate();
-        let ffmpeg = lock(&self.inner.ffmpeg).clone();
+        let ffmpeg = self.ffmpeg();
         save::save(&save::SaveRequest {
             ffmpeg: &ffmpeg,
             buffer: &buffer,

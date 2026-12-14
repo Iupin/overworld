@@ -253,6 +253,23 @@ impl<R: Recording> Engine<R> {
         }
     }
 
+    /// The encoders were chosen again (the user switched FFmpeg): the current game, if it
+    /// is not being recorded (its start was refused during the switch), is recorded now.
+    pub fn encoder_changed(&self) {
+        let _lifecycle = lock(&self.lifecycle);
+        let Some(recorder) = self.recorder() else { return };
+        let recording = matches!(
+            recorder.status(),
+            RecorderStatus::Buffering { .. } | RecorderStatus::Paused { .. }
+        );
+        let game = self.current_game();
+        let target = lock(&self.target).clone();
+        if let (false, Some(game), Some(target)) = (recording, game, target) {
+            applog::info(&format!("encoders chosen for the new FFmpeg; recording {}", game.name));
+            self.start_recording(recorder, game, target);
+        }
+    }
+
     /// Records that no encoder works: the status is `Failed` with [`NO_ENCODER_MESSAGE`]
     /// until a re-probe (see [`Engine::set_reprobe`]) finds one.
     pub fn set_no_encoder(&self) {
@@ -791,8 +808,43 @@ pub fn init_recorder(engine: &Arc<Engine<Recorder>>, init: RecorderInit) {
     engine.set_no_encoder();
 }
 
+/// The user switched FFmpeg while a recorder exists: chooses the encoders again with the new
+/// FFmpeg (cached per FFmpeg version, else probed) and hands the result to the recorder,
+/// which refuses to start meanwhile (see [`Recorder::begin_ffmpeg_switch`]); then records the
+/// current game if its start was refused. Blocks; call on a background thread.
+pub fn switch_ffmpeg(engine: &Arc<Engine<Recorder>>, init: RecorderInit) {
+    let Some(recorder) = engine.recorder() else { return };
+    let chosen = choose_encoder(engine, &init).map(|(setup, _modes)| setup);
+    if chosen.is_none() {
+        applog::error(&format!(
+            "no video encoder works with the new FFmpeg ({}): recording is off until another is chosen",
+            init.ffmpeg.display()
+        ));
+    }
+    recorder.finish_ffmpeg_switch(chosen);
+    engine.encoder_changed();
+}
+
 /// Chooses the encoder and builds the recorder; `None` when no encoder works. Blocks.
 fn choose_recorder(engine: &Arc<Engine<Recorder>>, init: RecorderInit) -> Option<Recorder> {
+    let (setup, modes) = choose_encoder(engine, &init)?;
+    let deps = RecorderDeps {
+        ffmpeg: setup.ffmpeg,
+        buffer_root: init.buffer_root,
+        encoder: setup.encoder,
+        rate_control: setup.rate_control,
+        modes,
+        quality_reprobe: setup.quality_reprobe,
+    };
+    Some(Recorder::new(deps, engine.status_sink()))
+}
+
+/// Chooses the encoder for `init.ffmpeg` and the capture modes; `None` when no encoder
+/// works. Blocks.
+fn choose_encoder(
+    engine: &Arc<Engine<Recorder>>,
+    init: &RecorderInit,
+) -> Option<(crate::recorder::EncoderSetup, (crate::types::CaptureMode, crate::types::AudioMode))> {
     let driver = encoder::gpu_driver_version();
     let key = encoder::cache_key(&driver, &format!("{} ffmpeg {}", init.app_version, init.ffmpeg_version));
     if driver.is_empty() {
@@ -868,15 +920,13 @@ fn choose_recorder(engine: &Arc<Engine<Recorder>>, init: RecorderInit) -> Option
             }
         }) as crate::recorder::QualityReprobe
     });
-    let deps = RecorderDeps {
-        ffmpeg: init.ffmpeg,
-        buffer_root: init.buffer_root,
+    let setup = crate::recorder::EncoderSetup {
+        ffmpeg: init.ffmpeg.clone(),
         encoder: chosen,
         rate_control,
-        modes,
         quality_reprobe,
     };
-    Some(Recorder::new(deps, engine.status_sink()))
+    Some((setup, modes))
 }
 
 impl Engine<Recorder> {

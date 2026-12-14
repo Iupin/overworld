@@ -390,6 +390,61 @@ fn start_with_a_missing_ffmpeg_fails_and_leaves_nothing() {
     );
 }
 
+/// Switching FFmpeg while the app runs: until the encoders of the new FFmpeg are chosen no
+/// recording starts (a clear error, never the old encoder against the new exe); afterwards
+/// sessions, saves and exports use the new FFmpeg and its encoder choice, and what the old
+/// FFmpeg proved (CPU fallback, constant-bitrate fallback, quality re-probe) is forgotten.
+#[test]
+fn switching_ffmpeg_uses_the_new_exe_and_its_encoder_choice_from_the_next_start() {
+    let root = tempfile::tempdir().unwrap();
+    let (recorder, old_reprobes) = reprobing_recorder(root.path(), true, false);
+    recorder.inner.cpu_fallback.store(true, Ordering::SeqCst);
+    recorder.inner.constant_fallback.store(true, Ordering::SeqCst);
+    assert_eq!(recorder.encoder_choice(), (VideoEncoder::Cpu, RateControl::Constant));
+
+    let new_exe = root.path().join("new-ffmpeg.exe");
+    recorder.begin_ffmpeg_switch(&new_exe);
+    assert_eq!(recorder.ffmpeg(), new_exe);
+    let err = recorder.start(game("Hades"), target(), &settings(30, root.path(), false));
+    match err {
+        Err(AppError::RecordingOff(m)) => assert_eq!(m, SWITCHING_MESSAGE),
+        other => panic!("{other:?}"),
+    }
+    // Nothing of the old choice runs meanwhile.
+    recorder.reprobe_when_idle();
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(old_reprobes.load(Ordering::SeqCst), 0);
+
+    recorder.finish_ffmpeg_switch(Some(EncoderSetup {
+        ffmpeg: new_exe.clone(),
+        encoder: VideoEncoder::Qsv,
+        rate_control: RateControl::Quality,
+        quality_reprobe: None,
+    }));
+    assert_eq!(recorder.ffmpeg(), new_exe);
+    assert_eq!(recorder.encoder_choice(), (VideoEncoder::Qsv, RateControl::Quality));
+    // The new exe does not exist here: the start reaches it (an FFmpeg error, not the
+    // switching message).
+    let err = recorder.start(game("Hades"), target(), &settings(30, root.path(), false));
+    assert!(matches!(err, Err(AppError::Ffmpeg(_))), "{err:?}");
+}
+
+/// No encoder works with the new FFmpeg: recording stays off with a message saying so.
+#[test]
+fn switching_to_an_ffmpeg_without_a_working_encoder_says_so_at_the_next_start() {
+    let root = tempfile::tempdir().unwrap();
+    let (recorder, _) = reprobing_recorder(root.path(), true, false);
+    recorder.begin_ffmpeg_switch(&root.path().join("other.exe"));
+    recorder.finish_ffmpeg_switch(None);
+    match recorder.start(game("Hades"), target(), &settings(30, root.path(), false)) {
+        Err(AppError::RecordingOff(m)) => assert_eq!(m, NO_ENCODER_WITH_THIS_FFMPEG),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(recorder.status(), RecorderStatus::Idle);
+    // Exports fall back to the CPU encoder at constant bitrate.
+    assert_eq!(recorder.encoder_choice(), (VideoEncoder::Cpu, RateControl::Constant));
+}
+
 #[test]
 fn a_save_while_a_start_replaces_the_session_says_the_recording_is_restarting() {
     match no_session_error(true) {

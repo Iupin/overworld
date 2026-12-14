@@ -179,7 +179,8 @@ impl<H: Host> Manager<H> {
     }
 
     fn find(&self, custom: Option<&Path>, dev: Option<&Path>) -> (Option<FfmpegInfo>, Option<String>) {
-        if let Some(path) = custom {
+        // Only a full path counts (the settings load drops others too).
+        if let Some(path) = custom.filter(|p| p.is_absolute()) {
             return match self.host.check(path) {
                 Ok(caps) => (Some(custom_info(path, &caps)), None),
                 Err(e) => (None, Some(custom_failed_notice(path, &e))),
@@ -477,6 +478,12 @@ impl<H: Host> Manager<H> {
     /// Uses `path` (an `ffmpeg.exe` the user picked) in place, after the capability check.
     /// Refused while FFmpeg is in use or a download runs. Blocking.
     pub fn use_custom(&self, path: &Path) -> Result<FfmpegStatus> {
+        if !path.is_absolute() {
+            return Err(AppError::InvalidInput(format!(
+                "{} is not a full path to an ffmpeg.exe",
+                path.display()
+            )));
+        }
         if lock(&self.machine).status.job.running() {
             return Err(AppError::InvalidInput(
                 "FFmpeg is being downloaded. Cancel the download first.".into(),

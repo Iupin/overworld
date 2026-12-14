@@ -373,6 +373,26 @@ fn the_users_own_file_is_checked_stored_and_used_in_place() {
     assert!(m.status().job.running());
 }
 
+/// An empty or relative own path (a hand-edited settings file) is never used: at start-up it
+/// counts as unset, and picking one is refused.
+#[test]
+fn an_empty_or_relative_own_path_is_never_used() {
+    let data = tempfile::tempdir().unwrap();
+    let store = Store::under(data.path());
+    store.ensure_dir().unwrap();
+    std::fs::write(store.exe(), GOOD).unwrap();
+    let m = Manager::new(store.clone(), Sources::shipped(), crate::ffmpeg::fetch::LIMITS, FakeHost::default());
+    for custom in ["", "ffmpeg.exe"] {
+        m.resolve(Some(Path::new(custom)), None);
+        let status = m.status();
+        assert_eq!(status.current.map(|i| i.kind), Some(Kind::Managed), "{custom:?}");
+        assert!(status.notice.is_none(), "{custom:?}");
+    }
+    let err = m.use_custom(Path::new("ffmpeg.exe")).unwrap_err();
+    assert!(matches!(err, AppError::InvalidInput(_)), "{err:?}");
+    assert!(lock(&m.host().custom).is_none(), "nothing stored");
+}
+
 #[test]
 fn back_to_the_standard_build_uses_the_downloaded_one_when_present() {
     let data = tempfile::tempdir().unwrap();

@@ -187,6 +187,10 @@ pub fn check(ffmpeg: &Path) -> Result<Capabilities, CapabilityError> {
 }
 
 pub fn check_with(ffmpeg: &Path, timeout: Duration) -> Result<Capabilities, CapabilityError> {
+    // A bare name would be looked up on PATH by the process spawn.
+    if !ffmpeg.is_absolute() {
+        return Err(CapabilityError::NotFfmpeg(format!("{:?} is not a full path", ffmpeg.display().to_string())));
+    }
     if !ffmpeg.is_file() {
         return Err(CapabilityError::NotFfmpeg(format!("{} does not exist", ffmpeg.display())));
     }
@@ -223,6 +227,17 @@ mod tests {
     const ENCODERS: &str = "Encoders:\n V..... = Video\n ------\n V....D h264_mf              H264 via MediaFoundation\n A....D aac                  AAC\n A....D flac  FLAC\n V....D mjpeg x\n A....D pcm_s16le x\n";
     const FILTERS: &str = "Filters:\n  T.. = Timeline support\n  | = Source or sink filter\n  ------\n TS aap               AA->A      x\n .. zoompan           V->V       Apply Zoom & Pan effect.\n .. gfxcapture        |->V       Capture\n";
     const FORMATS: &str = "Formats:\n D.. = Demuxing supported\n ---\n  E  mp4             MP4\n D d lavfi           Libavfilter\n D   mov,mp4,m4a,3gp,3g2,mj2 QuickTime / MOV\n DE  mpegts          MPEG-TS\n  E  stream_segment,ssegment streaming\n";
+
+    /// Only an absolute path is ever run: a bare name would be looked up on PATH.
+    #[test]
+    fn a_relative_or_empty_path_is_refused_without_running_anything() {
+        for path in ["", "ffmpeg.exe", r"bin\ffmpeg.exe"] {
+            match check_with(Path::new(path), Duration::from_secs(1)) {
+                Err(CapabilityError::NotFfmpeg(why)) => assert!(why.contains("not a full path"), "{why}"),
+                other => panic!("{path:?}: {other:?}"),
+            }
+        }
+    }
 
     #[test]
     fn listings_parse_names_after_the_separator() {

@@ -485,17 +485,22 @@ pub fn set_ffmpeg_custom_path(app: &AppHandle, path: Option<&Path>) -> Result<()
     commit_settings(app, &state, &previous, next).map(|_| ())
 }
 
-/// FFmpeg is there (found at start-up, downloaded, or switched): the recorder uses it from
-/// its next session, or, with no recorder yet, the encoders are probed on a thread of its own
-/// and recording starts (also for a game already running). When it arrived during this run
-/// (`fresh`), the thumbnails and durations that could not be made meanwhile are made.
+/// FFmpeg is there (found at start-up, downloaded, or switched). The encoders are chosen
+/// for it on a thread of its own: with no recorder yet the recorder is created and recording
+/// starts (also for a game already running); with a recorder (the user switched FFmpeg
+/// while the app runs) the recorder refuses to start until the encoders of the new FFmpeg
+/// are chosen, then records with them (sessions, saves, exports and the quality re-probe
+/// all use the new FFmpeg). When it arrived during this run (`fresh`), the thumbnails and
+/// durations that could not be made meanwhile are made.
 pub fn ffmpeg_available(app: &AppHandle, info: &ffmpeg::FfmpegInfo, fresh: bool) {
     let Ok(state) = state(app) else { return };
+    let switching = state.recorder().is_some();
     if let Some(recorder) = state.recorder() {
-        recorder.set_ffmpeg(&info.path);
-    } else if !detection_disabled(std::env::var_os(NO_DETECTION_ENV))
-        && !state.recorder_init.swap(true, Ordering::SeqCst)
-    {
+        recorder.begin_ffmpeg_switch(&info.path);
+    }
+    // A switch always chooses again (the recorder refuses to start until it has); a first
+    // choice only once.
+    if switching || !detection_disabled(std::env::var_os(NO_DETECTION_ENV)) {
         let init = RecorderInit {
             ffmpeg: info.path.clone(),
             ffmpeg_version: info.version.clone(),
@@ -508,14 +513,27 @@ pub fn ffmpeg_available(app: &AppHandle, info: &ffmpeg::FfmpegInfo, fresh: bool)
             .name("overworld-encoders".into())
             .spawn(move || {
                 let Ok(state) = self::state(&handle) else { return };
+                // One choice at a time: a switch waits for a choice still running.
+                while state.recorder_init.swap(true, Ordering::SeqCst) {
+                    if !switching {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
                 // Held through the probe, so FFmpeg is not replaced under it.
                 let _lease = ffmpeg::acquire(&handle);
-                engine::init_recorder(&state.engine, init);
+                if switching {
+                    engine::switch_ffmpeg(&state.engine, init);
+                } else {
+                    engine::init_recorder(&state.engine, init);
+                }
                 state.recorder_init.store(false, Ordering::SeqCst);
             });
         if spawned.is_err() {
-            state.recorder_init.store(false, Ordering::SeqCst);
             applog::error("cannot start the encoder choice");
+            if let Some(recorder) = state.recorder() {
+                recorder.finish_ffmpeg_switch(None);
+            }
         }
     }
     state.engine.set_ffmpeg_missing(false);
@@ -2317,7 +2335,7 @@ mod tests {
 
     #[test]
     fn the_own_ffmpeg_setting_changes_only_through_its_commands() {
-        let previous = Settings { ffmpeg_custom_path: Some(PathBuf::from(r"D:\Toolsfmpeg.exe")), ..Settings::default() };
+        let previous = Settings { ffmpeg_custom_path: Some(PathBuf::from(r"D:\Tools\ffmpeg.exe")), ..Settings::default() };
         let incoming = Settings { ffmpeg_custom_path: None, clip_seconds: 45, ..Settings::default() };
         let next = merged_settings(&previous, incoming).unwrap();
         assert_eq!(next.ffmpeg_custom_path, previous.ffmpeg_custom_path);
