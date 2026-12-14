@@ -1,8 +1,16 @@
-// Recording a hotkey combination.
+// Recording a hotkey: a key combination, or a mouse thumb or middle button (with or without
+// modifiers).
 
-import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+} from "react";
 import { resumeHotkey, suspendHotkey } from "../api";
 import { errorMessage } from "../lib/errors";
+import { hotkeyLabel, mouseButtonName } from "../lib/hotkeys";
 
 const MODIFIER_KEYS = new Set(["Alt", "AltGraph", "Control", "Shift", "Meta", "OS", "Super", "Hyper"]);
 const IGNORED_KEYS = new Set(["Dead", "Unidentified", "Process"]);
@@ -46,9 +54,25 @@ export function formatHotkey(e: KeyboardEvent): string | null {
   return parts.join("+");
 }
 
-export const RECORDING_PROMPT = "Press a key combination…";
-const RECORDING_ANNOUNCEMENT = "Recording: press a key combination. Escape cancels.";
+/**
+ * e.g. "Mouse4" or "Ctrl+MouseMiddle" for the thumb and middle buttons with the modifiers
+ * held; null for the left and right buttons, which can never be the save hotkey.
+ */
+export function formatMouseHotkey(
+  e: Pick<MouseEvent, "button" | "ctrlKey" | "altKey" | "shiftKey" | "metaKey">,
+): string | null {
+  const name = mouseButtonName(e.button);
+  return name ? [...modifierNames(e), name].join("+") : null;
+}
+
+export const RECORDING_PROMPT = "Press a key combination or mouse button…";
+const RECORDING_ANNOUNCEMENT =
+  "Recording: press a key combination, or a mouse thumb or middle button. Escape cancels.";
 const NEEDS_MODIFIER_HINT = "Add Ctrl, Alt, Shift or Win: only F1–F24 work on their own.";
+const LEFT_RIGHT_HINT = "The left and right mouse buttons can't be the save hotkey. Use a thumb or middle button, or a key.";
+/** Mouse software can turn a button into a key press; Windows then sees only the key. */
+const MOUSE_SOFTWARE_NOTE =
+  "If your mouse software maps a thumb button to a key, the field records that key instead.";
 const HELD_ELSEWHERE_HINT = "Another program uses that combination, so Overworld cannot see it. Try another.";
 
 // Suspending and resuming the app's hotkey run one after another, so a resume never
@@ -146,7 +170,7 @@ export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: P
     if (phaseRef.current !== "recording") return;
     setHint(null);
     setHeldModifiers([]);
-    announce(`Cancelled. The save hotkey stays ${valueRef.current}`);
+    announce(`Cancelled. The save hotkey stays ${hotkeyLabel(valueRef.current)}`);
     setPhase("idle");
     void restoreAppHotkey();
   }
@@ -169,7 +193,11 @@ export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: P
       setRecorded(null);
       setHeldModifiers([]);
     }
-    announce(saved ? `Save hotkey set to ${hotkey}` : `Not saved. The save hotkey stays ${valueRef.current}`);
+    announce(
+      saved
+        ? `Save hotkey set to ${hotkeyLabel(hotkey)}`
+        : `Not saved. The save hotkey stays ${hotkeyLabel(valueRef.current)}`,
+    );
     setPhase("idle");
   }
 
@@ -211,6 +239,26 @@ export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: P
     if (!seenPress && !MODIFIER_KEYS.has(e.key) && !IGNORED_KEYS.has(e.key)) showHint(HELD_ELSEWHERE_HINT);
   }
 
+  /**
+   * Mouse buttons on the field. The middle button never starts autoscroll (thumb buttons
+   * never navigate anywhere, see lib/mouseNavigation). While recording, a thumb or middle
+   * button is recorded with the modifiers held, and the left or right button shows why it
+   * cannot be used; a left click elsewhere still cancels (the field loses focus).
+   */
+  function onMouseDown(e: ReactMouseEvent<HTMLInputElement>) {
+    const hotkey = formatMouseHotkey(e);
+    if (hotkey) e.preventDefault();
+    if (phaseRef.current !== "recording") return;
+    e.preventDefault(); // keeps the focus (and the recording) on the field
+    e.stopPropagation();
+    if (hotkey) void commit(hotkey);
+    else if (e.button === 0 || e.button === 2) showHint(LEFT_RIGHT_HINT);
+  }
+
+  function onContextMenu(e: ReactMouseEvent<HTMLInputElement>) {
+    if (phaseRef.current === "recording") e.preventDefault();
+  }
+
   // Hiding the page (minimised, or behind a game) ends a recording.
   useEffect(() => {
     if (phase !== "recording") return;
@@ -242,6 +290,7 @@ export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: P
           ? `${heldModifiers.join("+")}+…`
           : ""
         : value;
+  const shownLabel = recording ? shown : hotkeyLabel(shown);
   const noteId = `${id}-note`;
   const note = error ?? hint;
 
@@ -252,14 +301,16 @@ export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: P
         className={`ow-input ow-hotkey${recording ? " is-recording" : ""}`}
         type="text"
         readOnly
-        value={shown}
+        value={shownLabel}
         placeholder={recording ? RECORDING_PROMPT : undefined}
         aria-describedby={note ? noteId : undefined}
         onClick={start}
         onKeyDown={onKeyDown}
         onKeyUp={onKeyUp}
+        onMouseDown={onMouseDown}
+        onContextMenu={onContextMenu}
         onBlur={cancel}
-        title={recording ? "Press the new combination, or Esc to cancel" : "Click to change"}
+        title={recording ? "Press the new combination or mouse button, or Esc to cancel" : "Click to change"}
         spellCheck={false}
       />
       {error ? (
@@ -271,6 +322,7 @@ export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: P
           {hint}
         </p>
       ) : null}
+      {recording && <p className="ow-hotkey-help">{MOUSE_SOFTWARE_NOTE}</p>}
       <span className="ow-sr-only" aria-live="polite">
         {announcement}
       </span>

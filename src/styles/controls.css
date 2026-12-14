@@ -196,6 +196,11 @@ select.ow-input option {
 .ow-hotkey-note.is-error {
   color: var(--ow-warn);
 }
+.ow-hotkey-help {
+  margin: 0;
+  font-size: var(--ow-fs-xs);
+  color: var(--ow-text-faint);
+}
 
 .ow-label {
   font-size: var(--ow-fs-xs);

@@ -20,6 +20,7 @@ vi.mock("../api", () => ({
   onMicTestEnded: vi.fn(async () => () => {}),
 }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
+vi.mock("../lib/hotkeyStatus", () => ({ useHotkeyProblem: vi.fn(() => null) }));
 
 import { open } from "@tauri-apps/plugin-dialog";
 import {
@@ -46,6 +47,7 @@ import Settings, { AUDIO_APPS_REFRESH_MS } from "./Settings";
 import { FfmpegProvider } from "../components/Ffmpeg";
 import { CUSTOM, MANAGED, ffmpegStatus } from "../components/Ffmpeg.fixtures";
 import { downloadFfmpeg, pickCustomFfmpeg, useManagedFfmpeg, type FfmpegStatus } from "../lib/ffmpeg";
+import { useHotkeyProblem } from "../lib/hotkeyStatus";
 
 const base: AppSettings = {
   setupComplete: true,
@@ -229,12 +231,33 @@ describe("Settings", () => {
     );
   });
 
+  it("shows why a saved mouse hotkey does not work", async () => {
+    vi.mocked(useHotkeyProblem).mockReturnValue(
+      "The save hotkey Mouse4 does not work: Windows did not let Overworld watch the mouse.",
+    );
+    renderSettings({ ...base, hotkey: "Mouse4" });
+    openSection("Hotkey");
+    expect(screen.getByLabelText("Save hotkey")).toHaveValue("Mouse 4 (back thumb button)");
+    expect(screen.getByRole("alert")).toHaveTextContent("Mouse4 does not work");
+    vi.mocked(useHotkeyProblem).mockReturnValue(null);
+  });
+
+  it("records a thumb button as the new hotkey", async () => {
+    renderSettings();
+    openSection("Hotkey");
+    const hotkey = screen.getByLabelText("Save hotkey");
+    fireEvent.click(hotkey);
+    fireEvent.mouseDown(hotkey, { button: 4, ctrlKey: true });
+    await vi.waitFor(() => expect(lastUpdate()?.hotkey).toBe("Ctrl+Mouse5"));
+    await vi.waitFor(() => expect(hotkey).toHaveValue("Ctrl+Mouse 5 (forward thumb button)"));
+  });
+
   it("saves a new hotkey", async () => {
     renderSettings();
     openSection("Hotkey");
     const hotkey = screen.getByLabelText("Save hotkey");
     fireEvent.click(hotkey);
-    expect(hotkey).toHaveAttribute("placeholder", "Press a key combination…");
+    expect(hotkey).toHaveAttribute("placeholder", "Press a key combination or mouse button…");
     fireEvent.keyDown(hotkey, { key: "F9" });
     await vi.waitFor(() => expect(lastUpdate()?.hotkey).toBe("F9"));
     await vi.waitFor(() => expect(hotkey).not.toHaveAttribute("aria-busy"));

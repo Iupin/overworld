@@ -17,6 +17,7 @@ import Editor from "../editor/Editor";
 import EditorToast, { type EditorToastMessage } from "../editor/EditorToast";
 import TagEditor from "../components/TagEditor";
 import { errorMessage } from "../lib/errors";
+import { hotkeyLabel } from "../lib/hotkeys";
 import { applyQuery, type SortKey } from "../lib/filter";
 import { keepListening } from "../lib/listeners";
 import type { Clip } from "../types";
@@ -223,7 +224,7 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
           <span className="ow-empty-icon" aria-hidden="true">
             <LibraryIcon size={26} />
           </span>
-          <p>No clips yet. Press {hotkey ?? "the save hotkey"} in a game to save one.</p>
+          <p>No clips yet. Press {hotkey ? hotkeyLabel(hotkey) : "the save hotkey"} in a game to save one.</p>
         </div>
       ) : shown.length === 0 ? (
         <div className="ow-empty">

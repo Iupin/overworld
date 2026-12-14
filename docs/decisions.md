@@ -2223,3 +2223,92 @@ Found in the final review; none blocks 1.0.0.
   the pinned nor the fallback URL works; users then need an Overworld update with a new pin (or
   their own file). A mirror the project controls was considered and not made: it would be
   redistribution again.
+
+## Mouse-button save hotkeys (2026-12-14, 1.0.1)
+
+The owner's report: thumb buttons were not detected as the save hotkey. Root cause: the
+hotkey field listened only for keys, and the hotkey was registered with Windows'
+`RegisterHotKey` (through the global-shortcut plugin), which can only express keys.
+
+### The setting
+
+The last part of the hotkey string may be `Mouse4` (back thumb button, `XBUTTON1`), `Mouse5`
+(forward thumb button, `XBUTTON2`) or `MouseMiddle`, alone or after the usual modifiers
+(`Ctrl+Mouse5`). No key name the UI produces can be one of these, so a string is either a key
+or a mouse hotkey; every keyboard string of an existing settings file parses as before.
+`MouseLeft`, `MouseRight`, `Mouse1` and `Mouse2` are refused with their own message; the left
+and right buttons are needed for everything else. A mouse button needs no modifier (a thumb
+button alone is the common choice), unlike keys other than F1-F24.
+
+### Detection: a low-level mouse hook in our own process
+
+`src-tauri/src/mouse_hotkey.rs` installs `WH_MOUSE_LL` on a dedicated thread with its own
+message loop, only while the hotkey is a mouse button and not suspended; it is removed when
+the hotkey becomes a key, while the hotkey field records (suspend), on app exit and right
+before an update install. A low-level hook is **not** injected into any other process: Windows
+calls it on the installing thread of Overworld itself, through that thread's message loop,
+before it delivers each mouse event. Nothing attaches to or reads another process; the game is
+not touched. That is also why it works over borderless and exclusive fullscreen games and
+games reading raw input: the hook sees the device's events before any window does.
+
+The callback does the minimum: for a middle or thumb event whose button is the hotkey's it
+reads the modifier keys (`GetAsyncKeyState`), decides (`fires`), posts to a channel when it
+fires, and always returns `CallNextHookEx` without changing or swallowing the event, so the
+button still does whatever it does in the game or the browser. A separate thread receives the
+channel and calls `hotkey::fired`, the same function the keyboard shortcut handler calls, so
+from "hotkey fired" onward there is one path: `app::trigger_save`, with its save-in-progress
+guard.
+
+- **Once per press:** it fires on the button's press only; a press is remembered until its
+  release, so a repeated press event without a release does not fire again, and the release
+  fires nothing.
+- **Exact modifiers:** `Mouse4` does not fire while Ctrl is held, and `Ctrl+Mouse4` does not
+  fire with Ctrl+Shift. Chosen for predictability (a thumb button used with Ctrl in a game does
+  not save a clip) and because keyboard hotkeys behave the same way.
+- **Injected events are accepted** (`LLMHF_INJECTED` is not checked). Mouse vendors'
+  remapping tools inject the button events they produce (a button remapped to "Mouse 4" in the
+  vendor's software arrives injected), and the owner may use one. The cost: another program
+  injecting a thumb-button press saves a clip, which is harmless.
+- **The hook can vanish.** Windows silently removes a low-level hook whose callback is too slow
+  (`LowLevelHooksTimeout`) and does not tell the program. The callback is a few comparisons, but
+  the process can be starved (heavy load, a debugger). The hook thread therefore installs the
+  hook again every 15 s (a thread timer): the new hook first, then the old one is removed; both
+  calls run between two messages of the thread, so no event is missed or seen twice. This also
+  covers anything sleep/resume or a session lock might do to the hook (hooks normally survive
+  both; while the session is locked, input goes to the secure desktop and nothing fires, as for
+  keyboard hotkeys).
+- **If the hook cannot be installed** the setting is still saved (it is valid); the hotkey's
+  status (`hotkey_status` command, `hotkey-status` event) carries the reason, Settings shows it
+  under the field like a refused key, start-up and setup show it as a notification. Opening the
+  field and pressing Escape (a suspend and resume) tries again, as does a restart.
+- **Elevated games:** by User Interface Privilege Isolation, a low-level hook of a
+  non-elevated process does not see input while a window of an elevated (administrator)
+  process is in front. A mouse hotkey then does nothing; keyboard hotkeys (`RegisterHotKey`) do
+  still work there. Documented in README "Known limitations"; not tested here (it would need an
+  elevated game).
+
+### Switching mechanisms and suspension
+
+`hotkey::Held` keeps one hotkey and drives both mechanisms through one `System` (the plugin and
+the mouse hook; fakes in tests). The new hotkey becomes active first, then the previous one is
+released: key to mouse starts the hook, then unregisters the key; mouse to key registers the key,
+then removes the hook; mouse to mouse only changes what the running hook watches. They overlap
+for microseconds, never leave a gap. A key that another program holds is refused as before and
+leaves the mouse hotkey running. Suspending a mouse hotkey removes its hook (so the button
+reaches the field and saves nothing), with the same epoch protection against stale suspends;
+resuming installs it again.
+
+### The hotkey field and the webview
+
+While recording, a thumb or middle button pressed on the field is recorded with the modifiers
+held; the left or right button shows "The left and right mouse buttons can't be the save
+hotkey" (and the right click opens no menu); a left click elsewhere still cancels. The field
+shows friendly labels ("Mouse 4 (back thumb button)"), and announces them like keys. The
+middle button on the field never starts autoscroll. Everywhere in the window, the thumb
+buttons' default action (back/forward navigation) is cancelled on `mousedown`, `mouseup` and
+`auxclick` (`lib/mouseNavigation.ts`); pointer events are left alone, since cancelling
+`pointerdown` would also cancel the `mousedown` the field records.
+
+Mouse software that maps a thumb button to a key or macro makes Windows see only the key:
+nothing can detect it as a mouse button, and the field records the key. The field says so
+while it records, and README troubleshooting explains it.

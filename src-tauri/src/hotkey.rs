@@ -1,4 +1,5 @@
-//! Global save-clip hotkey: parsing the UI's hotkey strings and registering one shortcut.
+//! The global save-clip hotkey: parsing the UI's hotkey strings and keeping one hotkey
+//! active, either a keyboard shortcut or a mouse button.
 //!
 //! Strings are what the UI's `formatHotkey` (src/components/HotkeyInput.tsx) produces:
 //! modifiers `Ctrl`, `Alt`, `Shift`, `Super` (the Windows key) in any order, then one key
@@ -8,24 +9,66 @@
 //! they register the numpad key, not the top-row one. A key without a modifier is
 //! accepted only for F1-F24, so a bare letter can
 //! never hijack typing in every program. Matching is case-insensitive and tolerates spaces.
+//!
+//! Instead of a key, the last part can be a mouse button: `Mouse4` (back thumb button),
+//! `Mouse5` (forward thumb button) or `MouseMiddle`, alone or with modifiers
+//! (`Ctrl+Mouse5`). No key has these names. The left and right buttons are refused. Keyboard
+//! hotkeys are registered with Windows through the global-shortcut plugin; mouse hotkeys are
+//! watched by a low-level mouse hook (see [`crate::mouse_hotkey`]).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use tauri::{AppHandle, Manager, Runtime};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcut, GlobalShortcutExt, Modifiers, Shortcut};
 
+use crate::app;
 use crate::applog;
 use crate::error::{AppError, Result};
+use crate::mouse_hotkey::{Mods, MouseButton, MouseCombo, MouseHook, SystemMouseHook};
+
+/// Emitted when [`HotkeyStatus`] changes. Payload: `HotkeyStatus`.
+pub const STATUS_EVENT: &str = "hotkey-status";
+
+/// A parsed save hotkey.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hotkey {
+    /// A key combination, registered with Windows.
+    Key(Shortcut),
+    /// A mouse button with modifiers, watched by the mouse hook.
+    Mouse(MouseCombo),
+}
+
+/// Whether the save hotkey works. For the UI: Settings shows `problem` under the hotkey.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HotkeyStatus {
+    /// Why the saved hotkey does not work (a mouse hotkey whose hook could not be
+    /// installed); None when it works or is only paused while a new one is recorded.
+    pub problem: Option<String>,
+}
 
 /// The app's save hotkey and whether it is suspended (while the UI records a new one), and
 /// the epoch of suspensions: bumped by every safety-net resume (page load, hide, focus
 /// loss), so a suspend asked for before one of those is ignored when it lands after it.
 /// Managed by [`crate::app`].
-#[derive(Default)]
 pub struct CurrentHotkey {
     held: Mutex<Held>,
     epoch: AtomicU64,
+    mouse: SystemMouseHook,
+}
+
+impl CurrentHotkey {
+    /// A mouse hotkey's presses go to [`fired`] for `app`.
+    pub fn new(app: &AppHandle) -> Self {
+        let app = app.clone();
+        CurrentHotkey {
+            held: Mutex::default(),
+            epoch: AtomicU64::new(0),
+            mouse: SystemMouseHook::new(move || fired(&app, "mouse button")),
+        }
+    }
 }
 
 /// What registers shortcuts with the system: the global-shortcut plugin in the app, a fake
@@ -52,79 +95,168 @@ impl<R: Runtime> Registrar for GlobalShortcut<R> {
     }
 }
 
+/// Both mechanisms: keyboard shortcuts and the mouse hook.
+pub(crate) trait System: Registrar + MouseHook {}
+impl<T: Registrar + MouseHook> System for T {}
+
+/// The app's two mechanisms side by side.
+struct AppSystem<'a, R: Runtime> {
+    keys: &'a GlobalShortcut<R>,
+    mouse: &'a SystemMouseHook,
+}
+
+impl<R: Runtime> Registrar for AppSystem<'_, R> {
+    fn register(&self, shortcut: Shortcut) -> bool {
+        Registrar::register(self.keys, shortcut)
+    }
+
+    fn unregister(&self, shortcut: Shortcut) -> bool {
+        Registrar::unregister(self.keys, shortcut)
+    }
+
+    fn is_registered(&self, shortcut: Shortcut) -> bool {
+        Registrar::is_registered(self.keys, shortcut)
+    }
+}
+
+impl<R: Runtime> MouseHook for AppSystem<'_, R> {
+    fn watch(&self, combo: MouseCombo) -> std::result::Result<(), String> {
+        self.mouse.watch(combo)
+    }
+
+    fn stop(&self) {
+        self.mouse.stop()
+    }
+}
+
 /// The hotkey the app holds (as parsed and as the user wrote it) and whether it is
-/// suspended: kept but unregistered, so its keys reach the window that records a new one.
+/// suspended: kept but inactive (unregistered, or its mouse hook removed), so its keys or
+/// button reach the window that records a new one.
 #[derive(Default)]
 pub(crate) struct Held {
-    current: Option<(Shortcut, String)>,
+    current: Option<(Hotkey, String)>,
     suspended: bool,
+    /// Why the held mouse hotkey is not active (its hook could not be installed).
+    problem: Option<String>,
+}
+
+/// The message for a mouse hotkey whose hook could not be installed.
+fn mouse_problem(text: &str, why: &str) -> String {
+    format!(
+        "The save hotkey {text} does not work: Windows did not let Overworld watch the mouse \
+         ({why}). Restart Overworld or choose another hotkey."
+    )
 }
 
 impl Held {
-    /// Makes `shortcut` the app's hotkey. It is registered first; only then is the previous
-    /// one released (if it was registered), so a refused combination leaves everything as
-    /// it was: the previous hotkey registered, or still suspended if it was. A successful
-    /// registration ends a suspension.
-    fn register(&mut self, sys: &dyn Registrar, shortcut: Shortcut, text: &str) -> Result<()> {
-        let previous = self.current.as_ref().map(|(s, _)| *s);
-        let held_now = previous == Some(shortcut) && !self.suspended;
-        if !(held_now && sys.is_registered(shortcut)) && !sys.register(shortcut) {
-            return Err(AppError::HotkeyTaken(text.trim().to_string()));
-        }
-        if let Some(previous) = previous {
-            if previous != shortcut && !self.suspended && !sys.unregister(previous) {
-                // Still registered: presses of it keep saving a clip, nothing worse.
-                applog::warn("the previous save hotkey could not be released");
+    /// Makes `hotkey` the app's hotkey. The new one is made active first; only then is the
+    /// previous one released (if it was active), so the two overlap for a moment instead of
+    /// leaving a gap. A key the system refuses leaves everything as it was: the previous
+    /// hotkey active, or still suspended if it was. A mouse hotkey whose hook cannot be
+    /// installed is still taken (the setting is valid), with [`Held::problem`] saying why
+    /// it does not work. Success ends a suspension.
+    fn register(&mut self, sys: &dyn System, hotkey: Hotkey, text: &str) -> Result<()> {
+        let text = text.trim();
+        let previous = self.current.as_ref().map(|(h, _)| *h);
+        let previous_active = !self.suspended;
+        match hotkey {
+            Hotkey::Key(shortcut) => {
+                let held_now = previous == Some(hotkey) && previous_active;
+                if !(held_now && sys.is_registered(shortcut)) && !sys.register(shortcut) {
+                    return Err(AppError::HotkeyTaken(text.to_string()));
+                }
+                self.problem = None;
+            }
+            Hotkey::Mouse(combo) => {
+                self.problem = sys.watch(combo).err().map(|why| mouse_problem(text, &why));
+                if let Some(problem) = &self.problem {
+                    applog::warn(problem);
+                }
             }
         }
-        self.current = Some((shortcut, text.trim().to_string()));
+        if previous_active {
+            match previous {
+                Some(Hotkey::Key(old)) if previous != Some(hotkey) => {
+                    if !sys.unregister(old) {
+                        // Still registered: presses of it keep saving a clip, nothing worse.
+                        applog::warn("the previous save hotkey could not be released");
+                    }
+                }
+                Some(Hotkey::Mouse(_)) if matches!(hotkey, Hotkey::Key(_)) => sys.stop(),
+                _ => {}
+            }
+        }
+        self.current = Some((hotkey, text.to_string()));
         self.suspended = false;
         Ok(())
     }
 
-    /// Unregisters the hotkey and remembers it, so [`Held::resume`] can register it again.
-    /// Nothing to do without a hotkey, when already suspended, or when the request is stale
-    /// (`since`, the epoch it was asked in, is older than `now`: a safety-net resume came in
-    /// between, and the page that asked is gone or has stopped recording). The hotkey counts
-    /// as suspended only if releasing it succeeded; otherwise it stays registered and
-    /// active, and the result says so.
-    fn suspend(&mut self, sys: &dyn Registrar, since: u64, now: u64) -> Result<()> {
-        if since != now {
+    /// Makes the hotkey inactive (unregisters it, or removes the mouse hook) and remembers
+    /// it, so [`Held::resume`] can make it active again. Nothing to do without a hotkey,
+    /// when already suspended, or when the request is stale (`since`, the epoch it was
+    /// asked in, is older than `now`: a safety-net resume came in between, and the page that
+    /// asked is gone or has stopped recording). A key counts as suspended only if releasing
+    /// it succeeded; otherwise it stays registered and active, and the result says so.
+    fn suspend(&mut self, sys: &dyn System, since: u64, now: u64) -> Result<()> {
+        if since != now || self.suspended {
             return Ok(());
         }
-        if let (Some((shortcut, text)), false) = (&self.current, self.suspended) {
-            if !sys.unregister(*shortcut) {
-                return Err(AppError::InvalidInput(format!(
-                    "the save hotkey {text} could not be paused, so pressing it saves a clip \
-                     instead of being recorded"
-                )));
+        match &self.current {
+            Some((Hotkey::Key(shortcut), text)) => {
+                if !sys.unregister(*shortcut) {
+                    return Err(AppError::InvalidInput(format!(
+                        "the save hotkey {text} could not be paused, so pressing it saves a \
+                         clip instead of being recorded"
+                    )));
+                }
             }
-            self.suspended = true;
+            Some((Hotkey::Mouse(_), _)) => sys.stop(),
+            None => return Ok(()),
         }
+        self.suspended = true;
         Ok(())
     }
 
-    /// Registers the suspended hotkey again. Nothing to do when not suspended. If another
-    /// program took the combination meanwhile the result is `HotkeyTaken` and the hotkey
-    /// stays suspended, so a later resume retries.
-    fn resume(&mut self, sys: &dyn Registrar) -> Result<()> {
-        match (&self.current, self.suspended) {
-            (Some((shortcut, text)), true) => {
-                if !sys.register(*shortcut) {
-                    return Err(AppError::HotkeyTaken(text.clone()));
+    /// Makes the suspended hotkey active again. Nothing to do when not suspended. If another
+    /// program took the key combination meanwhile the result is `HotkeyTaken`, and if the
+    /// mouse hook cannot be installed `InvalidInput`; the hotkey then stays suspended, so a
+    /// later resume retries.
+    fn resume(&mut self, sys: &dyn System) -> Result<()> {
+        let (hotkey, text) = match (&self.current, self.suspended) {
+            (Some((hotkey, text)), true) => (*hotkey, text.clone()),
+            _ => return Ok(()),
+        };
+        match hotkey {
+            Hotkey::Key(shortcut) => {
+                if !sys.register(shortcut) {
+                    return Err(AppError::HotkeyTaken(text));
                 }
-                self.suspended = false;
-                Ok(())
             }
-            _ => Ok(()),
+            Hotkey::Mouse(combo) => {
+                if let Err(why) = sys.watch(combo) {
+                    let problem = mouse_problem(&text, &why);
+                    self.problem = Some(problem.clone());
+                    return Err(AppError::InvalidInput(problem));
+                }
+            }
+        }
+        self.problem = None;
+        self.suspended = false;
+        Ok(())
+    }
+
+    fn status(&self) -> HotkeyStatus {
+        HotkeyStatus {
+            problem: self.problem.clone(),
         }
     }
 }
 
-/// Parses a hotkey string such as `"Alt+F10"` or `"Ctrl+Shift+S"`. `InvalidInput` for an
-/// empty or malformed string, an unknown key, a repeated modifier, a string with only
-/// modifiers, and a key other than F1-F24 without a modifier.
-pub fn parse(s: &str) -> Result<Shortcut> {
+/// Parses a hotkey string such as `"Alt+F10"`, `"Ctrl+Shift+S"` or `"Ctrl+Mouse4"`.
+/// `InvalidInput` for an empty or malformed string, an unknown key, a repeated modifier, a
+/// string with only modifiers, a key other than F1-F24 without a modifier, and the left or
+/// right mouse button.
+pub fn parse(s: &str) -> Result<Hotkey> {
     let invalid = |why: &str| AppError::InvalidInput(format!("hotkey {s:?} {why}"));
     let trimmed = s.trim();
     if trimmed.is_empty() {
@@ -153,13 +285,24 @@ pub fn parse(s: &str) -> Result<Shortcut> {
     if modifier(key_name).is_some() {
         return Err(invalid("needs a key besides the modifiers"));
     }
+    if let Some(button) = MouseButton::from_name(key_name) {
+        return Ok(Hotkey::Mouse(MouseCombo {
+            button,
+            mods: mouse_mods(mods),
+        }));
+    }
+    if is_left_or_right_button(key_name) {
+        return Err(invalid(
+            "uses the left or right mouse button, which cannot be the save hotkey",
+        ));
+    }
     let code = key_code(key_name).ok_or_else(|| invalid("uses a key that is not supported"))?;
     if mods.is_empty() && !is_function_key(code) {
         return Err(invalid(
             "needs Ctrl, Alt, Shift or Super unless the key is F1-F24",
         ));
     }
-    Ok(Shortcut::new(Some(mods), code))
+    Ok(Hotkey::Key(Shortcut::new(Some(mods), code)))
 }
 
 /// [`parse`] without the result: whether `s` is an acceptable hotkey.
@@ -167,13 +310,43 @@ pub fn validate(s: &str) -> Result<()> {
     parse(s).map(|_| ())
 }
 
-/// Runs `f` on the app's hotkey state with the plugin as registrar.
-fn with_held<T>(app: &AppHandle, f: impl FnOnce(&mut Held, &dyn Registrar) -> T) -> Result<T> {
+fn is_left_or_right_button(name: &str) -> bool {
+    ["mouseleft", "mouseright", "mouse1", "mouse2"].contains(&name.to_ascii_lowercase().as_str())
+}
+
+fn mouse_mods(mods: Modifiers) -> Mods {
+    let mut out = Mods::NONE;
+    for (from, to) in [
+        (Modifiers::CONTROL, Mods::CTRL),
+        (Modifiers::ALT, Mods::ALT),
+        (Modifiers::SHIFT, Mods::SHIFT),
+        (Modifiers::SUPER, Mods::WIN),
+    ] {
+        if mods.contains(from) {
+            out |= to;
+        }
+    }
+    out
+}
+
+/// Runs `f` on the app's hotkey state with the plugin and the mouse hook as the system,
+/// and tells the UI when the hotkey's status changed.
+fn with_held<T>(app: &AppHandle, f: impl FnOnce(&mut Held, &dyn System) -> T) -> Result<T> {
     let state = app
         .try_state::<CurrentHotkey>()
         .ok_or_else(|| AppError::InvalidInput("hotkeys are not available yet".into()))?;
     let mut held = state.held.lock().unwrap_or_else(|p| p.into_inner());
-    Ok(f(&mut held, app.global_shortcut()))
+    let before = held.status();
+    let system = AppSystem {
+        keys: app.global_shortcut(),
+        mouse: &state.mouse,
+    };
+    let result = f(&mut held, &system);
+    let after = held.status();
+    if after != before {
+        let _ = app.emit(STATUS_EVENT, &after);
+    }
+    Ok(result)
 }
 
 /// The current suspension epoch. A command that suspends should read it when the request
@@ -184,20 +357,28 @@ pub fn epoch(app: &AppHandle) -> u64 {
         .map_or(0, |s| s.epoch.load(Ordering::SeqCst))
 }
 
-/// Registers `s` as the app's hotkey and then unregisters the previous one. If `s` cannot
-/// be registered (another program holds it) the previous hotkey stays registered (or
-/// suspended, if it was) and the result is `HotkeyTaken`. Registering the hotkey already
-/// held is a no-op. Ends a suspension when it succeeds.
+/// Makes `s` the app's hotkey: the new one becomes active first, then the previous one is
+/// released. If the key `s` cannot be registered (another program holds it) the previous
+/// hotkey stays active (or suspended, if it was) and the result is `HotkeyTaken`. A mouse
+/// hotkey whose hook cannot be installed is taken anyway; [`status`] says it does not work.
+/// Registering the hotkey already held is a no-op. Ends a suspension when it succeeds.
 ///
 /// Blocks until the main thread has run the registration, so it must be called either on
 /// the main thread when no other thread can hold the state (startup), or from a thread the
 /// main thread never waits for. The same holds for [`suspend`] and [`resume`].
 pub fn register(app: &AppHandle, s: &str) -> Result<()> {
-    let shortcut = parse(s)?;
-    with_held(app, |held, sys| held.register(sys, shortcut, s))?
+    let hotkey = parse(s)?;
+    with_held(app, |held, sys| held.register(sys, hotkey, s))?
 }
 
-/// Unregisters the save hotkey while the UI records a new one, so pressing it neither
+/// Whether the save hotkey works (see [`HotkeyStatus`]).
+pub fn status(app: &AppHandle) -> HotkeyStatus {
+    app.try_state::<CurrentHotkey>()
+        .map(|s| s.held.lock().unwrap_or_else(|p| p.into_inner()).status())
+        .unwrap_or_default()
+}
+
+/// Makes the save hotkey inactive while the UI records a new one, so pressing it neither
 /// saves a clip nor is swallowed before the window sees it. [`resume`] (or a successful
 /// [`register`]) ends the suspension. Reads the epoch on entry: see [`suspend_since`] for
 /// a request whose epoch was read when it arrived.
@@ -211,7 +392,7 @@ pub fn suspend_since(app: &AppHandle, since: u64) -> Result<()> {
     with_held(app, |held, sys| held.suspend(sys, since, epoch(app)))?
 }
 
-/// Registers the suspended save hotkey again; nothing to do when it is not suspended.
+/// Makes the suspended save hotkey active again; nothing to do when it is not suspended.
 pub fn resume(app: &AppHandle) -> Result<()> {
     with_held(app, |held, sys| held.resume(sys))?
 }
@@ -234,6 +415,22 @@ pub fn resume_detached(app: &AppHandle) {
         });
     if let Err(e) = spawned {
         applog::warn(&format!("cannot restore the save hotkey: {e}"));
+    }
+}
+
+/// The save hotkey was pressed (a key combination or a mouse button): saves a clip unless
+/// a save is already running. The one path from "hotkey fired" onward for both mechanisms.
+pub fn fired(app: &AppHandle, source: &str) {
+    applog::info(&format!("save hotkey pressed ({source})"));
+    app::trigger_save(app);
+}
+
+/// Removes the mouse hook (app exit, update install). Does not take the hotkey state's
+/// lock, so it is safe on the main thread; a keyboard shortcut is released by the system
+/// when the process ends.
+pub fn shutdown(app: &AppHandle) {
+    if let Some(state) = app.try_state::<CurrentHotkey>() {
+        state.mouse.stop();
     }
 }
 
@@ -420,12 +617,20 @@ fn char_code(c: char) -> Option<Code> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     use super::*;
 
-    fn ok(s: &str) -> Shortcut {
+    fn ok(s: &str) -> Hotkey {
         parse(s).unwrap_or_else(|e| panic!("{s:?} should parse: {e}"))
+    }
+
+    /// The keyboard shortcut of a keyboard hotkey string.
+    fn key(s: &str) -> Shortcut {
+        match ok(s) {
+            Hotkey::Key(shortcut) => shortcut,
+            Hotkey::Mouse(m) => panic!("{s:?} is the mouse hotkey {m}"),
+        }
     }
 
     fn rejected(s: &str) {
@@ -439,11 +644,11 @@ mod tests {
     #[test]
     fn brief_cases() {
         assert_eq!(
-            ok("Alt+F10"),
+            key("Alt+F10"),
             Shortcut::new(Some(Modifiers::ALT), Code::F10)
         );
         assert_eq!(
-            ok("Ctrl+Shift+S"),
+            key("Ctrl+Shift+S"),
             Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyS)
         );
         rejected("Alt");
@@ -454,16 +659,16 @@ mod tests {
     #[test]
     fn super_is_the_windows_key() {
         assert_eq!(
-            ok("Super+F9"),
+            key("Super+F9"),
             Shortcut::new(Some(Modifiers::SUPER), Code::F9)
         );
     }
 
     #[test]
     fn function_keys_need_no_modifier() {
-        assert_eq!(ok("F10"), Shortcut::new(None, Code::F10));
-        assert_eq!(ok("F1"), Shortcut::new(None, Code::F1));
-        assert_eq!(ok("F24"), Shortcut::new(None, Code::F24));
+        assert_eq!(key("F10"), Shortcut::new(None, Code::F10));
+        assert_eq!(key("F1"), Shortcut::new(None, Code::F1));
+        assert_eq!(key("F24"), Shortcut::new(None, Code::F24));
         rejected("F25");
         rejected("F0");
     }
@@ -485,17 +690,17 @@ mod tests {
     #[test]
     fn named_keys_as_the_ui_formats_them() {
         let ctrl = |code| Shortcut::new(Some(Modifiers::CONTROL), code);
-        assert_eq!(ok("Ctrl+ArrowUp"), ctrl(Code::ArrowUp));
-        assert_eq!(ok("Ctrl+ArrowLeft"), ctrl(Code::ArrowLeft));
-        assert_eq!(ok("Ctrl+PageDown"), ctrl(Code::PageDown));
-        assert_eq!(ok("Ctrl+Home"), ctrl(Code::Home));
-        assert_eq!(ok("Ctrl+Insert"), ctrl(Code::Insert));
-        assert_eq!(ok("Ctrl+Delete"), ctrl(Code::Delete));
-        assert_eq!(ok("Ctrl+Space"), ctrl(Code::Space));
-        assert_eq!(ok("Ctrl+7"), ctrl(Code::Digit7));
+        assert_eq!(key("Ctrl+ArrowUp"), ctrl(Code::ArrowUp));
+        assert_eq!(key("Ctrl+ArrowLeft"), ctrl(Code::ArrowLeft));
+        assert_eq!(key("Ctrl+PageDown"), ctrl(Code::PageDown));
+        assert_eq!(key("Ctrl+Home"), ctrl(Code::Home));
+        assert_eq!(key("Ctrl+Insert"), ctrl(Code::Insert));
+        assert_eq!(key("Ctrl+Delete"), ctrl(Code::Delete));
+        assert_eq!(key("Ctrl+Space"), ctrl(Code::Space));
+        assert_eq!(key("Ctrl+7"), ctrl(Code::Digit7));
         let all = Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT | Modifiers::SUPER;
         assert_eq!(
-            ok("Ctrl+Alt+Shift+Super+Z"),
+            key("Ctrl+Alt+Shift+Super+Z"),
             Shortcut::new(Some(all), Code::KeyZ)
         );
     }
@@ -503,11 +708,11 @@ mod tests {
     #[test]
     fn punctuation_including_plus() {
         let ctrl = |code| Shortcut::new(Some(Modifiers::CONTROL), code);
-        assert_eq!(ok("Ctrl+-"), ctrl(Code::Minus));
-        assert_eq!(ok("Ctrl+/"), ctrl(Code::Slash));
+        assert_eq!(key("Ctrl+-"), ctrl(Code::Minus));
+        assert_eq!(key("Ctrl+/"), ctrl(Code::Slash));
         // Shift+= is reported by the browser as "+".
         assert_eq!(
-            ok("Ctrl+Shift++"),
+            key("Ctrl+Shift++"),
             Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Equal)
         );
     }
@@ -515,17 +720,17 @@ mod tests {
     #[test]
     fn numpad_keys_are_their_own_keys() {
         let ctrl = |code| Shortcut::new(Some(Modifiers::CONTROL), code);
-        assert_eq!(ok("Ctrl+Numpad0"), ctrl(Code::Numpad0));
-        assert_eq!(ok("Ctrl+Numpad9"), ctrl(Code::Numpad9));
+        assert_eq!(key("Ctrl+Numpad0"), ctrl(Code::Numpad0));
+        assert_eq!(key("Ctrl+Numpad9"), ctrl(Code::Numpad9));
         assert_eq!(
-            ok("Alt+NumpadAdd"),
+            key("Alt+NumpadAdd"),
             Shortcut::new(Some(Modifiers::ALT), Code::NumpadAdd)
         );
-        assert_eq!(ok("Ctrl+NumpadSubtract"), ctrl(Code::NumpadSubtract));
-        assert_eq!(ok("Ctrl+NumpadMultiply"), ctrl(Code::NumpadMultiply));
-        assert_eq!(ok("Ctrl+NumpadDivide"), ctrl(Code::NumpadDivide));
-        assert_eq!(ok("Ctrl+NumpadDecimal"), ctrl(Code::NumpadDecimal));
-        assert_ne!(ok("Ctrl+Numpad1"), ok("Ctrl+1"));
+        assert_eq!(key("Ctrl+NumpadSubtract"), ctrl(Code::NumpadSubtract));
+        assert_eq!(key("Ctrl+NumpadMultiply"), ctrl(Code::NumpadMultiply));
+        assert_eq!(key("Ctrl+NumpadDivide"), ctrl(Code::NumpadDivide));
+        assert_eq!(key("Ctrl+NumpadDecimal"), ctrl(Code::NumpadDecimal));
+        assert_ne!(key("Ctrl+Numpad1"), key("Ctrl+1"));
         rejected("Numpad5");
         rejected("Ctrl+Numpad10");
     }
@@ -545,13 +750,71 @@ mod tests {
     #[test]
     fn case_and_spaces_are_tolerated() {
         assert_eq!(
-            ok(" alt + f10 "),
+            key(" alt + f10 "),
             Shortcut::new(Some(Modifiers::ALT), Code::F10)
         );
         assert_eq!(
-            ok("ctrl+s"),
+            key("ctrl+s"),
             Shortcut::new(Some(Modifiers::CONTROL), Code::KeyS)
         );
+    }
+
+    fn mouse(button: MouseButton, mods: Mods) -> Hotkey {
+        Hotkey::Mouse(MouseCombo { button, mods })
+    }
+
+    #[test]
+    fn mouse_buttons_alone_or_with_modifiers() {
+        assert_eq!(ok("Mouse4"), mouse(MouseButton::Back, Mods::NONE));
+        assert_eq!(ok("Mouse5"), mouse(MouseButton::Forward, Mods::NONE));
+        assert_eq!(ok("MouseMiddle"), mouse(MouseButton::Middle, Mods::NONE));
+        assert_eq!(ok("Ctrl+Mouse5"), mouse(MouseButton::Forward, Mods::CTRL));
+        assert_eq!(ok("Shift+MouseMiddle"), mouse(MouseButton::Middle, Mods::SHIFT));
+        assert_eq!(
+            ok("Ctrl+Alt+Shift+Super+Mouse4"),
+            mouse(
+                MouseButton::Back,
+                Mods::CTRL | Mods::ALT | Mods::SHIFT | Mods::WIN
+            )
+        );
+        assert_eq!(ok(" alt + mouse4 "), mouse(MouseButton::Back, Mods::ALT));
+    }
+
+    #[test]
+    fn left_and_right_buttons_are_never_hotkeys() {
+        for s in ["MouseLeft", "MouseRight", "Mouse1", "Mouse2", "Ctrl+MouseLeft", "Ctrl+Shift+Mouse2"] {
+            rejected(s);
+            let message = parse(s).unwrap_err().to_string();
+            assert!(message.contains("left or right mouse button"), "{s}: {message}");
+        }
+    }
+
+    #[test]
+    fn malformed_mouse_hotkeys_are_rejected() {
+        rejected("Mouse3");
+        rejected("Mouse6");
+        rejected("Mouse4+Ctrl");
+        rejected("Mouse4+Mouse5");
+        rejected("Ctrl+Ctrl+Mouse4");
+        rejected("Win+Mouse4");
+        rejected("Mouse 4");
+    }
+
+    #[test]
+    fn mouse_hotkeys_round_trip_through_their_string() {
+        for button in [MouseButton::Middle, MouseButton::Back, MouseButton::Forward] {
+            for mods in [Mods::NONE, Mods::CTRL, Mods::ALT | Mods::SHIFT, Mods::WIN | Mods::CTRL] {
+                let combo = MouseCombo { button, mods };
+                assert_eq!(ok(&combo.to_string()), Hotkey::Mouse(combo));
+            }
+        }
+    }
+
+    #[test]
+    fn keyboard_strings_of_old_settings_files_are_still_keys() {
+        for s in ["Ctrl+Shift+F8", "Alt+F10", "F9", "Ctrl+Numpad4", "Ctrl+M", "Alt+4"] {
+            assert!(matches!(ok(s), Hotkey::Key(_)), "{s}");
+        }
     }
 
     /// The system's shortcut table: what this app registered, and what other programs hold.
@@ -561,6 +824,12 @@ mod tests {
         others: RefCell<Vec<Shortcut>>,
         /// Ours, but the system refuses to release them.
         stuck: RefCell<Vec<Shortcut>>,
+        /// What the mouse hook watches; None when it is not installed.
+        mouse: RefCell<Option<MouseCombo>>,
+        /// The mouse hook cannot be installed.
+        mouse_broken: Cell<bool>,
+        /// Every change, in order: `register Alt+F9`, `unregister ...`, `watch Mouse4`, `stop`.
+        log: RefCell<Vec<String>>,
     }
 
     impl Registrar for FakeSystem {
@@ -569,6 +838,7 @@ mod tests {
                 || self.ours.borrow().contains(&shortcut);
             if !taken {
                 self.ours.borrow_mut().push(shortcut);
+                self.log.borrow_mut().push(format!("register {shortcut}"));
             }
             !taken
         }
@@ -578,6 +848,7 @@ mod tests {
                 return false;
             }
             self.ours.borrow_mut().retain(|s| *s != shortcut);
+            self.log.borrow_mut().push(format!("unregister {shortcut}"));
             true
         }
 
@@ -586,9 +857,41 @@ mod tests {
         }
     }
 
+    impl MouseHook for FakeSystem {
+        fn watch(&self, combo: MouseCombo) -> std::result::Result<(), String> {
+            if self.mouse_broken.get() {
+                return Err("hook refused".into());
+            }
+            *self.mouse.borrow_mut() = Some(combo);
+            self.log.borrow_mut().push(format!("watch {combo}"));
+            Ok(())
+        }
+
+        fn stop(&self) {
+            if self.mouse.borrow_mut().take().is_some() {
+                self.log.borrow_mut().push("stop".into());
+            }
+        }
+    }
+
     impl FakeSystem {
         fn ours(&self) -> Vec<Shortcut> {
             self.ours.borrow().clone()
+        }
+
+        fn watching(&self) -> Option<MouseCombo> {
+            *self.mouse.borrow()
+        }
+
+        fn take_log(&self) -> Vec<String> {
+            std::mem::take(&mut *self.log.borrow_mut())
+        }
+    }
+
+    fn combo(s: &str) -> MouseCombo {
+        match ok(s) {
+            Hotkey::Mouse(m) => m,
+            Hotkey::Key(k) => panic!("{s:?} is the key {k}"),
         }
     }
 
@@ -606,9 +909,9 @@ mod tests {
         assert!(sys.ours().is_empty(), "suspended hotkey must not be registered");
         held.suspend(&sys, 0, 0).unwrap(); // idempotent
         held.resume(&sys).unwrap();
-        assert_eq!(sys.ours(), vec![ok("Ctrl+Shift+F8")]);
+        assert_eq!(sys.ours(), vec![key("Ctrl+Shift+F8")]);
         held.resume(&sys).unwrap(); // nothing to do: no double registration
-        assert_eq!(sys.ours(), vec![ok("Ctrl+Shift+F8")]);
+        assert_eq!(sys.ours(), vec![key("Ctrl+Shift+F8")]);
     }
 
     #[test]
@@ -626,10 +929,10 @@ mod tests {
         let mut held = held_with(&sys, "Ctrl+Shift+F8");
         held.suspend(&sys, 0, 0).unwrap();
         held.register(&sys, ok("Alt+F9"), "Alt+F9").unwrap();
-        assert_eq!(sys.ours(), vec![ok("Alt+F9")]);
+        assert_eq!(sys.ours(), vec![key("Alt+F9")]);
         // The capture's closing resume is then a no-op: the old key does not come back.
         held.resume(&sys).unwrap();
-        assert_eq!(sys.ours(), vec![ok("Alt+F9")]);
+        assert_eq!(sys.ours(), vec![key("Alt+F9")]);
     }
 
     #[test]
@@ -640,32 +943,32 @@ mod tests {
         held
             .register(&sys, ok("Ctrl+Shift+F8"), "Ctrl+Shift+F8")
             .unwrap();
-        assert_eq!(sys.ours(), vec![ok("Ctrl+Shift+F8")]);
+        assert_eq!(sys.ours(), vec![key("Ctrl+Shift+F8")]);
     }
 
     #[test]
     fn refused_key_while_suspended_keeps_the_old_one_for_resume() {
         let sys = FakeSystem::default();
-        sys.others.borrow_mut().push(ok("Alt+F10"));
+        sys.others.borrow_mut().push(key("Alt+F10"));
         let mut held = held_with(&sys, "Ctrl+Shift+F8");
         held.suspend(&sys, 0, 0).unwrap();
         let refused = held.register(&sys, ok("Alt+F10"), "Alt+F10");
         assert!(matches!(refused, Err(AppError::HotkeyTaken(ref k)) if k == "Alt+F10"));
         assert!(sys.ours().is_empty(), "the refused key is not ours");
         held.resume(&sys).unwrap();
-        assert_eq!(sys.ours(), vec![ok("Ctrl+Shift+F8")], "old hotkey active again");
+        assert_eq!(sys.ours(), vec![key("Ctrl+Shift+F8")], "old hotkey active again");
     }
 
     #[test]
     fn refused_key_without_suspension_keeps_the_old_one_registered() {
         let sys = FakeSystem::default();
-        sys.others.borrow_mut().push(ok("Alt+F10"));
+        sys.others.borrow_mut().push(key("Alt+F10"));
         let mut held = held_with(&sys, "Ctrl+Shift+F8");
         assert!(matches!(
             held.register(&sys, ok("Alt+F10"), "Alt+F10"),
             Err(AppError::HotkeyTaken(_))
         ));
-        assert_eq!(sys.ours(), vec![ok("Ctrl+Shift+F8")]);
+        assert_eq!(sys.ours(), vec![key("Ctrl+Shift+F8")]);
     }
 
     #[test]
@@ -673,9 +976,9 @@ mod tests {
         let sys = FakeSystem::default();
         let mut held = held_with(&sys, "Ctrl+Shift+F8");
         held.register(&sys, ok("Alt+F9"), "Alt+F9").unwrap();
-        assert_eq!(sys.ours(), vec![ok("Alt+F9")]);
+        assert_eq!(sys.ours(), vec![key("Alt+F9")]);
         held.register(&sys, ok("Alt+F9"), "Alt+F9").unwrap(); // already held: no-op
-        assert_eq!(sys.ours(), vec![ok("Alt+F9")]);
+        assert_eq!(sys.ours(), vec![key("Alt+F9")]);
     }
 
     #[test]
@@ -683,39 +986,39 @@ mod tests {
         let sys = FakeSystem::default();
         let mut held = held_with(&sys, "Ctrl+Shift+F8");
         held.suspend(&sys, 0, 0).unwrap();
-        sys.others.borrow_mut().push(ok("Ctrl+Shift+F8"));
+        sys.others.borrow_mut().push(key("Ctrl+Shift+F8"));
         assert!(matches!(
             held.resume(&sys),
             Err(AppError::HotkeyTaken(ref k)) if k == "Ctrl+Shift+F8"
         ));
         sys.others.borrow_mut().clear();
         held.resume(&sys).unwrap();
-        assert_eq!(sys.ours(), vec![ok("Ctrl+Shift+F8")]);
+        assert_eq!(sys.ours(), vec![key("Ctrl+Shift+F8")]);
     }
 
     #[test]
     fn a_failed_release_is_not_a_suspension() {
         let sys = FakeSystem::default();
         let mut held = held_with(&sys, "Ctrl+Shift+F8");
-        sys.stuck.borrow_mut().push(ok("Ctrl+Shift+F8"));
+        sys.stuck.borrow_mut().push(key("Ctrl+Shift+F8"));
         assert!(matches!(
             held.suspend(&sys, 0, 0),
             Err(AppError::InvalidInput(ref m)) if m.contains("could not be paused")
         ));
         // Still active and not suspended: resume has nothing to do and reports no error.
         held.resume(&sys).unwrap();
-        assert_eq!(sys.ours(), vec![ok("Ctrl+Shift+F8")]);
+        assert_eq!(sys.ours(), vec![key("Ctrl+Shift+F8")]);
     }
 
     #[test]
     fn after_a_failed_release_a_new_key_still_releases_the_old_one() {
         let sys = FakeSystem::default();
         let mut held = held_with(&sys, "Ctrl+Shift+F8");
-        sys.stuck.borrow_mut().push(ok("Ctrl+Shift+F8"));
+        sys.stuck.borrow_mut().push(key("Ctrl+Shift+F8"));
         let _ = held.suspend(&sys, 0, 0);
         sys.stuck.borrow_mut().clear();
         held.register(&sys, ok("Alt+F9"), "Alt+F9").unwrap();
-        assert_eq!(sys.ours(), vec![ok("Alt+F9")], "never both keys registered");
+        assert_eq!(sys.ours(), vec![key("Alt+F9")], "never both keys registered");
     }
 
     #[test]
@@ -724,9 +1027,146 @@ mod tests {
         let mut held = held_with(&sys, "Ctrl+Shift+F8");
         // Asked in epoch 3; a page load (epoch 4) came before it ran.
         held.suspend(&sys, 3, 4).unwrap();
-        assert_eq!(sys.ours(), vec![ok("Ctrl+Shift+F8")], "hotkey stays on");
+        assert_eq!(sys.ours(), vec![key("Ctrl+Shift+F8")], "hotkey stays on");
         held.suspend(&sys, 4, 4).unwrap();
         assert!(sys.ours().is_empty());
+    }
+
+    #[test]
+    fn key_to_mouse_watches_first_then_releases_the_key() {
+        let sys = FakeSystem::default();
+        let mut held = held_with(&sys, "Ctrl+Shift+F8");
+        sys.take_log();
+        held.register(&sys, ok("Ctrl+Mouse4"), "Ctrl+Mouse4").unwrap();
+        assert_eq!(sys.take_log(), ["watch Ctrl+Mouse4", "unregister shift+control+F8"]);
+        assert!(sys.ours().is_empty());
+        assert_eq!(sys.watching(), Some(combo("Ctrl+Mouse4")));
+        assert_eq!(held.problem, None);
+    }
+
+    #[test]
+    fn mouse_to_key_registers_first_then_removes_the_hook() {
+        let sys = FakeSystem::default();
+        let mut held = held_with(&sys, "Mouse5");
+        sys.take_log();
+        held.register(&sys, ok("Alt+F9"), "Alt+F9").unwrap();
+        assert_eq!(sys.take_log(), ["register alt+F9", "stop"]);
+        assert_eq!(sys.watching(), None, "hook removed");
+        assert_eq!(sys.ours(), vec![key("Alt+F9")]);
+    }
+
+    #[test]
+    fn mouse_to_mouse_only_changes_what_is_watched() {
+        let sys = FakeSystem::default();
+        let mut held = held_with(&sys, "Mouse4");
+        sys.take_log();
+        held.register(&sys, ok("Shift+MouseMiddle"), "Shift+MouseMiddle").unwrap();
+        assert_eq!(sys.take_log(), ["watch Shift+MouseMiddle"], "no stop in between");
+        assert_eq!(sys.watching(), Some(combo("Shift+MouseMiddle")));
+    }
+
+    #[test]
+    fn a_refused_key_keeps_the_mouse_hotkey_watching() {
+        let sys = FakeSystem::default();
+        sys.others.borrow_mut().push(key("Alt+F10"));
+        let mut held = held_with(&sys, "Mouse4");
+        assert!(matches!(
+            held.register(&sys, ok("Alt+F10"), "Alt+F10"),
+            Err(AppError::HotkeyTaken(_))
+        ));
+        assert_eq!(sys.watching(), Some(combo("Mouse4")));
+        assert!(sys.ours().is_empty());
+    }
+
+    #[test]
+    fn a_hook_that_cannot_be_installed_still_takes_the_setting_and_reports_it() {
+        let sys = FakeSystem::default();
+        let mut held = held_with(&sys, "Ctrl+Shift+F8");
+        sys.mouse_broken.set(true);
+        held.register(&sys, ok("Mouse4"), "Mouse4").unwrap();
+        assert!(sys.ours().is_empty(), "the old key is released: the setting is Mouse4 now");
+        let problem = held.problem.clone().expect("a problem to show");
+        assert!(problem.contains("Mouse4") && problem.contains("hook refused"), "{problem}");
+        // Choosing a key again clears it.
+        held.register(&sys, ok("Alt+F9"), "Alt+F9").unwrap();
+        assert_eq!(held.problem, None);
+    }
+
+    #[test]
+    fn suspend_removes_the_hook_and_resume_installs_it_again() {
+        let sys = FakeSystem::default();
+        let mut held = held_with(&sys, "Ctrl+Mouse5");
+        held.suspend(&sys, 0, 0).unwrap();
+        assert_eq!(sys.watching(), None, "a suspended mouse hotkey has no hook");
+        held.suspend(&sys, 0, 0).unwrap(); // idempotent
+        held.resume(&sys).unwrap();
+        assert_eq!(sys.watching(), Some(combo("Ctrl+Mouse5")));
+        sys.take_log();
+        held.resume(&sys).unwrap(); // nothing to do
+        assert!(sys.take_log().is_empty());
+    }
+
+    #[test]
+    fn a_stale_suspend_leaves_the_mouse_hotkey_on() {
+        let sys = FakeSystem::default();
+        let mut held = held_with(&sys, "Mouse4");
+        held.suspend(&sys, 6, 7).unwrap();
+        assert_eq!(sys.watching(), Some(combo("Mouse4")), "hotkey stays on");
+        held.suspend(&sys, 7, 7).unwrap();
+        assert_eq!(sys.watching(), None);
+    }
+
+    #[test]
+    fn a_failed_resume_of_the_mouse_hotkey_stays_suspended_and_retries() {
+        let sys = FakeSystem::default();
+        let mut held = held_with(&sys, "Mouse4");
+        held.suspend(&sys, 0, 0).unwrap();
+        sys.mouse_broken.set(true);
+        assert!(matches!(held.resume(&sys), Err(AppError::InvalidInput(ref m)) if m.contains("Mouse4")));
+        assert!(held.problem.is_some());
+        sys.mouse_broken.set(false);
+        held.resume(&sys).unwrap();
+        assert_eq!(sys.watching(), Some(combo("Mouse4")));
+        assert_eq!(held.problem, None);
+    }
+
+    #[test]
+    fn recording_a_mouse_button_while_a_key_is_suspended() {
+        let sys = FakeSystem::default();
+        let mut held = held_with(&sys, "Ctrl+Shift+F8");
+        held.suspend(&sys, 0, 0).unwrap();
+        sys.take_log();
+        held.register(&sys, ok("Mouse4"), "Mouse4").unwrap();
+        // The suspended key is already released: only the hook is started.
+        assert_eq!(sys.take_log(), ["watch Mouse4"]);
+        held.resume(&sys).unwrap(); // the capture's closing resume: nothing comes back
+        assert!(sys.ours().is_empty());
+        assert_eq!(sys.watching(), Some(combo("Mouse4")));
+    }
+
+    #[test]
+    fn recording_a_key_while_the_mouse_hotkey_is_suspended() {
+        let sys = FakeSystem::default();
+        let mut held = held_with(&sys, "Mouse4");
+        held.suspend(&sys, 0, 0).unwrap();
+        sys.take_log();
+        held.register(&sys, ok("Alt+F9"), "Alt+F9").unwrap();
+        assert_eq!(sys.take_log(), ["register alt+F9"], "the hook is already gone");
+        held.resume(&sys).unwrap();
+        assert_eq!(sys.watching(), None, "the old mouse hotkey does not come back");
+        assert_eq!(sys.ours(), vec![key("Alt+F9")]);
+    }
+
+    #[test]
+    fn a_refused_key_while_the_mouse_hotkey_is_suspended_brings_the_mouse_back_on_resume() {
+        let sys = FakeSystem::default();
+        sys.others.borrow_mut().push(key("Alt+F10"));
+        let mut held = held_with(&sys, "Mouse5");
+        held.suspend(&sys, 0, 0).unwrap();
+        assert!(held.register(&sys, ok("Alt+F10"), "Alt+F10").is_err());
+        assert_eq!(sys.watching(), None);
+        held.resume(&sys).unwrap();
+        assert_eq!(sys.watching(), Some(combo("Mouse5")));
     }
 
     #[test]

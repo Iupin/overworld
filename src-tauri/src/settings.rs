@@ -556,6 +556,25 @@ mod tests {
         assert!(matches!(validate(&key("Space")), Err(AppError::InvalidInput(_))));
         assert!(validate(&key("Ctrl+ArrowUp")).is_ok());
         assert!(matches!(validate(&key("Ctrl+Alt")), Err(AppError::InvalidInput(_))));
+        // Mouse buttons: the thumb buttons and the middle button, alone or with modifiers;
+        // never the left or right button.
+        assert!(validate(&key("Mouse4")).is_ok());
+        assert!(validate(&key("Ctrl+Mouse5")).is_ok());
+        assert!(validate(&key("Shift+MouseMiddle")).is_ok());
+        assert!(matches!(validate(&key("MouseLeft")), Err(AppError::InvalidInput(_))));
+        assert!(matches!(validate(&key("Ctrl+MouseRight")), Err(AppError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn a_mouse_hotkey_survives_a_save_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let s = Settings {
+            hotkey: "Ctrl+Mouse4".into(),
+            ..Settings::default()
+        };
+        save(&file, &s).unwrap();
+        assert_eq!(try_load(&file).unwrap().hotkey, "Ctrl+Mouse4");
     }
 
     #[test]

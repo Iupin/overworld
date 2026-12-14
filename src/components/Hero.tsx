@@ -5,6 +5,7 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
 import { ignoreCurrentGame, saveClipNow } from "../api";
 import { errorMessage } from "../lib/errors";
+import { hotkeyKeys, hotkeyLabel } from "../lib/hotkeys";
 import { useFfmpeg } from "./Ffmpeg";
 import type { RecorderStatus, Settings, Theme, VideoEncoder } from "../types";
 import { EyeOffIcon, MicIcon, RecordIcon } from "./Icons";
@@ -102,7 +103,7 @@ export default function Hero({ status, statusError, settings, theme, onSettingsC
   const statusText = status ? stateLabel(status) : statusError;
   const canSave = buffering !== null && !saving;
   const saveTip = buffering
-    ? `Save the last ${settings.clipSeconds} seconds (${settings.hotkey})`
+    ? `Save the last ${settings.clipSeconds} seconds (${hotkeyLabel(settings.hotkey)})`
     : "Nothing is being recorded";
 
   return (
@@ -182,7 +183,7 @@ export default function Hero({ status, statusError, settings, theme, onSettingsC
             <RecordIcon size={18} />
             Save clip
             <span className="ow-kbd-group" aria-hidden="true">
-              {settings.hotkey.split("+").map((key) => (
+              {hotkeyKeys(settings.hotkey).map((key) => (
                 <kbd key={key} className="ow-kbd">
                   {key}
                 </kbd>
@@ -191,7 +192,7 @@ export default function Hero({ status, statusError, settings, theme, onSettingsC
           </button>
         </span>
         <span id="hero-save-hint" className="ow-sr-only">
-          {buffering ? `Hotkey ${settings.hotkey}` : "Nothing is being recorded"}
+          {buffering ? `Hotkey ${hotkeyLabel(settings.hotkey)}` : "Nothing is being recorded"}
         </span>
         {game && !confirmIgnore && (
           <button

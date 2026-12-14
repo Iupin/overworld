@@ -70,6 +70,13 @@ pub async fn resume_hotkey(app: AppHandle) -> Result<()> {
     blocking(move || hotkey::resume(&app)).await
 }
 
+/// Whether the save hotkey works: a mouse hotkey whose hook could not be installed is saved
+/// but does not work, and this says why. Changes are also sent as `hotkey-status` events.
+#[tauri::command]
+pub async fn hotkey_status(app: AppHandle) -> Result<hotkey::HotkeyStatus> {
+    blocking(move || Ok(hotkey::status(&app))).await
+}
+
 /// Adds the current game's program to the ignored executables; returns the new settings.
 #[tauri::command]
 pub async fn ignore_current_game(app: AppHandle) -> Result<Settings> {

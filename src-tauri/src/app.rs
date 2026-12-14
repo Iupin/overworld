@@ -340,7 +340,7 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
     if let Some(dir) = &settings.clips_dir {
         allow_asset_dir(&handle, dir);
     }
-    app.manage(hotkey::CurrentHotkey::default());
+    app.manage(hotkey::CurrentHotkey::new(&handle));
     app.manage(LiveTheme::default());
     let hotkey_text = startup_hotkey(&settings).map(str::to_string);
     let setup_complete = settings.setup_complete;
@@ -373,7 +373,11 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
     if let Some(text) = hotkey_text {
         // On the main thread, registration runs directly.
         match hotkey::register(&handle, &text) {
-            Ok(()) => applog::info(&format!("save hotkey registered: {text}")),
+            Ok(()) => match hotkey::status(&handle).problem {
+                None => applog::info(&format!("save hotkey registered: {text}")),
+                // A mouse hotkey whose hook could not be installed (logged by `hotkey`).
+                Some(problem) => notify(&handle, &problem),
+            },
             Err(e) => {
                 applog::warn(&format!("save hotkey {text} not registered: {e}"));
                 notify(&handle, &format!("The save hotkey is not active: {e}"));
@@ -680,11 +684,12 @@ pub fn apply_autostart(app: &AppHandle, enabled: bool) {
     }
 }
 
-/// The Tauri run-event hook: stops the microphone test, the watcher and the recording when
-/// the app exits.
+/// The Tauri run-event hook: removes the mouse hotkey's hook and stops the microphone test,
+/// the watcher and the recording when the app exits.
 pub fn on_run_event(app: &AppHandle, event: RunEvent) {
     if let RunEvent::Exit = event {
         applog::info("exiting");
+        hotkey::shutdown(app);
         if let Ok(state) = state(app) {
             state.mic.stop();
             state.engine.shutdown();
@@ -785,10 +790,11 @@ pub fn update_busy(app: &AppHandle) -> Option<updater::machine::Busy> {
     )
 }
 
-/// Right before the update's installer starts and the app exits: stops the microphone test,
-/// the watcher and any recording.
+/// Right before the update's installer starts and the app exits: removes the mouse hotkey's
+/// hook, stops the microphone test, the watcher and any recording.
 pub fn before_update_exit(app: &AppHandle) {
     applog::info("closing for the update installer");
+    hotkey::shutdown(app);
     if let Ok(state) = state(app) {
         state.mic.stop();
         state.engine.shutdown();
@@ -1286,6 +1292,11 @@ pub fn complete_setup(
         settings::validate(&next)?;
         commit_settings(app, &state, &previous, next)?
     };
+    // A mouse hotkey whose hook Windows refused is saved but does not work; Settings shows
+    // why, but setup moves on to the library, so say it here.
+    if let Some(problem) = hotkey::status(app).problem {
+        notify(app, &problem);
+    }
     // A fresh install has no "What's new" to show (only after an update, and from About).
     crate::updater::setup_completed(app);
     rescan_in_background(app);

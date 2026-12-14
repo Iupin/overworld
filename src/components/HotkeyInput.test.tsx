@@ -7,7 +7,7 @@ vi.mock("../api", () => ({
 }));
 
 import { resumeHotkey, suspendHotkey } from "../api";
-import { formatHotkey, HotkeyInput } from "./HotkeyInput";
+import { formatHotkey, formatMouseHotkey, HotkeyInput } from "./HotkeyInput";
 
 const key = (init: Partial<KeyboardEvent>) => init as KeyboardEvent;
 
@@ -61,6 +61,26 @@ describe("formatHotkey", () => {
   });
 });
 
+describe("formatMouseHotkey", () => {
+  const mouse = (init: Partial<MouseEvent>) => ({ ctrlKey: false, altKey: false, shiftKey: false, metaKey: false, ...init }) as MouseEvent;
+
+  it("names the thumb and middle buttons, alone or with modifiers", () => {
+    expect(formatMouseHotkey(mouse({ button: 3 }))).toBe("Mouse4");
+    expect(formatMouseHotkey(mouse({ button: 4, ctrlKey: true }))).toBe("Ctrl+Mouse5");
+    expect(formatMouseHotkey(mouse({ button: 1, shiftKey: true }))).toBe("Shift+MouseMiddle");
+    expect(formatMouseHotkey(mouse({ button: 3, ctrlKey: true, altKey: true, shiftKey: true, metaKey: true }))).toBe(
+      "Ctrl+Alt+Shift+Super+Mouse4",
+    );
+  });
+
+  it("never accepts the left or right button, even with modifiers", () => {
+    expect(formatMouseHotkey(mouse({ button: 0 }))).toBeNull();
+    expect(formatMouseHotkey(mouse({ button: 2 }))).toBeNull();
+    expect(formatMouseHotkey(mouse({ button: 0, ctrlKey: true }))).toBeNull();
+    expect(formatMouseHotkey(mouse({ button: 2, altKey: true }))).toBeNull();
+  });
+});
+
 /** The visible note under the field (hint or error), "" when none. */
 const noteText = () => document.querySelector(".ow-hotkey-note")?.textContent ?? "";
 /** The always-present polite live region. */
@@ -104,7 +124,7 @@ describe("HotkeyInput", () => {
     const { input } = setup();
     await startRecording(input);
     expect(input).toHaveValue("");
-    expect(input).toHaveAttribute("placeholder", "Press a key combination…");
+    expect(input).toHaveAttribute("placeholder", "Press a key combination or mouse button…");
     expect(input).toHaveClass("is-recording");
     expect(input.className).toContain("is-recording");
     expect(suspendHotkey).toHaveBeenCalledTimes(1);
@@ -116,7 +136,7 @@ describe("HotkeyInput", () => {
     const notPrevented = fireEvent.keyDown(input, { key: k });
     await settle();
     expect(notPrevented).toBe(false);
-    expect(input).toHaveAttribute("placeholder", "Press a key combination…");
+    expect(input).toHaveAttribute("placeholder", "Press a key combination or mouse button…");
     expect(suspendHotkey).toHaveBeenCalledTimes(1);
   });
 
@@ -326,11 +346,119 @@ describe("HotkeyInput", () => {
     const onChange = vi.fn();
     const { input } = setup({ onChange, suspendAppHotkey: false });
     await startRecording(input);
-    expect(input).toHaveAttribute("placeholder", "Press a key combination…");
+    expect(input).toHaveAttribute("placeholder", "Press a key combination or mouse button…");
     fireEvent.keyDown(input, { key: "F9" });
     await settle();
     expect(onChange).toHaveBeenCalledWith("F9");
     expect(suspendHotkey).not.toHaveBeenCalled();
     expect(resumeHotkey).not.toHaveBeenCalled();
+  });
+  describe("mouse buttons", () => {
+    it("records a thumb button pressed on the field, suspending the app's hotkey first", async () => {
+      const order: string[] = [];
+      vi.mocked(suspendHotkey).mockImplementation(async () => void order.push("suspend"));
+      vi.mocked(resumeHotkey).mockImplementation(async () => void order.push("resume"));
+      const onChange = vi.fn(async (h: string) => {
+        order.push(`save ${h}`);
+        return true;
+      });
+      const { input } = setup({ onChange });
+      await startRecording(input);
+      const notPrevented = fireEvent.mouseDown(input, { button: 3 });
+      await settle();
+      expect(notPrevented).toBe(false);
+      expect(onChange).toHaveBeenCalledWith("Mouse4");
+      expect(order).toEqual(["suspend", "save Mouse4", "resume"]);
+      expect(input).not.toHaveClass("is-recording");
+    });
+
+    it("records the buttons with the modifiers held", async () => {
+      const { input, onChange } = setup();
+      await startRecording(input);
+      fireEvent.keyDown(input, { key: "Control", ctrlKey: true });
+      fireEvent.mouseDown(input, { button: 4, ctrlKey: true });
+      await settle();
+      expect(onChange).toHaveBeenCalledWith("Ctrl+Mouse5");
+
+      await startRecording(input);
+      fireEvent.mouseDown(input, { button: 1, shiftKey: true });
+      await settle();
+      expect(onChange).toHaveBeenLastCalledWith("Shift+MouseMiddle");
+    });
+
+    it("the middle button never starts the browser's autoscroll", async () => {
+      const { input } = setup();
+      expect(fireEvent.mouseDown(input, { button: 1 })).toBe(false);
+      await startRecording(input);
+      expect(fireEvent.mouseDown(input, { button: 1 })).toBe(false);
+    });
+
+    it.each([
+      ["left", 0],
+      ["right", 2],
+    ])("refuses the %s button, also with modifiers, and keeps recording", async (_, button) => {
+      const { input, onChange } = setup();
+      await startRecording(input);
+      fireEvent.mouseDown(input, { button });
+      fireEvent.mouseDown(input, { button, ctrlKey: true });
+      await settle();
+      expect(onChange).not.toHaveBeenCalled();
+      expect(noteText()).toMatch(/left and right mouse buttons can.t be the save hotkey/i);
+      expect(live()).toHaveTextContent(/left and right mouse buttons/i);
+      expect(input).toHaveClass("is-recording");
+      fireEvent.mouseDown(input, { button: 3 });
+      await settle();
+      expect(onChange).toHaveBeenCalledWith("Mouse4");
+    });
+
+    it("a right click while recording opens no menu", async () => {
+      const { input } = setup();
+      await startRecording(input);
+      expect(fireEvent.contextMenu(input)).toBe(false);
+    });
+
+    it("a thumb button does nothing before the field is clicked", async () => {
+      const { input, onChange } = setup();
+      fireEvent.mouseDown(input, { button: 3 });
+      await settle();
+      expect(onChange).not.toHaveBeenCalled();
+      expect(suspendHotkey).not.toHaveBeenCalled();
+      expect(input).not.toHaveClass("is-recording");
+    });
+
+    it("a left click elsewhere still cancels the recording", async () => {
+      const { input, onChange } = setup();
+      await startRecording(input);
+      fireEvent.blur(input);
+      await settle();
+      expect(onChange).not.toHaveBeenCalled();
+      expect(resumeHotkey).toHaveBeenCalledTimes(1);
+      expect(input).not.toHaveClass("is-recording");
+    });
+
+    it("shows mouse hotkeys with friendly labels", () => {
+      const { input } = setup({ value: "Ctrl+Mouse4" });
+      expect(input).toHaveValue("Ctrl+Mouse 4 (back thumb button)");
+    });
+
+    it("announces the recorded button and a cancel with friendly labels", async () => {
+      const { input } = setup({ value: "MouseMiddle" });
+      await startRecording(input);
+      expect(live()).toHaveTextContent(/mouse thumb or middle button/i);
+      fireEvent.keyDown(input, { key: "Escape" });
+      await settle();
+      expect(live()).toHaveTextContent("Cancelled. The save hotkey stays Middle mouse button");
+      await startRecording(input);
+      fireEvent.mouseDown(input, { button: 4 });
+      await settle();
+      expect(live()).toHaveTextContent("Save hotkey set to Mouse 5 (forward thumb button)");
+    });
+
+    it("while recording, tells that mouse software may send a key instead", async () => {
+      const { input } = setup();
+      expect(screen.queryByText(/mouse software/i)).toBeNull();
+      await startRecording(input);
+      expect(screen.getByText(/mouse software/i)).toBeInTheDocument();
+    });
   });
 });

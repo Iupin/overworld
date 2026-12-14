@@ -22,6 +22,7 @@ import {
   updateSettings,
 } from "../api";
 import { HotkeyInput } from "../components/HotkeyInput";
+import { useHotkeyProblem } from "../lib/hotkeyStatus";
 import MicTest from "../components/MicTest";
 import {
   DriveIcon,
@@ -144,6 +145,7 @@ export default function Settings({ settings, onChange, initialSection = "recordi
     });
   }, []);
   const [hotkeyError, setHotkeyError] = useState<string | null>(null);
+  const hotkeyProblem = useHotkeyProblem();
   const [appsError, setAppsError] = useState<string | null>(null);
   const [ignoredError, setIgnoredError] = useState<string | null>(null);
   const [mics, setMics] = useState<AudioDevice[] | null>(null);
@@ -693,7 +695,8 @@ export default function Settings({ settings, onChange, initialSection = "recordi
                   Save hotkey
                 </label>
                 <p className="ow-setting-desc">
-                  Click the field, then press the new combination (Esc cancels). Works while a game has focus.
+                  Click the field, then press the new combination, or a mouse thumb or middle button (Esc
+                  cancels). Works while a game has focus.
                 </p>
               </div>
               <div className="ow-setting-control is-wide">
@@ -708,6 +711,11 @@ export default function Settings({ settings, onChange, initialSection = "recordi
             {hotkeyError && (
               <p className="ow-error" role="alert" style={{ marginBottom: 16 }}>
                 {hotkeyError}
+              </p>
+            )}
+            {hotkeyProblem && !hotkeyError && (
+              <p className="ow-error" role="alert" style={{ marginBottom: 16 }}>
+                {hotkeyProblem}
               </p>
             )}
           </div>

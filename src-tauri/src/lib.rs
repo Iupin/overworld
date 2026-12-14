@@ -15,6 +15,7 @@ pub mod ffmpeg;
 pub mod hotkey;
 pub mod library;
 pub mod mic_session;
+pub mod mouse_hotkey;
 pub mod notice;
 pub mod platform;
 pub mod recorder;
@@ -49,7 +50,7 @@ pub fn run() {
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
                     if event.state == ShortcutState::Pressed {
-                        app::trigger_save(app);
+                        hotkey::fired(app, "keyboard");
                     }
                 })
                 .build(),
@@ -65,6 +66,7 @@ pub fn run() {
             commands::update_settings,
             commands::suspend_hotkey,
             commands::resume_hotkey,
+            commands::hotkey_status,
             commands::ignore_current_game,
             commands::move_clips_dir,
             commands::pick_folder,
