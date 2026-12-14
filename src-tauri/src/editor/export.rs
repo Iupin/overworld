@@ -91,20 +91,18 @@ impl Rendered {
     /// mix with one gain. Runs before finishing, so the result goes into the library
     /// normalised; at normal priority (the user waits for it), reporting the fraction of this
     /// phase done to `progress`. Refused, the edit kept as rendered, when the clip's drive has
-    /// too little free space for a second copy (`loudness::job::SPACE_MARGIN` beyond it). A
-    /// cancel stops it with the export's cancelled error.
+    /// too little free space for a second copy (`loudness::job::SPACE_MARGIN` beyond it) or its
+    /// free space cannot be read (`loudness::job::space_shortfall`). A cancel stops it with the
+    /// export's cancelled error. Logs one line with the result (the clip's id, no names).
     pub fn normalise_mix(&mut self, ffmpeg: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(f64)) -> Result<()> {
         if self.tracks.is_empty() {
             return Ok(());
         }
+        // The render is beside the clip it edits, so its folder's drive is the clip's.
         let folder = self.temp.path().parent().unwrap_or(Path::new(".")).to_path_buf();
         let size = std::fs::metadata(self.temp.path()).map(|m| m.len()).unwrap_or(0);
-        if let Some(free) = crate::ffmpeg::store::free_space(&folder) {
-            if free < size.saturating_add(crate::loudness::job::SPACE_MARGIN) {
-                return Err(AppError::Io(std::io::Error::other(format!(
-                    "not enough free space on the clip's drive to normalise the export ({free} bytes free)"
-                ))));
-            }
+        if let Some(why) = crate::loudness::job::space_shortfall(crate::ffmpeg::store::free_space(&folder), size) {
+            return Err(AppError::Io(std::io::Error::other(why)));
         }
         let out = TempFile(Some(folder.join(recorder_temp_name(
             "edit",
@@ -115,6 +113,7 @@ impl Rendered {
         let probed = crate::loudness::Tools::probe(&tools, self.temp.path())?;
         let count = self.tracks.len();
         let source = crate::loudness::MixSource::Tracks { count, mix: (1..=count as u32).collect() };
+        let begun = std::time::Instant::now();
         let done = crate::loudness::transform(&tools, self.temp.path(), &probed, out.path(), &source, false, cancel, progress)
             .map_err(|e| {
                 if crate::loudness::is_cancelled(&e) {
@@ -123,6 +122,11 @@ impl Rendered {
                     e
                 }
             })?;
+        crate::applog::info(&crate::loudness::finished_line(
+            &format!("export of clip {}", self.original.id),
+            &done,
+            begun.elapsed(),
+        ));
         if done.written {
             // The first render goes (its file is removed when dropped).
             self.temp = out;

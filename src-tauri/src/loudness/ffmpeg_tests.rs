@@ -456,6 +456,15 @@ fn where_a_two_minute_job_spends_its_time() {
     let _ = probe(&out);
     println!("{:<44} {:>6.2} s", "probe the written file", begun.elapsed().as_secs_f64());
     let begun = Instant::now();
+    layout::check(&out).unwrap();
+    println!("{:<44} {:>6.3} s", "check the layout", begun.elapsed().as_secs_f64());
+    for background in [true, false] {
+        let begun = Instant::now();
+        check_media_ends(&FfmpegTools { ffmpeg: &ffmpeg(), background }, &path, &out, &source, 120.0, &cancel).unwrap();
+        let p = if background { "low priority" } else { "normal priority" };
+        println!("{:<44} {:>6.2} s", format!("compare both ends, 4 runs ({p})"), begun.elapsed().as_secs_f64());
+    }
+    let begun = Instant::now();
     crate::trim::replace_file(&out, &path.with_extension("swap.mp4")).unwrap();
     println!("{:<44} {:>6.2} s", "flush and rename", begun.elapsed().as_secs_f64());
     let _ = std::fs::remove_file(path.with_extension("swap.mp4"));
@@ -480,6 +489,163 @@ fn a_two_minute_clip_takes_about_this_long() {
         assert!((done.loudness.unwrap().after_lufs.unwrap() - after.integrated_lufs).abs() <= 0.2, "stored {:?}, measured {after:?}", done.loudness);
         assert_only_the_mix_changed(&orig, &path, 3);
     }
+}
+
+// ---- N1: the index room, the layout check and the check of the media's ends ----
+
+/// The top-level boxes of `file` (type and size), for the report.
+fn box_list(file: &Path) -> String {
+    let bytes = std::fs::read(file).unwrap();
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    while pos + 8 <= bytes.len() {
+        let mut size = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as u64;
+        if size == 1 {
+            size = u64::from_be_bytes(bytes[pos + 8..pos + 16].try_into().unwrap());
+        }
+        out.push(format!("{} {size}", String::from_utf8_lossy(&bytes[pos + 4..pos + 8])));
+        if size < 8 {
+            break;
+        }
+        pos += size as usize;
+    }
+    format!("[{}] (file {} bytes)", out.join(", "), bytes.len())
+}
+
+/// Records every run (and passes it on).
+struct Recorded<T>(T, std::cell::RefCell<Vec<String>>);
+
+impl<T: Tools> Tools for Recorded<T> {
+    fn probe(&self, file: &Path) -> Result<crate::editor::probe::Probed> {
+        self.0.probe(file)
+    }
+    fn run(&self, args: &[String], cancel: &AtomicBool) -> Result<crate::recorder::child::RunOutput> {
+        self.1.borrow_mut().push(args.join(" "));
+        self.0.run(args, cancel)
+    }
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn the_bundled_ffmpeg_fails_a_too_small_index_room_and_the_fallback_is_valid() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Ember Run").join("room.mp4");
+    samples::make_clip(&path, &clip_spec(20.0, vec![tone("Game", 440.0, 0.02), tone("Microphone", 880.0, 0.05)]));
+    let source = MixSource::Tracks { count: 2, mix: vec![1, 2] };
+    let post = Plan::Apply { gain_db: 6.0, limiter: false }.filter();
+    // What the bundled FFmpeg does with a room far too small for the index.
+    let damaged = dir.path().join("Ember Run").join("damaged.mp4");
+    let args = with_index_room(source.write_args(&path, &damaged, &post), 2000);
+    let run = Command::new(ffmpeg()).args(&args).output().unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    println!("bundled FFmpeg, -moov_size 2000: exit status {:?}\n{}", run.status.code(), stderr.trim());
+    println!("its file: {}", box_list(&damaged));
+    assert!(!run.status.success(), "n9.1 reports the failure in its exit status");
+    assert!(stderr.contains(INDEX_ROOM_TOO_SMALL));
+    let refused = layout::check(&damaged).unwrap_err();
+    println!("the layout check: {refused}");
+    let maps = source.copied_streams();
+    let hash = |f: &Path| {
+        let out = Command::new(ffmpeg()).args(ends_args(f, &maps, None)).output().unwrap();
+        hash_lines(&String::from_utf8_lossy(&out.stderr))
+    };
+    assert_ne!(hash(&path), hash(&damaged), "the damaged file's first packets are the original's");
+    // The job's write with that room: written again with +faststart, and the result is valid.
+    let out = dir.path().join("Ember Run").join("fallback.mp4");
+    let tools = Recorded(tools(), Default::default());
+    let cancel = AtomicBool::new(false);
+    write_in_room(&tools, source.write_args(&path, &out, &post), Some(2000), &cancel).unwrap();
+    let runs = tools.1.borrow().clone();
+    assert_eq!(runs.len(), 2, "{runs:#?}");
+    assert!(runs[0].contains("-moov_size 2000") && runs[1].contains("-movflags +faststart"), "{runs:#?}");
+    println!("fallback file: {}", box_list(&out));
+    layout::check(&out).unwrap();
+    check_media_ends(&tools, &path, &out, &source, probe(&path).duration_s, &cancel).unwrap();
+    assert_only_the_mix_changed(&path, &out, 2);
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn a_result_whose_media_start_was_overwritten_is_caught() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Ember Run").join("start.mp4");
+    samples::make_clip(&path, &clip_spec(12.0, vec![tone("Game", 440.0, 0.02), beep("Microphone", 1000.0, 0.05)]));
+    let probed = probe(&path);
+    let source = MixSource::Tracks { count: 2, mix: vec![1, 2] };
+    let out = dir.path().join("Ember Run").join("out.mp4");
+    let cancel = AtomicBool::new(false);
+    let done = transform(&tools(), &path, &probed, &out, &source, true, &cancel, &mut |_| {}).unwrap();
+    assert!(done.written);
+    println!("written: {}", box_list(&out));
+    // Overwrite the first 4 KiB of the media (as an index that ran over its room does), keeping
+    // every box header: the layout and the index still check out, the start does not.
+    let written = std::fs::read(&out).unwrap();
+    check_media_ends(&tools(), &path, &out, &source, probed.duration_s, &cancel).unwrap();
+    let mut bytes = written.clone();
+    let mdat = bytes.windows(4).position(|w| w == b"mdat").unwrap() + 4;
+    for b in &mut bytes[mdat..mdat + 4096] {
+        *b = 0xA5;
+    }
+    std::fs::write(&out, &bytes).unwrap();
+    layout::check(&out).unwrap();
+    check_written(&probe(&out), &probed).unwrap();
+    let e = check_media_ends(&tools(), &path, &out, &source, probed.duration_s, &cancel).unwrap_err();
+    println!("refused: {e}");
+    assert!(e.message().contains("the start of its video or tracks differs"), "{e}");
+    // Likewise its last bytes (the end of the media).
+    let mut bytes = written;
+    let len = bytes.len();
+    for b in &mut bytes[len - 4096..] {
+        *b = 0x5A;
+    }
+    std::fs::write(&out, &bytes).unwrap();
+    let e = check_media_ends(&tools(), &path, &out, &source, probed.duration_s, &cancel).unwrap_err();
+    println!("refused: {e}");
+    assert!(e.message().contains("the end of its video or tracks differs"), "{e}");
+}
+
+/// A 10-minute clip (320×180, three tracks): the index room sized from the original's index
+/// holds the rewrite's index (one write, no fallback); the cost of the check of the ends.
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow; about a minute to make the clip)"]
+fn a_ten_minute_clip_keeps_its_index_in_the_reserved_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Ember Run").join("ten.mp4");
+    let begun = Instant::now();
+    samples::make_clip(
+        &path,
+        &samples::spec(320, 180, 30, 600.0, vec![tone("Game", 220.0, 0.03), beep("Microphone", 1000.0, 0.1), tone("discord.exe", 660.0, 0.02)], 0),
+    );
+    println!("made the 600 s clip in {:.1} s: {}", begun.elapsed().as_secs_f64(), box_list(&path));
+    let probed = probe(&path);
+    let source = MixSource::Tracks { count: 3, mix: vec![1, 2, 3] };
+    let out = dir.path().join("Ember Run").join("ten.out.mp4");
+    let tools = Recorded(tools(), Default::default());
+    let cancel = AtomicBool::new(false);
+    let begun = Instant::now();
+    let done = transform(&tools, &path, &probed, &out, &source, true, &cancel, &mut |_| {}).unwrap();
+    println!("normalised in {:.2} s: {:?}", begun.elapsed().as_secs_f64(), done.loudness());
+    let runs = tools.1.borrow().clone();
+    let writes: Vec<&String> = runs.iter().filter(|r| !r.contains("ebur128") && !r.contains("streamhash")).collect();
+    println!(
+        "index: original {} bytes, room {} bytes, rewrite {} bytes; writes: {}",
+        index_size(&path).unwrap(),
+        index_room(&path).unwrap(),
+        index_size(&out).unwrap(),
+        writes.len()
+    );
+    println!("result: {}", box_list(&out));
+    assert_eq!(writes.len(), 1, "the room was too small: {writes:#?}");
+    assert!(writes[0].contains("-moov_size"));
+    layout::check(&out).unwrap();
+    assert_only_the_mix_changed(&path, &out, 3);
+    // What the check of the ends costs here (four stream-copy runs).
+    let begun = Instant::now();
+    check_media_ends(&super::FfmpegTools { ffmpeg: &ffmpeg(), background: false }, &path, &out, &source, probed.duration_s, &cancel).unwrap();
+    println!("check of the ends (normal priority): {:.3} s", begun.elapsed().as_secs_f64());
+    let begun = Instant::now();
+    layout::check(&out).unwrap();
+    println!("layout check: {:.4} s", begun.elapsed().as_secs_f64());
 }
 
 /// Prints how long each of the job's steps takes.

@@ -5,10 +5,12 @@
 //! left (one left by a crash is removed at the next start: its kind is one of
 //! `RECORDER_TEMP_KINDS`).
 //!
-//! Before any measuring or writing the job checks cheaply that the work can be used now: the
-//! clip can be replaced (no other program has it open without letting it be replaced) and its
-//! drive has room for the copy ([`SPACE_MARGIN`] beyond the clip's size). Otherwise it waits
-//! ([`Outcome::Deferred`]) without doing the work. A verified result whose replace was refused
+//! Once the measurement shows that the clip must be written (a clip that needs no change, or
+//! has no sound, is recorded as it is), and before any writing, the job checks cheaply that the
+//! work can be used now: the clip can be replaced (no other program has it open without letting
+//! it be replaced) and its drive has room for the copy ([`SPACE_MARGIN`] beyond the clip's size;
+//! a drive whose free space cannot be read is treated as full). Otherwise it waits
+//! ([`Outcome::Deferred`]) without writing. A verified result whose replace was refused
 //! is kept ([`Kept`]) and only the replace is tried again; it is removed when the job is
 //! dropped (or by the start-up sweep after a crash).
 //!
@@ -16,13 +18,16 @@
 //! place (the result is already flushed to the disk), and only after checking that the clip is
 //! still the one that was measured (same file, same size and modified time, same mix);
 //! otherwise the job is deferred and done again.
+//!
+//! A finished job logs one line: the clip's id (no file or game name), its loudness before and
+//! after, the gain, whether the limiter was used, and how long the try took.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::MutexGuard;
 use std::time::{Duration, Instant, SystemTime};
 
-use super::{is_cancelled, transform, MixSource, Tools};
+use super::{finished_line, is_cancelled, measure_mix, write_checked, MixSource, Plan, Tools, Transformed};
 use crate::error::{AppError, Result};
 use crate::library::names::recorder_temp_name;
 use crate::library::Library;
@@ -166,7 +171,8 @@ pub struct Kept {
     /// The clip as it was measured.
     clip: Clip,
     stamp: (u64, SystemTime),
-    loudness: ClipLoudness,
+    /// The verified result (its loudness is recorded when it is put in place).
+    result: Transformed,
 }
 
 impl Kept {
@@ -196,7 +202,12 @@ impl Kept {
                 loudness: None,
             },
             stamp: (0, SystemTime::UNIX_EPOCH),
-            loudness: ClipLoudness { before_lufs: None, after_lufs: None },
+            result: Transformed {
+                before: super::Measured { integrated_lufs: -30.0, true_peak_dbtp: -10.0 },
+                plan: super::Plan::Apply { gain_db: 7.0, limiter: false },
+                after_lufs: -23.0,
+                written: true,
+            },
         }
     }
 }
@@ -270,43 +281,59 @@ pub fn run(host: &dyn Host, req: &Request, kept: Option<Kept>, cancel: &AtomicBo
             format!("{} no longer exists", clip.path.display()),
         )));
     };
+    let begun = Instant::now();
+    let what = format!("clip {}", clip.id);
+    let logged = |outcome: Outcome, done: &Transformed| {
+        if matches!(outcome, Outcome::Done(_)) {
+            crate::applog::info(&finished_line(&what, done, begun.elapsed()));
+        }
+        outcome
+    };
     if let Some(k) = kept {
         if k.clip.path == clip.path && k.clip.tracks == clip.tracks && k.stamp == before {
-            return put_in_place(host, &*tools, &clip, before, Some(k.temp), k.loudness, req.released);
+            let loudness = k.result.loudness();
+            let result = k.result.clone();
+            let outcome = put_in_place(host, &*tools, &clip, before, Some((k.temp, k.result)), loudness, req.released);
+            return logged(outcome, &result);
         }
         // The clip changed since: the kept result is stale (removed here) and the job is done
         // again.
     }
-    // Cheap checks first: nothing is measured or written that could not be put in place now.
-    if let Err(e) = tools.replaceable(&clip.path) {
-        return refused(e, None);
-    }
-    let folder = clip.path.parent().unwrap_or(Path::new("."));
-    if let Some(free) = host.free_space(folder) {
-        let needed = before.0.saturating_add(SPACE_MARGIN);
-        if free < needed {
-            return Outcome::Deferred(Deferral::new(
-                WaitKind::NoSpace,
-                format!(
-                    "There is not enough free space on the clip's drive to normalise it: it needs {} free, {} is.",
-                    gib(needed),
-                    gib(free)
-                ),
-            ));
-        }
-    }
     let probed = match tools.probe(&clip.path) {
         Ok(p) => p,
-        Err(e) => return Outcome::Failed(e),
+        Err(e) => return failed_or_in_use(&*tools, &clip.path, e),
     };
     let Some(source) = MixSource::of(&clip.tracks, &probed) else {
         // No sound: nothing to normalise, and the action is not offered again.
         let silent = ClipLoudness { before_lufs: None, after_lufs: None };
-        return put_in_place(host, &*tools, &clip, before, None, silent, req.released);
+        let outcome = put_in_place(host, &*tools, &clip, before, None, silent, req.released);
+        if matches!(outcome, Outcome::Done(_)) {
+            crate::applog::info(&format!("{what}: no sound, nothing to normalise"));
+        }
+        return outcome;
     };
+    let measured = match measure_mix(&*tools, &clip.path, &source, cancel) {
+        Ok(m) => m,
+        Err(e) if is_cancelled(&e) => return Outcome::Cancelled,
+        Err(e) => return failed_or_in_use(&*tools, &clip.path, e),
+    };
+    if matches!(measured.plan, Plan::Keep(_)) {
+        // Nothing to write: recorded as it is, whether or not the clip could be replaced now.
+        let done = measured.unwritten();
+        return logged(put_in_place(host, &*tools, &clip, before, None, done.loudness(), req.released), &done);
+    }
+    // A write is needed. Cheap checks first: nothing is written that could not be put in
+    // place now.
+    if let Err(e) = tools.replaceable(&clip.path) {
+        return refused(e, None);
+    }
+    let folder = clip.path.parent().unwrap_or(Path::new("."));
+    if let Some(short) = space_shortfall(host.free_space(folder), before.0) {
+        return Outcome::Deferred(Deferral::new(WaitKind::NoSpace, short));
+    }
     let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
     let temp = TempFile(Some(folder.join(recorder_temp_name(TEMP_KIND, std::process::id(), n))));
-    let done = match transform(&*tools, &clip.path, &probed, temp.path(), &source, false, cancel, &mut |_| {}) {
+    let done = match write_checked(&*tools, &clip.path, &probed, temp.path(), &source, measured, cancel, &mut |_| {}) {
         Ok(done) => done,
         Err(e) if is_cancelled(&e) => return Outcome::Cancelled,
         Err(e) => return Outcome::Failed(e),
@@ -314,9 +341,40 @@ pub fn run(host: &dyn Host, req: &Request, kept: Option<Kept>, cancel: &AtomicBo
     if cancel.load(Ordering::SeqCst) {
         return Outcome::Cancelled;
     }
-    let written = done.written.then_some(temp);
-    put_in_place(host, &*tools, &clip, before, written, done.loudness(), req.released)
+    let outcome = put_in_place(host, &*tools, &clip, before, Some((temp, done.clone())), done.loudness(), req.released);
+    logged(outcome, &done)
 }
+
+/// The outcome when reading the clip failed with `e`: a wait when another program holds the
+/// clip without sharing it (the read failed because of that), else the failure.
+fn failed_or_in_use(tools: &dyn JobTools, clip: &Path, e: AppError) -> Outcome {
+    match tools.replaceable(clip) {
+        Err(refusal) if crate::trim::briefly_locked(&refusal) => refused(refusal, None),
+        _ => Outcome::Failed(e),
+    }
+}
+
+/// Why a copy of `size` bytes may not be written to a drive with `free` bytes free (`None`:
+/// unknown), if it may not: it must leave [`SPACE_MARGIN`]. When the free space cannot be
+/// read, the copy is not written either (the safer side: a full drive would stop the
+/// recorder's buffer; the query only fails for a folder that cannot be reached, where the
+/// write would fail too).
+pub fn space_shortfall(free: Option<u64>, size: u64) -> Option<String> {
+    let needed = size.saturating_add(SPACE_MARGIN);
+    match free {
+        None => Some(SPACE_UNKNOWN_MESSAGE.into()),
+        Some(free) if free < needed => Some(format!(
+            "There is not enough free space on the clip's drive to normalise it: it needs {} free, {} is.",
+            gib(needed),
+            gib(free)
+        )),
+        Some(_) => None,
+    }
+}
+
+/// What the user is told when the free space of the clip's drive cannot be read.
+pub const SPACE_UNKNOWN_MESSAGE: &str =
+    "The free space on the clip's drive could not be checked, so it was not normalised yet.";
 
 /// Checks the clip is unchanged and free and, under the library gate, puts `written` (if any)
 /// in its place and records `loudness`. A result that could not be put in place only because
@@ -326,14 +384,14 @@ fn put_in_place(
     tools: &dyn JobTools,
     clip: &Clip,
     before: (u64, SystemTime),
-    written: Option<TempFile>,
+    written: Option<(TempFile, Transformed)>,
     loudness: ClipLoudness,
     released: bool,
 ) -> Outcome {
-    let keep = |temp: Option<TempFile>| {
-        temp.map(|temp| Kept { temp, clip: clip.clone(), stamp: before, loudness })
+    let keep = |written: Option<(TempFile, Transformed)>| {
+        written.map(|(temp, result)| Kept { temp, clip: clip.clone(), stamp: before, result })
     };
-    if let Some(temp) = &written {
+    if let Some((temp, _)) = &written {
         // Outside the gate: the flush of a large file takes a moment.
         if let Err(e) = tools.flush(temp.path()) {
             return Outcome::Failed(AppError::Io(std::io::Error::new(
@@ -359,9 +417,9 @@ fn put_in_place(
     }
     let size = match written {
         None => None,
-        Some(mut temp) => {
+        Some((mut temp, result)) => {
             if let Err(e) = tools.replace(temp.path(), &clip.path) {
-                return refused(e, keep(Some(temp)));
+                return refused(e, keep(Some((temp, result))));
             }
             temp.0 = None;
             std::fs::metadata(&clip.path).ok().map(|m| i64::try_from(m.len()).unwrap_or(i64::MAX))

@@ -207,6 +207,12 @@ struct FakeTools {
     write_ok: bool,
     /// Fails a write into reserved index room as FFmpeg does when the room is too small.
     room_too_small: bool,
+    /// The exit status of that failed write (FFmpeg n9.1: −22; some older versions: 0).
+    room_too_small_exit: u32,
+    /// What a write puts in its output file (the last argument).
+    written_bytes: Vec<u8>,
+    /// The region ("start" or "end") of the copied streams that differs in the result.
+    damaged: Option<&'static str>,
     written: Probed,
     runs: RefCell<Vec<String>>,
 }
@@ -233,12 +239,22 @@ impl Tools for FakeTools {
                 self.before
             };
             (0, summary(m))
-        } else if joined.contains("-moov_size") && self.room_too_small {
-            (1, "[mp4 @ 1] reserved_moov_size is too small, needed 120 additional\n".to_string())
-        } else if self.write_ok {
-            (0, String::new())
+        } else if joined.contains("streamhash") {
+            let region = if joined.contains("-seek_timestamp") { "end" } else { "start" };
+            let hash = if !input.ends_with("in.mp4") && self.damaged == Some(region) { "f00d" } else { "0123" };
+            let maps = args.iter().filter(|a| *a == "-map").count();
+            let lines: String = (0..maps).map(|s| format!("{s},      1000, {hash}{}\n", "0".repeat(28))).collect();
+            (0, format!("#format: stream checksums\n{lines}"))
         } else {
-            (1, String::new())
+            // A write: its output is the last argument.
+            std::fs::write(args.last().unwrap(), &self.written_bytes).unwrap();
+            if joined.contains("-moov_size") && self.room_too_small {
+                (self.room_too_small_exit, "[mp4 @ 1] reserved_moov_size is too small, needed 120 additional\n".to_string())
+            } else if self.write_ok {
+                (0, String::new())
+            } else {
+                (1, String::new())
+            }
         };
         Ok(child::RunOutput { status: ExitStatus::from_raw(code), stderr })
     }
@@ -251,6 +267,9 @@ fn fake(before: Measured, after: Measured) -> FakeTools {
         after,
         write_ok: true,
         room_too_small: false,
+        room_too_small_exit: (-22i32) as u32,
+        written_bytes: super::layout::sample::file(2000, 5000),
+        damaged: None,
         written: probed(&["Mix", "Game"]),
         runs: RefCell::new(Vec::new()),
     }
@@ -259,7 +278,9 @@ fn fake(before: Measured, after: Measured) -> FakeTools {
 fn transform_file(tools: &FakeTools, file: &Path, always_write: bool) -> Result<Transformed> {
     let source = MixSource::Tracks { count: 1, mix: vec![1] };
     let mut steps = Vec::new();
-    let done = transform(tools, file, &probed(&["Mix", "Game"]), Path::new("out.mp4"), &source, always_write, &AtomicBool::new(false), &mut |f| steps.push(f));
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.mp4");
+    let done = transform(tools, file, &probed(&["Mix", "Game"]), &out, &source, always_write, &AtomicBool::new(false), &mut |f| steps.push(f));
     if done.as_ref().is_ok_and(|t| t.written) {
         assert_eq!(steps, [MEASURED, WRITTEN], "the progress of a written result");
     }
@@ -285,7 +306,7 @@ fn a_remix_is_written_even_when_its_level_is_right() {
     let t = run_transform(&tools, true).unwrap();
     assert!(t.written);
     let runs = tools.runs.borrow();
-    assert_eq!(runs.len(), 4, "measure, write, check a window of each: {runs:#?}");
+    assert_eq!(runs.len(), 8, "measure, write, compare both ends (4), check a window of each: {runs:#?}");
     assert!(!runs[1].contains("volume="), "no gain: {}", runs[1]);
 }
 
@@ -298,10 +319,13 @@ fn a_quiet_clip_is_written_with_its_gain_and_checked_over_a_window() {
     assert_eq!(t.after_lufs, -23.0);
     let runs = tools.runs.borrow();
     assert!(runs[1].contains("volume=8.00dB[mix]"));
+    // The start and the end of the copied streams, of the original and of the result.
+    assert_eq!(runs.len(), 8, "{runs:#?}");
+    assert!(runs[2..6].iter().all(|r| r.contains("streamhash")), "{runs:#?}");
     // 6 s in the middle of the 30 s clip, of the original's rebuilt mix and of the result's.
-    assert_eq!(runs.len(), 4, "{runs:#?}");
-    assert!(runs[2].starts_with("-hide_banner -nostdin -nostats -ss 12.000 -t 6.000 -i in.mp4 -filter_complex [0:a:1]anull,ebur128"), "{}", runs[2]);
-    assert!(runs[3].starts_with("-hide_banner -nostdin -nostats -ss 12.000 -t 6.000 -i out.mp4 -filter_complex [0:a:0]anull,ebur128"), "{}", runs[3]);
+    assert!(runs[6].starts_with("-hide_banner -nostdin -nostats -ss 12.000 -t 6.000 -i in.mp4 -filter_complex [0:a:1]anull,ebur128"), "{}", runs[2]);
+    assert!(runs[7].starts_with("-hide_banner -nostdin -nostats -ss 12.000 -t 6.000 -i "), "{}", runs[7]);
+    assert!(runs[7].contains("out.mp4 -filter_complex [0:a:0]anull,ebur128"), "{}", runs[7]);
 }
 
 #[test]
@@ -310,21 +334,22 @@ fn a_limited_short_or_near_silent_result_is_measured_again_in_full() {
     let tools = fake(m(-30.0, -5.0), m(-23.6, -1.2));
     let t = run_transform(&tools, false).unwrap();
     assert_eq!(t.after_lufs, -23.6);
-    assert_eq!(tools.runs.borrow().len(), 3);
-    assert!(!tools.runs.borrow()[2].contains("-ss "));
+    assert_eq!(tools.runs.borrow().len(), 7);
+    assert!(!tools.runs.borrow()[6].contains("-ss "));
     // A short clip.
     let mut tools = fake(m(-31.0, -12.0), m(-23.1, -4.0));
     tools.written.duration_s = 10.0;
     let source = MixSource::Tracks { count: 1, mix: vec![1] };
     let mut short = probed(&["Mix", "Game"]);
     short.duration_s = 10.0;
-    let t = transform(&tools, Path::new("in.mp4"), &short, Path::new("out.mp4"), &source, false, &AtomicBool::new(false), &mut |_| {}).unwrap();
-    assert_eq!((t.after_lufs, tools.runs.borrow().len()), (-23.1, 3));
+    let dir = tempfile::tempdir().unwrap();
+    let t = transform(&tools, Path::new("in.mp4"), &short, &dir.path().join("out.mp4"), &source, false, &AtomicBool::new(false), &mut |_| {}).unwrap();
+    assert_eq!((t.after_lufs, tools.runs.borrow().len()), (-23.1, 7));
     // A quiet stretch in the middle.
     let mut tools = fake(m(-31.0, -12.0), m(-23.1, -4.0));
     tools.window_before = Some(m(-60.0, -40.0));
     let t = run_transform(&tools, false).unwrap();
-    assert_eq!((t.after_lufs, tools.runs.borrow().len()), (-23.1, 4));
+    assert_eq!((t.after_lufs, tools.runs.borrow().len()), (-23.1, 8));
 }
 
 #[test]
@@ -411,7 +436,7 @@ fn the_result_is_written_in_one_pass_with_its_index_in_reserved_room() {
     transform_file(&tools, &file, false).unwrap();
     let runs = tools.runs.borrow();
     assert!(runs[1].contains(&format!("-moov_size {}", 1000 + 64 * 1024)) && !runs[1].contains("faststart"), "{}", runs[1]);
-    assert_eq!(runs.len(), 4);
+    assert_eq!(runs.len(), 8);
     drop(runs);
     // Too small after all: written again with +faststart.
     let mut tools = fake(m(-31.0, -12.0), m(-23.0, -4.0));
@@ -419,5 +444,86 @@ fn the_result_is_written_in_one_pass_with_its_index_in_reserved_room() {
     transform_file(&tools, &file, false).unwrap();
     let runs = tools.runs.borrow();
     assert!(runs[1].contains("-moov_size") && runs[2].contains("-movflags +faststart"), "{runs:#?}");
-    assert_eq!(runs.len(), 5);
+    assert_eq!(runs.len(), 9);
+}
+
+#[test]
+fn a_too_small_room_is_written_again_even_when_ffmpeg_exits_with_success() {
+    // Older FFmpeg versions log the failure but exit 0: the message alone voids the result.
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("in.mp4");
+    boxes(&file, 1000);
+    let mut tools = fake(m(-31.0, -12.0), m(-23.0, -4.0));
+    tools.room_too_small = true;
+    tools.room_too_small_exit = 0;
+    transform_file(&tools, &file, false).unwrap();
+    let runs = tools.runs.borrow();
+    assert!(runs[1].contains("-moov_size") && runs[2].contains("-movflags +faststart") && !runs[2].contains("-moov_size"), "{runs:#?}");
+    assert_eq!(runs.len(), 9);
+}
+
+#[test]
+fn a_written_file_whose_layout_is_wrong_is_refused_before_anything_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("in.mp4");
+    boxes(&file, 1000);
+    // FFmpeg said nothing, but the index ran over the start of the media (as after a room
+    // that was too small), or the file is no finished MP4 at all.
+    let good = super::layout::sample::file(200, 5000);
+    let mut overrun = good.clone();
+    let index = super::layout::sample::grown_moov(&[vec![0], vec![0]], 32 + 200 + 8 + 300);
+    overrun[32..32 + index.len()].copy_from_slice(&index);
+    for bytes in [overrun, b"normalised".to_vec(), good[..good.len() - 10].to_vec()] {
+        let mut tools = fake(m(-31.0, -12.0), m(-23.0, -4.0));
+        tools.written_bytes = bytes;
+        let e = transform_file(&tools, &file, false).unwrap_err();
+        assert!(e.message().starts_with("[normalise-check]"), "{e}");
+        assert_eq!(tools.runs.borrow().len(), 2, "checked further: {:#?}", tools.runs.borrow());
+    }
+}
+
+#[test]
+fn a_result_whose_start_or_end_differs_from_the_original_is_refused() {
+    for region in ["start", "end"] {
+        let mut tools = fake(m(-31.0, -12.0), m(-23.0, -4.0));
+        tools.damaged = Some(region);
+        let e = run_transform(&tools, false).unwrap_err();
+        assert!(e.message().starts_with("[normalise-check]") && e.message().contains(&format!("the {region} of its video or tracks")), "{e}");
+    }
+}
+
+#[test]
+fn the_ends_are_compared_by_stream_copy_of_the_copied_streams() {
+    let tracks = MixSource::Tracks { count: 2, mix: vec![1] };
+    assert_eq!(tracks.copied_streams(), ["0:v:0", "0:a:1", "0:a:2"]);
+    assert_eq!(MixSource::Single { streams: 1, title: String::new() }.copied_streams(), ["0:v:0"]);
+    assert_eq!(MixSource::Single { streams: 3, title: String::new() }.copied_streams(), ["0:v:0", "0:a:1", "0:a:2"]);
+    let maps = tracks.copied_streams();
+    assert_eq!(
+        ends_args(Path::new("o.mp4"), &maps, None).join(" "),
+        "-hide_banner -nostdin -v error -i o.mp4 -map 0:v:0 -map 0:a:1 -map 0:a:2 -c copy -frames:v 300 -frames:a 300 \
+         -f streamhash -hash md5 pipe:2"
+    );
+    assert_eq!(
+        ends_args(Path::new("o.mp4"), &maps, Some(25.0)).join(" "),
+        "-hide_banner -nostdin -v error -seek_timestamp 1 -ss 25.000 -i o.mp4 -map 0:v:0 -map 0:a:1 -map 0:a:2 -c copy \
+         -f streamhash -hash md5 pipe:2"
+    );
+    let out = "#format: stream checksums\n#extradata 0,  40, 1dd28d1e97fe1871b1b863125bc9cf8a\n\
+               [h264 @ 0] Invalid NAL unit size (1 > 2).\n0,      117184, 7b4feb3010aa069a8c22e6a6154cecbe\n\
+               1,       29404, 17448b5b339b670e6b3e2bc3e0207435\n";
+    assert_eq!(hash_lines(out), ["0,117184,7b4feb3010aa069a8c22e6a6154cecbe", "1,29404,17448b5b339b670e6b3e2bc3e0207435"]);
+}
+
+#[test]
+fn a_finished_normalisation_is_logged_with_its_numbers_and_no_names() {
+    let t = Transformed { before: m(-31.24, -12.0), plan: Plan::Apply { gain_db: 8.24, limiter: false }, after_lufs: -23.0, written: true };
+    assert_eq!(
+        finished_line("clip 12", &t, std::time::Duration::from_millis(2310)),
+        "clip 12: loudness normalised from -31.2 to -23.0 LUFS (gain +8.2 dB, limiter off) in 2.31 s"
+    );
+    let limited = Transformed { plan: Plan::Apply { gain_db: -3.0, limiter: true }, ..t };
+    assert!(finished_line("clip 3", &limited, std::time::Duration::ZERO).contains("(gain -3.0 dB, limiter on)"));
+    let kept = Transformed { plan: Plan::Keep(KeepReason::OnTarget), written: false, ..t };
+    assert_eq!(finished_line("clip 4", &kept, std::time::Duration::from_millis(300)), "clip 4: loudness -31.2 LUFS, on target, left as it is (0.30 s)");
 }

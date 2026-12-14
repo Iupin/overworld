@@ -38,6 +38,8 @@ struct Fake {
     /// Rewrites the clip while the mix is being written (another change got in first).
     touch_clip_while_writing: bool,
     cancel_while_writing: bool,
+    /// The clip cannot be read (FFmpeg's measuring run fails).
+    unreadable: bool,
     runs: RefCell<Vec<String>>,
     replaced: Cell<u32>,
 }
@@ -63,13 +65,14 @@ fn fake(dir: &Path, tracks: &[&str]) -> (Fake, Clip) {
         gate: Mutex::new(()),
         gate_taken: false,
         setting_on: true,
-        free: None,
+        free: Some(u64::MAX),
         in_use: None,
         replace_error: Cell::new(None),
         flushes: Cell::new(0),
         flushed_at_gate: Cell::new(None),
         touch_clip_while_writing: false,
         cancel_while_writing: false,
+        unreadable: false,
         runs: RefCell::new(Vec::new()),
         replaced: Cell::new(0),
     };
@@ -77,6 +80,11 @@ fn fake(dir: &Path, tracks: &[&str]) -> (Fake, Clip) {
 }
 
 struct FakeTools<'a>(&'a Fake);
+
+/// What the fake FFmpeg writes: a finished MP4 layout (see `layout`).
+fn normalised() -> Vec<u8> {
+    crate::loudness::layout::sample::file(0, 100)
+}
 
 fn summary(i: f64) -> String {
     format!("Summary:\n  Integrated loudness:\n    I: {i:.1} LUFS\n  True peak:\n    Peak: -12.0 dBFS\n")
@@ -94,13 +102,20 @@ impl Tools for FakeTools<'_> {
     fn run(&self, args: &[String], cancel: &AtomicBool) -> Result<RunOutput> {
         let joined = args.join(" ");
         self.0.runs.borrow_mut().push(joined.clone());
+        if self.0.unreadable && joined.contains("ebur128") {
+            return Ok(RunOutput { status: ExitStatus::from_raw(1), stderr: "Permission denied".into() });
+        }
         let stderr = if joined.contains("ebur128") {
             // The clip measures `before`, the written temporary file `after` (whole or a window).
             summary(if joined.contains(".overworld-loudness-") { self.0.after } else { self.0.before })
+        } else if joined.contains("streamhash") {
+            // The copied streams' ends: the same in the clip and the result.
+            let maps = args.iter().filter(|a| *a == "-map").count();
+            (0..maps).map(|s| format!("{s}, 100, {}\n", "ab".repeat(16))).collect()
         } else {
             // Writing: the last argument is the temporary file.
             let out = args.last().unwrap();
-            std::fs::write(out, b"normalised").unwrap();
+            std::fs::write(out, normalised()).unwrap();
             if self.0.touch_clip_while_writing {
                 let clip = self.0.library.list_clips().unwrap()[0].path.clone();
                 std::fs::write(clip, b"changed by a trim").unwrap();
@@ -190,19 +205,21 @@ fn a_quiet_clip_is_replaced_and_marked_with_its_loudness() {
     let dir = tempfile::tempdir().unwrap();
     let (fake, clip) = fake(dir.path(), &["Game", "Microphone"]);
     let Outcome::Done(done) = go(&fake, &clip) else { panic!("not done") };
-    assert_eq!(std::fs::read(&clip.path).unwrap(), b"normalised");
+    assert_eq!(std::fs::read(&clip.path).unwrap(), normalised());
     assert_eq!(done.loudness, Some(ClipLoudness { before_lufs: Some(-31.0), after_lufs: Some(-23.0) }));
-    assert_eq!(done.size_bytes, 10, "the new file's size");
+    assert_eq!(done.size_bytes, normalised().len() as i64, "the new file's size");
     assert_eq!((done.created_at, done.duration_ms, done.name.clone()), (7, clip.duration_ms, clip.name.clone()));
     assert_eq!(fake.library.get(clip.id).unwrap(), done);
     assert!(leftovers(&clip).is_empty(), "{:?}", leftovers(&clip));
     let runs = fake.runs.borrow();
-    // Measure, write, then the check: a window of the clip and of the result (the gain is
-    // exact, so the whole result is not measured again).
-    assert_eq!(runs.len(), 4, "{runs:#?}");
+    // Measure, write, then the checks: both ends of the copied streams in the clip and the
+    // result, and a window of each (the gain is exact, so the whole result is not measured
+    // again).
+    assert_eq!(runs.len(), 8, "{runs:#?}");
     assert!(runs[1].contains("[0:a:1][0:a:2]amix") && runs[1].contains("volume=8.00dB[mix]"), "{}", runs[1]);
     assert!(runs[1].contains(".overworld-loudness-"), "the temp file's kind: {}", runs[1]);
-    assert!(runs[2].contains("-ss 12.000 -t 6.000") && runs[3].contains("-ss 12.000 -t 6.000"), "{runs:#?}");
+    assert!(runs[2..6].iter().all(|r| r.contains("streamhash")), "{runs:#?}");
+    assert!(runs[6].contains("-ss 12.000 -t 6.000") && runs[7].contains("-ss 12.000 -t 6.000"), "{runs:#?}");
     assert_eq!(fake.flushed_at_gate.get(), Some(true), "the result is flushed before the library gate");
 }
 
@@ -239,7 +256,7 @@ fn a_clip_without_sound_is_marked_as_having_none() {
 }
 
 #[test]
-fn a_clip_in_use_is_deferred_before_anything_is_measured_or_written() {
+fn a_clip_in_use_is_deferred_once_measured_and_before_anything_is_written() {
     let dir = tempfile::tempdir().unwrap();
     let (mut fake, clip) = fake(dir.path(), &["Game"]);
     fake.in_use = Some(32); // ERROR_SHARING_VIOLATION
@@ -247,9 +264,23 @@ fn a_clip_in_use_is_deferred_before_anything_is_measured_or_written() {
     assert_eq!(d.kind, WaitKind::InUse);
     assert_eq!(d.user_message(), IN_USE_MESSAGE);
     assert!(d.kept.is_none());
-    assert!(fake.runs.borrow().is_empty(), "work was done: {:?}", fake.runs.borrow());
+    assert_eq!(fake.runs.borrow().len(), 1, "only the measurement: {:?}", fake.runs.borrow());
     assert_eq!(std::fs::read(&clip.path).unwrap(), b"video");
     assert!(leftovers(&clip).is_empty(), "{:?}", leftovers(&clip));
+}
+
+#[test]
+fn a_clip_another_program_holds_without_sharing_waits_instead_of_failing() {
+    // Measuring first (N6) reads the clip: a program that shares nothing makes that read fail.
+    let dir = tempfile::tempdir().unwrap();
+    let (mut fake, clip) = fake(dir.path(), &["Game"]);
+    fake.unreadable = true;
+    fake.in_use = Some(32);
+    assert_eq!(deferred(go(&fake, &clip)).kind, WaitKind::InUse);
+    // Unreadable for another reason: a failure.
+    fake.in_use = None;
+    assert!(matches!(go(&fake, &clip), Outcome::Failed(e) if e.message().contains("could not measure")));
+    assert!(leftovers(&clip).is_empty());
 }
 
 #[test]
@@ -261,7 +292,12 @@ fn a_drive_without_room_for_the_copy_defers_before_anything_is_written() {
     let d = deferred(go(&fake, &clip));
     assert_eq!(d.kind, WaitKind::NoSpace);
     assert!(d.user_message().contains("not enough free space"), "{}", d.user_message());
-    assert!(fake.runs.borrow().is_empty());
+    assert_eq!(fake.runs.borrow().len(), 1, "only the measurement");
+    assert!(leftovers(&clip).is_empty());
+    // Free space that cannot be read counts as too little (N5).
+    fake.free = None;
+    let d = deferred(go(&fake, &clip));
+    assert_eq!((d.kind, d.user_message()), (WaitKind::NoSpace, SPACE_UNKNOWN_MESSAGE.to_string()));
     assert!(leftovers(&clip).is_empty());
     // Exactly the clip's size and the margin: it goes ahead.
     fake.free = Some(size + SPACE_MARGIN);
@@ -284,7 +320,7 @@ fn a_refused_replace_keeps_the_verified_result_and_the_retry_only_replaces() {
     fake.replace_error.set(None);
     let Outcome::Done(done) = run(&fake, &request(&clip), Some(kept), &AtomicBool::new(false)) else { panic!("not done") };
     assert_eq!(fake.runs.borrow().len(), runs, "FFmpeg ran again");
-    assert_eq!(std::fs::read(&clip.path).unwrap(), b"normalised");
+    assert_eq!(std::fs::read(&clip.path).unwrap(), normalised());
     assert_eq!(done.loudness, Some(ClipLoudness { before_lufs: Some(-31.0), after_lufs: Some(-23.0) }));
     assert!(leftovers(&clip).is_empty(), "{:?}", leftovers(&clip));
 }
@@ -308,6 +344,30 @@ fn a_kept_result_is_removed_when_dropped_or_when_the_clip_changed_since() {
     assert!(fake.runs.borrow().len() > runs, "the job was not done again");
     assert!(!file.exists());
     assert!(leftovers(&clip).is_empty(), "{:?}", leftovers(&clip));
+}
+
+#[test]
+fn a_clip_that_needs_no_write_is_recorded_even_while_in_use_or_short_of_space() {
+    // N6: nothing would change, so nothing waits for the clip to be replaceable or for room.
+    let dir = tempfile::tempdir().unwrap();
+    for on_target in [-23.3, -60.0] {
+        let (mut fake, clip) = fake(dir.path(), &["Game"]);
+        fake.before = on_target;
+        fake.in_use = Some(32);
+        fake.free = None;
+        let Outcome::Done(done) = go(&fake, &clip) else { panic!("not done") };
+        assert_eq!(done.loudness, Some(ClipLoudness { before_lufs: Some(on_target), after_lufs: Some(on_target) }));
+        assert_eq!((fake.runs.borrow().len(), fake.replaced.get()), (1, 0));
+        assert_eq!(std::fs::read(&clip.path).unwrap(), b"video");
+        fake.library.delete_clip_with(clip.id, |_| Ok(())).unwrap();
+    }
+}
+
+#[test]
+fn the_free_space_rule_leaves_the_margin_and_refuses_when_unknown() {
+    assert_eq!(space_shortfall(Some(10 + SPACE_MARGIN), 10), None);
+    assert!(space_shortfall(Some(9 + SPACE_MARGIN), 10).unwrap().contains("not enough free space"));
+    assert_eq!(space_shortfall(None, 10).as_deref(), Some(SPACE_UNKNOWN_MESSAGE));
 }
 
 #[test]

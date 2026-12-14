@@ -14,6 +14,7 @@
 
 pub mod host;
 pub mod job;
+pub mod layout;
 pub mod queue;
 #[cfg(test)]
 mod ffmpeg_tests;
@@ -387,15 +388,8 @@ const CHECK_TOLERANCE_LU: f64 = 1.0;
 
 /// Measures `source`'s mix in `file`, and writes `file` with the mix normalised to `out`
 /// (also when nothing needs to change if `always_write`, e.g. a remix that must write its new
-/// mix anyway). The written file is checked against `probed` (`file`'s own probe): it has
-/// video, the same audio tracks with the same titles, and about the same length.
-///
-/// The result's loudness: with one gain and no limiter it is predictable (the measured
-/// loudness plus the gain), so only a window of [`CHECK_WINDOW_S`] in the middle is measured,
-/// in the original and in the result, and the difference must be the gain; otherwise (the
-/// limiter, a short clip, a near-silent window) the whole written mix is measured again.
-/// `progress` gets the fraction done ([`MEASURED`], [`WRITTEN`]). `out` may be left behind after
-/// an error: the caller owns it.
+/// mix anyway): [`measure_mix`], then [`write_checked`]. `progress` gets the fraction done
+/// ([`MEASURED`], [`WRITTEN`]). `out` may be left behind after an error: the caller owns it.
 #[allow(clippy::too_many_arguments)]
 pub fn transform(
     tools: &dyn Tools,
@@ -407,16 +401,65 @@ pub fn transform(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(f64),
 ) -> Result<Transformed> {
-    let before = measure(tools, &source.measure_args(file), cancel)?;
+    let measured = measure_mix(tools, file, source, cancel)?;
     progress(MEASURED);
-    let plan = plan(before);
-    if matches!(plan, Plan::Keep(_)) && !always_write {
-        return Ok(Transformed { before, plan, after_lufs: before.integrated_lufs, written: false });
+    if matches!(measured.plan, Plan::Keep(_)) && !always_write {
+        return Ok(measured.unwritten());
     }
+    write_checked(tools, file, probed, out, source, measured, cancel, progress)
+}
+
+/// What measuring a clip's mix found, and the plan for it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Measurement {
+    pub before: Measured,
+    pub plan: Plan,
+}
+
+impl Measurement {
+    /// The result when nothing is written.
+    pub fn unwritten(self) -> Transformed {
+        Transformed { before: self.before, plan: self.plan, after_lufs: self.before.integrated_lufs, written: false }
+    }
+}
+
+/// Measures `source`'s mix in `file` and plans the change ([`plan`]).
+pub fn measure_mix(tools: &dyn Tools, file: &Path, source: &MixSource, cancel: &AtomicBool) -> Result<Measurement> {
+    let before = measure(tools, &source.measure_args(file), cancel)?;
+    Ok(Measurement { before, plan: plan(before) })
+}
+
+/// Writes `file` with its mix changed as `measured` plans to `out`, and checks the result
+/// before anything may use it:
+///
+/// - its top-level layout and index ([`layout::check`]): an index written over the start of
+///   the media is refused, whatever FFmpeg's exit status said;
+/// - against `probed` (`file`'s own probe): it has video, the same audio tracks with the same
+///   titles, and about the same length;
+/// - the start and the end of every copied stream (the video and the separate tracks) are the
+///   original's, packet for packet ([`check_media_ends`]);
+/// - its loudness: with one gain and no limiter it is predictable (the measured loudness plus
+///   the gain), so only a window of [`CHECK_WINDOW_S`] in the middle is measured, in the
+///   original and in the result, and the difference must be the gain; otherwise (the limiter,
+///   a short clip, a near-silent window) the whole written mix is measured again.
+#[allow(clippy::too_many_arguments)]
+pub fn write_checked(
+    tools: &dyn Tools,
+    file: &Path,
+    probed: &Probed,
+    out: &Path,
+    source: &MixSource,
+    measured: Measurement,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f64),
+) -> Result<Transformed> {
+    let Measurement { before, plan } = measured;
     write(tools, file, out, source, &plan, cancel)?;
     progress(WRITTEN);
+    layout::check(out).map_err(|why| check_failed(&why))?;
     let written = tools.probe(out).map_err(|e| check_failed(&e.message()))?;
     check_written(&written, probed).map_err(|why| check_failed(&why))?;
+    check_media_ends(tools, file, out, source, probed.duration_s, cancel)?;
     let expected = plan.expected_lufs(before.integrated_lufs);
     let gain = match plan {
         Plan::Apply { limiter: true, .. } => None,
@@ -452,14 +495,34 @@ pub fn transform(
 /// Writes `out` (see [`MixSource::write_args`]) in one pass, with the index in room reserved at
 /// the front ([`index_room`]); only if that room turns out too small, again with `+faststart`.
 fn write(tools: &dyn Tools, file: &Path, out: &Path, source: &MixSource, plan: &Plan, cancel: &AtomicBool) -> Result<()> {
-    let args = source.write_args(file, out, &plan.filter());
-    let mut run = match index_room(file) {
+    write_in_room(tools, source.write_args(file, out, &plan.filter()), index_room(file), cancel)
+}
+
+/// Runs the write `args` (with `+faststart`) with its index in `room` bytes reserved at the
+/// front when given. FFmpeg reports a room that was too small only after it has written the
+/// index over the start of the media, and older versions exit with success all the same: its
+/// message alone, whatever the exit status, makes the result void and the write is done again
+/// with `+faststart`. (`-xerror` is not used: it would also fail a write over one damaged
+/// audio frame in the clip, which FFmpeg otherwise skips.) The written file is checked in any
+/// case ([`layout::check`]).
+fn write_in_room(tools: &dyn Tools, args: Vec<String>, room: Option<u64>, cancel: &AtomicBool) -> Result<()> {
+    let mut run = match room {
         Some(room) => tools.run(&with_index_room(args.clone(), room), cancel)?,
         None => tools.run(&args, cancel)?,
     };
-    if !run.status.success() && run.stderr.contains(INDEX_ROOM_TOO_SMALL) {
-        crate::applog::warn("normalising: the room reserved for the file's index was too small; writing it again with +faststart");
+    if room.is_some() && run.stderr.contains(INDEX_ROOM_TOO_SMALL) {
+        crate::applog::warn(&format!(
+            "normalising: the room reserved for the file's index was too small (FFmpeg exit status {:?}); \
+             writing it again with +faststart",
+            run.status.code()
+        ));
         run = tools.run(&args, cancel)?;
+    }
+    if run.stderr.contains(INDEX_ROOM_TOO_SMALL) {
+        return Err(AppError::Ffmpeg(format!(
+            "writing the normalised mix failed: {}",
+            crate::applog::last_lines(&run.stderr, 5)
+        )));
     }
     if !run.status.success() {
         return Err(AppError::Ffmpeg(format!(
@@ -478,6 +541,107 @@ fn window_args(file: &Path, chain: &str, start: f64) -> Vec<String> {
     args.push(format!("{CHECK_WINDOW_S:.3}"));
     args.extend(measure_chain_args(file, chain).into_iter().skip(3));
     args
+}
+
+/// How many packets of each copied stream the check of the media's start compares: 5 s of
+/// 60 fps video, 6.4 s of 48 kHz AAC (counted, so no timestamp decides where it stops).
+pub const START_CHECK_PACKETS: u32 = 300;
+/// How much of the end of the media the check compares, in seconds.
+pub const END_CHECK_S: f64 = 5.0;
+
+impl MixSource {
+    /// The streams a write copies untouched: the video and every audio track after the mix.
+    fn copied_streams(&self) -> Vec<String> {
+        let audio = match self {
+            MixSource::Tracks { count, .. } => *count,
+            MixSource::Single { streams, .. } => streams.saturating_sub(1),
+        };
+        std::iter::once("0:v:0".to_string()).chain((1..=audio).map(|a| format!("0:a:{a}"))).collect()
+    }
+}
+
+/// The MD5 of the packets of `maps` in `file` (written to FFmpeg's error output): the first
+/// [`START_CHECK_PACKETS`] of each when `from` is `None`, else every packet from `from` s (an
+/// absolute timestamp, the same in the original and the result) to the end. Stream copy: nothing
+/// is decoded.
+pub fn ends_args(file: &Path, maps: &[String], from: Option<f64>) -> Vec<String> {
+    let mut args = strings(&["-hide_banner", "-nostdin", "-v", "error"]);
+    if let Some(from) = from {
+        args.extend(strings(&["-seek_timestamp", "1", "-ss"]));
+        args.push(format!("{from:.3}"));
+    }
+    args.push("-i".into());
+    args.push(path_arg(file));
+    for m in maps {
+        args.push("-map".into());
+        args.push(m.clone());
+    }
+    args.extend(strings(&["-c", "copy"]));
+    if from.is_none() {
+        let n = START_CHECK_PACKETS.to_string();
+        args.extend(["-frames:v".to_string(), n.clone(), "-frames:a".to_string(), n]);
+    }
+    args.extend(strings(&["-f", "streamhash", "-hash", "md5", "pipe:2"]));
+    args
+}
+
+/// The `stream, size, hash` lines of a `streamhash` run's output.
+pub fn hash_lines(stderr: &str) -> Vec<String> {
+    stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+            parts.len() == 3
+                && parts[0].parse::<u32>().is_ok()
+                && parts[1].parse::<u64>().is_ok()
+                && parts[2].len() == 32
+                && parts[2].bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        .map(|line| line.split_whitespace().collect::<String>())
+        .collect()
+}
+
+/// Whether the start and the end of every stream the write copied are the original's, packet
+/// for packet ([`ends_args`]). An index written over the start of the media changes the first
+/// packets; anything else that damaged either end does too. Cheap: stream copy of a few
+/// seconds, four short FFmpeg runs.
+fn check_media_ends(tools: &dyn Tools, file: &Path, out: &Path, source: &MixSource, duration_s: f64, cancel: &AtomicBool) -> Result<()> {
+    let maps = source.copied_streams();
+    let end_from = (duration_s - END_CHECK_S).max(0.0);
+    for (region, from) in [("start", None), ("end", Some(end_from))] {
+        let hashes = |f: &Path| -> Result<Vec<String>> {
+            let run = tools.run(&ends_args(f, &maps, from), cancel)?;
+            Ok(if run.status.success() { hash_lines(&run.stderr) } else { Vec::new() })
+        };
+        let (was, now) = (hashes(file)?, hashes(out)?);
+        if was.len() != maps.len() || now.len() != maps.len() {
+            return Err(check_failed(&format!("the {region} of its streams could not be compared")));
+        }
+        if was != now {
+            return Err(check_failed(&format!("the {region} of its video or tracks differs from the original's")));
+        }
+    }
+    Ok(())
+}
+
+/// The log line for a finished normalisation of `what` (e.g. "clip 12"; no file or game names).
+pub fn finished_line(what: &str, t: &Transformed, took: std::time::Duration) -> String {
+    let secs = took.as_secs_f64();
+    let before = t.before.integrated_lufs;
+    match t.plan {
+        Plan::Keep(KeepReason::NearSilence) => {
+            format!("{what}: loudness {before:.1} LUFS, nearly silent, left as it is ({secs:.2} s)")
+        }
+        Plan::Keep(KeepReason::OnTarget) => {
+            format!("{what}: loudness {before:.1} LUFS, on target, left as it is ({secs:.2} s)")
+        }
+        Plan::Apply { gain_db, limiter } => format!(
+            "{what}: loudness normalised from {before:.1} to {:.1} LUFS (gain {gain_db:+.1} dB, limiter {}) in {secs:.2} s",
+            t.after_lufs,
+            if limiter { "on" } else { "off" }
+        ),
+    }
 }
 
 fn measure(tools: &dyn Tools, args: &[String], cancel: &AtomicBool) -> Result<Measured> {
