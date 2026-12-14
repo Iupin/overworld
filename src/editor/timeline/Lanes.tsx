@@ -68,7 +68,8 @@ export function VideoItems() {
       e.preventDefault();
       const next = segments[i + (e.key === "ArrowLeft" ? -1 : 1)];
       if (!next) return;
-      e.currentTarget.parentElement?.querySelector<HTMLElement>(`[data-tl-seg="${CSS.escape(next.id)}"]`)?.focus();
+      // Each segment sits in its own group: look in the whole lane.
+      e.currentTarget.closest(".ow-tl-items")?.querySelector<HTMLElement>(`[data-tl-seg="${CSS.escape(next.id)}"]`)?.focus();
     }
   }
 

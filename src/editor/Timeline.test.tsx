@@ -202,6 +202,35 @@ describe("Timeline", () => {
     expect(lanes().scrollLeft).toBe(0);
   });
 
+  it("focusing the playhead's grip while it is off-screen scrolls the view to it", async () => {
+    await open(threeSegments);
+    Object.defineProperty(lanes(), "clientWidth", { configurable: true, value: 424 }); // 10 s in view
+    const frame = () => act(() => new Promise<void>((r) => setTimeout(r, 40)));
+    const grip = screen.getByRole("slider", { name: "Playhead" });
+    const gripX = () => Number(/translateX\((-?[\d.]+)px\)/.exec(grip.style.transform)?.[1]);
+    fireEvent.keyDown(document, { key: "End" }); // 30 s
+    await frame();
+    fireEvent.wheel(lanes(), { deltaY: -5000 }); // scrolled back to the start: the playhead is out of view
+    await frame();
+    expect(gripX()).toBeGreaterThan(424);
+    act(() => grip.focus());
+    await frame();
+    expect(gripX()).toBeGreaterThanOrEqual(0);
+    expect(gripX()).toBeLessThanOrEqual(424);
+  });
+
+  it("the arrow keys move focus between segments", async () => {
+    await open(threeSegments);
+    const first = screen.getByRole("button", { name: /^Segment 1:/ });
+    act(() => first.focus());
+    fireEvent.keyDown(first, { key: "ArrowRight" });
+    expect(screen.getByRole("button", { name: /^Segment 2:/ })).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowRight" });
+    expect(screen.getByRole("button", { name: /^Segment 3:/ })).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowLeft" });
+    expect(screen.getByRole("button", { name: /^Segment 2:/ })).toHaveFocus();
+  });
+
   it("snaps a trimmed edge to another segment's source edge (closing a cut)", async () => {
     await open({
       ...threeSegments,

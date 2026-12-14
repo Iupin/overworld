@@ -403,7 +403,7 @@ export default function Timeline() {
     setMenu({ target: { kind: "segment", id, t: timeAtX(s.view, xOf(e.clientX)) }, x: e.clientX, y: e.clientY });
   }
 
-  // ---- keyboard focus: show the focused item through the view's own scroll ----
+  // ---- keyboard focus: show the focused item (or the playhead's grip) through the view's own scroll ----
   // (The lanes are `overflow: clip`, so focus can't scroll them natively out of line with the
   // ruler; and should anything scroll them, they go straight back.)
   function onLanesFocus(e: ReactFocusEvent<HTMLElement>) {
@@ -415,7 +415,9 @@ export default function Timeline() {
     const seg = el.closest<HTMLElement>("[data-tl-seg]");
     const handle = el.closest<HTMLElement>("[data-tl-handle]");
     const kf = el.closest<HTMLElement>("[data-tl-kf]");
-    if (handle) {
+    if (el.matches(".ow-tl-playhead-head")) {
+      range = [s.playhead, s.playhead];
+    } else if (handle) {
       const i = p.segments.findIndex((g) => g.id === handle.dataset.tlFor);
       if (i >= 0) {
         const t = handle.dataset.tlEdge === "start" ? starts[i] : starts[i + 1];
@@ -493,10 +495,7 @@ export default function Timeline() {
             ))}
           </div>
           <div ref={mainRef} className="ow-tl-main" onContextMenu={onContextMenu}>
-            <div
-              className="ow-tl-ruler"
-              onPointerDown={onRulerDown}
-            >
+            <div className="ow-tl-ruler" onPointerDown={onRulerDown} onFocus={onLanesFocus}>
               <canvas ref={canvas("ruler", { kind: "ruler" })} className="ow-tl-canvas" aria-hidden="true" />
               <PlayheadHead />
             </div>
