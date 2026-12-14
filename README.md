@@ -16,7 +16,7 @@ is not included in its installer.
 
 ## Status
 
-**Version 1.1.0**: whole desktop capture, quick trim, a screenshot hotkey and import from Medal. 1.0.0 was the first public release. See `CHANGELOG.md` and `docs/releases/`.
+**Version 1.1.1**: whole desktop capture, quick trim, a screenshot hotkey and import from Medal. 1.0.0 was the first public release. See `CHANGELOG.md` and `docs/releases/`.
 
 What has been verified, all on one development machine (an NVIDIA RTX 3080 system on
 Windows 11):
@@ -230,7 +230,7 @@ until it exits.
 ### Recording the whole desktop
 
 To clip something that is not a detected game, or more than one window, switch on **Whole
-desktop** under **Save clip** in the header. Overworld then records a whole screen whenever it
+desktop** beside the status in the header. Overworld then records a whole screen whenever it
 can record (FFmpeg is there and an encoder was chosen), game or no game, until you switch it
 off; the setting is kept across restarts. With more than one screen, a picker beside the
 switch chooses which one ("Display 2 — 2560 × 1440"; the primary is marked); the primary is

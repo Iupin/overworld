@@ -3,11 +3,14 @@
 All notable changes to Overworld. The release notes shown in the app and on GitHub for each
 version are in `docs/releases/v<version>.md`.
 
-## 1.1.0 — 2026-12-14
+## 1.1.1 — 2026-12-14
+
+1.1.0 was built and tested locally but not published; 1.1.1 is the same with the Whole
+desktop switch moved beside the status in the header.
 
 ### Added
 
-- **Whole desktop capture:** a **Whole desktop** switch under Save clip records a whole screen,
+- **Whole desktop capture:** a **Whole desktop** switch beside the status in the header records a whole screen,
   game or no game, with the pointer and all system sound on one track (the microphone on its
   own). A screen picker chooses the screen when there is more than one; an unplugged screen
   falls back to the primary until it returns. Games starting and stopping do not interrupt the
