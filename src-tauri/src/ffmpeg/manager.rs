@@ -41,6 +41,14 @@ pub trait Host: Send + Sync + 'static {
     /// available during this run after none was (make the thumbnails and durations that
     /// could not be made meanwhile).
     fn available(&self, info: &FfmpegInfo, fresh: bool);
+    /// A downloaded build is about to replace the managed `ffmpeg.exe` (nothing that keeps
+    /// FFmpeg busy runs, see [`Host::busy`]): what still runs the file in use lets go of it
+    /// (desktop capture, which does not count as busy). Followed by [`Host::available`],
+    /// or by [`Host::replace_abandoned`] if the replacement fails. Blocking.
+    fn release_for_replace(&self);
+    /// The replacement announced by [`Host::release_for_replace`] did not happen: what let
+    /// go of FFmpeg takes it up again.
+    fn replace_abandoned(&self);
 }
 
 /// Holds FFmpeg "in use" while alive: a replacement waits for it.
@@ -343,7 +351,10 @@ impl<H: Host> Manager<H> {
             date: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             tested,
         };
+        // Nothing awaits from here to the rename: a cancel cannot leave FFmpeg let go of.
+        tokio::task::block_in_place(|| self.host.release_for_replace());
         self.store.install(&sidecar).map_err(|e| {
+            self.host.replace_abandoned();
             Failure::plain(format!("FFmpeg was downloaded but could not be put in place ({e}). Press Retry."))
         })?;
         // The standard build replaces the user's own file, if one was set.

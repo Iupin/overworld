@@ -17,6 +17,8 @@ struct FakeHost {
     busy: Mutex<Option<Busy>>,
     custom: Mutex<Option<Option<PathBuf>>>,
     available: Mutex<Vec<(PathBuf, bool)>>,
+    /// `release`, `abandoned` and `available`, in order.
+    replace_steps: Mutex<Vec<&'static str>>,
 }
 
 impl Host for FakeHost {
@@ -40,6 +42,13 @@ impl Host for FakeHost {
     }
     fn available(&self, info: &FfmpegInfo, fresh: bool) {
         lock(&self.available).push((info.path.clone(), fresh));
+        lock(&self.replace_steps).push("available");
+    }
+    fn release_for_replace(&self) {
+        lock(&self.replace_steps).push("release");
+    }
+    fn replace_abandoned(&self) {
+        lock(&self.replace_steps).push("abandoned");
     }
 }
 
@@ -276,6 +285,51 @@ async fn the_install_waits_while_ffmpeg_is_in_use() {
     *lock(&m.host().busy) = None;
     task.await.unwrap();
     assert!(m.status().current.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_still_runs_ffmpeg_lets_go_right_before_it_is_replaced() {
+    let tmp = tempfile::tempdir().unwrap();
+    let zip = zip_bytes(tmp.path(), "pin.zip", GOOD);
+    let z = zip.clone();
+    let r = rig(&sha(&zip), move |_| Reply::Full(200, vec![], z.clone()));
+    let m = &r.manager;
+    download(m).await;
+    assert_eq!(*lock(&m.host().replace_steps), ["release", "available"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replacement_that_cannot_be_put_in_place_gives_ffmpeg_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let zip = zip_bytes(tmp.path(), "pin.zip", GOOD);
+    let z = zip.clone();
+    let r = rig(&sha(&zip), move |_| Reply::Full(200, vec![], z.clone()));
+    let m = &r.manager;
+    // Something in the way of the rename.
+    std::fs::create_dir_all(m.store.exe()).unwrap();
+    download(m).await;
+    let (message, _) = failed_message(m);
+    assert!(message.contains("could not be put in place"), "{message}");
+    assert_eq!(*lock(&m.host().replace_steps), ["release", "abandoned"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_let_go_for_a_download_that_fails_or_is_cancelled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let zip = zip_bytes(tmp.path(), "pin.zip", GOOD);
+    let r = rig(&"2".repeat(64), move |_| Reply::Full(200, vec![], zip.clone()));
+    download(&r.manager).await;
+    assert!(lock(&r.manager.host().replace_steps).is_empty());
+
+    let r = rig(&"3".repeat(64), |_| Reply::StallAfter(vec![0u8; 100_000], 1000));
+    let m = r.manager.clone();
+    let cancel = m.begin_download().unwrap();
+    let runner = m.clone();
+    let task = tokio::spawn(async move { runner.run_download(cancel).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    m.cancel();
+    task.await.unwrap();
+    assert!(lock(&m.host().replace_steps).is_empty());
 }
 
 #[test]

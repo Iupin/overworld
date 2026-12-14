@@ -76,6 +76,16 @@ impl manager::Host for TauriHost {
     fn available(&self, info: &FfmpegInfo, fresh: bool) {
         app::ffmpeg_available(&self.app, info, fresh);
     }
+    fn release_for_replace(&self) {
+        if let Ok(state) = app::state(&self.app) {
+            state.engine.hold_desktop();
+        }
+    }
+    fn replace_abandoned(&self) {
+        if let Ok(state) = app::state(&self.app) {
+            state.engine.release_desktop();
+        }
+    }
 }
 
 /// The managed state.

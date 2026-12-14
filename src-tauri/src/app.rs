@@ -510,16 +510,14 @@ const SCREEN_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_sec
 // ---- FFmpeg ----
 
 /// What keeps FFmpeg from being replaced now, apart from its own leases: a game being
-/// recorded, a clip being saved, an editor export or a clips-folder move.
+/// recorded, a clip being saved, an editor export or a clips-folder move. Desktop capture
+/// with no game detected does not: it stops for the switch and starts again afterwards
+/// (see [`ffmpeg_available`] and `Engine::hold_desktop`).
 pub fn ffmpeg_busy(app: &AppHandle) -> Option<ffmpeg::machine::Busy> {
     let state = state(app).ok()?;
-    let recording = matches!(
-        state.engine.status(),
-        RecorderStatus::Buffering { .. } | RecorderStatus::Paused { .. }
-    );
     let exporting = app.try_state::<Editor>().is_some_and(|e| e.is_busy());
     ffmpeg::machine::busy_reason(
-        recording,
+        state.engine.records_a_game(),
         state.saving.load(Ordering::SeqCst),
         exporting,
         state.moving.load(Ordering::SeqCst),
@@ -552,6 +550,9 @@ pub fn ffmpeg_available(app: &AppHandle, info: &ffmpeg::FfmpegInfo, fresh: bool)
     let Ok(state) = state(app) else { return };
     let switching = state.recorder().is_some();
     if let Some(recorder) = state.recorder() {
+        // Nothing records during a switch: desktop capture stops until the encoders of the
+        // new FFmpeg are chosen (`Engine::encoder_changed` starts it again).
+        state.engine.hold_desktop();
         recorder.begin_ffmpeg_switch(&info.path);
     }
     // A switch always chooses again (the recorder refuses to start until it has); a first
@@ -588,6 +589,8 @@ pub fn ffmpeg_available(app: &AppHandle, info: &ffmpeg::FfmpegInfo, fresh: bool)
         applog::error("cannot start the encoder choice");
         if let Some(recorder) = state.recorder() {
             recorder.finish_ffmpeg_switch(None);
+            // Shows why desktop capture cannot record (no encoder chosen for this FFmpeg).
+            state.engine.release_desktop();
         }
     }
     state.engine.set_ffmpeg_missing(false);
@@ -822,13 +825,11 @@ pub fn show_main_window(app: &AppHandle) {
 
 /// What keeps an update from installing now (the installer closes the app): a game being
 /// recorded, a clip being saved, an editor export or a clips-folder move. None while the app
-/// is still starting.
+/// is still starting. Desktop capture with no game detected does not: the install stops it
+/// cleanly like any recording ([`before_update_exit`]).
 pub fn update_busy(app: &AppHandle) -> Option<updater::machine::Busy> {
     let state = state(app).ok()?;
-    let recording = matches!(
-        state.engine.status(),
-        RecorderStatus::Buffering { .. } | RecorderStatus::Paused { .. }
-    );
+    let recording = state.engine.records_a_game();
     let exporting = app.try_state::<Editor>().is_some_and(|e| e.is_busy());
     // A mix change or a rescan holds the library lock (a move also sets `moving`).
     let library = matches!(state.scan_or_move.try_lock(), Err(std::sync::TryLockError::WouldBlock))

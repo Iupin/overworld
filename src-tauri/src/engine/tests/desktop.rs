@@ -299,6 +299,183 @@ fn without_any_screen_the_reason_is_shown_and_recording_starts_once_one_appears(
     assert_eq!(f.engine.status(), desktop_status(desktop_game(), false));
 }
 
+// ---- the update install and the FFmpeg switch ----
+
+#[test]
+fn a_desktop_recording_without_a_game_does_not_keep_an_update_or_ffmpeg_switch_waiting() {
+    let f = desktop_fixture();
+    assert!(!f.engine.records_a_game());
+    let a_game = f.engine.records_a_game();
+    assert_eq!(crate::updater::machine::busy_reason(a_game, false, false, false, false), None);
+    assert_eq!(crate::ffmpeg::machine::busy_reason(a_game, false, false, false, false), None);
+
+    // A detected game is being recorded (on the whole screen): that waits, as in game mode.
+    f.engine.on_detect(started("steam:1", 7));
+    assert!(f.engine.records_a_game());
+    f.engine.on_detect(DetectEvent::GameStopped);
+    assert!(!f.engine.records_a_game());
+
+    // A game's window recording, also paused in the background, waits as before.
+    let f = recording();
+    assert!(f.engine.records_a_game());
+    *lock(&f.engine.recorder().unwrap().status) = Some(RecorderStatus::Paused { game: game("steam:1") });
+    assert!(f.engine.records_a_game());
+    assert!(!Fixture::new().with_recorder().engine.records_a_game());
+}
+
+#[test]
+fn an_ffmpeg_switch_stops_the_desktop_recording_and_its_end_starts_it_again() {
+    let f = desktop_fixture();
+    f.engine.hold_desktop();
+    assert_eq!(f.calls(), [PRIMARY_60, "stop"]);
+    assert_eq!(f.engine.status(), RecorderStatus::Idle);
+    // Meanwhile nothing starts it: not the screen check, not a game, not a second hold.
+    f.engine.check_desktop_screen();
+    f.engine.on_detect(started("steam:1", 7));
+    f.engine.hold_desktop();
+    assert_eq!(f.calls(), [PRIMARY_60, "stop"]);
+
+    // The encoders of the new FFmpeg are chosen: recording again, attributed to the game.
+    f.engine.encoder_changed();
+    assert_eq!(f.calls()[2..], [PRIMARY_60]);
+    assert_eq!(f.engine.status(), desktop_status(game("steam:1"), false));
+    f.engine.release_desktop();
+    assert_eq!(f.calls().len(), 3, "a late release starts nothing more");
+}
+
+#[test]
+fn a_replacement_that_failed_or_was_given_up_starts_the_desktop_again() {
+    let f = desktop_fixture();
+    f.engine.hold_desktop();
+    f.engine.release_desktop();
+    assert_eq!(f.calls(), [PRIMARY_60, "stop", PRIMARY_60]);
+    assert_eq!(f.engine.status(), desktop_status(desktop_game(), false));
+    f.engine.release_desktop();
+    assert_eq!(f.calls().len(), 3, "released once");
+}
+
+#[test]
+fn holding_for_an_ffmpeg_switch_leaves_game_mode_alone() {
+    // Desktop capture off: nothing records while FFmpeg is switched, and nothing extra
+    // starts afterwards.
+    let f = Fixture::new().with_recorder();
+    f.engine.hold_desktop();
+    f.engine.release_desktop();
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+    // Without a recorder (the first FFmpeg) there is nothing to hold.
+    let f = Fixture::new();
+    lock(&f.settings).desktop_capture = true;
+    f.engine.hold_desktop();
+    let f = f.with_recorder();
+    assert_eq!(f.calls(), [PRIMARY_60]);
+}
+
+// ---- a desktop recording that stopped working ----
+
+fn fail_desktop(f: &Fixture) {
+    *lock(&f.engine.recorder().unwrap().status) = Some(failed("video capture keeps failing"));
+}
+
+fn desktop_starts(f: &Fixture) -> usize {
+    f.calls().iter().filter(|c| c.starts_with("start desktop")).count()
+}
+
+#[test]
+fn a_failed_desktop_recording_is_started_again_by_the_screen_check() {
+    let f = desktop_fixture();
+    fail_desktop(&f);
+    assert!(matches!(f.engine.status(), RecorderStatus::Failed { .. }), "the failure is shown meanwhile");
+    f.engine.check_desktop_screen();
+    assert_eq!(f.calls(), [PRIMARY_60, PRIMARY_60]);
+    assert_eq!(f.engine.status(), desktop_status(desktop_game(), false));
+    assert_eq!(f.shell.restarts(), 0, "no settings notice: nothing was changed by the user");
+    f.engine.check_desktop_screen();
+    assert_eq!(desktop_starts(&f), 2, "a running recording is left alone");
+}
+
+#[test]
+fn a_desktop_recording_that_keeps_failing_is_restarted_further_apart() {
+    let f = desktop_fixture();
+    let mut started_at = Vec::new();
+    for check in 0..20 {
+        fail_desktop(&f);
+        let before = desktop_starts(&f);
+        f.engine.check_desktop_screen();
+        if desktop_starts(&f) > before {
+            started_at.push(check);
+        }
+    }
+    assert_eq!(started_at, [0, 1, 2, 8], "three at once, then 30 s apart and more");
+}
+
+#[test]
+fn a_desktop_start_that_failed_is_tried_again_later() {
+    let f = Fixture::new();
+    lock(&f.settings).desktop_capture = true;
+    let recorder = FakeRecorder::default();
+    recorder.fail_start.store(true, Ordering::SeqCst);
+    f.engine.set_recorder(recorder);
+    assert_eq!(desktop_starts(&f), 1);
+    f.engine.check_desktop_screen();
+    assert_eq!(desktop_starts(&f), 2);
+    f.engine.recorder().unwrap().fail_start.store(false, Ordering::SeqCst);
+    f.engine.check_desktop_screen();
+    assert_eq!(desktop_starts(&f), 3);
+    assert_eq!(f.engine.status(), desktop_status(desktop_game(), false));
+}
+
+#[test]
+fn a_game_stopping_brings_a_failed_desktop_recording_back() {
+    let f = desktop_fixture();
+    f.engine.on_detect(started("steam:1", 7));
+    fail_desktop(&f);
+    f.engine.on_detect(DetectEvent::GameStopped);
+    assert_eq!(f.calls(), [PRIMARY_60, PRIMARY_60]);
+    assert_eq!(f.engine.status(), desktop_status(desktop_game(), false));
+}
+
+#[test]
+fn nothing_is_restarted_with_desktop_capture_off() {
+    let f = recording();
+    *lock(&f.engine.recorder().unwrap().status) = Some(failed("window capture keeps failing"));
+    f.engine.check_desktop_screen();
+    assert_eq!(f.calls().len(), 1, "{:?}", f.calls());
+
+    let f = desktop_fixture();
+    fail_desktop(&f);
+    change_settings(&f, |s| s.desktop_capture = false);
+    let calls = f.calls().len();
+    f.engine.check_desktop_screen();
+    f.engine.on_detect(started("steam:1", 7));
+    f.engine.on_detect(DetectEvent::GameStopped);
+    assert!(!f.calls()[calls..].iter().any(|c| c.starts_with("start desktop")), "{:?}", f.calls());
+}
+
+#[test]
+fn only_the_first_failure_is_reported_while_the_desktop_recording_is_brought_back() {
+    let f = desktop_fixture();
+    let sink = f.engine.status_sink();
+    let running = desktop_status(desktop_game(), false);
+    sink(failed("capture lost"));
+    eventually("the first failure is reported", || f.shell.stopped() == ["capture lost"]);
+
+    fail_desktop(&f);
+    f.engine.check_desktop_screen();
+    sink(running.clone());
+    sink(failed("capture lost twice"));
+    eventually("the status shows it", || f.shell.statuses().last() == Some(&failed("capture lost twice")));
+    assert_eq!(f.shell.stopped().len(), 1, "a failure while it is brought back is not reported again");
+
+    // Once it has recorded steadily, a new failure is reported again.
+    f.engine.check_desktop_screen();
+    for _ in 0..12 {
+        f.engine.check_desktop_screen();
+    }
+    sink(running);
+    sink(failed("capture lost again"));
+    eventually("reported", || f.shell.stopped().len() == 2);
+}
+
 #[test]
 fn shutdown_stops_the_desktop_recording_and_nothing_restarts_it() {
     let f = desktop_fixture();
