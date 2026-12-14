@@ -1,7 +1,9 @@
 // Web Audio routing for the preview's track elements: element -> GainNode -> speakers, so a
-// track can be boosted up to +12 dB (an element's own volume stops at 1). The context starts
-// suspended until a user gesture (browser autoplay rule): it resumes on play and on the first
-// pointer or key press. Without Web Audio the element volume stands in (no boost).
+// track can be boosted up to +12 dB (an element's own volume stops at 1). The context runs only
+// while the preview plays: resume() on play, suspend() on pause (also when the window is
+// hidden). A context created before any user gesture starts suspended (browser autoplay rule);
+// play is always started by a gesture, and the first pointer or key press also resumes it if
+// play is wanted. Without Web Audio the element volume stands in (no boost).
 //
 // The asset protocol answers with CORS headers for the app's origin, so the elements load with
 // crossOrigin="anonymous" and their sound is not muted by the context.
@@ -15,6 +17,7 @@ export interface AudioContextLike {
   createMediaElementSource(el: HTMLMediaElement): { connect(node: unknown): unknown; disconnect(): void };
   createGain(): { gain: { value: number }; connect(node: unknown): unknown; disconnect(): void };
   resume(): Promise<void>;
+  suspend(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -54,12 +57,20 @@ export function createAudioGraph(
     }
   }
 
+  // Whether sound is wanted (the preview plays).
+  let running = false;
   const resume = () => {
+    running = true;
     if (ctx && ctx.state === "suspended") ctx.resume().catch(() => {});
   };
+  const suspend = () => {
+    running = false;
+    if (ctx && ctx.state === "running") ctx.suspend().catch(() => {});
+  };
+  // The first gesture grants the page audio; from then on resume() works by itself.
   const onGesture = () => {
-    resume();
-    if (!ctx || ctx.state !== "suspended") removeGestureListeners();
+    removeGestureListeners();
+    if (running && ctx && ctx.state === "suspended") ctx.resume().catch(() => {});
   };
   const removeGestureListeners = () => {
     document.removeEventListener("pointerdown", onGesture, true);
@@ -81,6 +92,7 @@ export function createAudioGraph(
       if (el) el.volume = Math.min(1, Math.max(0, gain));
     },
     resume,
+    suspend,
     dispose() {
       removeGestureListeners();
       for (const n of [...sources, ...gains.values()]) {

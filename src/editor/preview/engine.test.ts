@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { EditProject } from "../types";
 import { dbToGain, PreviewEngine, trackGain, type AudioOutput } from "./engine";
-import { FakeMedia, FakeScheduler } from "./fakes";
+import { FakeClock, FakeMedia, FakeScheduler } from "./fakes";
 
 const FPS = 30;
 // a: 0..2 at 1x (2 s), b: 2..4 at 2x (1 s, contiguous with a), c: 6..8 at 0.5x (4 s). 7 s in all.
@@ -21,16 +21,20 @@ const project = (over: Partial<EditProject> = {}): EditProject => ({
   ...over,
 });
 
-function setup(p: EditProject = project()) {
+function setup(p: EditProject = project(), audioDelay = 0) {
   const video = new FakeMedia();
   const a1 = new FakeMedia();
   const a2 = new FakeMedia();
+  a1.startDelay = audioDelay;
+  a2.startDelay = audioDelay;
   const scheduler = new FakeScheduler();
+  const clock = new FakeClock();
   const gains = new Map<number, number>();
-  const output: AudioOutput = { setGain: (i, g) => gains.set(i, g), resume: vi.fn() };
+  const output: AudioOutput = { setGain: (i, g) => gains.set(i, g), resume: vi.fn(), suspend: vi.fn() };
   const onTime = vi.fn();
   const onPlayingChange = vi.fn();
   const onZoom = vi.fn();
+  const onTrackUnavailable = vi.fn();
   const engine = new PreviewEngine({
     video,
     audio: new Map([
@@ -39,18 +43,24 @@ function setup(p: EditProject = project()) {
     ]),
     output,
     scheduler,
-    callbacks: { onTime, onPlayingChange, onZoom },
+    now: clock.now,
+    callbacks: { onTime, onPlayingChange, onZoom, onTrackUnavailable },
   });
   engine.setProject(p, FPS);
   const lastTime = () => onTime.mock.calls[onTime.mock.calls.length - 1]?.[0] as number;
   /** Plays on by `seconds` of wall time and runs a frame. */
   const play = (seconds: number) => {
+    clock.ms += seconds * 1000;
     video.advance(seconds);
     a1.advance(seconds);
     a2.advance(seconds);
     scheduler.runFrame();
   };
-  return { engine, video, a1, a2, scheduler, gains, output, onTime, onPlayingChange, onZoom, lastTime, play };
+  /** Plays on for `seconds` in frames of 1/60 s. */
+  const run = (seconds: number) => {
+    for (let i = 0; i < Math.round(seconds * 60); i++) play(1 / 60);
+  };
+  return { engine, video, a1, a2, scheduler, clock, gains, output, onTime, onPlayingChange, onZoom, onTrackUnavailable, lastTime, play, run };
 }
 
 describe("seeking by timeline time", () => {
@@ -151,20 +161,42 @@ describe("playback", () => {
 });
 
 describe("audio sync", () => {
-  it("re-seeks a track that drifted more than 40 ms and leaves smaller drift alone", () => {
-    const { engine, video, a1, play } = setup();
+  const whole = () => project({ segments: [{ id: "a", start: 0, end: 30, speed: 1 }] });
+
+  it("corrects a small drift by nudging the rate, not by seeking", () => {
+    const { engine, video, a1, run } = setup(whole());
     engine.play();
-    play(0.5);
+    run(0.5);
+    a1.currentTime = video.currentTime + 0.1; // 100 ms ahead
     a1.seeks = [];
-    a1.currentTime = video.currentTime + 0.03;
-    a1.seeks = [];
-    play(0.01);
+    run(0.1);
     expect(a1.seeks).toEqual([]);
-    a1.currentTime = video.currentTime + 0.06;
+    expect(a1.playbackRate).toBeLessThan(1);
+    run(3);
+    expect(Math.abs(a1.currentTime - video.currentTime)).toBeLessThan(0.04);
+    expect(a1.playbackRate).toBe(1);
+    expect(a1.seeks).toEqual([]);
+  });
+
+  it("re-seeks a track that is far off (in real time) once, then lets it settle", () => {
+    const { engine, video, a1, run } = setup(whole(), 0.1);
+    engine.play();
+    run(1);
+    a1.currentTime = video.currentTime - 2;
     a1.seeks = [];
-    play(0.01);
+    run(2);
     expect(a1.seeks).toHaveLength(1);
-    expect(a1.currentTime).toBeCloseTo(video.currentTime, 9);
+    expect(Math.abs(a1.currentTime - video.currentTime) / video.playbackRate).toBeLessThan(0.04);
+  });
+
+  it.each([1, 2, 4])("does not fall into a seek loop with a slow-starting track at %sx", (speed) => {
+    const p = project({ segments: [{ id: "a", start: 0, end: 30, speed }] });
+    const { engine, video, a1, run } = setup(p, 0.15);
+    engine.play();
+    a1.seeks = [];
+    run(6);
+    expect(a1.seeks.length).toBeLessThanOrEqual(1);
+    expect(Math.abs(a1.currentTime - video.currentTime) / speed).toBeLessThan(0.04);
   });
 
   it("pauses the tracks while the video stalls or seeks, and resyncs when it plays again", () => {
@@ -272,5 +304,122 @@ describe("gain mapping", () => {
     expect(dbToGain(-60)).toBeCloseTo(0.001, 12);
     expect(trackGain({ index: 1, included: false, gainDb: 6 })).toBe(0);
     expect(trackGain({ index: 1, included: true, gainDb: 6 })).toBeCloseTo(1.995262, 5);
+  });
+});
+
+describe("edits during playback", () => {
+  const withAudio = (gain1: number, included2: boolean) =>
+    project({
+      audio: [
+        { index: 1, included: true, gainDb: gain1 },
+        { index: 2, included: included2, gainDb: 0 },
+      ],
+    });
+
+  it("applies gain and zoom changes live, without seeking anything", () => {
+    const { engine, video, a1, run, gains } = setup();
+    engine.play();
+    run(0.5);
+    a1.currentTime = video.currentTime - 0.01; // real elements are never exactly together
+    video.seeks = [];
+    a1.seeks = [];
+    for (const g of [-1, -2, -3, -4]) {
+      engine.setProject(withAudio(g, false), FPS);
+      run(0.05);
+    }
+    engine.setProject({ ...withAudio(-4, false), zoom: [{ id: "k", t: 0, scale: 2, cx: 0.5, cy: 0.5 }] }, FPS);
+    run(0.05);
+    expect(video.seeks).toEqual([]);
+    expect(a1.seeks).toEqual([]);
+    expect(gains.get(1)).toBeCloseTo(dbToGain(-4), 9);
+  });
+
+  it("seeks only a newly included track", () => {
+    const { engine, video, a1, a2, run } = setup();
+    engine.play();
+    run(0.5);
+    a1.currentTime = video.currentTime - 0.01;
+    a1.seeks = [];
+    engine.setProject(withAudio(0, true), FPS);
+    expect(a1.seeks).toEqual([]);
+    expect(a2.seeks).toHaveLength(1);
+    expect(a2.paused).toBe(false);
+  });
+
+  it("follows a speed change under the playhead with the rate only", () => {
+    const { engine, video, a1, run } = setup();
+    engine.play();
+    run(0.5);
+    a1.currentTime = video.currentTime - 0.01;
+    video.seeks = [];
+    a1.seeks = [];
+    const p = project();
+    engine.setProject({ ...p, segments: [{ ...p.segments[0], speed: 2 }, ...p.segments.slice(1)] }, FPS);
+    expect(video.playbackRate).toBe(2);
+    expect(a1.playbackRate).toBe(2);
+    expect(video.seeks).toEqual([]);
+    expect(a1.seeks).toEqual([]);
+  });
+});
+
+describe("unavailable or short tracks", () => {
+  it("marks a track whose file fails as unavailable and stops trying it", () => {
+    const { engine, a1, run, onTrackUnavailable } = setup();
+    a1.refusePlay = true;
+    a1.emit("error");
+    expect(onTrackUnavailable).toHaveBeenCalledWith(1);
+    engine.play();
+    run(1);
+    expect(a1.playCalls).toBe(0);
+    expect(a1.seeks).toEqual([]);
+  });
+
+  it("leaves a track alone past its end", () => {
+    const { engine, a1, run } = setup();
+    a1.duration = 1;
+    engine.play();
+    run(1.5); // the video is at 1.5 s, past the track's end
+    const plays = a1.playCalls;
+    a1.seeks = [];
+    a1.pause(); // the element ended
+    run(0.5);
+    expect(a1.playCalls).toBe(plays);
+    expect(a1.seeks).toEqual([]);
+  });
+});
+
+describe("ends and cuts", () => {
+  it("stops at the end when the video ends before the probed length", () => {
+    const { engine, video, onPlayingChange, lastTime, scheduler } = setup();
+    engine.seek(6); // c, source 7.5
+    engine.play();
+    video.pause();
+    video.emit("ended");
+    expect(engine.playing).toBe(false);
+    expect(onPlayingChange).toHaveBeenLastCalledWith(false);
+    expect(lastTime()).toBe(7);
+    expect(scheduler.pending).toBe(0);
+  });
+
+  it("jumps a frame early at speed, so removed frames do not flash before a cut", () => {
+    const p = project({
+      segments: [
+        { id: "a", start: 0, end: 2, speed: 4 },
+        { id: "c", start: 6, end: 8, speed: 1 },
+      ],
+    });
+    const { engine, video, play } = setup(p);
+    engine.seek(0.4); // source 1.6
+    engine.play();
+    play(0.085); // source 1.94: within one 60 Hz frame at 4x of the cut
+    expect(video.currentTime).toBe(6);
+  });
+
+  it("suspends the audio output while paused and resumes it on play", () => {
+    const { engine, output } = setup();
+    engine.play();
+    expect(output.resume).toHaveBeenCalledTimes(1);
+    engine.pause();
+    expect(output.suspend).toHaveBeenCalled();
   });
 });
