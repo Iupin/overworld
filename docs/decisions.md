@@ -2349,3 +2349,58 @@ buttons' default action (back/forward navigation) is cancelled on `mousedown`, `
 Mouse software that maps a thumb button to a key or macro makes Windows see only the key:
 nothing can detect it as a mouse button, and the field records the key. The field says so
 while it records, and README troubleshooting explains it.
+
+## Desktop capture (2026-12-14, 1.1.0)
+
+Design: `docs/superpowers/specs/2026-12-14-desktop-trim-screenshot-design.md`, section 1.
+
+### How it is built
+
+- **The existing monitor path, run without a game.** `Recorder::start_desktop` starts the usual
+  session with Monitor capture (`ddagrab=output_idx=N:…:draw_mouse=1`) and System audio,
+  whatever this Windows build's modes are, never paused for a game in the background. The
+  native-size and bitrate rules of monitor capture are unchanged.
+- **The "Desktop" entry is a game.** A desktop session's game is `desktop::desktop_game()`
+  (id `desktop`, name and folder `Desktop`, source manual, no artwork). The library needs no
+  change: clips are added with that game like any other, and a rescan finds the `Desktop`
+  folder by the existing name match (or `folder:desktop` without a row, which the UI also shows
+  as Desktop).
+- **Attribution at save time.** `RecorderStatus::Buffering` gained `desktop: { monitorMissing }`
+  (absent/null for a game's window). The engine presents a desktop status with the current game
+  in place of Desktop (also on the status thread, so the tray tooltip and banner follow), and a
+  save files the clip under the game current at that moment (`Recorder::save_clip_as` names
+  the folder and file). Game start/stop/retarget/foreground events never touch a desktop
+  session; a failed one is started again at the next game start.
+- **Switching** (on, off, another screen) goes through `Engine::switch_desktop`, under the same
+  lifecycle lock as game events; the "Recording restarted" toast shows only when a running
+  recording was replaced. Off with a game running records the game's window at once; off
+  without one stops and idles, as after a game's stop.
+- **Screen identity** is the DXGI output's device name (`\\.\DISPLAYn`). "Display N" numbers
+  the screens in DXGI output order, which may differ from Windows Settings' numbers; the size
+  and "(primary)" in the label tell them apart.
+- **Unplugged screens.** Every 5 s the engine compares the screen it records with what the
+  stored choice resolves to now; a difference (unplugged, plugged back, renumbered) restarts
+  on the right screen. An empty list is ignored (DXGI can report none for a moment while
+  displays change). With no screen at the start the status says "No screen to record" until one
+  appears.
+- **`OVERWORLD_NO_DETECTION`** no longer skips the encoder choice: the watcher is still not
+  started (no game detection), but desktop capture records under it, and the "Detection off"
+  status gives way to the desktop recording while the setting is on.
+- **The theme** while the whole desktop is recorded without a game is chosen as with no game
+  (the sidebar's game, else the default): the UI's theme lock ignores the Desktop entry.
+
+### Deferred / known limits
+
+- **Screens on a second graphics adapter.** `ddagrab` opens the default D3D11 device (the
+  first adapter) and enumerates only its outputs, so `platform::list_screens` lists only the
+  first adapter's outputs. Reaching the others would need `-init_hw_device d3d11va:<n>` and
+  `-filter_hw_device` per adapter, with the encoder on the same device; not done in this round.
+- **HDR screens** record 8-bit SDR (ddagrab's default `bgra`); not checked by eye.
+- **Protected content** is black (Desktop Duplication cannot read it).
+- **The update install and an FFmpeg switch** wait while the desktop is recorded, as during
+  a game; with Whole desktop on that is all the time, so the user switches it off or waits for
+  the install prompt's own handling.
+- **Applications chosen under Audio** get no separate tracks in desktop mode (system sound
+  includes them); the banner says so. A per-app track alongside the desktop sound is possible
+  later (Windows 11 process loopback) but would record those apps twice in the mix.
+- Region or single-window capture, several screens at once: non-goals of the design.

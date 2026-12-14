@@ -171,6 +171,28 @@ person can judge is left for the owner.
 | H4 | With a thumb button as the hotkey, use it in the game for what it normally does (and in a browser, Back) | The button still does its normal job in the game and the browser, and also saves a clip | NOT RUN — for the owner |
 | H5 | With a thumb button as the hotkey, set a key combination again in Settings | The key combination saves clips; the thumb button no longer does (the log has no `save hotkey pressed (mouse button)`) | NOT RUN — for the owner. Switching is covered only by unit tests with fakes; the debug-app end-to-end run was NOT done |
 
+## Whole desktop (2026-12-14, 1.1.0)
+
+Engine behaviour (switching, attribution, screen fallback) is covered by the unit tests in
+`src-tauri/src/engine/tests/desktop.rs`; the ignored test
+`e2e_desktop_capture_records_the_screen_and_games_change_only_the_attribution` recorded the
+primary screen with the real ddagrab capture and system sound (run 2026-12-14). The app itself
+was NOT run (the installed app was running).
+
+| # | Step | Expected | Result |
+|---|------|----------|--------|
+| D1 | With no game running, switch on **Whole desktop** in the header; wait ~10 s, move the pointer, play a sound, press the hotkey | Header: "Now recording", title **Desktop**, the status pill says Desktop; the clip shows the whole screen at its native size with the pointer, the sound is in it; it is filed under **Desktop** (its own sidebar tile with a screen icon, folder `Desktop`) | PARTLY VERIFIED — the e2e test above: native size, `System sound` track, clip in `Desktop`. Pointer, header and sidebar by eye: NOT RUN — for the owner |
+| D2 | With Whole desktop on, start a real game, play ~30 s, save; quit the game, save again | No "Recording restarted" toast at the game's start or stop; the title and colours follow the game, then go back to Desktop; the first clip is filed under the game and runs across the game's start without a break, the second under Desktop | PARTLY VERIFIED — the e2e test with a fake game event (no restart, filed under the game, then Desktop). With a real game: NOT RUN — for the owner |
+| D3 | **Two monitors:** with Whole desktop on, open the screen picker, choose the other screen, save after ~10 s | The picker lists "Display 1 — W × H (primary)" and "Display 2 — W × H"; the "Recording restarted" toast shows once; the clip shows the chosen screen | NOT RUN — for the owner (needs two monitors) |
+| D4 | **Two monitors:** with the second screen chosen, unplug it (or switch it off so Windows drops it); wait ~10 s; plug it back in | Within a few seconds of unplugging: the chip "Chosen screen not connected: recording the primary" and a restart toast; the primary is recorded. Plugged back: the chosen screen is recorded again (another toast), the chip goes away; Settings still has the screen | NOT RUN — for the owner. Covered by the unit test `an_unplugged_screen_falls_back_to_the_primary_and_comes_back_when_plugged_in` |
+| D5 | Switch Whole desktop off while a game runs, then while none runs | With a game: the toast, then the game's window is recorded as before (no pointer, other windows not in the clip). Without: the header returns to "No game running" | NOT RUN — for the owner (engine unit tests cover both) |
+| D6 | **Exclusive fullscreen:** with Whole desktop on, play a game in exclusive full screen for a few minutes, alt-tab out and back, save | Recording continues or recovers by itself (the log may show `video ffmpeg exited` and a restart); the clip has the game | NOT RUN — for the owner |
+| D7 | **HDR:** with HDR on in Windows, record the desktop and a game in Whole desktop mode | Note how the colours look (8-bit SDR is recorded; washed out or clipped colours are a known limit) | NOT RUN — for the owner (needs an HDR screen) |
+| D8 | Play a protected video (a streaming service in a browser) with Whole desktop on, save | The video area is black in the clip (known limit); the rest of the screen is recorded | NOT RUN — for the owner |
+| D9 | With an application ticked under Audio and Whole desktop on | The header shows "No separate app tracks"; the app's sound is in the single desktop sound track | NOT RUN — for the owner (UI test covers the chip) |
+| D10 | Quit Overworld with Whole desktop on and start it again | Whole desktop is still on and recording starts by itself once the encoder is ready, with no game | NOT RUN — for the owner (setting round-trip unit-tested) |
+| D11 | With Whole desktop on, click **Update now** when an update is offered | The install waits for the recording like during a game (the busy message), as for any recording | NOT RUN — for the owner |
+
 ## Platform and hardware
 
 | # | Step | Expected | Result |

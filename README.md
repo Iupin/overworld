@@ -227,6 +227,31 @@ video encoders, which can take up to about 40 seconds. Later launches reuse the 
 Only one game is recorded at a time. If a second game starts, recording stays with the first
 until it exits.
 
+### Recording the whole desktop
+
+To clip something that is not a detected game, or more than one window, switch on **Whole
+desktop** under **Save clip** in the header. Overworld then records a whole screen whenever it
+can record (FFmpeg is there and an encoder was chosen), game or no game, until you switch it
+off; the setting is kept across restarts. With more than one screen, a picker beside the
+switch chooses which one ("Display 2 — 2560 × 1440"; the primary is marked); the primary is
+used until you choose.
+
+- **Sound** is everything the PC plays, on one track, with the microphone on its own track as
+  usual. Applications chosen under Audio do not get tracks of their own in this mode (their
+  sound is in the desktop sound); the header says so.
+- **The mouse pointer** is recorded (it is not when a game's window is recorded).
+- **Games starting and stopping** do not interrupt the recording: the header shows the
+  detected game (or **Desktop** when none is), the colours follow it as usual, and a clip is
+  filed under the game detected at the moment you save, or under **Desktop** (its own folder
+  and sidebar tile) when none is.
+- **Switching it on or off, or choosing another screen**, restarts the recording at once, like
+  a change of frame rate: the buffer starts again and a message says so. Off, Overworld
+  records only detected games' windows again, exactly as before.
+- **If the chosen screen is unplugged**, the primary screen is recorded and the header says
+  so; the choice is kept, and that screen is recorded again once it is back (checked every
+  few seconds).
+- **Don't record this** is not offered while the whole desktop is recorded.
+
 ### Adding a game by hand
 
 For games from other launchers (GOG, the Xbox app, and so on) or games without a launcher:
@@ -465,6 +490,8 @@ name in that file.
 | In-game card (`ingameNotification`) | on | true, false | While a game runs, a "Clip saved" card over the game instead of a Windows notification. Settings, Recording. |
 | Manually added games (`manualGames`) | none | exe paths | |
 | Ignored executables (`ignoredExes`) | none | exe names | Never treated as games. Stored as the file name only, in lower case, with `.exe` added if missing; a full path you paste is shortened to its file name. |
+| Whole desktop (`desktopCapture`) | off | true, false | Records a whole screen, game or no game (see "Recording the whole desktop"). Switched in the header; applies at once. |
+| Screen (`desktopMonitor`) | none (the primary screen) | a screen's device name, e.g. `\\.\DISPLAY2` | The screen the whole desktop is recorded from. Kept while that screen is unplugged. |
 | Legacy capture (`forceLegacyCapture`) | off | true, false | Only in the settings file, for testing. Forces the Windows 10 path (monitor capture, all system sound). Needs an app restart. |
 
 If the settings file is busy (another program, such as a virus scanner or a backup tool, holds
@@ -480,6 +507,7 @@ with the defaults for that session. A file that can be read but is damaged is ke
   " (3)" and so on is added. While a clip is being written, a temporary file named
   `.overworld-clip-….tmp.mp4` exists in the game's folder (`.overworld-remix-….tmp.mp4` while
   a mix is changed). Such files left behind by a crash are deleted when Overworld starts.
+  Clips of the whole desktop saved while no game was detected go to `<clips folder>\Desktop\`.
 - **App data:** `%LOCALAPPDATA%\app.overworld.clipper`, which holds:
   - `settings.json`: your settings;
   - `library.db`: the clip library (names, tags, mix choices);
@@ -610,6 +638,13 @@ to.
 - **The yellow capture border.** No yellow border was seen around the game window in the
   first real-game test on Windows 11; other Windows versions have not been checked.
 - **Legacy capture** (`forceLegacyCapture`) takes effect only after the app restarts.
+- **Whole desktop:** protected video (some streaming services and players) is recorded as
+  black. Only the screens connected to the first graphics adapter Windows lists are offered,
+  since FFmpeg's desktop capture opens that adapter; on a PC with screens on two graphics
+  cards (or a laptop whose external outputs belong to the second GPU), the others are not in
+  the picker. A game in exclusive full screen can interrupt the desktop capture; Overworld
+  restarts it as it does after any capture failure. HDR screens are recorded as 8-bit
+  standard dynamic range; how they look has not been checked.
 - Multiple monitors and display scaling have not been tested.
 
 ## Privacy
@@ -730,8 +765,9 @@ npm run tauri dev
 ### Switching game detection off for a test run
 
 Set `OVERWORLD_NO_DETECTION=1` as well (developer and testing switch, logged as a warning, and
-the header shows "Detection off (developer switch)"): the app then chooses no encoder and
-starts no game watcher, so nothing is detected or recorded in that run.
+the header shows "Detection off (developer switch)"): the app then starts no game watcher, so
+no game is detected or recorded in that run. The encoder is still chosen, so **Whole desktop**
+records under the switch when it is on (the header then shows the desktop recording instead).
 In a debug build, `OVERWORLD_DEBUG_NOTICE=1` together with it shows a sample in-game card and a
 sample failure card on the main monitor a few seconds after start (`OVERWORLD_DEBUG_NOTICE=visible`
 also lets screenshots see the card, which is otherwise excluded from capture; with
