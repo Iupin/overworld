@@ -35,8 +35,9 @@ pub(crate) struct SampleClip {
     pub fps: u32,
     pub seconds: f64,
     pub tracks: Vec<SampleTrack>,
-    /// A white frame at every whole second (pairs with beeping tracks for sync checks).
-    pub flashes: bool,
+    /// White frames starting at every whole second, this many (0 = none; pairs with
+    /// beeping tracks for sync checks).
+    pub flashes: u32,
 }
 
 pub(crate) fn ffmpeg() -> PathBuf {
@@ -52,10 +53,10 @@ pub(crate) fn make_clip(out: &Path, spec: &SampleClip) {
         "testsrc2=s={}x{}:r={}:d={}",
         spec.width, spec.height, spec.fps, spec.seconds
     );
-    if spec.flashes {
+    if spec.flashes > 0 {
         video.push_str(&format!(
-            ",drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill:enable='lt(mod(n,{0}),1)'",
-            spec.fps
+            ",drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill:enable='lt(mod(n,{}),{})'",
+            spec.fps, spec.flashes
         ));
     }
     args.push(video);
@@ -165,7 +166,7 @@ fn make_sample_clips() {
                     beep("Microphone", 1000.0, 0.5),
                     tone("Voice chat", 660.0, 0.12),
                 ],
-                flashes: true,
+                flashes: 1,
             },
         ),
         (
@@ -176,7 +177,7 @@ fn make_sample_clips() {
                 fps: 60,
                 seconds: 25.0,
                 tracks: vec![tone("Game", 330.0, 0.3), beep("Microphone", 880.0, 0.4)],
-                flashes: true,
+                flashes: 1,
             },
         ),
         (
@@ -187,7 +188,7 @@ fn make_sample_clips() {
                 fps: 30,
                 seconds: 60.0,
                 tracks: vec![tone("Game", 440.0, 0.25), tone("System sound", 550.0, 0.1)],
-                flashes: false,
+                flashes: 0,
             },
         ),
     ];

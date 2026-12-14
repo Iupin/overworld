@@ -1,0 +1,473 @@
+//! Integration tests of the export: the bundled ffmpeg renders edits of synthetic clips
+//! laid out like recorded ones, and the results are measured by decoding them. Ignored by
+//! default (they take a few minutes): `cargo test --lib editor::export_tests -- --ignored`.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
+
+use super::export::{render, RenderJob, Rendered, CANCELLED_MESSAGE};
+use super::graph::EncoderChoice;
+use super::model::tests::{key, seg, track};
+use super::model::{EditProject, EditSegment, ZoomKeyframe};
+use super::probe;
+use super::samples::{beep, ffmpeg, make_clip, tone, SampleClip, SampleTrack};
+use crate::encoder::RateControl;
+use crate::types::{BitratePreset, Clip, ClipTrack, VideoEncoder};
+
+fn cpu() -> EncoderChoice {
+    EncoderChoice {
+        encoder: VideoEncoder::Cpu,
+        rate_control: RateControl::Constant,
+        bitrate: BitratePreset::High,
+    }
+}
+
+fn nvenc() -> EncoderChoice {
+    EncoderChoice {
+        encoder: VideoEncoder::Nvenc,
+        rate_control: RateControl::Quality,
+        bitrate: BitratePreset::Medium,
+    }
+}
+
+/// A synthetic clip in its own temp folder, as a library `Clip`.
+struct Source {
+    dir: tempfile::TempDir,
+    clip: Clip,
+}
+
+fn source(spec: &SampleClip) -> Source {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Ember Run").join("Ember Run 2026-12-14 10-00-00.mp4");
+    make_clip(&path, spec);
+    Source {
+        clip: Clip {
+            id: 1,
+            path,
+            game_id: "steam:1".into(),
+            game_name: "Ember Run".into(),
+            name: "Ember Run 2026-12-14 10-00-00".into(),
+            created_at: 0,
+            duration_ms: (spec.seconds * 1000.0) as i64,
+            size_bytes: 0,
+            thumbnail_path: None,
+            tags: vec![],
+            tracks: spec
+                .tracks
+                .iter()
+                .zip(1u32..)
+                .map(|(t, index)| ClipTrack { index, label: t.label.into(), in_mix: true })
+                .collect(),
+        },
+        dir,
+    }
+}
+
+fn spec(w: u32, h: u32, fps: u32, seconds: f64, tracks: Vec<SampleTrack>, flashes: u32) -> SampleClip {
+    SampleClip { width: w, height: h, fps, seconds, tracks, flashes }
+}
+
+fn project(src: &Source, segments: Vec<EditSegment>, zoom: Vec<ZoomKeyframe>) -> EditProject {
+    EditProject {
+        version: 1,
+        clip_id: 1,
+        segments,
+        zoom,
+        audio: src.clip.tracks.iter().map(|t| track(t.index, true, 0.0)).collect(),
+    }
+}
+
+fn export(src: &Source, p: &EditProject, encoder: EncoderChoice) -> Rendered {
+    try_export(src, p, encoder).unwrap()
+}
+
+fn try_export(src: &Source, p: &EditProject, encoder: EncoderChoice) -> crate::error::Result<Rendered> {
+    let cancel = AtomicBool::new(false);
+    let mut last = 0.0;
+    let r = render(
+        RenderJob {
+            ffmpeg: &ffmpeg(),
+            clip: &src.clip,
+            project: p,
+            encoder,
+            work_dir: &src.dir.path().join("work"),
+            cancel: &cancel,
+        },
+        &mut |f, _| {
+            assert!(f >= last - 1e-9, "progress went back: {last} -> {f}");
+            last = f;
+        },
+    );
+    if r.is_ok() {
+        assert_eq!(last, 1.0, "the last progress is 1");
+    }
+    r
+}
+
+// ---- measuring with ffmpeg ----
+
+fn run(args: &[&str]) -> Vec<u8> {
+    let out = Command::new(ffmpeg()).args(args).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    out.stdout
+}
+
+/// Audio stream `a` (0 = Mix) as mono 48 kHz samples.
+fn samples(file: &Path, a: usize) -> Vec<f32> {
+    let f = file.to_string_lossy();
+    let map = format!("0:a:{a}");
+    let raw = run(&["-v", "error", "-i", &f, "-map", &map, "-ac", "1", "-ar", "48000", "-f", "f32le", "-"]);
+    raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+}
+
+fn rms_db(x: &[f32]) -> f64 {
+    let sum: f64 = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+    10.0 * (sum / x.len() as f64).log10()
+}
+
+/// Mean brightness of every frame (from a 64x36 grey decode).
+fn frame_means(file: &Path) -> Vec<f64> {
+    let f = file.to_string_lossy();
+    // passthrough: every decoded frame once (the rawvideo muxer would otherwise fill or
+    // drop frames to a constant rate from time 0).
+    let raw = run(&["-v", "error", "-i", &f, "-map", "0:v:0", "-vf", "scale=64:36", "-fps_mode", "passthrough", "-pix_fmt", "gray", "-f", "rawvideo", "-"]);
+    raw.chunks_exact(64 * 36)
+        .map(|fr| fr.iter().map(|&b| f64::from(b)).sum::<f64>() / (64.0 * 36.0))
+        .collect()
+}
+
+/// Indices of the frames where a white flash starts.
+fn flashes(file: &Path) -> Vec<usize> {
+    let means = frame_means(file);
+    (0..means.len())
+        .filter(|&i| means[i] > 200.0 && (i == 0 || means[i - 1] <= 200.0))
+        .collect()
+}
+
+/// Frame `n` as grey bytes, after the optional `filter`.
+fn frame(file: &Path, n: usize, filter: &str) -> Vec<u8> {
+    let f = file.to_string_lossy();
+    let mut vf = format!("select=eq(n\\,{n})");
+    if !filter.is_empty() {
+        vf.push(',');
+        vf.push_str(filter);
+    }
+    run(&["-v", "error", "-i", &f, "-map", "0:v:0", "-vf", &vf, "-frames:v", "1", "-pix_fmt", "gray", "-f", "rawvideo", "-"])
+}
+
+fn psnr(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let mse: f64 = a.iter().zip(b).map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2)).sum::<f64>() / a.len() as f64;
+    10.0 * (255.0f64 * 255.0 / mse.max(1e-9)).log10()
+}
+
+/// Onset times (s) of beeps: where the level rises above 0.05 after 20 ms of quiet.
+fn onsets(x: &[f32]) -> Vec<f64> {
+    let mut out = Vec::new();
+    let mut quiet = 48_000;
+    for (i, &v) in x.iter().enumerate() {
+        if v.abs() > 0.05 {
+            if quiet >= 960 {
+                out.push(i as f64 / 48_000.0);
+            }
+            quiet = 0;
+        } else {
+            quiet += 1;
+        }
+    }
+    out
+}
+
+/// Energy centre (s) of the beep that starts at `onset`, over the next `len` s.
+fn centre(x: &[f32], onset: f64, len: f64) -> f64 {
+    let a = (onset * 48_000.0) as usize;
+    let b = (a + (len * 48_000.0) as usize).min(x.len());
+    let (mut w, mut sum) = (0.0, 0.0);
+    for (i, &v) in x[a..b].iter().enumerate() {
+        let e = f64::from(v) * f64::from(v);
+        w += e;
+        sum += e * (a + i) as f64;
+    }
+    sum / w / 48_000.0
+}
+
+/// Frequency of the tone starting at `at` s, by zero crossings over `len` s.
+fn frequency(x: &[f32], at: f64, len: f64) -> f64 {
+    let a = (at * 48_000.0) as usize + 48;
+    let b = a + (len * 48_000.0) as usize;
+    let crossings = x[a..b].windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
+    crossings as f64 / 2.0 / len
+}
+
+fn facts(file: &Path) -> probe::Probed {
+    probe::probe(&ffmpeg(), file).unwrap()
+}
+
+fn beeping() -> Vec<SampleTrack> {
+    vec![beep("Microphone", 1000.0, 0.5), tone("Game", 300.0, 0.1)]
+}
+
+// ---- tests ----
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn lengths_follow_cuts_and_speeds() {
+    let src = source(&spec(1280, 720, 60, 12.0, beeping(), 1));
+    let cases: Vec<(&str, Vec<EditSegment>)> = vec![
+        ("cuts", vec![seg(0.0, 2.0, 1.0), seg(4.0, 6.5, 1.0)]),
+        ("0.25x", vec![seg(1.0, 2.0, 0.25)]),
+        ("0.5x", vec![seg(1.0, 3.0, 0.5)]),
+        ("2x", vec![seg(0.0, 4.0, 2.0)]),
+        ("4x", vec![seg(0.0, 8.0, 4.0)]),
+        ("mixed", vec![seg(0.0, 1.0, 1.0), seg(2.0, 4.0, 2.0), seg(5.0, 6.0, 0.5), seg(7.0, 11.0, 4.0)]),
+    ];
+    for (name, segments) in cases {
+        let p = project(&src, segments, vec![]);
+        let expected = super::model::total_length(&p.segments);
+        let r = export(&src, &p, cpu());
+        let frames = frame_means(r.path()).len();
+        let want = (expected * 60.0).round() as usize;
+        assert!(frames.abs_diff(want) <= 1, "{name}: {frames} frames, want {want}");
+        for a in 0..3 {
+            let secs = samples(r.path(), a).len() as f64 / 48_000.0;
+            assert!((secs - expected).abs() < 1.0 / 60.0 + 0.025, "{name}: audio {a} {secs} s, want {expected}");
+        }
+        let p = facts(r.path());
+        assert_eq!(p.video, Some((1280, 720, probe::Fps { num: 60, den: 1 })), "{name}");
+        println!("{name}: {frames} frames, expected {expected} s");
+    }
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn cuts_are_frame_accurate() {
+    let src = source(&spec(1280, 720, 60, 6.0, beeping(), 1));
+    // Flashes are source frames 0, 60, 120, ...
+    assert_eq!(flashes(&src.clip.path)[..4], [0, 60, 120, 180]);
+    let r = export(&src, &project(&src, vec![seg(1.0, 1.5, 1.0), seg(3.0, 3.5, 1.0)], vec![]), cpu());
+    assert_eq!(frame_means(r.path()).len(), 60);
+    assert_eq!(flashes(r.path()), vec![0, 30]);
+    // A cut one frame later misses the flash; one frame earlier keeps one frame before it.
+    let r = export(&src, &project(&src, vec![seg(1.0 + 1.0 / 60.0, 1.5, 1.0)], vec![]), cpu());
+    assert_eq!(flashes(r.path()), Vec::<usize>::new());
+    let r = export(&src, &project(&src, vec![seg(2.0 - 1.0 / 60.0, 2.5, 1.0)], vec![]), cpu());
+    let means = frame_means(r.path());
+    let fl: Vec<usize> = (0..means.len()).filter(|&i| means[i] > 200.0).collect();
+    assert_eq!(flashes(r.path()), vec![1], "{} frames, white {fl:?}, src {:?}", means.len(), flashes(&src.clip.path));
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn audio_follows_speed_in_sync_with_pitch_kept() {
+    let src = source(&spec(1280, 720, 60, 10.0, beeping(), 5));
+    for (speed, segment, beep_len) in [(2.0, seg(2.0, 6.0, 2.0), 0.02), (0.5, seg(2.0, 4.0, 0.5), 0.08), (0.25, seg(2.0, 3.0, 0.25), 0.15), (4.0, seg(0.0, 8.0, 4.0), 0.0)] {
+        let r = export(&src, &project(&src, vec![segment], vec![]), cpu());
+        let mic = samples(r.path(), 1);
+        let beeps = onsets(&mic);
+        let flash_times: Vec<f64> = flashes(r.path()).iter().map(|&n| n as f64 / 60.0).collect();
+        println!("{speed}x: beeps {beeps:?} flashes {flash_times:?}");
+        assert_eq!(beeps.len(), flash_times.len(), "{speed}x: beeps {beeps:?} flashes {flash_times:?}");
+        // A beep lasts 50 ms of source time: its centre is 25 ms / speed after its flash.
+        // (atempo smears onsets, so the centre is the fair measure of sync.)
+        for (b, f) in beeps.iter().zip(&flash_times) {
+            let c = centre(&mic, (b - 0.01).max(0.0), 0.05 / speed + 0.04);
+            let want = f + 0.025 / speed;
+            assert!((c - want).abs() < 0.02, "{speed}x: beep centre at {c}, want {want}");
+        }
+        if beep_len > 0.0 {
+            let hz = frequency(&mic, beeps[0], beep_len);
+            assert!((hz - 1000.0).abs() < 60.0, "{speed}x: pitch {hz} Hz");
+        }
+        println!("{speed}x: beeps {beeps:?}");
+    }
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn tracks_gains_mix_titles_and_layout() {
+    let tracks = vec![tone("Game", 300.0, 0.1), tone("Microphone", 500.0, 0.2), tone("Voice chat", 700.0, 0.1)];
+    let src = source(&spec(1920, 1080, 60, 4.0, tracks, 0));
+    let mut p = project(&src, vec![seg(0.0, 4.0, 1.0)], vec![]);
+    p.audio = vec![track(1, true, 6.0), track(2, false, 0.0), track(3, true, -12.0)];
+    let r = export(&src, &p, cpu());
+    let probed = facts(r.path());
+    assert_eq!(probed.audio_titles, ["Mix", "Game", "Voice chat"]);
+    assert_eq!(probed.video, Some((1920, 1080, probe::Fps { num: 60, den: 1 })));
+    let inner = |x: Vec<f32>| x[4800..x.len() - 4800].to_vec();
+    let src_game = inner(samples(&src.clip.path, 1));
+    let src_voice = inner(samples(&src.clip.path, 3));
+    let (mix, game, voice) = (inner(samples(r.path(), 0)), inner(samples(r.path(), 1)), inner(samples(r.path(), 2)));
+    let g = rms_db(&game) - rms_db(&src_game);
+    let v = rms_db(&voice) - rms_db(&src_voice);
+    assert!((g - 6.0).abs() < 0.5, "+6 dB measured {g}");
+    assert!((v + 12.0).abs() < 0.5, "-12 dB measured {v}");
+    let n = mix.len().min(game.len()).min(voice.len());
+    let residual: Vec<f32> = (0..n).map(|i| mix[i] - game[i] - voice[i]).collect();
+    let rel = rms_db(&residual) - rms_db(&mix[..n]);
+    assert!(rel < -25.0, "mix differs from the sum of its tracks by {rel} dB");
+    println!("gains {g:.2} / {v:.2} dB, mix residual {rel:.1} dB");
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn a_720p30_clip_keeps_its_size_and_rate() {
+    let src = source(&spec(1280, 720, 30, 5.0, vec![tone("Game", 440.0, 0.2)], 1));
+    let r = export(&src, &project(&src, vec![seg(1.0, 4.0, 2.0)], vec![]), cpu());
+    let probed = facts(r.path());
+    assert_eq!(probed.video, Some((1280, 720, probe::Fps { num: 30, den: 1 })));
+    assert_eq!(frame_means(r.path()).len(), 45);
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn a_static_zoom_crops_the_middle() {
+    let src = source(&spec(1280, 720, 60, 3.0, vec![], 0));
+    let r = export(&src, &project(&src, vec![seg(0.0, 2.0, 1.0)], vec![key(0.0, 2.0, 0.5, 0.5)]), cpu());
+    let out = frame(r.path(), 60, "");
+    let centre = frame(&src.clip.path, 60, "crop=640:360:320:180,scale=1280:720");
+    let corner = frame(&src.clip.path, 60, "crop=640:360:0:0,scale=1280:720");
+    let (good, bad) = (psnr(&out, &centre), psnr(&out, &corner));
+    println!("static zoom PSNR: centre {good:.1} dB, corner {bad:.1} dB");
+    assert!(good > 25.0 && good > bad + 8.0);
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn a_keyframed_zoom_after_a_speed_change_interpolates_in_source_time() {
+    let src = source(&spec(1280, 720, 60, 5.0, vec![], 0));
+    // Source 1 s: 1x; 3 s: 3x at (0.25, 0.75). At source 2 s: 2x at (0.375, 0.625), i.e. a
+    // 640x360 crop at (160, 270). Source 2 s plays at timeline 1 + 1/2 = 1.5 s (frame 90).
+    let p = project(
+        &src,
+        vec![seg(0.0, 1.0, 1.0), seg(1.0, 4.0, 2.0)],
+        vec![key(1.0, 1.0, 0.5, 0.5), key(3.0, 3.0, 0.25, 0.75)],
+    );
+    let r = export(&src, &p, cpu());
+    let out = frame(r.path(), 90, "");
+    // The same source frame zoomed statically to the view the model gives at source 2 s,
+    // and at the source time a timeline-time mistake would use (1.5 s).
+    let view = |t: f64| {
+        let v = super::model::zoom_at(&p.zoom, t);
+        format!(
+            "zoompan=z='{}':x='({})*iw-iw/zoom/2':y='({})*ih-ih/zoom/2':d=1:s=1280x720:fps=60",
+            v.scale, v.cx, v.cy
+        )
+    };
+    let right = frame(&src.clip.path, 120, &view(2.0));
+    let timeline = frame(&src.clip.path, 120, &view(1.5));
+    let near = frame(&src.clip.path, 120, &view(2.0 + 1.0 / 60.0));
+    let (good, bad, close) = (psnr(&out, &right), psnr(&out, &timeline), psnr(&out, &near));
+    println!("keyframed zoom PSNR: source-time {good:.1} dB, one frame later {close:.1} dB, timeline-time {bad:.1} dB");
+    assert!(good > 35.0 && good > close && good > bad + 10.0);
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn a_clip_without_audio_exports_video_only() {
+    let src = source(&spec(1280, 720, 60, 4.0, vec![], 1));
+    let r = export(&src, &project(&src, vec![seg(1.0, 3.0, 1.0)], vec![]), cpu());
+    assert!(facts(r.path()).audio_titles.is_empty());
+    assert_eq!(frame_means(r.path()).len(), 120);
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn very_short_results() {
+    let src = source(&spec(1280, 720, 60, 3.0, beeping(), 1));
+    let r = export(&src, &project(&src, vec![seg(1.0, 1.2, 1.0)], vec![]), cpu());
+    assert_eq!(frame_means(r.path()).len(), 12);
+    let r = export(&src, &project(&src, vec![seg(1.0, 1.4, 4.0)], vec![]), cpu());
+    assert_eq!(frame_means(r.path()).len(), 6);
+    let err = try_export(&src, &project(&src, vec![seg(1.0, 1.1, 4.0)], vec![]), cpu()).unwrap_err();
+    assert!(err.to_string().contains("shorter than"), "{err}");
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn odd_sizes_become_even() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Odd").join("odd.mp4");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    run(&["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1281x721:r=30:d=3", "-c:v", "mpeg4", "-q:v", "3", &path.to_string_lossy()]);
+    let src = Source {
+        clip: Clip { path, tracks: vec![], ..source_stub() },
+        dir,
+    };
+    let r = export(&src, &project(&src, vec![seg(0.5, 2.5, 1.0)], vec![]), cpu());
+    assert_eq!(facts(r.path()).video.map(|v| (v.0, v.1)), Some((1280, 720)));
+}
+
+fn source_stub() -> Clip {
+    Clip {
+        id: 1,
+        path: PathBuf::new(),
+        game_id: "folder:odd".into(),
+        game_name: "Odd".into(),
+        name: "odd".into(),
+        created_at: 0,
+        duration_ms: 3000,
+        size_bytes: 0,
+        thumbnail_path: None,
+        tags: vec![],
+        tracks: vec![],
+    }
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn an_encoder_that_does_not_open_falls_back_to_the_cpu() {
+    // On a machine without Intel graphics QSV fails to open; elsewhere it simply works.
+    let src = source(&spec(1280, 720, 60, 3.0, beeping(), 1));
+    let qsv = EncoderChoice { encoder: VideoEncoder::Qsv, ..cpu() };
+    let r = export(&src, &project(&src, vec![seg(0.0, 2.0, 2.0)], vec![]), qsv);
+    assert_eq!(frame_means(r.path()).len(), 60);
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn cancel_stops_ffmpeg_and_removes_the_temp_file() {
+    let src = source(&spec(1920, 1080, 60, 30.0, beeping(), 0));
+    let p = project(&src, vec![seg(0.0, 30.0, 0.25)], vec![]);
+    let cancel = AtomicBool::new(false);
+    let started = Instant::now();
+    let folder = src.clip.path.parent().unwrap().to_path_buf();
+    let result = std::thread::scope(|s| {
+        let job = s.spawn(|| {
+            render(
+                RenderJob { ffmpeg: &ffmpeg(), clip: &src.clip, project: &p, encoder: cpu(), work_dir: &src.dir.path().join("work"), cancel: &cancel },
+                &mut |_, _| {},
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        job.join().unwrap()
+    });
+    assert!(started.elapsed().as_secs() < 10);
+    assert_eq!(result.unwrap_err().to_string(), format!("invalid input: {CANCELLED_MESSAGE}"));
+    let left: Vec<_> = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(left.len(), 1, "only the clip is left: {left:?}");
+}
+
+/// Export speed (x real time) at 1080p60 with NVENC and with the CPU encoder. Prints only.
+#[test]
+#[ignore = "benchmark: runs the bundled ffmpeg with NVENC and the CPU encoder"]
+fn bench_export_speed() {
+    let src = source(&spec(1920, 1080, 60, 60.0, vec![tone("Game", 300.0, 0.2), beep("Microphone", 1000.0, 0.4)], 0));
+    let mut p = project(&src, vec![seg(0.0, 30.0, 1.0), seg(32.0, 60.0, 1.0)], vec![]);
+    p.audio[0].gain_db = -3.0;
+    for (name, enc) in [("nvenc", nvenc()), ("cpu", cpu())] {
+        let started = Instant::now();
+        let r = export(&src, &p, enc.clone());
+        let secs = started.elapsed().as_secs_f64();
+        println!("{name}: 58 s of 1080p60 in {secs:.1} s = {:.1}x real time", 58.0 / secs);
+        drop(r);
+        let mut z = p.clone();
+        z.zoom = vec![key(0.0, 1.0, 0.5, 0.5), key(60.0, 2.0, 0.3, 0.4)];
+        let started = Instant::now();
+        let _r = export(&src, &z, enc);
+        let secs = started.elapsed().as_secs_f64();
+        println!("{name} with zoom: {secs:.1} s = {:.1}x real time", 58.0 / secs);
+    }
+}

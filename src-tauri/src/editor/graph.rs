@@ -3,19 +3,26 @@
 //!
 //! Pipeline (one input, one filter graph, re-encoded so every cut is frame-accurate):
 //! - video: `fps=F` (a constant frame grid, so a cut picks whole frames and the zoom's
-//!   input time is exact), then per segment `trim` on half-frame bounds, the zoom (only
-//!   where it zooms in), `settb=AVTB,setpts=(PTS-STARTPTS)/speed`; `concat`; `fps=F` again
-//!   (speed changes thin out or spread frames), `format=nv12`;
+//!   input time is exact), then per segment `trim` by frame number (`start_pts`/`end_pts`
+//!   in the 1/F time base), the zoom (only where it zooms in), `settb=1/(1000F)` and
+//!   `setpts=PTS/speed` (fine enough that the speed's timestamps are exact); `concat`; the
+//!   same time base again; `fps=F:round=up` (speed changes thin out or repeat frames:
+//!   output frame k shows source frame floor(k*speed)), `format=nv12`;
 //! - audio: per included track `aresample=async=1:first_pts=0` (the track starts at clip
 //!   time 0, gaps filled), per segment `atrim` on the same frame-snapped bounds,
-//!   `asetpts=PTS-STARTPTS` and an `atempo` chain (pitch kept); `concat`; the track's gain;
-//!   the Mix from the included tracks with the recorder's recipe (`amix normalize=0` and
-//!   `alimiter`, a single track copied with `anull`).
+//!   `asetpts=PTS-STARTPTS`, an `atempo` chain (pitch kept) and `apad`+`atrim` to the
+//!   segment's exact video length; `concat`; the track's gain; the Mix from the included
+//!   tracks with the recorder's recipe (`amix normalize=0` and `alimiter`, a single track
+//!   copied with `anull`).
 //!
-//! The zoom is `zoompan` with one output frame per input frame, placed after `trim` and
-//! before `setpts`, where its input time `it` is still SOURCE time: the keyframes (source
-//! time) become piecewise-linear expressions of `it` directly, whatever the speed. zoompan
-//! numbers its output frames from 0, which the following `setpts` expects.
+//! The zoom is `zoompan` with one output frame per input frame, in SOURCE time: after
+//! `trim` the segment's timestamps are reset (`setpts=PTS-STARTPTS`, see below), so
+//! zoompan's input time `it` is source time minus the segment's first frame time `s0`, on
+//! the source frame grid whatever the speed; the keyframes (source time) become
+//! piecewise-linear expressions of `it` with their times shifted by `s0`. The speed is
+//! applied after it. The reset matters: zoompan numbers its output
+//! frames from 0 but passes its input's end time on, and the two must agree for `concat`
+//! to see the right segment length (measured: without it a zoomed segment came out longer).
 
 use std::path::Path;
 
@@ -125,26 +132,29 @@ pub fn build(
     let mut chains: Vec<String> = Vec::new();
 
     // Video source: a constant frame grid (and even size), split per segment.
+    let tb = format!("{}/{}", fps.den, u64::from(fps.num) * 1000);
     let mut base = format!("[0:v:0]fps={}", fps.arg());
     if (w, h) != (facts.width, facts.height) {
         base.push_str(&format!(",crop={w}:{h}:0:0"));
     }
     chains.push(split(&base, "split", "v", n));
     for (i, c) in cuts.iter().enumerate() {
+        // After `fps`, timestamps count frames exactly (time base 1/F): cut by frame number.
         let mut chain = format!("[v{i}]trim=");
         if c.first > 0 {
-            chain.push_str(&format!("start={}:", num((c.first as f64 - 0.5) / f)));
+            chain.push_str(&format!("start_pts={}:", c.first));
         }
-        chain.push_str(&format!("end={}", num((c.end as f64 - 0.5) / f)));
+        chain.push_str(&format!("end_pts={}", c.end));
         let (s0, s1) = (c.first as f64 / f, c.end as f64 / f);
+        // Timestamps from 0 (zoompan numbers its output frames from 0 but passes its
+        // input's end time on: the two must agree for `concat` to see the right length),
+        // then a time base 1000x finer than a frame, where `PTS/speed` is exact or nearly.
+        chain.push_str(",setpts=PTS-STARTPTS");
         if let Some(zoom) = zoompan(&project.zoom, s0, s1, w, h, fps) {
             chain.push(',');
             chain.push_str(&zoom);
         }
-        chain.push_str(&format!(
-            ",settb=AVTB,setpts=(PTS-STARTPTS)/{}[sv{i}]",
-            num(c.speed)
-        ));
+        chain.push_str(&format!(",settb={tb},setpts=PTS/{}[sv{i}]", num(c.speed)));
         chains.push(chain);
     }
 
@@ -161,7 +171,9 @@ pub fn build(
             for factor in atempo_chain(c.speed) {
                 chain.push_str(&format!(",atempo={}", num(factor)));
             }
-            chain.push_str(&format!("[sa{i}_{k}]"));
+            // Exactly as long as the segment's video (atempo can end a little short).
+            let len = num((c.end - c.first) as f64 / f / c.speed);
+            chain.push_str(&format!(",apad=whole_dur={len},atrim=end={len}[sa{i}_{k}]"));
             chains.push(chain);
         }
     }
@@ -179,7 +191,11 @@ pub fn build(
         concat.push_str(&format!("[c{k}]"));
     }
     chains.push(concat);
-    chains.push(format!("[vc]fps={},format=nv12[vout]", fps.arg()));
+    // `round=up`: output frame k shows the segment's source frame floor(k * speed), the
+    // frame on screen at that moment (measured exact for 0.25..4, also 1.5, 0.3, 3.7).
+    // concat with audio hands video on in microseconds: back to the exact time base first,
+    // or a frame 1 us late lands a slot late (measured: a cut's second frame went missing).
+    chains.push(format!("[vc]settb={tb},fps={}:round=up,format=nv12[vout]", fps.arg()));
 
     // Gains, the separate tracks and the Mix.
     if !tracks.is_empty() {
@@ -322,8 +338,9 @@ fn zoompan(keys: &[ZoomKeyframe], s0: f64, s1: f64, w: u32, h: u32, fps: Fps) ->
     if zooms.fold(MIN_SCALE, f64::max) <= MIN_SCALE + 1e-9 {
         return None;
     }
+    // zoompan's `it` counts from the segment's first frame, at source time `s0`.
     let curve = |value: fn(&ZoomKeyframe) -> f64| {
-        piecewise(&used.iter().map(|k| (k.t, value(k))).collect::<Vec<_>>())
+        piecewise(&used.iter().map(|k| (k.t - s0, value(k))).collect::<Vec<_>>())
     };
     let z = curve(|k| k.scale);
     let x = format!("max(0,min(iw-iw/zoom,({})*iw-iw/zoom/2))", curve(|k| k.cx));
@@ -350,7 +367,12 @@ fn piecewise(points: &[(f64, f64)]) -> String {
         let piece = if (v1 - v0).abs() < 1e-12 {
             num(v0)
         } else {
-            format!("{}+({})*(it-{})/{}", num(v0), num(v1 - v0), num(t0), num(t1 - t0))
+            let since = if t0 < 0.0 {
+                format!("it+{}", num(-t0))
+            } else {
+                format!("it-{}", num(t0))
+            };
+            format!("{}+({})*({since})/{}", num(v0), num(v1 - v0), num(t1 - t0))
         };
         expr = format!("if(lt(it,{}),{piece},{expr})", num(t1));
     }
@@ -430,16 +452,16 @@ mod tests {
         let cmd = build_for(&representative(), &facts(1920, 1080));
         let expected = [
             "[0:v:0]fps=60,split=2[v0][v1]",
-            "[v0]trim=end=1.991667,settb=AVTB,setpts=(PTS-STARTPTS)/1[sv0]",
-            "[v1]trim=start=2.991667:end=4.991667,settb=AVTB,setpts=(PTS-STARTPTS)/2[sv1]",
+            "[v0]trim=end_pts=120,setpts=PTS-STARTPTS,settb=1/60000,setpts=PTS/1[sv0]",
+            "[v1]trim=start_pts=180:end_pts=300,setpts=PTS-STARTPTS,settb=1/60000,setpts=PTS/2[sv1]",
             "[0:a:1]aresample=async=1:first_pts=0,asplit=2[a0_0][a0_1]",
-            "[a0_0]atrim=start=0:end=2,asetpts=PTS-STARTPTS[sa0_0]",
-            "[a0_1]atrim=start=3:end=5,asetpts=PTS-STARTPTS,atempo=2[sa1_0]",
+            "[a0_0]atrim=start=0:end=2,asetpts=PTS-STARTPTS,apad=whole_dur=2,atrim=end=2[sa0_0]",
+            "[a0_1]atrim=start=3:end=5,asetpts=PTS-STARTPTS,atempo=2,apad=whole_dur=1,atrim=end=1[sa1_0]",
             "[0:a:2]aresample=async=1:first_pts=0,asplit=2[a1_0][a1_1]",
-            "[a1_0]atrim=start=0:end=2,asetpts=PTS-STARTPTS[sa0_1]",
-            "[a1_1]atrim=start=3:end=5,asetpts=PTS-STARTPTS,atempo=2[sa1_1]",
+            "[a1_0]atrim=start=0:end=2,asetpts=PTS-STARTPTS,apad=whole_dur=2,atrim=end=2[sa0_1]",
+            "[a1_1]atrim=start=3:end=5,asetpts=PTS-STARTPTS,atempo=2,apad=whole_dur=1,atrim=end=1[sa1_1]",
             "[sv0][sa0_0][sa0_1][sv1][sa1_0][sa1_1]concat=n=2:v=1:a=2[vc][c0][c1]",
-            "[vc]fps=60,format=nv12[vout]",
+            "[vc]settb=1/60000,fps=60:round=up,format=nv12[vout]",
             "[c0]asplit=2[m0][t0]",
             "[c1]volume=-6dB,asplit=2[m1][t1]",
             "[m0][m1]amix=inputs=2:normalize=0:duration=longest,alimiter=limit=0.97:level=0:latency=1[mix]",
@@ -522,10 +544,10 @@ mod tests {
         f.tracks.truncate(1);
         let cmd = build_for(&p, &f);
         assert!(cmd.graph.starts_with(
-            "[0:v:0]fps=60[v0];\n[v0]trim=start=0.991667:end=3.991667,settb=AVTB,setpts=(PTS-STARTPTS)/0.25[sv0]"
+            "[0:v:0]fps=60[v0];\n[v0]trim=start_pts=60:end_pts=240,setpts=PTS-STARTPTS,settb=1/60000,setpts=PTS/0.25[sv0]"
         ), "{}", cmd.graph);
         assert!(cmd.graph.contains(
-            "[0:a:1]aresample=async=1:first_pts=0[a0_0];\n[a0_0]atrim=start=1:end=4,asetpts=PTS-STARTPTS,atempo=0.5,atempo=0.5[sa0_0]"
+            "[0:a:1]aresample=async=1:first_pts=0[a0_0];\n[a0_0]atrim=start=1:end=4,asetpts=PTS-STARTPTS,atempo=0.5,atempo=0.5,apad=whole_dur=12,atrim=end=12[sa0_0]"
         ));
         assert_eq!(cmd.expected_s, 12.0);
     }
@@ -551,7 +573,7 @@ mod tests {
         // 1.004 s and 2.009 s at 60 fps: frames 60..121 (1.0 s to 2.0167 s).
         let p = project(vec![seg(1.004, 2.009, 1.0)]);
         let cmd = build_for(&p, &facts(1920, 1080));
-        assert!(cmd.graph.contains("trim=start=0.991667:end=2.008333"));
+        assert!(cmd.graph.contains("trim=start_pts=60:end_pts=121"));
         assert!(cmd.graph.contains("atrim=start=1:end=2.016667"));
         assert!((cmd.expected_s - 61.0 / 60.0).abs() < 1e-12);
         // NTSC rate.
@@ -586,9 +608,9 @@ mod tests {
         f.tracks.clear();
         let g = build_for(&p, &f).graph;
         assert!(g.contains(
-            "[v0]trim=end=1.991667,zoompan=z='2':x='max(0,min(iw-iw/zoom,(0.5)*iw-iw/zoom/2))':\
-             y='max(0,min(ih-ih/zoom,(0.5)*ih-ih/zoom/2))':d=1:s=1920x1080:fps=60,settb=AVTB,\
-             setpts=(PTS-STARTPTS)/1[sv0]"
+            "[v0]trim=end_pts=120,setpts=PTS-STARTPTS,zoompan=z='2':x='max(0,min(iw-iw/zoom,(0.5)*iw-iw/zoom/2))':\
+             y='max(0,min(ih-ih/zoom,(0.5)*ih-ih/zoom/2))':d=1:s=1920x1080:fps=60,settb=1/60000,\
+             setpts=PTS/1[sv0]"
         ), "{g}");
     }
 
@@ -610,11 +632,12 @@ mod tests {
             "zoompan=z='if(lt(it,1),1,if(lt(it,3),1+(1)*(it-1)/2,2))'"
         ), "{g}");
         assert!(g.contains("(if(lt(it,1),0.5,if(lt(it,3),0.5+(-0.25)*(it-1)/2,0.25)))*iw"));
-        // Segment 1 (6..10 s at 2x) uses 3 s, 7 s and 20 s, still in source time.
+        // Segment 1 (6..10 s at 2x) uses 3 s, 7 s and 20 s, in source time relative to 6 s.
         assert!(g.contains(
-            "zoompan=z='if(lt(it,3),2,if(lt(it,7),2+(1)*(it-3)/4,if(lt(it,20),3+(-2)*(it-7)/13,1)))'"
+            "zoompan=z='if(lt(it,-3),2,if(lt(it,1),2+(1)*(it+3)/4,if(lt(it,14),3+(-2)*(it-1)/13,1)))'"
         ), "{g}");
-        assert!(g.contains("setpts=(PTS-STARTPTS)/2[sv1]"));
+        assert!(g.contains("[v1]trim=start_pts=360:end_pts=600,setpts=PTS-STARTPTS,zoompan="));
+        assert!(g.contains("setpts=PTS/2[sv1]"));
     }
 
     #[test]

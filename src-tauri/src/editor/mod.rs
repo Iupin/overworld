@@ -8,3 +8,5 @@ pub mod progress;
 pub mod run;
 #[cfg(test)]
 pub(crate) mod samples;
+#[cfg(test)]
+mod export_tests;

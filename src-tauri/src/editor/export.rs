@@ -61,6 +61,13 @@ pub struct Rendered {
     pub tracks: Vec<OutputTrack>,
 }
 
+impl Rendered {
+    /// The rendered temporary file (deleted when this is dropped unfinished).
+    pub fn path(&self) -> &Path {
+        self.temp.path()
+    }
+}
+
 /// What a render needs.
 pub struct RenderJob<'a> {
     pub ffmpeg: &'a Path,
@@ -105,9 +112,12 @@ pub fn render(job: RenderJob, on_progress: &mut dyn FnMut(f64, Option<f64>)) -> 
     std::fs::write(graph_file.path(), &cmd.graph)?;
     let started = Instant::now();
     let expected = cmd.expected_s;
+    let mut best = 0.0_f64;
     let mut report = |s: super::progress::Snapshot| {
-        let f = if s.end { 1.0 } else { fraction(s.out_time_s, expected) };
-        on_progress(f, eta_s(started.elapsed(), f));
+        // Never backwards (a hardware attempt that fails may have reported some), and 1
+        // only once the result is verified (a failed run also ends with `end`).
+        best = best.max(fraction(s.out_time_s, expected).min(0.999));
+        on_progress(best, eta_s(started.elapsed(), best));
     };
     let mut end = run::run(job.ffmpeg, &cmd.args, job.cancel, &mut report)?;
     if let RunEnd::Failed { message, frames: 0 } = &end {
@@ -135,6 +145,7 @@ pub fn render(job: RenderJob, on_progress: &mut dyn FnMut(f64, Option<f64>)) -> 
         }
     }
     let duration_ms = verify(job.ffmpeg, temp.path(), &cmd, facts.fps.as_f64())?;
+    on_progress(1.0, Some(0.0));
     Ok(Rendered {
         temp,
         original: job.clip.clone(),
