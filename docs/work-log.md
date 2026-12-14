@@ -824,3 +824,32 @@ gain).
   `3a08a0f8c227e6fc909ce3adf1640b7c154a72ef1795586d6a8be7738aa90295`; `latest.json` 5,860
   bytes, `851dc450a970e896237295b597f062052fbd0b5f981ebac45efcefd19c360e3e`. Unpacked: no
   `ffmpeg.exe`. Signature verified. Nothing installed, published or pushed.
+
+## 2026-12-14 — Mouse-button save hotkey; release 1.0.1 built (on `shell`)
+
+- **Owner report:** thumb buttons were not detected as the save hotkey. The field only listened
+  to keys and the hotkey was only registered with `RegisterHotKey`, which has no mouse buttons.
+- **Now:** `Mouse4`, `Mouse5`, `MouseMiddle`, alone or with modifiers. Watched by a `WH_MOUSE_LL`
+  hook on its own thread in Overworld's process (`src-tauri/src/mouse_hotkey.rs`), installed only
+  while needed, renewed every 15 s, removed on exit and before an update install; the callback
+  only decides and posts, and always passes the event on. One path from "hotkey fired" for both
+  mechanisms (`hotkey::fired`). Switching key↔mouse starts the new mechanism before stopping the
+  old; suspend/resume and the epoch protection cover the hook. A refused hook keeps the setting
+  and is reported (`hotkey_status`, Settings alert, notification at start-up/setup).
+- **Field:** records thumb/middle buttons with modifiers, refuses left/right with a hint, friendly
+  labels and announcements, vendor-software note while recording; thumb buttons never navigate
+  the webview anywhere in the window.
+- **Tests:** `cargo test --lib` 813 passed (86 ignored); `npm test` 745 passed (1 skipped);
+  `npx tsc --noEmit` and `cargo clippy --all-targets` clean. The ignored
+  `real_hook_reports_one_synthetic_thumb_button_press` was run once with no game running: the
+  real hook reported exactly one synthetic Mouse4 press (sent into the test's own topmost window
+  under the pointer) and its thread ended cleanly.
+- **Not run:** the debug-app end-to-end (the installed `overworld.exe` was running the whole
+  time, so no debug instance was launched and nothing was stopped). Real games, elevated games,
+  vendor mouse software: for the owner (manual checklist H2-H5).
+- **1.0.1 built** per the checklist (no dependency changes; the notices file only got the new
+  lock hashes): installer 7,028,725 bytes, SHA-256
+  `817d2ae82c03686c5e7208d48de001502f94167df51b8db9db8d6ff9a9c659e8`; `.sig` 440 bytes,
+  `9f5df7fb217f5cda7e40fa601c1bad50243cfe0b20e1121680a6483243711f97`; `latest.json` 2,280
+  bytes, `245b51f8f357600f3afd5890c9afec70129b14fd89fe0e9747a66f4786baead7`. "Signature
+  verified." Nothing installed, published, tagged or pushed.
