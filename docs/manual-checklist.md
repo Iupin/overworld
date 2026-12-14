@@ -275,6 +275,21 @@ were unchanged before and after).
 | M12 | Import; then look at where the edits went | Each edit is under its game (artwork for matched games), with Medal's title or "<Game> date time"; one whose game cannot be told goes under **Medal edits** without artwork; edits carry "Imported from Medal"; the summary has the edits line "(… imported)" and the numbers add up to the headline's total | NOT RUN — for the owner (unit tests) |
 | M13 | Compare Medal's `Edits` folder (names, sizes, dates) before and after, then import again | Nothing in `Edits` changed; the second import brings in no edit again | NOT RUN in the app — read-only check of the backend done by the agent (with an empty `Edits`) |
 
+## Clip loudness (2026-12-14)
+
+Settings → Audio → **Normalise clip loudness** is on by default. The implementer's FFmpeg tests
+on synthetic clips are in `docs/decisions.md` ("Clip loudness normalisation").
+
+| # | Step | Expected | Result |
+|---|------|----------|--------|
+| L1 | In a game, save a clip and watch the in-game card and the save sound; then open the library | The sound and the "Clip saved" card come exactly as before (no delay). A few seconds later the clip's player shows **Loudness** `−x LUFS → −23.0 LUFS` (or `no change needed`). Log: nothing about loudness unless it waited or failed | NOT RUN — for the owner (needs a game). Save path not blocked: proven by the Rust test `a_save_during_a_running_job_is_as_fast_as_without_one` |
+| L2 | Save clips in a quiet game and a loud game; play them one after another; compare with a Medal clip of the same games | They sound about equally loud, and like the Medal clips; the loud game is not distorted | NOT RUN — for the owner |
+| L3 | Save two clips quickly one after another (hotkey twice within a few seconds) during a game | Both save normally; recording never stops; both end up normalised | NOT RUN — for the owner |
+| L4 | Save a clip, open it in the player at once | The player shows `Waiting to normalise` (the clip waits while open); pressing **Normalise** shows "Normalising loudness…" over the frame, then plays the normalised clip. Closing the player instead lets it run in the background | NOT RUN — for the owner (UI tests cover the states) |
+| L5 | Open a clip from before this version: player **Normalise**; another: clip menu → **Normalise loudness**; an imported Medal clip: the same | Each ends normalised; the card shows "Normalising…" meanwhile; with the clip open in another program (e.g. a video player) it waits and is done once that program closes | NOT RUN — for the owner |
+| L6 | Turn the setting off, save a clip; switch a track off and on in the player; export from the Editor | Off: the clip shows `Not normalised`, and the remix and export are written as before. On: the switched mix and the export are normalised (`→ −23.0 LUFS`) | NOT RUN — for the owner (remix and export are covered by ignored FFmpeg tests) |
+| L7 | Quit Overworld from the tray right after a save (within a second or two) | It quits at once; the clip plays and is complete (as saved); at the next start no `.overworld-loudness-…` file is left in the game's folder | NOT RUN — for the owner (start-up sweep unit-tested) |
+
 ## Platform and hardware
 
 | # | Step | Expected | Result |

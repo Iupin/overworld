@@ -2932,6 +2932,102 @@ Review fixes (review of 50d8924) folded in below.
   on the real clip names (same naming) and on Medal's one list entry for an edit (counts in
   the implementer report).
 
+## Clip loudness normalisation (2026-12-14)
+
+**Decision (the owner's, design `docs/superpowers/specs/2026-12-14-audio-loudness-design.md`
+sections B and C; target −23 LUFS by the owner, not the −16 of the research).** Each saved
+clip's mix is brought to −23 LUFS integrated with one gain, in the background after the save.
+
+### How it is built
+
+- **Rule (`loudness::plan`).** `ebur128=peak=true` over the mix as it is (a:0) gives the
+  integrated loudness I and the true peak TP. Gain g = min(−23 − I, +15). Nothing is written
+  when I < −45 LUFS (near silence) or |g| ≤ 0.5 LU. A boost is capped so that TP + g ≤ +5 dBTP
+  (at most 6 dB of limiting); if TP + g > −1 dBTP a limiter is added after the gain
+  (`alimiter=limit=0.841395:level=0:attack=5:release=50:latency=1`, i.e. −1.5 dBFS sample
+  peak, leaving room for AAC's overshoot; measured on the clipping-prone clip: −1.5 dBTP
+  after encoding). `latency=1` keeps
+  the mix in time with the video (measured: beep onsets identical to the source track).
+- **Writing.** The mix is rebuilt from the clip's own source tracks with the recorder's mix
+  recipe (`mix_chain`: `amix … normalize=0`, safety `alimiter` 0.97) plus `volume=G dB` and the
+  limiter, then AAC 192k as recorded; `-c:v copy` and `-c:a copy` for the source tracks,
+  `-map_metadata 0`, titles and default disposition as written by the recorder,
+  `+faststart`. Rebuilding from the sources (rather than re-encoding the old mix) avoids a
+  second AAC generation; it is the same graph the remix uses, so the result equals "the mix
+  as recorded, times g". Imported (single-track) clips have that track re-encoded with
+  `anull` + gain instead, with their own title and file metadata kept.
+- **Checks before the replace.** The result is probed (video present, the same audio titles in
+  the same order, length within 0.25 s) and measured again; if it is more than 6 LU from what
+  the rule expected, it is thrown away (`[normalise-check] …`, the clip unchanged). Video
+  and source tracks are identical by construction (stream copy; the FFmpeg tests compare the
+  packets' MD5).
+- **Replace.** `trim::replace_file` (flush, creation time kept, `MoveFileExW` with
+  write-through, retries on a sharing violation). Before it, under the library gate: the row
+  must still point at the same file with the same tracks, the file must have the same length
+  and modified time as when the job started, and the clip must not have become busy;
+  otherwise the result is dropped and the job retried later.
+- **Queue (`loudness::queue`).** One worker thread, one job at a time. Saves only push an
+  entry under a short mutex; the worker holds no lock while FFmpeg runs and takes the
+  library gate only for the final check-and-replace (milliseconds). Proven by a test with a
+  real `job::run` whose FFmpeg takes 1.5 s: `add_clip` + `enqueue` take as long while it runs
+  as with an idle queue. FFmpeg for the job runs at below-normal CPU priority, very low I/O
+  priority (`NtSetInformationProcess(ProcessIoPriority)`, tested by reading it back) and low
+  memory priority.
+- **Who waits for whom.** Trim, the track switches, rename, delete and an Editor export
+  `hold_clip` (stops a running job on that clip at once, keeps it from starting, the job
+  runs again after); a clips-folder move `pause`s the whole queue; the clip open in the player
+  or the Editor (`set_open_clip`) waits unless the player let go of its file for the
+  "Normalise" button; a clip open in another program (sharing violation) is `Deferred` and
+  retried after 2 s, 4 s, … up to 5 minutes, never failed. The update install's library gate
+  counts a running job as busy; quitting (and the update install) cancel it and wait at most
+  3 s. A leftover `.overworld-loudness-<pid>-<n>.tmp.mp4` from a crash is removed by the
+  start-up sweep of recorder temporaries; rescans and moves skip such names.
+- **Library.** Schema 3: `loudness_normalised`, `loudness_before`, `loudness_after`. Old
+  databases migrate in place (columns default to "not normalised"). Rescans, renames, moves
+  and trims keep the state (a trim copies the stream, so a normalised clip stays normalised; its
+  loudness may drift a little, accepted by the design). A clip without sound is recorded as
+  normalised with no values ("No sound"), so it is not offered again.
+
+### Choices made here
+
+- **Remix normalises in its own run, not via the queue.** When the setting is on, the
+  track switches measure the new mix (from the sources, before writing) and write it with the
+  gain in one FFmpeg run: one measuring pass more (about a second for a short clip). Through the queue the player, which lets
+  go of the file only for the remix, would hold it again right after, and the job would wait
+  until the player closes: the user would hear the un-normalised mix first and the clip would
+  change again later.
+- **The Editor export normalises in its own run.** After the render and before it is put into
+  the library, the render's mix is normalised (`Rendered::normalise_mix`, cancellable with the
+  export). The edit's tracks all feed its mix with their gains, so rebuilding the mix from them
+  is the Editor's mix times g. The result then arrives normalised (also when replacing the
+  original); a failure of only this step keeps the edit as rendered and logs it.
+- **Imported clips are offered "Normalise".** It fell out of the same path cleanly (one track,
+  `anull` instead of the mix chain); only the mix chain differs. They are not queued at import
+  (the owner asked for the action, not a batch).
+- **Re-found files are "not normalised".** A clip whose row was lost and is found again by a
+  rescan has no marker in the file, so it shows "Not normalised"; normalising it again only
+  measures it (already on target: nothing written).
+- **Failures of background jobs are logged, not shown.** A toast appears only for a
+  normalisation the user asked for from the clip menu (the player shows its own message).
+
+### Measured (synthetic clips, bundled FFmpeg n9.1, this PC)
+
+| Clip | Before | After | Time |
+|---|---|---|---|
+| quiet 3 tracks (one not mixed), 12 s 320×180 | −33.4 LUFS, −22.8 dBTP | −23.0 LUFS, −12.5 dBTP | 1.6 s |
+| loud 2 tracks, 10 s | −2.7 LUFS, −0.2 dBTP | −23.0 LUFS, −20.5 dBTP | 1.5 s |
+| clipping-prone (noise + clicks) | −28.1 LUFS, −4.2 dBTP | −25.0 LUFS, −1.5 dBTP (limited) | 1.5 s |
+| imported single track, 10 s | −34.7 LUFS | −23.0 LUFS | 1.2 s |
+| nearly silent / on target | −66.7 / −23.0 LUFS | unchanged, byte for byte | 0.4 s |
+| 120 s 1080p60, 3 tracks, 304 MB | −28.0 LUFS | −23.0 LUFS | 35 s |
+
+### Deferred / known limits
+
+- No batch "normalise all"; no user-selectable target; separate tracks are not normalised.
+- The 2-minute case is dominated by reading and writing the whole file; a clip saved right
+  after another waits its turn (seconds), which is invisible except in the Player's state.
+- With real games: NOT RUN — owner rows L1–L7 in the manual checklist.
+
 ## The in-game card over full-screen games (2026-12-14)
 
 **Decision (the owner's; reverses "no window of ours over exclusive full screen", see the

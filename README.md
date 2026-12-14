@@ -392,7 +392,42 @@ source off to remove it from the mix; switch it on to put it back. While the mix
 the video keeps its place and size and shows "Updating mix…"; playback continues from the same
 point afterwards. Only the mix track is
 rebuilt. The video and the source tracks are not changed, so you can always change your mind.
-New clips mix every source.
+New clips mix every source. With **Normalise clip loudness** on, the new mix is normalised in
+the same step (see "Clip loudness"); that adds one measuring pass, about a second for a
+short clip.
+
+### Clip loudness
+
+Clips are recorded at the level the game plays at, so a quiet game gives quiet clips and a loud
+one loud clips. With **Normalise clip loudness** on (Settings, Audio; on by default), each saved
+clip's mix is brought to the same loudness in the background, a few seconds after the save:
+
+- The target is **−23 LUFS** integrated loudness (EBU R 128), measured over the whole mix. One
+  gain for the whole clip: the sound's own dynamics are kept, nothing is compressed. A quiet
+  clip is turned up by at most 15 dB; a loud one is turned down as far as needed.
+- A clip within 0.5 LU of the target, or nearly silent (below −45 LUFS), is left as it is.
+- If the gain would push short peaks above −1 dBTP (true peak), a limiter catches only those
+  peaks; such a clip may end up to a few LU below the target.
+- Only the **mix** track is rewritten (AAC 192 kbit/s, as recorded). The video and the separate
+  source tracks are copied bit for bit, so switching tracks off and on later still works. The
+  file keeps its name, its creation time and its place in the library.
+- The save itself is unchanged: the sound, the "Clip saved" card and the clip in the library
+  come as before. Normalising runs afterwards, one clip at a time, with FFmpeg at low CPU, I/O
+  and memory priority. Short test clips took 1 to 2 seconds; a 2-minute 1080p60 clip (300 MB)
+  took about 35 seconds on the development PC, most of it reading and writing the file.
+- A clip open in the player or the Editor waits until it is closed. A clip open in another
+  program (Windows refuses to replace it) is tried again later, with growing pauses. A trim,
+  a track switch, a rename, a delete, an Editor export or a move of the clips folder stops
+  the job on that clip; it is done again afterwards. Quitting stops it: the clip stays as it
+  was saved, and a leftover temporary file (`.overworld-loudness-….tmp.mp4`) is removed at the
+  next start.
+
+The player's details show **Loudness**: before and after (`−31.2 LUFS → −23.0 LUFS`), `no
+change needed`, `Nearly silent`, `No sound`, or `Not normalised` for clips saved before this
+version or with the setting off. A **Normalise** button there, and **Normalise loudness** in a
+clip's menu, normalise one clip on request (also with the setting off). Clips imported from
+Medal have their one audio track normalised the same way. The Editor's exports are normalised
+as part of the export when the setting is on.
 
 ### Trimming a clip
 
@@ -601,6 +636,7 @@ name in that file.
 | Start with Windows (`autostart`) | on | on, off | Starts minimised to the tray. |
 | Save sound (`saveSound`) | on | true, false | A short sound when a clip is saved, a different one when a save fails. Settings, Recording. |
 | In-game card (`ingameNotification`) | on | true, false | While a game runs, a "Clip saved" card over the game instead of a Windows notification. Settings, Recording. |
+| Normalise clip loudness (`normaliseLoudness`) | on | true, false | Brings each saved clip's mix to −23 LUFS in the background, and the mixes written by the track switches and the Editor (see "Clip loudness"). Settings, Audio. |
 | Manually added games (`manualGames`) | none | exe paths | |
 | Ignored executables (`ignoredExes`) | none | exe names | Never treated as games. Stored as the file name only, in lower case, with `.exe` added if missing; a full path you paste is shortened to its file name. |
 | Whole desktop (`desktopCapture`) | off | true, false | Records a whole screen, game or no game (see "Recording the whole desktop"). Switched in the header; applies at once. |
@@ -1018,6 +1054,12 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib recorder:: -- --ignored
 # that tone's own volume-mixer slider and, for a few seconds each, the master volume (read first,
 # restored and checked afterwards, also if the test fails).
 cargo test --manifest-path src-tauri/Cargo.toml --lib audio:: -- --ignored --test-threads=1 --nocapture
+
+# Clip loudness: normalisation of synthetic clips (quiet, loud, nearly silent, on target,
+# clipping-prone, multi-track, imported single-track, remix, A/V sync, a 2-minute 1080p60 clip),
+# each measured again with ebur128 and checked stream by stream (MD5 of the packets)
+cargo test --manifest-path src-tauri/Cargo.toml --lib loudness::ffmpeg_tests -- --ignored --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml --lib editor::export_tests::the_export_mix_is_normalised -- --ignored --nocapture
 
 # Cost of noise suppression per second of audio (release build)
 cargo test --manifest-path src-tauri/Cargo.toml --release --lib suppression_cpu_cost -- --ignored --nocapture
