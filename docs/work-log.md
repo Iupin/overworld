@@ -752,7 +752,7 @@ gain).
   from the releases API up to 3 launches when not stored). Automatic checks only discover.
 - **Gate:** recording, saving, exporting, moving the clips folder; the update waits and polls
   every 3 s. Before the installer runs the microphone and engine are shut down.
-- **What an update downloads:** the whole signed NSIS installer (50,951,338 bytes for 1.0.0),
+- **What an update downloads:** the whole signed NSIS installer (50,982,705 bytes for 1.0.0),
   verified with minisign against the public key, run with `/P /UPDATE /R` (passive, per-user, no
   admin, data kept, relaunch). No delta.
 - **Release 1.0.0:** version bumped, endpoint set, `CHANGELOG.md`, `docs/releases/v1.0.0.md`,
