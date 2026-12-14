@@ -67,6 +67,19 @@ export function revealTime(view: TimelineView, t: number, width: number, total: 
   return next === view.scrollS ? null : next;
 }
 
+/**
+ * The scroll that brings `t0..t1` into view with the least movement (its start when it is wider
+ * than the view); null when it is already in view. For an item that got keyboard focus.
+ */
+export function revealRange(view: TimelineView, t0: number, t1: number, width: number, total: number): number | null {
+  const usable = Math.max(1, width - END_PAD_PX) / view.pxPerSecond;
+  const left = view.scrollS;
+  if (t0 >= left - 1e-9 && t1 <= left + usable + 1e-9) return null;
+  const want = t1 - t0 > usable || t0 < left ? t0 : t1 - usable;
+  const next = clampScroll(want, Math.max(total, t1), width, view.pxPerSecond);
+  return Math.abs(next - view.scrollS) < 1e-9 ? null : next;
+}
+
 /** Pixels to scroll this frame while dragging at `x`: negative near the left edge, positive near the right. */
 export function edgeScrollStep(x: number, width: number): number {
   if (x < EDGE_ZONE_PX) return (-EDGE_MAX_STEP_PX * (EDGE_ZONE_PX - Math.max(x, 0))) / EDGE_ZONE_PX;

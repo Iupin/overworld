@@ -22,6 +22,7 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type FocusEvent as ReactFocusEvent,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
@@ -46,6 +47,7 @@ import {
   maxScroll,
   minPxPerSecond,
   ppsFromSlider,
+  revealRange,
   timeAtX,
   xAtTime,
   zoomAround,
@@ -396,6 +398,42 @@ export default function Timeline() {
     setMenu({ target: { kind: "segment", id, t: timeAtX(s.view, xOf(e.clientX)) }, x: e.clientX, y: e.clientY });
   }
 
+  // ---- keyboard focus: show the focused item through the view's own scroll ----
+  // (The lanes are `overflow: clip`, so focus can't scroll them natively out of line with the
+  // ruler; and should anything scroll them, they go straight back.)
+  function onLanesFocus(e: ReactFocusEvent<HTMLElement>) {
+    const el = e.target as HTMLElement;
+    const s = store.getState();
+    const p = s.history.present;
+    const starts = segmentTimelineStarts(p.segments);
+    let range: [number, number] | null = null;
+    const seg = el.closest<HTMLElement>("[data-tl-seg]");
+    const handle = el.closest<HTMLElement>("[data-tl-handle]");
+    const kf = el.closest<HTMLElement>("[data-tl-kf]");
+    if (handle) {
+      const i = p.segments.findIndex((g) => g.id === handle.dataset.tlFor);
+      if (i >= 0) {
+        const t = handle.dataset.tlEdge === "start" ? starts[i] : starts[i + 1];
+        range = [t, t];
+      }
+    } else if (seg) {
+      const i = p.segments.findIndex((g) => g.id === seg.dataset.tlSeg);
+      if (i >= 0) range = [starts[i], starts[i + 1]];
+    } else if (kf) {
+      const k = p.zoom.find((z) => z.id === kf.dataset.tlKf);
+      if (k) {
+        const t = sourceToTimeline(p.segments, k.t);
+        range = [t, t];
+      }
+    }
+    if (!range) return;
+    const next = revealRange(s.view, range[0], range[1], widthNow(), selectTotal(s));
+    if (next !== null) {
+      store.dispatch({ type: "setView", view: { scrollS: next } });
+      renderer.flush();
+    }
+  }
+
   // ---- scrollbar ----
   function onTrackDown(e: ReactPointerEvent<HTMLDivElement>) {
     if (e.button !== 0) return;
@@ -471,6 +509,11 @@ export default function Timeline() {
               ref={viewRef}
               className="ow-tl-view"
               onPointerDown={onLanesDown}
+              onFocus={onLanesFocus}
+              onScroll={(e) => {
+                e.currentTarget.scrollLeft = 0;
+                e.currentTarget.scrollTop = 0;
+              }}
             >
               <div className="ow-tl-lane ow-tl-lane-zoom" onDoubleClick={onZoomLaneDoubleClick} title="Double-click to add a zoom keyframe">
                 <canvas ref={canvas("zoom", { kind: "zoom" })} className="ow-tl-canvas" aria-hidden="true" />

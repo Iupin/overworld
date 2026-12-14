@@ -375,14 +375,15 @@
   position: relative;
   flex: none;
   height: var(--ow-tl-ruler-h);
-  overflow: hidden;
+  overflow: clip;
   border-bottom: 1px solid var(--ow-hairline);
   cursor: col-resize;
   touch-action: none;
 }
 .ow-tl-view {
   position: relative;
-  overflow: hidden;
+  /* clip, not hidden: not a scroll container, so focus can never scroll it out of line with the ruler */
+  overflow: clip;
   touch-action: none;
 }
 .ow-tl-lane {

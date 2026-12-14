@@ -8,6 +8,7 @@ import {
   maxScroll,
   minPxPerSecond,
   ppsFromSlider,
+  revealRange,
   revealTime,
   sliderFromPps,
   timeAtX,
@@ -83,5 +84,20 @@ describe("view maths", () => {
     expect(sliderFromPps(100, 10, 1000)).toBeCloseTo(0.5, 9);
     expect(sliderFromPps(1, 10, 1000)).toBe(0);
     expect(sliderFromPps(10, 10, 10)).toBe(0);
+  });
+});
+
+describe("revealRange", () => {
+  const view = { pxPerSecond: 10, scrollS: 0 };
+  // width 224: 200 px usable (END_PAD 24) = 20 s
+  it("leaves a range that is in view", () => {
+    expect(revealRange(view, 2, 8, 224, 100)).toBeNull();
+  });
+  it("scrolls just enough to show a range to the right, or to the left", () => {
+    expect(revealRange(view, 25, 30, 224, 100)).toBeCloseTo(10);
+    expect(revealRange({ pxPerSecond: 10, scrollS: 50 }, 40, 45, 224, 100)).toBeCloseTo(40);
+  });
+  it("shows the start of a range wider than the view", () => {
+    expect(revealRange(view, 30, 80, 224, 100)).toBeCloseTo(30);
   });
 });

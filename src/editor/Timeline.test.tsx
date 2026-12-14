@@ -187,6 +187,21 @@ describe("Timeline", () => {
     expect(total()).toBe(" / 0:28.00");
   });
 
+  it("focusing an off-screen segment scrolls the view to it (the lanes never scroll on their own)", async () => {
+    await open(threeSegments);
+    Object.defineProperty(lanes(), "clientWidth", { configurable: true, value: 424 }); // 10 s in view
+    const third = screen.getByRole("button", { name: /^Segment 3:/ });
+    act(() => third.focus());
+    const x = Number(/translateX\((-?[\d.]+)px\)/.exec(third.style.transform)?.[1]);
+    expect(x).toBeGreaterThanOrEqual(0);
+    expect(x).toBeLessThanOrEqual(400);
+    // the ruler and the lanes move together: the playhead line and its grip share one x
+    const line = document.querySelector(".ow-tl-playhead") as HTMLElement;
+    const grip = document.querySelector(".ow-tl-playhead-head") as HTMLElement;
+    expect(line.style.transform).toBe(grip.style.transform);
+    expect(lanes().scrollLeft).toBe(0);
+  });
+
   it("nudges a handle by a frame with the arrow keys (not the playhead), one undo step per key run", async () => {
     await open();
     const handle = screen.getByRole("slider", { name: "End of segment 1" });

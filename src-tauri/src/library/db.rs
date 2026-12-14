@@ -135,33 +135,34 @@ impl Library {
         let mut conn = self.conn();
         let old = get_clip(&conn, id)?;
         let tx = conn.transaction()?;
-        tx.execute(
-            "UPDATE clips SET path = ?1, name = ?2, duration_ms = ?3, size_bytes = ?4, \
-             thumbnail_path = ?5 WHERE id = ?6",
-            params![
-                path_text(&file.path),
-                file.name,
-                file.duration_ms,
-                file.size_bytes,
-                file.thumbnail_path.as_deref().map(path_text),
-                id
-            ],
-        )?;
-        tx.execute("DELETE FROM clip_tracks WHERE clip_id = ?1", [id])?;
-        for track in &file.tracks {
-            tx.execute(
-                "INSERT INTO clip_tracks (clip_id, idx, label, in_mix) VALUES (?1, ?2, ?3, ?4)",
-                params![id, track.index, track.label, track.in_mix],
-            )?;
-        }
+        write_replacement(&tx, id, &file)?;
         tx.commit()?;
-        if let Some(thumbnail) = old.thumbnail_path {
-            if Some(&thumbnail) != file.thumbnail_path.as_ref() {
-                // Only litter if it stays.
-                let _ = fs::remove_file(thumbnail);
-            }
-        }
+        drop_old_thumbnail(&old, &file);
         get_clip(&conn, id)
+    }
+
+    /// Clip `keep` takes over clip `from`'s file (path, name, duration, size, thumbnail and
+    /// tracks) and `from` is removed, in one transaction; `keep`'s id, game, creation time
+    /// and tags stay. For an exported edit that was first added as a clip of its own and
+    /// then replaces its original. `keep`'s old thumbnail is deleted once committed.
+    pub fn take_over(&self, keep: i64, from: i64) -> Result<Clip> {
+        let mut conn = self.conn();
+        let old = get_clip(&conn, keep)?;
+        let source = get_clip(&conn, from)?;
+        let file = ReplacedFile {
+            path: source.path,
+            name: source.name,
+            duration_ms: source.duration_ms,
+            size_bytes: source.size_bytes,
+            thumbnail_path: source.thumbnail_path,
+            tracks: source.tracks,
+        };
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM clips WHERE id = ?1", [from])?;
+        write_replacement(&tx, keep, &file)?;
+        tx.commit()?;
+        drop_old_thumbnail(&old, &file);
+        get_clip(&conn, keep)
     }
 
     /// The clip with `id`; `InvalidInput` if there is none.
@@ -505,6 +506,39 @@ pub(super) fn delete_unused_tags(conn: &Connection) -> Result<()> {
         [],
     )?;
     Ok(())
+}
+
+/// Writes `file` into clip `id`'s row and replaces its tracks.
+fn write_replacement(tx: &rusqlite::Transaction, id: i64, file: &ReplacedFile) -> Result<()> {
+    tx.execute(
+        "UPDATE clips SET path = ?1, name = ?2, duration_ms = ?3, size_bytes = ?4, \
+         thumbnail_path = ?5 WHERE id = ?6",
+        params![
+            path_text(&file.path),
+            file.name,
+            file.duration_ms,
+            file.size_bytes,
+            file.thumbnail_path.as_deref().map(path_text),
+            id
+        ],
+    )?;
+    tx.execute("DELETE FROM clip_tracks WHERE clip_id = ?1", [id])?;
+    for track in &file.tracks {
+        tx.execute(
+            "INSERT INTO clip_tracks (clip_id, idx, label, in_mix) VALUES (?1, ?2, ?3, ?4)",
+            params![id, track.index, track.label, track.in_mix],
+        )?;
+    }
+    Ok(())
+}
+
+/// After a committed replacement: the old thumbnail goes unless it is the new one.
+fn drop_old_thumbnail(old: &Clip, file: &ReplacedFile) {
+    if let Some(thumbnail) = &old.thumbnail_path {
+        if Some(thumbnail) != file.thumbnail_path.as_ref() {
+            let _ = fs::remove_file(thumbnail);
+        }
+    }
 }
 
 fn get_clip(conn: &Connection, id: i64) -> Result<Clip> {
@@ -976,7 +1010,7 @@ pub(super) mod tests {
 
         let new_thumb = dir.path().join("new.jpg");
         fs::write(&new_thumb, b"jpg").unwrap();
-        let new_path = dir.path().join("Hades").join("Edited.mp4");
+        let new_path = dir.path().join("Ember Run").join("Edited.mp4");
         let clip = lib
             .replace_clip_file(
                 added.id,
@@ -1008,6 +1042,39 @@ pub(super) mod tests {
         assert_eq!(lib.get(added.id).unwrap(), clip);
         assert!(!old_thumb.exists(), "the old thumbnail is removed");
         assert!(new_thumb.exists());
+    }
+
+    #[test]
+    fn take_over_moves_the_file_to_the_kept_clip_and_removes_the_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let old_thumb = dir.path().join("old.jpg");
+        fs::write(&old_thumb, b"jpg").unwrap();
+        let mut c = new_clip(dir.path(), "a", 7);
+        c.thumbnail_path = Some(old_thumb.clone());
+        c.tracks = vec![track(1, "Game"), track(2, "Microphone")];
+        let keep = lib.add_clip(c).unwrap();
+        lib.set_tags(keep.id, &tags(&["boss"])).unwrap();
+        let new_thumb = dir.path().join("new.jpg");
+        fs::write(&new_thumb, b"jpg").unwrap();
+        let mut e = new_clip(dir.path(), "a (2)", 9);
+        e.thumbnail_path = Some(new_thumb.clone());
+        e.duration_ms = 4_000;
+        e.tracks = vec![track(1, "Microphone")];
+        let edit = lib.add_clip_with_tags(e, &tags(&["boss", "copy"])).unwrap();
+
+        let clip = lib.take_over(keep.id, edit.id).unwrap();
+        assert_eq!(clip.id, keep.id);
+        assert_eq!((clip.path.clone(), clip.name.clone()), (edit.path.clone(), edit.name.clone()));
+        assert_eq!(clip.created_at, 7);
+        assert_eq!(clip.duration_ms, 4_000);
+        assert_eq!(clip.thumbnail_path, Some(new_thumb.clone()));
+        assert_eq!(clip.tags, ["boss"]);
+        assert_eq!(clip.tracks.len(), 1);
+        assert!(lib.get(edit.id).is_err());
+        assert_eq!(lib.list_clips().unwrap(), vec![clip]);
+        assert!(!old_thumb.exists() && new_thumb.exists());
+        assert!(lib.take_over(keep.id, edit.id).is_err(), "the other clip is gone");
     }
 
     #[test]

@@ -60,11 +60,27 @@ impl AppError {
     }
 }
 
+/// Messages that start with this are sent to the UI as they are, without the kind's
+/// "invalid input: " or "I/O error: " label, so the UI can match their fixed start (the
+/// editor's export errors, see `editor::export`).
+const MARKED: &str = "[export-";
+
+impl AppError {
+    /// The message the UI gets.
+    pub fn message(&self) -> String {
+        match self {
+            AppError::InvalidInput(m) if m.starts_with(MARKED) => m.clone(),
+            AppError::Io(e) if e.to_string().starts_with(MARKED) => e.to_string(),
+            _ => self.to_string(),
+        }
+    }
+}
+
 impl Serialize for AppError {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         let mut s = serializer.serialize_struct("AppError", 2)?;
         s.serialize_field("kind", self.kind())?;
-        s.serialize_field("message", &self.to_string())?;
+        s.serialize_field("message", &self.message())?;
         s.end()
     }
 }
@@ -73,6 +89,16 @@ impl Serialize for AppError {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn marked_export_messages_are_sent_without_the_kind_label() {
+        let busy = AppError::InvalidInput("[export-busy] Wait.".into());
+        assert_eq!(serde_json::to_value(busy).unwrap(), json!({ "kind": "invalidInput", "message": "[export-busy] Wait." }));
+        let kept = AppError::Io(std::io::Error::other("[export-kept-as-new] [clip 3] x"));
+        assert_eq!(serde_json::to_value(kept).unwrap()["message"], "[export-kept-as-new] [clip 3] x");
+        let plain = AppError::InvalidInput("bad".into());
+        assert_eq!(serde_json::to_value(plain).unwrap()["message"], "invalid input: bad");
+    }
 
     #[test]
     fn serializes_as_kind_and_message() {
