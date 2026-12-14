@@ -752,7 +752,7 @@ gain).
   from the releases API up to 3 launches when not stored). Automatic checks only discover.
 - **Gate:** recording, saving, exporting, moving the clips folder; the update waits and polls
   every 3 s. Before the installer runs the microphone and engine are shut down.
-- **What an update downloads:** the whole signed NSIS installer (7,011,298 bytes for 1.0.0;
+- **What an update downloads:** the whole signed NSIS installer (6,985,278 bytes for 1.0.0;
   50,982,705 before FFmpeg left the installer),
   verified with minisign against the public key, run with `/P /UPDATE /R` (passive, per-user, no
   admin, data kept, relaunch). No delta.
@@ -795,9 +795,32 @@ gain).
   bounded; clearer install-failure and unreadable-manifest messages; a press during an automatic
   check shows checking; no What's new on a fresh install; `whats-new.json` written under its
   lock and flushed; `make-release.ps1` verifies the signature and fails otherwise.
-- **1.0.0 rebuilt and collected** as `docs/release-checklist.md` says: installer 7,011,298 bytes
+- **1.0.0 rebuilt and collected** (superseded by the final rebuild below): installer 7,011,298 bytes
   (SHA-256 `a951eb2c55bdaeb3f254c4675d3c7e217d73c197d953c7d79897d69cc8c7bc4f`), `.sig`
   `324bfe9e4cc6b8b844d99d812e779b1c49539f8dfca667bc76165701f60964cf`, `latest.json`
   `fa88022ac182ed7182d2abf518dbf469d86fa1c51032e8f13ca576ddb587e718` (that one changes with each
   run: it carries the date). Unpacked: no `ffmpeg.exe`. The signature verified with the public
   key. Nothing was installed, published or pushed.
+
+## 2026-12-14 — Final review fixes; 1.0.0 rebuilt (on `shell`)
+
+- **Switching FFmpeg while the app runs** now chooses the encoders again with the new FFmpeg:
+  the recorder refuses to start until that is done ("checking the encoders of the new
+  FFmpeg"), then sessions, saves, exports and the quality re-probe use the new FFmpeg and its
+  encoder; the old fallbacks are forgotten; a game running meanwhile is recorded. No working
+  encoder: recording stays off with a message saying so.
+- **Own FFmpeg path:** empty or relative values are dropped on load, ignored at start-up,
+  refused when picked; the capability check never runs a non-absolute path.
+- **make-release.ps1:** the signature step passes only when exactly
+  `release_files_verify_with_our_public_key` ran and passed. The script's tests use a stand-in
+  cargo (`-CargoExe`): the earlier refusal test had passed on a nested-build link error. The
+  first real run found that a `-Cargo` parameter collided with the script's `$cargo` variable
+  (PowerShell names ignore case); renamed, and the run failed closed.
+- **Docs:** checklist A4 (no What's new on a fresh install), About/README privacy (the FFmpeg
+  download also starts in setup and in the one-time dialog), README uninstaller checkbox,
+  decisions (switch behaviour, deferred 1.0.1 items). `.gitattributes` removed.
+- **1.0.0 rebuilt** per the checklist: installer 6,985,278 bytes, SHA-256
+  `2c50c5f88893ca038eebf5c935455a8b0be923c565f6ac2890cb10f5deff2cb6`; `.sig` 440 bytes,
+  `3a08a0f8c227e6fc909ce3adf1640b7c154a72ef1795586d6a8be7738aa90295`; `latest.json` 5,860
+  bytes, `851dc450a970e896237295b597f062052fbd0b5f981ebac45efcefd19c360e3e`. Unpacked: no
+  `ffmpeg.exe`. Signature verified. Nothing installed, published or pushed.

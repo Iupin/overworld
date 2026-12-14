@@ -1985,7 +1985,7 @@ Checked in the plugin's source (`tauri-plugin-updater` 2.14.1, `src/updater.rs` 
 - **It is the full installer, not a patch.** With `bundle.createUpdaterArtifacts: true` (not
   `"v1Compatible"`), the build signs the NSIS installer itself and writes
   `Overworld_<version>_x64-setup.exe.sig` beside it; there is no `.nsis.zip` and no delta format.
-  The plugin downloads that whole file (7,011,298 bytes, about 6.7 MiB, for 1.0.0, now that FFmpeg is not shipped), keeps it in
+  The plugin downloads that whole file (6,985,278 bytes, about 6.7 MiB, for 1.0.0, now that FFmpeg is not shipped), keeps it in
   memory, and verifies it with minisign against `plugins.updater.pubkey`, including the version
   in the signature's trusted comment (`requireSignedVersion`). The plugin offers no smaller
   artifact for Windows; a hand-made patch system was ruled out by the lead.
