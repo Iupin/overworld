@@ -544,19 +544,22 @@ fn stop_mic_test_unseen(window: &Window) {
     }
 }
 
-/// A page (re)load in the main window: the new page knows of no running microphone test,
-/// so one left by the previous page is stopped.
+/// A page (re)load in the main window: the new page knows of no running microphone test
+/// or hotkey recording, so a test left by the previous page is stopped and a save hotkey it
+/// suspended is registered again.
 pub fn on_page_load(webview: &tauri::Webview, payload: &tauri::webview::PageLoadPayload<'_>) {
     if webview.label() == MAIN_WINDOW && payload.event() == tauri::webview::PageLoadEvent::Started {
         if let Ok(state) = state(webview.app_handle()) {
             state.mic.stop_detached();
         }
+        hotkey::resume_detached(webview.app_handle());
     }
 }
 
 /// Closing the main window hides it; the app keeps running in the tray. Hiding, minimising
 /// and restoring are reported to the interface ([`events::MAIN_WINDOW_SHOWN`]). Hiding and
-/// minimising stop the microphone test.
+/// minimising stop the microphone test. Hiding, minimising and losing focus end a hotkey
+/// recording the page may have left open: the suspended save hotkey is registered again.
 pub fn on_window_event(window: &Window, event: &WindowEvent) {
     if window.label() != MAIN_WINDOW {
         return;
@@ -565,6 +568,7 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
         WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
             stop_mic_test_unseen(window);
+            hotkey::resume_detached(window.app_handle());
             let _ = window.hide();
             let _ = window.emit(events::MAIN_WINDOW_SHOWN, false);
         }
@@ -573,11 +577,16 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
             if let (Ok(visible), Ok(minimized)) = (window.is_visible(), window.is_minimized()) {
                 if !visible || minimized {
                     stop_mic_test_unseen(window);
+                    hotkey::resume_detached(window.app_handle());
                 }
                 let _ = window.emit(events::MAIN_WINDOW_SHOWN, visible && !minimized);
             }
         }
-        WindowEvent::Destroyed => stop_mic_test_unseen(window),
+        WindowEvent::Focused(false) => hotkey::resume_detached(window.app_handle()),
+        WindowEvent::Destroyed => {
+            stop_mic_test_unseen(window);
+            hotkey::resume_detached(window.app_handle());
+        }
         _ => {}
     }
 }

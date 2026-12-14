@@ -13,6 +13,7 @@ use tauri::AppHandle;
 use crate::app::{self, blocking};
 use crate::audio;
 use crate::error::Result;
+use crate::hotkey;
 use crate::types::{
     About, AudioApp, AudioDevice, Clip, GameCount, RecorderStatus, Settings, Theme,
 };
@@ -48,6 +49,18 @@ pub async fn list_audio_apps(app: AppHandle) -> Result<Vec<AudioApp>> {
 #[tauri::command]
 pub async fn update_settings(app: AppHandle, settings: Settings) -> Result<Settings> {
     blocking(move || app::update_settings(&app, settings)).await
+}
+
+/// Unregisters the save hotkey while the UI records a new one (see `hotkey::suspend`).
+#[tauri::command]
+pub async fn suspend_hotkey(app: AppHandle) -> Result<()> {
+    blocking(move || hotkey::suspend(&app)).await
+}
+
+/// Registers the suspended save hotkey again; `HotkeyTaken` if another program took it.
+#[tauri::command]
+pub async fn resume_hotkey(app: AppHandle) -> Result<()> {
+    blocking(move || hotkey::resume(&app)).await
 }
 
 /// Adds the current game's program to the ignored executables; returns the new settings.

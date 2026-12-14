@@ -62,6 +62,8 @@ pub fn run() {
             commands::list_microphones,
             commands::list_audio_apps,
             commands::update_settings,
+            commands::suspend_hotkey,
+            commands::resume_hotkey,
             commands::ignore_current_game,
             commands::move_clips_dir,
             commands::pick_folder,
