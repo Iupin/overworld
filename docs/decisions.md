@@ -1686,11 +1686,12 @@ is in `app.rs` (`editor_*` functions) and `commands.rs`.
 
 ### Edit model
 
-- Validation clamps and normalises (keyframes sorted, centres clamped so the view stays in the
-  frame, missing audio entries completed) and rejects what cannot be meant: segments shorter than
-  0.1 s, overlapping or unsorted segments, speeds outside 0.25–4, zoom outside 1–4, gain outside
-  -60..+12 dB, times past the clip's end by more than 0.05 s, unknown or duplicate tracks, a
-  wrong version or clip id.
+- Validation **clamps** speed (0.25–4), zoom scale (1–4) and gain (-60..+12 dB) into range,
+  clamps keyframe centres so the view stays in the frame, sorts keyframes and completes missing
+  audio entries (included, 0 dB). It **rejects** what cannot be meant: segments shorter than
+  0.1 s, overlapping or unsorted segments, times past the clip's end by more than 0.05 s,
+  non-finite numbers, unknown or duplicate tracks, more than 1000 segments or keyframes, a wrong
+  version or clip id.
 - **Two keyframes at the same time:** the later one in the array applies from that time (the
   earlier one only ends the interpolation into it). The design is silent; this matches the cut
   rule (a boundary belongs to the later segment). Stated in the shared vectors
@@ -1785,3 +1786,55 @@ No export or preview ran inside the app or on a recorded game clip (the app was 
 this work); everything was measured with the bundled ffmpeg on synthetic clips laid out like the
 recorder's. AMD and Intel hardware encoders were not tried (the CPU fallback was, by asking for
 QSV on a machine without it).
+
+### Fix round 1 (review of the editor backend)
+
+- **"Unchanged" (binding for both sides; vectors' `unchanged` section).** A validated project
+  changes nothing iff: exactly one segment, with |start| ≤ 0.001 s, |end − durationS| ≤ 0.001 s
+  and speed 1 (within 1e-9); no keyframe zooms in (scale ≤ 1 + 1e-9; keyframes at scale 1 have
+  no visible effect wherever their centre is, so they do not count); every track included at
+  gain 0 dB (within 1e-9). Export of such a project is refused with
+  "[export-unchanged] Nothing has changed yet — there is nothing to export."
+- **Replacing the original, in an order that never loses the edit:** (1) the render moves to a
+  visible free name beside the original (never the original's own path, so "<name> (2)" when
+  the name is kept); (2) it is added to the library as a clip of its own with the original's
+  game, time and tags; (3) the original goes to the Recycle Bin — if it cannot, step 2's clip is
+  the result and the error says it was kept as a new clip; (4) in one transaction the original's
+  row takes over the new file and step 2's row goes, so the id and tags stay; (5) if the
+  original's name was wanted, the file is renamed to it (best effort; a failure keeps the free
+  name). A crash after any step leaves the original or the edit as a playable file a rescan
+  knows (after 2 as a tagged clip). If the library update in step 4 fails, the edit stays as the
+  tagged clip from step 2 and the error says so.
+- **Error messages the UI can match** (kinds unchanged): `[export-cancelled]`, `[export-busy]`,
+  `[export-kept-as-new] [clip <id>]`, `[export-unchanged]`, `[export-in-progress]`. A message
+  starting with `[export-` is sent without the kind's label ("invalid input: ", "I/O error: ").
+- **While an export runs:** renaming, deleting or changing the mix of the clip being exported is
+  refused ("This clip is being exported…"), and so is a clips-folder move; finishing waits (up to
+  30 minutes) for a move that was already running instead of discarding the render.
+- **Drafts:** removed when the edit was kept as a new clip too (it was saved), and drafts of
+  clips a rescan dropped are removed after each rescan and at startup.
+- **Startup sweep** of stale temporary files now covers every folder that still holds clips
+  (an export writes beside the clip it edits, which may be in an older clips folder).
+- **Zoom smoothness:** zoompan crops on whole input pixels aligned to the chroma grid, so a slow
+  zoom stepped (on a still picture, 1 → 1.1× over 3 s: 38 of 179 frame pairs identical, step
+  variation 0.58). The frame is now scaled up 2× (bicubic) before zoompan: no identical pairs,
+  variation 0.31. Cost: a zoomed export of 1080p60 runs at about 3× real time instead of 5.7×
+  (NVENC; CPU 2.7×); unzoomed segments are unaffected.
+- **No drift over many segments:** 100 segments alternating 0.25× and 4× (106.25 s) come out at
+  6375–6376 frames for 6375 expected, every flash within one frame of where the model puts it,
+  audio length within 30 ms and beeps in sync in the last segments; also without audio. No
+  graph change was needed (concat advances by each segment's exact length in the fine time
+  base, and the final `fps` re-grids).
+- **Watchdog:** an export is killed only when for 120 s its output time has not advanced and
+  ffmpeg has used no CPU, so decoding up to a late first cut is not mistaken for a hang. The
+  input is not seeked to the first cut (a possible speed-up, not done).
+- **Preview preparation** runs at below-normal priority on at most 3 ffmpeg processes at once
+  (filmstrip first). Measured: 60 s clip 0.67 s, 5-minute clip 1.94 s.
+- **Names:** like a rename, the library name of an exported clip is its sanitised file name
+  ("Best: run?" becomes "Best run"); the library has no separate display name.
+- **All tracks omitted:** the result has no audio stream at all (as the recorder writes a clip
+  with no audio sources); the library row has no tracks, and the Player hides its audio panel
+  for such a clip. A silent Mix is written by the recorder only when source tracks exist but
+  none is in the mix, which cannot happen in an export (omitted tracks are not written).
+- **Temp-file errors:** only a missing folder is reported as the clips folder being
+  unavailable; other errors creating the export's file are reported as they are.

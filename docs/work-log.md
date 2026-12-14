@@ -679,3 +679,16 @@ See decisions, "Clip editor: backend". Commands `editor_open`, `editor_save_draf
   1080p60 with 3 and 2 labelled tracks, one 720p30) laid out exactly as the recorder saves them.
 - Measured: preview preparation 0.6 s (60 s clip) and 1.8 s (5 minutes); export of 1080p60 at
   6.7× real time with NVENC, 5.5× on the CPU.
+
+### Clip editor backend: fix round 1 (review findings)
+
+- Replace keeps the edit at every step (staged visible file and tagged clip before the original
+  is recycled; `Library::take_over`); tests for each failure point including the final rename.
+- Shared "unchanged" rule with an `unchanged` vector section; readable no-op refusal.
+- Marked error messages (`[export-cancelled]`, `[export-busy]`, `[export-kept-as-new] [clip N]`,
+  `[export-unchanged]`, `[export-in-progress]`), sent without the kind label.
+- Drift tests over 100 segments (with and without audio): no drift.
+- Smooth zoom (2× upscale before zoompan), CPU-aware stall watchdog, preview preparation at
+  below-normal priority on 3 workers, changes to an exporting clip refused, finishing waits for a
+  running move, drafts pruned after rescans and dropped when the edit was kept as a new clip,
+  stale temps swept in older clips folders, thumbnail made outside the library guard.
