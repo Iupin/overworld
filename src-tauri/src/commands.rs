@@ -54,7 +54,10 @@ pub async fn update_settings(app: AppHandle, settings: Settings) -> Result<Setti
 /// Unregisters the save hotkey while the UI records a new one (see `hotkey::suspend`).
 #[tauri::command]
 pub async fn suspend_hotkey(app: AppHandle) -> Result<()> {
-    blocking(move || hotkey::suspend(&app)).await
+    // The epoch at the time of asking: a resume that overtakes this on the blocking pool
+    // makes it stale, and it is then ignored.
+    let since = hotkey::epoch(&app);
+    blocking(move || hotkey::suspend_since(&app, since)).await
 }
 
 /// Registers the suspended save hotkey again; `HotkeyTaken` if another program took it.
