@@ -7,6 +7,7 @@ pub mod chime;
 pub mod clips_move;
 pub mod commands;
 pub mod detect;
+pub mod editor;
 pub mod encoder;
 pub mod engine;
 pub mod error;
