@@ -28,9 +28,13 @@ pub fn open_read_only(path: &Path) -> io::Result<File> {
 }
 
 /// The whole of a (small) file of Medal's, read through [`open_read_only`].
-pub fn read_all(path: &Path) -> io::Result<Vec<u8>> {
+/// The whole file (read-only, shared), refused when it is larger than `limit` bytes.
+pub fn read_all(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    open_read_only(path)?.read_to_end(&mut bytes)?;
+    open_read_only(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("larger than {limit} bytes")));
+    }
     Ok(bytes)
 }
 
@@ -39,8 +43,11 @@ pub fn read_all(path: &Path) -> io::Result<Vec<u8>> {
 pub enum CopyError {
     /// The user cancelled.
     Cancelled,
-    /// The source could not be opened or read (in use, gone), or it changed while it was
-    /// copied (Medal is still writing it): skipped, try again later.
+    /// The source is in use by its writer (sharing violation) or changed while it was copied
+    /// (Medal is still writing it): skipped, try again later.
+    InUse,
+    /// The source could not be opened or read for another reason (gone, a read error); the text
+    /// says why.
     Source(String),
     /// Writing the copy failed (disk full, folder gone).
     Destination(String),
@@ -82,11 +89,11 @@ pub fn copy_to_temp(
     cancelled: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(u64),
 ) -> Result<TempCopy, CopyError> {
-    let mut input = open_read_only(source).map_err(|e| CopyError::Source(format!("cannot be opened ({e})")))?;
-    let before = input.metadata().map_err(|e| CopyError::Source(e.to_string()))?;
+    let mut input = open_read_only(source).map_err(|e| source_error(&e, "it cannot be opened"))?;
+    let before = input.metadata().map_err(|e| source_error(&e, "its details cannot be read"))?;
     let modified = before.modified().ok();
     if before.len() != expected {
-        return Err(CopyError::Source("its size changed".into()));
+        return Err(CopyError::InUse);
     }
     let mut output = OpenOptions::new()
         .write(true)
@@ -105,16 +112,16 @@ pub fn copy_to_temp(
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(CopyError::Source(format!("could not be read ({e})"))),
+            Err(e) => return Err(source_error(&e, "a read failed")),
         };
         output.write_all(&buffer[..read]).map_err(|e| CopyError::Destination(e.to_string()))?;
         copied += read as u64;
         progress(copied);
     }
     output.sync_all().map_err(|e| CopyError::Destination(e.to_string()))?;
-    let after = input.metadata().map_err(|e| CopyError::Source(e.to_string()))?;
+    let after = input.metadata().map_err(|e| source_error(&e, "its details cannot be read"))?;
     if copied != expected || after.len() != expected || after.modified().ok() != modified {
-        return Err(CopyError::Source("it changed while it was copied".into()));
+        return Err(CopyError::InUse);
     }
     let written = output.metadata().map_err(|e| CopyError::Destination(e.to_string()))?.len();
     if written != expected {
@@ -126,6 +133,21 @@ pub fn copy_to_temp(
     }
     drop(input);
     Ok(copy)
+}
+
+/// A source-side error: a sharing or lock violation (Medal writing the file) is "in use",
+/// anything else keeps what happened.
+fn source_error(e: &io::Error, what: &str) -> CopyError {
+    // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
+    if matches!(e.raw_os_error(), Some(32 | 33)) {
+        return CopyError::InUse;
+    }
+    let detail = match e.kind() {
+        io::ErrorKind::NotFound => "the file is gone".to_string(),
+        io::ErrorKind::PermissionDenied => "access is denied".to_string(),
+        _ => e.to_string(),
+    };
+    CopyError::Source(format!("{what}: {detail}"))
 }
 
 /// Renames `from` to `to` only if nothing is at `to` (never replaces a file).
@@ -190,7 +212,7 @@ mod tests {
         let src = dir.path().join("a.mp4");
         write(&src, b"12345");
         let temp = dir.path().join("dest.tmp");
-        assert!(matches!(copy_to_temp(&src, temp.clone(), 6, &|| false, &mut |_| {}), Err(CopyError::Source(_))));
+        assert!(matches!(copy_to_temp(&src, temp.clone(), 6, &|| false, &mut |_| {}), Err(CopyError::InUse)));
         assert!(!temp.exists());
     }
 
@@ -209,7 +231,18 @@ mod tests {
                 f.write_all(b"more").unwrap();
             }
         });
-        assert!(matches!(result, Err(CopyError::Source(_))), "{result:?}");
+        assert!(matches!(result, Err(CopyError::InUse)), "{result:?}");
+        assert!(!temp.exists());
+    }
+
+    #[test]
+    fn a_source_that_is_gone_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join("dest.tmp");
+        match copy_to_temp(&dir.path().join("none.mp4"), temp.clone(), 5, &|| false, &mut |_| {}) {
+            Err(CopyError::Source(why)) => assert_eq!(why, "it cannot be opened: the file is gone"),
+            other => panic!("{other:?}"),
+        }
         assert!(!temp.exists());
     }
 
@@ -233,7 +266,7 @@ mod tests {
         // Another program writing it without sharing.
         let _lock = OpenOptions::new().write(true).share_mode(0).open(&src).unwrap();
         let temp = dir.path().join("dest.tmp");
-        assert!(matches!(copy_to_temp(&src, temp.clone(), 5, &|| false, &mut |_| {}), Err(CopyError::Source(_))));
+        assert!(matches!(copy_to_temp(&src, temp.clone(), 5, &|| false, &mut |_| {}), Err(CopyError::InUse)));
         assert!(!temp.exists());
     }
 

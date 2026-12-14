@@ -251,6 +251,7 @@ were unchanged before and after).
 | M7 | While a game is recorded, import a few large clips | The game and recording continue smoothly (the copy runs at low priority) | NOT RUN — for the owner |
 | M8 | Try **Browse** to a folder inside the Overworld clips folder; and import with too little free space (a nearly full drive) | Clear refusals ("Medal's folder and Overworld's clips folder must not be inside each other." / "Not enough free space on the clips folder's drive…" with Import unavailable); nothing copied | NOT RUN — for the owner (unit tests) |
 | M9 | Clips folder with clips added outside Overworld (copy an mp4 into a game folder), then focus the window | The rescan adds it and it gets a thumbnail shortly after, also when FFmpeg was already set up at start-up | NOT RUN — for the owner (unit test of the fill; the app path not run) |
+| M10 | Start a large import, go to the Library, then back to Settings → Storage → Import from Medal… | The dialog shows the running import with its progress and **Cancel import**; when it ends, its summary (also if it ended while the dialog was closed, until **Close**) | NOT RUN — for the owner (component tests only) |
 
 ## Platform and hardware
 

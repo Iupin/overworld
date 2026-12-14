@@ -26,6 +26,7 @@ const summary = (s: Partial<ImportSummary> = {}): ImportSummary => ({
   failed: [],
   cloudOnly: 0,
   missing: 0,
+  indexFound: true,
   cancelled: false,
   notStarted: 0,
   ...s,
@@ -71,7 +72,9 @@ describe("preview", () => {
 
   it("notes a folder scan without Medal's list and skipped files", () => {
     const v = previewView(preview({ indexFound: false, skipped: [{ file: "a.mp4", reason: "empty file" }] }));
-    expect(v.lines).toContain("Medal's clip list was not found, so titles and games come from the folders.");
+    expect(v.lines).toContain(
+      "Medal's clip list could not be read, so titles, games and dates come from the folders and files.",
+    );
     expect(v.lines).toContain("1 clip will be skipped:");
   });
 });
@@ -114,5 +117,14 @@ describe("clips whose file is gone", () => {
       "1 clip Medal lists as saved on this PC has no file any more and is not in Medal's cloud, so it cannot be imported.",
     );
     expect(summaryView(summary()).lines.some((l) => l.includes("no file any more"))).toBe(false);
+  });
+});
+
+describe("summary without Medal's list", () => {
+  it("says titles and dates came from the files", () => {
+    expect(summaryView(summary({ indexFound: false })).lines).toContain(
+      "Medal's clip list could not be read, so titles, games and dates came from the folders and files.",
+    );
+    expect(summaryView(summary()).lines.some((l) => l.includes("clip list"))).toBe(false);
   });
 });

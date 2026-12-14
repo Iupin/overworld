@@ -407,6 +407,9 @@ impl Library {
         {
             let mut conn = self.conn();
             let tx = conn.transaction()?;
+            // An imported clip deleted by the user: its record stays (a new import skips the
+            // source) but no longer names a place, so no later file there is taken for it.
+            tx.execute("UPDATE imports SET dest_path = '' WHERE clip_id = ?1", [id])?;
             tx.execute("DELETE FROM clips WHERE id = ?1", [id])?;
             delete_unused_tags(&tx)?;
             tx.commit()?;

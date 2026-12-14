@@ -611,29 +611,39 @@ pub fn ffmpeg_available(app: &AppHandle, info: &ffmpeg::FfmpegInfo, fresh: bool)
 /// Clips [`backfill_media`] has tried in this run (each is tried once; see
 /// `library::backfill`), and whether it runs now.
 static BACKFILL_TRIED: Mutex<std::collections::BTreeSet<i64>> = Mutex::new(std::collections::BTreeSet::new());
-static BACKFILLING: AtomicBool = AtomicBool::new(false);
+static BACKFILL: crate::library::backfill::Runner = crate::library::backfill::Runner::new();
 
-/// [`backfill_media`] on a thread of its own, unless it runs already.
+/// [`backfill_media`] on a thread of its own; when one runs already, it goes round once more
+/// at its end (so clips a rescan adds meanwhile are not missed).
 fn backfill_in_background(app: &AppHandle) {
-    if BACKFILLING.swap(true, Ordering::SeqCst) {
+    if !BACKFILL.request() {
         return;
     }
     let handle = app.clone();
-    let spawned = std::thread::Builder::new().name("overworld-backfill".into()).spawn(move || {
-        backfill_media(&handle);
-        BACKFILLING.store(false, Ordering::SeqCst);
-    });
+    let spawned = std::thread::Builder::new()
+        .name("overworld-backfill".into())
+        .spawn(move || {
+            while BACKFILL.next_round() {
+                if backfill_media(&handle) {
+                    // Files modified moments ago were left: once more when they have settled.
+                    std::thread::sleep(crate::library::backfill::SETTLE);
+                    BACKFILL.request();
+                }
+            }
+        });
     if spawned.is_err() {
-        BACKFILLING.store(false, Ordering::SeqCst);
+        BACKFILL.give_up();
     }
 }
 
 /// Makes the thumbnails, durations and track lists the library lacks (clips found by a
-/// rescan, also while FFmpeg was missing), then tells the UI.
-fn backfill_media(app: &AppHandle) {
-    let Ok(state) = state(app) else { return };
+/// rescan, also while FFmpeg was missing), then tells the UI. Returns whether clips were left
+/// because their file was modified moments ago.
+fn backfill_media(app: &AppHandle) -> bool {
+    let Ok(state) = state(app) else { return false };
     let mut tried: std::collections::HashSet<i64> = lock(&BACKFILL_TRIED).iter().copied().collect();
-    let filled = crate::library::backfill::fill_missing(&state.library, &mut tried, |clip, needs_probe| {
+    let now = std::time::SystemTime::now();
+    let filled = crate::library::backfill::fill_missing(&state.library, &mut tried, now, |clip, needs_probe| {
         let lease = ffmpeg::acquire(app).ok()?;
         let probe = if needs_probe { probe_clip_file(&lease.path, &clip.path) } else { FileProbe::default() };
         let duration = probe.duration_ms.unwrap_or(clip.duration_ms);
@@ -646,12 +656,17 @@ fn backfill_media(app: &AppHandle) {
     });
     *lock(&BACKFILL_TRIED) = tried.into_iter().collect();
     match filled {
-        Ok(0) => {}
-        Ok(changed) => {
-            applog::info(&format!("{changed} clip(s) got their thumbnail or duration"));
-            let _ = app.emit(events::LIBRARY_CHANGED, ());
+        Ok(filled) => {
+            if filled.changed > 0 {
+                applog::info(&format!("{} clip(s) got their thumbnail or duration", filled.changed));
+                let _ = app.emit(events::LIBRARY_CHANGED, ());
+            }
+            filled.waiting > 0
         }
-        Err(e) => applog::warn(&format!("cannot make the missing thumbnails: {e}")),
+        Err(e) => {
+            applog::warn(&format!("cannot make the missing thumbnails: {e}"));
+            false
+        }
     }
 }
 
@@ -1456,6 +1471,13 @@ pub fn move_clips_dir(app: &AppHandle, new_dir: PathBuf, move_files: bool) -> Re
         return Err(move_busy());
     }
     let _moving = MoveInProgress(&state.moving);
+    // Checked again now `moving` is set: an import that started in between sees `moving`, or
+    // is seen here (`medal_import::flow::start` sets `running`, then looks at `moving`).
+    if crate::medal_import::flow::busy(app) {
+        return Err(AppError::InvalidInput(
+            "clips are being imported from Medal; move the folder when that has finished".into(),
+        ));
+    }
     // A screenshot being written into the old folder now is finished first; later ones are
     // refused while the move runs.
     state.shot_fence.wait_for_writes();

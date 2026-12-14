@@ -32,6 +32,7 @@ impl Media for FakeMedia {
     fn probe(&self, file: &Path) -> Option<i64> {
         self.probed.borrow_mut().push(file.to_path_buf());
         let bytes = fs::read(file).ok()?;
+        assert!(!bytes.starts_with(b"PANIC"), "a fake FFmpeg failure");
         (!bytes.starts_with(b"BAD")).then_some(30_000)
     }
     fn thumbnail(&self, clip: &Path, _: i64) -> Option<PathBuf> {
@@ -602,4 +603,215 @@ fn clips_medal_lists_on_this_pc_whose_file_is_gone_are_counted_not_listed() {
     assert_eq!((p.missing, p.skipped.len(), p.clips), (2, 0, 1));
     let s = dest.import(&medal);
     assert_eq!((s.missing, s.skipped.len(), s.imported, s.total), (2, 0, 1, 1));
+}
+
+
+/// Every clip found on this PC is in exactly one of the summary's categories.
+fn assert_adds_up(s: &ImportSummary) {
+    let sum = s.imported + s.already_imported + s.skipped.len() as u32 + s.failed.len() as u32 + s.not_started;
+    assert_eq!(sum, s.total, "{s:?}");
+}
+
+/// Five clips sorted by name: three new (12, 13, 14 h), then an empty one (15 h) and one
+/// imported before (16 h), so an early stop has already-imported and skipped clips after it.
+fn mixed(medal: &FakeMedal, dest: &Dest) {
+    ember(medal);
+    medal.add_clip(ListedClip::local("Ember Run", "MedalTVEmberRun20261201160000000.mp4"));
+    medal.write_index();
+    assert_eq!(dest.import(medal).imported, 1);
+    medal.add_clip(ListedClip { bytes: vec![5u8; 4 * 1024 * 1024 * 2 + 7], ..ListedClip::local("Ember Run", "MedalTVEmberRun20261201120000000.mp4") });
+    medal.add_clip(ListedClip::local("Ember Run", "MedalTVEmberRun20261201130000000.mp4"));
+    medal.add_clip(ListedClip::local("Ember Run", "MedalTVEmberRun20261201140000000.mp4"));
+    medal.add_clip(ListedClip { bytes: Vec::new(), ..ListedClip::local("Ember Run", "MedalTVEmberRun20261201150000000.mp4") });
+    medal.write_index();
+}
+
+#[test]
+fn the_summary_adds_up_on_every_way_an_import_ends() {
+    // A full run and a re-run.
+    let (medal, dest) = (FakeMedal::new(), Dest::new());
+    mixed(&medal, &dest);
+    let full = dest.import(&medal);
+    assert_adds_up(&full);
+    assert_eq!((full.imported, full.already_imported, full.skipped.len()), (3, 1, 1));
+    assert_adds_up(&dest.import(&medal));
+
+    // A cancel between files (before the first).
+    let (medal, dest) = (FakeMedal::new(), Dest::new());
+    mixed(&medal, &dest);
+    let early = dest.import_with(&medal, &[], &[], Some(1)).unwrap();
+    assert!(early.cancelled);
+    assert_adds_up(&early);
+    assert_eq!((early.already_imported, early.skipped.len(), early.not_started), (1, 1, 3));
+
+    // A cancel in the middle of the first (large) file.
+    let (medal, dest) = (FakeMedal::new(), Dest::new());
+    mixed(&medal, &dest);
+    let mid = dest.import_with(&medal, &[], &[], Some(2)).unwrap();
+    assert!(mid.cancelled);
+    assert_adds_up(&mid);
+    assert_eq!((mid.imported, mid.already_imported, mid.skipped.len(), mid.not_started), (0, 1, 1, 3));
+
+    // The drive fills up before the first copy.
+    let (medal, dest) = (FakeMedal::new(), Dest::new());
+    mixed(&medal, &dest);
+    dest.free.set(Some(1 << 40));
+    dest.free_later.set(Some(Some(FILE_MARGIN)));
+    dest.free_calls.set(0);
+    let full_drive = dest.import(&medal);
+    assert_adds_up(&full_drive);
+    assert_eq!((full_drive.failed.len(), full_drive.already_imported, full_drive.skipped.len()), (3, 1, 1));
+}
+
+#[test]
+fn a_crash_inside_the_import_ends_it_with_a_summary_and_normal_priority() {
+    let (medal, dest) = (FakeMedal::new(), Dest::new());
+    ember(&medal);
+    medal.add_clip(ListedClip::local("Ember Run", "MedalTVEmberRun20261201120000000.mp4"));
+    medal.add_clip(ListedClip { bytes: b"PANIC".to_vec(), ..ListedClip::local("Ember Run", "MedalTVEmberRun20261201130000000.mp4") });
+    medal.add_clip(ListedClip::local("Ember Run", "MedalTVEmberRun20261201140000000.mp4"));
+    medal.write_index();
+    dest.recording.set(true);
+    let s = dest.import(&medal);
+    assert_adds_up(&s);
+    assert_eq!((s.imported, s.failed.len(), s.not_started), (1, 1, 1), "{s:?}");
+    assert_eq!(s.failed[0].reason, INTERNAL_REASON);
+    assert_eq!(dest.backgrounds.borrow().last(), Some(&false), "priority back to normal");
+    assert!(dest.files().iter().all(|f| !f.contains(".tmp")), "{:?}", dest.files());
+}
+
+#[test]
+fn medal_file_names_with_other_alphabets_import() {
+    let (medal, dest) = (FakeMedal::new(), Dest::new());
+    // No list: the date comes from the file name, which here has none.
+    medal.write_file("Clips/Ember Run/MedalTV原神のクリップ.mp4", b"video");
+    medal.write_file("Clips/Ember Run/MedalTVÉtéàÀ20261201120000000.mp4", b"video");
+    let s = dest.import(&medal);
+    assert_eq!(s.imported, 2, "{s:?}");
+}
+
+#[test]
+fn a_long_title_is_shortened_to_fit_before_anything_is_copied() {
+    let (medal, dest) = (FakeMedal::new(), Dest::new());
+    ember(&medal);
+    let long: &'static str = Box::leak("A very long title ".repeat(20).into_boxed_str());
+    medal.add_clip(ListedClip { title: long, ..ListedClip::local("Ember Run", "MedalTVEmberRun20261201120000000.mp4") });
+    medal.write_index();
+    let s = dest.import(&medal);
+    assert_eq!(s.imported, 1, "{s:?}");
+    let clip = &dest.library.list_clips().unwrap()[0];
+    assert!(clip.path.as_os_str().len() <= MAX_DEST_PATH, "{}", clip.path.display());
+    assert!(clip.name.starts_with("A very long title"));
+}
+
+#[test]
+fn a_game_folder_too_deep_for_any_name_is_skipped_without_a_copy() {
+    let (medal, dest) = (FakeMedal::new(), Dest::new());
+    ember(&medal);
+    medal.add_clip(ListedClip::local("Ember Run", "MedalTVEmberRun20261201120000000.mp4"));
+    medal.write_index();
+    let found = discover::discover(medal.folder(), Some(medal.appdata()), Duration::ZERO).unwrap();
+    let deep = dest.clips.join("x".repeat(MAX_DEST_PATH));
+    let free = |_: &Path| Some(1u64 << 40);
+    let env = Environment { library: &dest.library, clips_dir: &deep, free_space: &free, now: later() };
+    let s = run(&found, &env, Run {
+        media: &dest.media,
+        installed: &[],
+        search: &mut |_| None,
+        fetch_artwork: &|_| {},
+        cancelled: &|| false,
+        progress: &mut |_| {},
+        library_gate: &dest.gate,
+        recording: &|| false,
+        background: &|_| {},
+        changed: &|| {},
+    })
+    .unwrap();
+    assert_eq!(s.skipped.len(), 1);
+    assert_eq!(s.skipped[0].reason, LONG_PATH_REASON);
+    assert!(dest.media.probed.borrow().is_empty(), "nothing was copied or probed");
+}
+
+#[test]
+fn a_library_row_whose_file_is_gone_does_not_block_the_name() {
+    let (medal, dest) = (FakeMedal::new(), Dest::new());
+    ember(&medal);
+    medal.add_clip(ListedClip { title: "Taken", ..ListedClip::local("Ember Run", "MedalTVEmberRun20261201120000000.mp4") });
+    medal.write_index();
+    // A clip row at the name the import wants, its file deleted outside Overworld.
+    let stale = dest.clips.join("Ember Run").join("Taken.mp4");
+    fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    fs::write(&stale, b"x").unwrap();
+    dest.library.rescan(&dest.clips, |_| Some(1000)).unwrap();
+    fs::remove_file(&stale).unwrap();
+    let s = dest.import(&medal);
+    assert_eq!(s.imported, 1, "{s:?}");
+    assert!(dest.library.list_clips().unwrap().iter().any(|c| c.name == "Taken (2)"));
+}
+
+#[test]
+fn a_source_that_cannot_be_read_says_so() {
+    let (medal, dest) = (FakeMedal::new(), Dest::new());
+    ember(&medal);
+    let gone = medal.add_clip(ListedClip::local("Ember Run", "MedalTVEmberRun20261201120000000.mp4"));
+    medal.write_index();
+    let found = discover::discover(medal.folder(), Some(medal.appdata()), Duration::ZERO).unwrap();
+    fs::remove_file(medal.clip_path(&gone)).unwrap();
+    let free = |_: &Path| Some(1u64 << 40);
+    let env = Environment { library: &dest.library, clips_dir: &dest.clips, free_space: &free, now: later() };
+    let s = run(&found, &env, Run {
+        media: &dest.media,
+        installed: &[],
+        search: &mut |_| None,
+        fetch_artwork: &|_| {},
+        cancelled: &|| false,
+        progress: &mut |_| {},
+        library_gate: &dest.gate,
+        recording: &|| false,
+        background: &|_| {},
+        changed: &|| {},
+    })
+    .unwrap();
+    assert_eq!(s.skipped.len(), 1);
+    assert!(s.skipped[0].reason.starts_with("It could not be read"), "{}", s.skipped[0].reason);
+}
+
+#[test]
+fn an_old_file_is_not_in_use_whatever_its_time_or_listed_size() {
+    let (medal, dest) = (FakeMedal::new(), Dest::new());
+    ember(&medal);
+    let wrong_size = medal.add_clip(ListedClip::local("Ember Run", "MedalTVEmberRun20261201120000000.mp4"));
+    let future = medal.add_clip(ListedClip::local("Ember Run", "MedalTVEmberRun20261201130000000.mp4"));
+    medal.write_index();
+    // The list says another size; the file is old (not being written).
+    fs::write(medal.clip_path(&wrong_size), b"a different length of video").unwrap();
+    // A file time an hour ahead (clock skew).
+    let ahead = SystemTime::now() + Duration::from_secs(7200 + 3600);
+    fs::File::options().write(true).open(medal.clip_path(&future)).unwrap().set_modified(ahead).unwrap();
+    let s = dest.import(&medal);
+    assert_eq!(s.imported, 2, "{s:?}");
+}
+
+#[test]
+fn a_copy_left_by_a_crash_before_it_was_recorded_is_taken_over_not_copied_again() {
+    let (medal, dest) = (FakeMedal::new(), Dest::new());
+    ember(&medal);
+    let clip = medal.add_clip(ListedClip { title: "Saved", ..ListedClip::local("Ember Run", "MedalTVEmberRun20261201120000000.mp4") });
+    medal.write_index();
+    // What a crash between the rename and the database leaves: the copy, with the source's
+    // time, at the clip's name; a rescan then listed it as an ordinary clip.
+    let left = dest.clips.join("Ember Run").join("Saved.mp4");
+    fs::create_dir_all(left.parent().unwrap()).unwrap();
+    fs::copy(medal.clip_path(&clip), &left).unwrap();
+    let time = fs::metadata(medal.clip_path(&clip)).unwrap().modified().unwrap();
+    fs::File::options().write(true).open(&left).unwrap().set_modified(time).unwrap();
+    dest.library.rescan(&dest.clips, |_| Some(1000)).unwrap();
+
+    let s = dest.import(&medal);
+    assert_eq!((s.imported, s.failed.len()), (1, 0), "{s:?}");
+    let clips = dest.library.list_clips().unwrap();
+    assert_eq!(clips.len(), 1, "no second copy");
+    assert_eq!(clips[0].origin, Some(ClipOrigin::Medal));
+    assert_eq!(dest.files().iter().filter(|f| f.ends_with(".mp4")).count(), 1);
+    assert_eq!(dest.import(&medal).already_imported, 1);
 }

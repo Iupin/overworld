@@ -117,7 +117,7 @@ impl Library {
                 },
             )?;
             // An imported clip found again keeps its origin (see `imports`).
-            adopt_import(&tx, id, &found.path)?;
+            adopt_import(&tx, id, &found.path, found.size_bytes)?;
             changed = true;
         }
         delete_unused_tags(&tx)?;

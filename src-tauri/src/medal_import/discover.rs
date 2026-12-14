@@ -62,7 +62,7 @@ pub struct Discovery {
 /// Medal's clips folder as its settings name it (`<appdata>\Medal\store\settings.json` →
 /// `recorder.clipFolder`), if that folder exists.
 pub fn detect_folder(appdata: &Path) -> Option<PathBuf> {
-    let json: Value = serde_json::from_slice(&read_all(&store_dir(appdata).join("settings.json")).ok()?).ok()?;
+    let json: Value = serde_json::from_slice(&read_all(&store_dir(appdata).join("settings.json"), SETTINGS_LIMIT).ok()?).ok()?;
     let folder = PathBuf::from(json.get("recorder")?.get("clipFolder")?.as_str()?);
     folder.is_dir().then_some(folder)
 }
@@ -73,6 +73,18 @@ fn store_dir(appdata: &Path) -> PathBuf {
 
 /// The folder holding the game folders: `<folder>\Clips` if there is one, else `folder` itself
 /// (the user chose the `Clips` folder).
+/// Largest `settings.json` read.
+const SETTINGS_LIMIT: u64 = 1024 * 1024;
+/// Largest `clips.json` / `game.json` read (Medal's lists of thousands of clips are a few MB).
+const LIST_LIMIT: u64 = 64 * 1024 * 1024;
+/// Clip times outside this range (Unix seconds, 2010 to 2100) are not believed.
+const SANE_TIMES: std::ops::RangeInclusive<i64> = 1_262_304_000..=4_102_444_800;
+
+/// `t` if it is a believable clip time.
+fn sane_time(t: i64) -> Option<i64> {
+    SANE_TIMES.contains(&t).then_some(t)
+}
+
 pub fn clips_root(folder: &Path) -> PathBuf {
     let clips = folder.join("Clips");
     if clips.is_dir() {
@@ -106,15 +118,34 @@ pub fn discover(folder: &Path, appdata: Option<&Path>, retry_wait: Duration) -> 
             }
         }
     }
+    // Each entry goes to one file at most: first the files at the entry's own path, then a
+    // file found elsewhere under the same name, if it is the only such file and no file took
+    // the entry by its path (two files must never share one entry, or the second would count
+    // as already imported).
     let mut used = vec![false; index.entries.len()];
-    for file in files {
-        let found = by_path.get(&key(&file.path)).copied().or_else(|| match by_name.get(&file.file_name.to_lowercase()) {
-            Some(list) if list.len() == 1 => Some(list[0]),
-            _ => None,
-        });
-        if let Some(i) = found {
-            used[i] = true;
+    let mut joined: Vec<Option<usize>> = files.iter().map(|f| by_path.get(&key(&f.path)).copied()).collect();
+    for i in joined.iter().flatten() {
+        used[*i] = true;
+    }
+    let mut unjoined_names: HashMap<String, usize> = HashMap::new();
+    for (f, j) in files.iter().zip(&joined) {
+        if j.is_none() {
+            *unjoined_names.entry(f.file_name.to_lowercase()).or_default() += 1;
         }
+    }
+    for (f, j) in files.iter().zip(joined.iter_mut()) {
+        let name = f.file_name.to_lowercase();
+        if j.is_some() || unjoined_names.get(&name) != Some(&1) {
+            continue;
+        }
+        if let Some([i]) = by_name.get(&name).map(Vec::as_slice) {
+            if !used[*i] {
+                used[*i] = true;
+                *j = Some(*i);
+            }
+        }
+    }
+    for (file, found) in files.into_iter().zip(joined) {
         discovery.candidates.push(file.candidate(found.map(|i| (&index.entries[i], &index.games))));
     }
 
@@ -229,9 +260,9 @@ fn read_index(store: &Path, retry_wait: Duration) -> Option<Index> {
         if attempt > 0 {
             std::thread::sleep(retry_wait);
         }
-        read_all(&store.join("clips.json")).ok().and_then(|b| parse_clips(&b))
+        read_all(&store.join("clips.json"), LIST_LIMIT).ok().and_then(|b| parse_clips(&b))
     })?;
-    let games = read_all(&store.join("game.json")).ok().and_then(|b| parse_games(&b)).unwrap_or_default();
+    let games = read_all(&store.join("game.json"), LIST_LIMIT).ok().and_then(|b| parse_games(&b)).unwrap_or_default();
     Some(Index { entries: clips, games })
 }
 
@@ -255,9 +286,9 @@ fn parse_clips(bytes: &[u8]) -> Option<Vec<Entry>> {
         }
         let content = clip.get("Content").and_then(Value::as_object);
         let content_text = |k: &str| content.and_then(|c| c.get(k)).and_then(Value::as_str).map(str::to_string);
-        let created = clip.get("TimeCreated").and_then(Value::as_f64).filter(|t| *t > 0.0).map(|t| {
+        let created = clip.get("TimeCreated").and_then(Value::as_f64).filter(|t| t.is_finite() && *t > 0.0).and_then(|t| {
             // Seconds; a value in milliseconds is recognised by its size.
-            if t > 1e11 { (t / 1000.0) as i64 } else { t as i64 }
+            sane_time(if t > 1e11 { (t / 1000.0) as i64 } else { t as i64 })
         });
         entries.push(Entry {
             uuid: text("uuid").or_else(|| Some(id.clone())),
@@ -294,12 +325,13 @@ pub fn time_from_file_name(file_name: &str) -> Option<i64> {
     if !stem.starts_with("MedalTV") || stem.len() < 7 + 17 {
         return None;
     }
-    let digits = &stem[stem.len() - 17..];
+    // By characters' bytes only where they are ASCII digits: any other name is left alone.
+    let digits = stem.get(stem.len().checked_sub(17)?..)?;
     if !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let at = NaiveDateTime::parse_from_str(&digits[..14], "%Y%m%d%H%M%S").ok()?;
-    Some(Local.from_local_datetime(&at).earliest()?.timestamp())
+    sane_time(Local.from_local_datetime(&at).earliest()?.timestamp())
 }
 
 fn key(path: &Path) -> String {
@@ -319,6 +351,7 @@ fn starts_with_ci(path: &Path, dir: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::medal_import::fixture::{FakeMedal, ListedClip};
+    use serde_json::json;
 
     #[test]
     fn the_folder_is_found_from_medals_settings_only_when_it_exists() {
@@ -454,5 +487,71 @@ mod tests {
         assert_eq!(time_from_file_name("EmberRun20261201123005123.mp4"), None);
         assert_eq!(time_from_file_name("MedalTVEmberRun.mp4"), None);
         assert_eq!(time_from_file_name("MedalTVEmberRun20261399123005123.mp4"), None);
+    }
+
+    #[test]
+    fn file_names_in_other_alphabets_have_no_time_and_do_not_fail() {
+        for name in ["MedalTV原神のクリップ.mp4", "MedalTVÉtéàÀçéèêëîïôûùüÿ.mp4", "MedalTVクリップ12345678901234567.mp4", "MedalTV.mp4", "MedalTV"] {
+            let _ = time_from_file_name(name);
+        }
+        assert_eq!(time_from_file_name("MedalTV原神のクリップ.mp4"), None);
+        assert!(time_from_file_name("MedalTV原神20261201123005123.mp4").is_some());
+    }
+
+    #[test]
+    fn times_outside_a_believable_range_are_not_used() {
+        let medal = FakeMedal::new();
+        medal.add_game("cat-1", "Ember Run", None);
+        for n in 1..=4 {
+            medal.add_clip(ListedClip::local("Ember Run", Box::leak(format!("MedalTVEmberRun2026120112000000{n}.mp4").into_boxed_str())));
+        }
+        medal.write_index();
+        let mut list: serde_json::Value = serde_json::from_slice(&fs::read(medal.appdata().join("Medal/store/clips.json")).unwrap()).unwrap();
+        let times = [json!(1e300), json!(-5), json!(9_999_999_999_999_999u64), json!(86_400)];
+        for (entry, t) in list.as_object_mut().unwrap().values_mut().filter(|v| v.is_object()).zip(times) {
+            entry["TimeCreated"] = t;
+        }
+        medal.write_clips_json(&list);
+        let found = discover(medal.folder(), Some(medal.appdata()), Duration::ZERO).unwrap();
+        assert_eq!(found.candidates.len(), 4);
+        assert!(found.candidates.iter().all(|c| c.created_at.is_none()), "{:?}", found.candidates);
+        // The file name's time is used instead.
+        assert!(found.candidates.iter().all(|c| time_from_file_name(&c.file_name).is_some()));
+    }
+
+    #[test]
+    fn an_oversized_list_is_not_read_and_the_folders_are_used() {
+        let medal = FakeMedal::new();
+        medal.add_clip(ListedClip::local("Ember Run", "MedalTVEmberRun20261201120000000.mp4"));
+        let mut big = b"{\"x\": \"".to_vec();
+        big.resize((LIST_LIMIT + 10) as usize, b'a');
+        big.extend_from_slice(b"\"}");
+        medal.write_clips_raw(&big);
+        let found = discover(medal.folder(), Some(medal.appdata()), Duration::ZERO).unwrap();
+        assert!(!found.index_found);
+        assert_eq!(found.candidates.len(), 1);
+    }
+
+    #[test]
+    fn two_files_never_share_one_entry_of_the_list() {
+        let medal = FakeMedal::new();
+        medal.add_game("cat-1", "Ember Run", None);
+        medal.add_clip(ListedClip { title: "Listed", ..ListedClip::local("Ember Run", "MedalTVEmberRun20261201120000000.mp4") });
+        medal.write_index();
+        // The listed file at its own path, and a file of the same name in another game folder.
+        medal.write_file("Clips/Other/MedalTVEmberRun20261201120000000.mp4", b"another video");
+        let found = discover(medal.folder(), Some(medal.appdata()), Duration::ZERO).unwrap();
+        let listed: Vec<_> = found.candidates.iter().filter(|c| c.uuid.is_some()).collect();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].folder, "Ember Run");
+        // Elsewhere only, twice: neither takes the entry.
+        let copy = tempfile::tempdir().unwrap();
+        for folder in ["A", "B"] {
+            let dir = copy.path().join("Clips").join(folder);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("MedalTVEmberRun20261201120000000.mp4"), folder.as_bytes()).unwrap();
+        }
+        let found = discover(copy.path(), Some(medal.appdata()), Duration::ZERO).unwrap();
+        assert!(found.candidates.iter().all(|c| c.uuid.is_none()));
     }
 }

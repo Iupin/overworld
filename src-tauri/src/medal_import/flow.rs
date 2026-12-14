@@ -127,7 +127,7 @@ fn set_background(on: bool) {
 /// Imports `folder`'s new clips. Refused while another import or a clips-folder move runs,
 /// and while FFmpeg is missing (it checks every clip before it goes in). Progress goes out as
 /// `medal-import-progress`; the library changes as `library-changed`.
-pub fn start(app: &AppHandle, folder: &Path) -> Result<ImportSummary> {
+pub fn start(app: &AppHandle, folder: &Path, expect_list: bool) -> Result<ImportSummary> {
     let job = app.try_state::<ImportJob>().ok_or_else(|| AppError::Io(std::io::Error::other("the app is still starting")))?;
     if job.running.swap(true, Ordering::SeqCst) {
         return Err(AppError::InvalidInput("[import-busy] An import is already running.".into()));
@@ -135,11 +135,25 @@ pub fn start(app: &AppHandle, folder: &Path) -> Result<ImportSummary> {
     let _running = Running(&job);
     job.cancel.store(false, Ordering::SeqCst);
     let state = app::state(app)?;
-    // A clips-folder move holds the library gate throughout, a rescan briefly.
+    // Set `running` first, then look at `moving`; a move sets `moving`, then looks at
+    // `running` (`app::move_clips_dir`): one of the two always sees the other.
+    if state.is_moving() {
+        return Err(AppError::InvalidInput(
+            "[import-busy] The clips folder is being moved; import when that has finished.".into(),
+        ));
+    }
+    // A rescan holds the library gate briefly.
     wait_for_gate(state.library_gate())?;
     let clips_dir = clips_dir(app)?;
     let lease = ffmpeg::acquire(app)?;
     let found = look(folder)?;
+    if expect_list && !found.index_found {
+        // The preview read Medal's list; without it now, titles and dates would silently be
+        // lost (Medal may be saving the list this moment).
+        return Err(AppError::InvalidInput(
+            "[import-list] Medal's clip list could not be read just now (Medal may be saving it). Try again in a moment.".into(),
+        ));
+    }
     applog::info(&format!(
         "Medal import: {} clip file(s) found, list {}, {} only in Medal's cloud",
         found.candidates.len(),
@@ -150,11 +164,16 @@ pub fn start(app: &AppHandle, folder: &Path) -> Result<ImportSummary> {
     let installed = watcher::installed_games(&state.settings().manual_games);
     let cancelled = || job.cancel.load(Ordering::SeqCst);
     let clock = games::RealClock;
-    let mut store = games::StoreSearch::new(&games::http_get, &clock, &cancelled);
-    let mut search = |name: &str| store.app_id(name);
+    let store = std::cell::RefCell::new(games::StoreSearch::new(&games::http_get, &clock, &cancelled));
+    let mut search = |name: &str| store.borrow_mut().app_id(name);
     let cache = state.paths.theme_cache_dir.clone();
     let fetch_theme = crate::engine::fetch_theme_blocking(cache);
     let fetch_artwork = |game: &crate::types::Game| {
+        // Without a Steam app id the theme pipeline searches the store by name: paced like
+        // the import's own searches.
+        if !game.id.starts_with("steam:") {
+            store.borrow_mut().pace();
+        }
         let _ = fetch_theme(game);
     };
     let mut last_progress: Option<Instant> = None;
@@ -175,7 +194,9 @@ pub fn start(app: &AppHandle, folder: &Path) -> Result<ImportSummary> {
     };
     let free = |dir: &Path| ffmpeg::store::free_space(dir);
     let media = FfmpegMedia { ffmpeg: &lease.path, thumbs_dir: &state.paths.thumbs_dir };
-    let summary = super::run(
+    // `run` catches a failure inside one clip's import; this catches anything else, and puts
+    // the thread (a reused worker) back to normal priority either way.
+    let summary = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::run(
         &found,
         &Environment { library: &state.library, clips_dir: &clips_dir, free_space: &free, now: now() },
         Run {
@@ -190,7 +211,13 @@ pub fn start(app: &AppHandle, folder: &Path) -> Result<ImportSummary> {
             background: &set_background,
             changed: &changed,
         },
-    );
+    )))
+    .unwrap_or_else(|_| {
+        set_background(false);
+        Err(AppError::Io(std::io::Error::other(
+            "[import-internal] The import stopped because of an error inside Overworld (see the log). Clips imported so far are in the library; run the import again for the rest.",
+        )))
+    });
     let _ = app.emit(events::LIBRARY_CHANGED, ());
     match &summary {
         Ok(s) => applog::info(&format!(

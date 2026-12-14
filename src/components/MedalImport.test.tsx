@@ -17,8 +17,8 @@ vi.mock("../api", () => ({
   }),
 }));
 
-import { medalDetect, medalImportCancel, medalImportPreview, medalImportStart, pickFolder } from "../api";
-import MedalImport from "./MedalImport";
+import { medalDetect, medalImportCancel, medalImportPreview, medalImportStart, onMedalImportProgress, pickFolder } from "../api";
+import MedalImport, { resetMedalImportSession } from "./MedalImport";
 
 const preview: ImportPreview = {
   folder: "D:\\Medal",
@@ -43,6 +43,7 @@ const summary: ImportSummary = {
   failed: [{ file: "big.mp4", reason: "could not be copied" }],
   cloudOnly: 3,
   missing: 0,
+  indexFound: true,
   cancelled: false,
   notStarted: 0,
 };
@@ -63,6 +64,7 @@ describe("Import from Medal", () => {
   });
   afterEach(() => {
     progressHandler = null;
+    resetMedalImportSession();
   });
 
   it("is a labelled modal dialog that starts with Medal's folder filled in", async () => {
@@ -118,7 +120,8 @@ describe("Import from Medal", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "Next" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
     fireEvent.click(await screen.findByRole("button", { name: "Import 4 clips" }));
-    await waitFor(() => expect(medalImportStart).toHaveBeenCalledWith("D:\\Medal"));
+    await waitFor(() => expect(medalImportStart).toHaveBeenCalledWith("D:\\Medal", true));
+    expect(screen.getByText(/While a game is being recorded, copying runs at low priority/)).toBeInTheDocument();
     await waitFor(() => expect(progressHandler).not.toBeNull());
 
     act(() => progressHandler!({ done: 1, total: 4, bytesDone: 512 * 1024 ** 2, bytesTotal: 2 * 1024 ** 3 }));
@@ -177,5 +180,52 @@ describe("Import from Medal", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Import 4 clips" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("An import is already running.");
     expect(screen.getByRole("button", { name: "Import 4 clips" })).toBeInTheDocument();
+  });
+
+  async function startImport() {
+    await waitFor(() => expect(screen.getByRole("button", { name: "Next" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Import 4 clips" }));
+  }
+
+  it("still finishes when progress cannot be followed", async () => {
+    vi.mocked(onMedalImportProgress).mockRejectedValueOnce(new Error("no events"));
+    vi.mocked(medalImportStart).mockResolvedValue(summary);
+    render(<MedalImport onClose={() => {}} />);
+    await startImport();
+    expect(await screen.findByRole("heading", { name: "Imported 3 of 5 clips" })).toBeInTheDocument();
+  });
+
+  it("comes back to a running import when opened again, and shows its summary", async () => {
+    const run = deferred<ImportSummary>();
+    vi.mocked(medalImportStart).mockReturnValue(run.promise);
+    const first = render(<MedalImport onClose={() => {}} />);
+    await startImport();
+    await waitFor(() => expect(progressHandler).not.toBeNull());
+    // Settings goes away (navigation) while the import runs.
+    first.unmount();
+    act(() => progressHandler!({ done: 2, total: 4, bytesDone: 1024 ** 3, bytesTotal: 2 * 1024 ** 3 }));
+    render(<MedalImport onClose={() => {}} />);
+    expect(screen.getByRole("progressbar", { name: "Import progress" })).toHaveAttribute("aria-valuenow", "50");
+    expect(screen.getByRole("button", { name: "Cancel import" })).toBeInTheDocument();
+    expect(medalImportStart).toHaveBeenCalledTimes(1);
+    await act(async () => run.resolve(summary));
+    expect(await screen.findByRole("heading", { name: "Imported 3 of 5 clips" })).toBeInTheDocument();
+  });
+
+  it("keeps a summary that arrived while closed until it is seen", async () => {
+    const run = deferred<ImportSummary>();
+    vi.mocked(medalImportStart).mockReturnValue(run.promise);
+    const first = render(<MedalImport onClose={() => {}} />);
+    await startImport();
+    first.unmount();
+    await act(async () => run.resolve(summary));
+    const onClose = vi.fn();
+    const again = render(<MedalImport onClose={onClose} />);
+    expect(await screen.findByRole("heading", { name: "Imported 3 of 5 clips" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    again.unmount();
+    render(<MedalImport onClose={() => {}} />);
+    expect(await screen.findByRole("textbox", { name: "Medal clips folder" })).toBeInTheDocument();
   });
 });

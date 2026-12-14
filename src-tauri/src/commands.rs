@@ -242,9 +242,10 @@ pub async fn medal_import_preview(app: AppHandle, folder: PathBuf) -> Result<Imp
 }
 
 /// Imports `folder`'s new clips; progress as `medal-import-progress`; resolves with the summary.
+/// `expect_list`: the preview read Medal's clip list (the import refuses to go on without it).
 #[tauri::command]
-pub async fn medal_import_start(app: AppHandle, folder: PathBuf) -> Result<ImportSummary> {
-    blocking(move || crate::medal_import::flow::start(&app, &folder)).await
+pub async fn medal_import_start(app: AppHandle, folder: PathBuf, expect_list: bool) -> Result<ImportSummary> {
+    blocking(move || crate::medal_import::flow::start(&app, &folder, expect_list)).await
 }
 
 /// Stops a running import after nothing of the clip being copied is left.

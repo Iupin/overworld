@@ -226,6 +226,8 @@ export interface ImportSummary {
   cloudOnly: number;
   /** Clips Medal lists as on this PC whose file is gone (not in `total`). */
   missing: number;
+  /** Whether Medal's clip list was read (else titles and dates came from the files). */
+  indexFound: boolean;
   cancelled: boolean;
   /** Clips not reached because of the cancel. */
   notStarted: number;

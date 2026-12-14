@@ -47,7 +47,8 @@ export interface PreviewView {
 
 export function previewView(p: ImportPreview): PreviewView {
   const lines: string[] = [];
-  if (!p.indexFound) lines.push("Medal's clip list was not found, so titles and games come from the folders.");
+  if (!p.indexFound)
+    lines.push("Medal's clip list could not be read, so titles, games and dates come from the folders and files.");
   if (p.alreadyImported > 0)
     lines.push(`${clips(p.alreadyImported)} ${p.alreadyImported === 1 ? "was" : "were"} imported before and ${p.alreadyImported === 1 ? "is" : "are"} left out.`);
   const missing = missingLine(p.missing);
@@ -83,6 +84,8 @@ export function summaryView(s: ImportSummary): SummaryView {
   if (s.cancelled && s.notStarted > 0)
     lines.push(`Cancelled: ${clips(s.notStarted)} ${s.notStarted === 1 ? "was" : "were"} not imported. Run the import again to bring them in.`);
   else if (s.cancelled) lines.push("Cancelled.");
+  if (!s.indexFound)
+    lines.push("Medal's clip list could not be read, so titles, games and dates came from the folders and files.");
   if (s.alreadyImported > 0) lines.push(`${s.alreadyImported} already imported.`);
   if (s.skipped.length > 0) lines.push(`${s.skipped.length} skipped:`);
   if (s.failed.length > 0) lines.push(`${s.failed.length} failed:`);

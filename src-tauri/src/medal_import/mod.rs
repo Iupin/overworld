@@ -11,6 +11,7 @@
 pub mod copy;
 pub mod discover;
 pub mod flow;
+pub mod folders;
 pub mod games;
 #[cfg(test)]
 pub(crate) mod fixture;
@@ -19,7 +20,9 @@ mod real_check;
 #[cfg(test)]
 mod tests;
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -47,6 +50,7 @@ pub const EMPTY_REASON: &str = "The file is empty.";
 pub const UNREADABLE_REASON: &str = "It is not a video Overworld can read.";
 pub const LONG_PATH_REASON: &str = "Its path in the clips folder would be too long.";
 pub const NO_SPACE_REASON: &str = "Not enough free space on the clips folder's drive.";
+pub const INTERNAL_REASON: &str = "An error inside Overworld stopped the import here (see the log).";
 
 /// Refusals of features that rely on Overworld's own audio-track layout.
 pub const NO_EDITOR_MESSAGE: &str =
@@ -87,15 +91,11 @@ pub struct Environment<'a> {
     pub now: i64,
 }
 
-/// Refuses a Medal folder inside the clips folder or the other way round (the rescan would
-/// take Medal's files for clips, or the import would read its own copies).
+/// Refuses a Medal folder that is the clips folder, inside it or around it, however either is
+/// spelled (see `folders`): the rescan would take Medal's files for clips, the import would
+/// read its own copies, or it would write into Medal's folder.
 pub fn check_folders(folder: &Path, clips_dir: &Path) -> Result<()> {
-    let key = |p: &Path| {
-        let text = p.to_string_lossy().to_lowercase();
-        format!("{}\\", text.trim_end_matches('\\'))
-    };
-    let (a, b) = (key(folder), key(clips_dir));
-    if a.starts_with(&b) || b.starts_with(&a) {
+    if folders::overlap(folder, clips_dir) {
         return Err(AppError::InvalidInput(
             "[import-folder] Medal's folder and Overworld's clips folder must not be inside each other.".into(),
         ));
@@ -131,9 +131,10 @@ fn standing(c: &Candidate, library: &Library, now: i64) -> Result<Standing> {
     if c.size == 0 {
         return Ok(Standing::Skip(EMPTY_REASON));
     }
-    let recent = now - c.mtime < IN_USE_SECONDS;
-    let size_differs = c.listed_size.is_some_and(|s| s != c.size);
-    if recent || size_differs {
+    // Written in the last minute (either way, for a clock that is off): Medal may still be
+    // writing it. An older file is not, whatever Medal's list says about its size (the copy
+    // itself refuses a file that changes).
+    if (now - c.mtime).abs() < IN_USE_SECONDS {
         return Ok(Standing::Skip(IN_USE_REASON));
     }
     Ok(Standing::New)
@@ -218,9 +219,43 @@ pub struct Run<'a> {
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Background mode for the copying thread, switched off again however the import ends (also
+/// when it unwinds).
+struct Background<'a> {
+    on: Cell<bool>,
+    set: &'a dyn Fn(bool),
+}
+
+impl Background<'_> {
+    fn want(&self, on: bool) {
+        if on != self.on.get() {
+            (self.set)(on);
+            self.on.set(on);
+        }
+    }
+}
+
+impl Drop for Background<'_> {
+    fn drop(&mut self) {
+        if self.on.get() {
+            (self.set)(false);
+        }
+    }
+}
+
+/// Why an import ended before the last clip.
+#[derive(Clone, Copy, PartialEq)]
+enum Stop {
+    Cancelled,
+    NoSpace,
+    Internal,
+}
+
 /// Imports the new clips of `d`, one at a time. Refused up front when the drive has not the
-/// room for them all plus [`SPACE_MARGIN`]; stops when a cancel is asked for or the drive gets
-/// too full. Never fails for one clip: its reason goes in the summary.
+/// room for them all plus [`SPACE_MARGIN`]; stops when a cancel is asked for, the drive gets
+/// too full, or something inside fails unexpectedly (a panic is caught and reported for that
+/// clip). Never fails for one clip: its reason goes in the summary. However it ends, every
+/// clip found is counted once: imported, already imported, skipped, failed or not started.
 pub fn run(d: &Discovery, env: &Environment, r: Run) -> Result<ImportSummary> {
     let Run { media, installed, search, fetch_artwork, cancelled, progress: report, library_gate, recording, background: set_background, changed } = r;
     let before = preview(d, env)?;
@@ -239,6 +274,7 @@ pub fn run(d: &Discovery, env: &Environment, r: Run) -> Result<ImportSummary> {
         total: d.candidates.len() as u32,
         cloud_only: d.cloud_only,
         missing: d.missing.len() as u32,
+        index_found: d.index_found,
         ..Default::default()
     };
     let mut progress = ImportProgress { total: before.new_clips, bytes_total: before.total_bytes, ..Default::default() };
@@ -247,73 +283,85 @@ pub fn run(d: &Discovery, env: &Environment, r: Run) -> Result<ImportSummary> {
     let library_games = env.library.game_names()?;
     let mut chosen: HashMap<(String, Option<String>), GameChoice> = HashMap::new();
     let mut artwork: Vec<Game> = Vec::new();
-    let mut background = false;
-    let result = (|| -> Result<()> {
-        for (i, c) in d.candidates.iter().enumerate() {
-            if cancelled() {
-                summary.cancelled = true;
-                summary.not_started = remaining_new(&d.candidates[i..], env)?;
-                return Ok(());
+    let background = Background { on: Cell::new(false), set: set_background };
+    let mut stop: Option<(usize, Stop)> = None;
+    for (i, c) in d.candidates.iter().enumerate() {
+        if cancelled() {
+            stop = Some((i, Stop::Cancelled));
+            break;
+        }
+        match standing(c, env.library, env.now)? {
+            Standing::AlreadyImported => {
+                summary.already_imported += 1;
+                continue;
             }
-            match standing(c, env.library, env.now)? {
-                Standing::AlreadyImported => {
-                    summary.already_imported += 1;
-                    continue;
-                }
-                Standing::Skip(reason) => {
-                    summary.skipped.push(issue(c, reason));
-                    continue;
-                }
-                Standing::New => {}
+            Standing::Skip(reason) => {
+                summary.skipped.push(issue(c, reason));
+                continue;
             }
-            if (env.free_space)(env.clips_dir).is_some_and(|free| free < c.size + FILE_MARGIN) {
-                for rest in &d.candidates[i..] {
-                    if standing(rest, env.library, env.now)? == Standing::New {
-                        summary.failed.push(issue(rest, NO_SPACE_REASON));
-                    }
-                }
-                return Ok(());
-            }
-            let want_background = recording();
-            if want_background != background {
-                set_background(want_background);
-                background = want_background;
-            }
+            Standing::New => {}
+        }
+        if (env.free_space)(env.clips_dir).is_some_and(|free| free < c.size + FILE_MARGIN) {
+            stop = Some((i, Stop::NoSpace));
+            break;
+        }
+        background.want(recording());
+        let start_bytes = progress.bytes_done;
+        let attempt = std::panic::catch_unwind(AssertUnwindSafe(|| {
             let choice = chosen
                 .entry(game_key(c))
                 .or_insert_with(|| games::choose(&c.game, c.game_alt.as_deref(), installed, &library_games, &mut *search))
                 .clone();
-            let start_bytes = progress.bytes_done;
             let outcome = import_one(c, &choice.game, env, media, cancelled, library_gate, &mut |copied| {
+                // A recording that starts during a long copy lowers it from the next chunk on.
+                background.want(recording());
                 progress.bytes_done = start_bytes + copied;
                 report(&progress);
             });
-            progress.bytes_done = start_bytes + c.size;
-            progress.done += 1;
-            match outcome {
-                Ok(()) => {
-                    summary.imported += 1;
-                    if choice.wants_artwork() && !artwork.iter().any(|g| g.id == choice.game.id) {
-                        artwork.push(choice.game.clone());
-                    }
-                    changed();
-                }
-                Err(Outcome::Cancelled) => {
-                    summary.cancelled = true;
-                    summary.not_started = remaining_new(&d.candidates[i..], env)?;
-                    return Ok(());
-                }
-                Err(Outcome::Skipped(reason)) => summary.skipped.push(issue(c, &reason)),
-                Err(Outcome::Failed(reason)) => summary.failed.push(issue(c, &reason)),
+            (choice, outcome)
+        }));
+        progress.bytes_done = start_bytes + c.size;
+        progress.done += 1;
+        match attempt {
+            Err(panic) => {
+                let what = panic
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_default();
+                crate::applog::error(&format!("Medal import stopped by an internal error: {what}"));
+                summary.failed.push(issue(c, INTERNAL_REASON));
+                stop = Some((i + 1, Stop::Internal));
+                break;
             }
-            report(&progress);
+            Ok((choice, Ok(()))) => {
+                summary.imported += 1;
+                if choice.wants_artwork() && !artwork.iter().any(|g| g.id == choice.game.id) {
+                    artwork.push(choice.game.clone());
+                }
+                changed();
+            }
+            Ok((_, Err(Outcome::Cancelled))) => {
+                stop = Some((i, Stop::Cancelled));
+                break;
+            }
+            Ok((_, Err(Outcome::Skipped(reason)))) => summary.skipped.push(issue(c, &reason)),
+            Ok((_, Err(Outcome::Failed(reason)))) => summary.failed.push(issue(c, &reason)),
         }
-        Ok(())
-    })();
-    if background {
-        set_background(false);
+        report(&progress);
     }
-    result?;
+    drop(background);
+    if let Some((from, why)) = stop {
+        summary.cancelled = why == Stop::Cancelled;
+        for rest in &d.candidates[from..] {
+            match standing(rest, env.library, env.now)? {
+                Standing::AlreadyImported => summary.already_imported += 1,
+                Standing::Skip(reason) => summary.skipped.push(issue(rest, reason)),
+                Standing::New if why == Stop::NoSpace => summary.failed.push(issue(rest, NO_SPACE_REASON)),
+                Standing::New => summary.not_started += 1,
+            }
+        }
+    }
     // Artwork after the copies, so the network is not used while big files copy.
     for game in &artwork {
         fetch_artwork(game);
@@ -325,20 +373,64 @@ fn gb(bytes: u64) -> String {
     format!("{:.1}", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
 }
 
-fn remaining_new(rest: &[Candidate], env: &Environment) -> Result<u32> {
-    let mut n = 0;
-    for c in rest {
-        if standing(c, env.library, env.now)? == Standing::New {
-            n += 1;
-        }
-    }
-    Ok(n)
-}
-
 enum Outcome {
     Cancelled,
     Skipped(String),
     Failed(String),
+}
+
+/// Space a name needs beyond its stem: ".mp4" and a collision suffix up to " (999)".
+const NAME_EXTRA: usize = ".mp4".len() + " (999)".len();
+/// The shortest stem worth keeping when a name is shortened to fit.
+const MIN_STEM: usize = 12;
+
+/// `name` shortened (at a character boundary) so a clip in `folder` stays within
+/// [`MAX_DEST_PATH`]; `None` when the folder leaves no room for a name or for the temporary
+/// copy.
+fn fit_name(folder: &Path, name: &str) -> Option<String> {
+    let folder_len = folder.as_os_str().len() + 1;
+    let temp_len = recorder_temp_name("import", u32::MAX, u64::MAX).len();
+    if folder_len + temp_len > MAX_DEST_PATH {
+        return None;
+    }
+    let room = MAX_DEST_PATH.checked_sub(folder_len + NAME_EXTRA)?;
+    if room < MIN_STEM {
+        return None;
+    }
+    let mut fitted = String::new();
+    for ch in name.chars() {
+        if fitted.len() + ch.len_utf8() > room {
+            break;
+        }
+        fitted.push(ch);
+    }
+    let fitted = fitted.trim_end_matches([' ', '.']).to_string();
+    Some(if fitted.is_empty() { "Clip".into() } else { fitted })
+}
+
+/// A copy an earlier import renamed into place but never recorded (the app stopped in
+/// between): a file at `name` (or a collision name) in `folder` with the source's size and
+/// modified time, which the copy keeps.
+fn leftover(folder: &Path, name: &str, c: &Candidate) -> Option<PathBuf> {
+    (1..=20)
+        .map(|n| if n == 1 { folder.join(format!("{name}.mp4")) } else { folder.join(format!("{name} ({n}).mp4")) })
+        .find(|p| {
+            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == c.size && copy::unix_seconds(m.modified().ok()) == c.mtime)
+        })
+}
+
+fn new_clip(c: &Candidate, game: &Game, path: PathBuf, name: String, created: i64, duration_ms: i64) -> NewClip {
+    NewClip {
+        path,
+        game_id: game.id.clone(),
+        game_name: game.name.clone(),
+        name,
+        created_at: created,
+        duration_ms,
+        size_bytes: i64::try_from(c.size).unwrap_or(i64::MAX),
+        thumbnail_path: None,
+        tracks: Vec::new(),
+    }
 }
 
 /// Copies one clip into `game`'s folder and adds it to the library.
@@ -352,46 +444,57 @@ fn import_one(
     progress: &mut dyn FnMut(u64),
 ) -> std::result::Result<(), Outcome> {
     let folder = env.clips_dir.join(sanitize_file_name(&game.name));
+    let created = created_at(c);
+    // The name is fitted before anything is copied, so a long title shortens rather than
+    // fails after the copy.
+    let Some(name) = fit_name(&folder, &clip_name(c, &game.name, created)) else {
+        return Err(Outcome::Skipped(LONG_PATH_REASON.into()));
+    };
     std::fs::create_dir_all(&folder).map_err(|e| Outcome::Failed(format!("The game folder could not be made ({e}).")))?;
+
+    if let Some(path) = leftover(&folder, &name, c) {
+        if let Some(duration_ms) = media.probe(&path) {
+            let stem = path.file_stem().map_or_else(|| name.clone(), |s| s.to_string_lossy().into_owned());
+            let adopted = {
+                let _gate = library_gate.lock().unwrap_or_else(|p| p.into_inner());
+                env.library.adopt_imported_file(new_clip(c, game, path.clone(), stem, created, duration_ms), &source_of(c), env.now)
+            };
+            if let Ok(clip) = adopted {
+                if clip.thumbnail_path.is_none() {
+                    if let Some(thumbnail) = media.thumbnail(&clip.path, duration_ms) {
+                        let _ = env.library.fill_missing_media(clip.id, None, &[], Some(&thumbnail));
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
+
     let temp = folder.join(recorder_temp_name("import", std::process::id(), TEMP_COUNTER.fetch_add(1, Ordering::SeqCst)));
     let copy = copy::copy_to_temp(&c.path, temp, c.size, cancelled, progress).map_err(|e| match e {
         CopyError::Cancelled => Outcome::Cancelled,
-        CopyError::Source(_) => Outcome::Skipped(IN_USE_REASON.into()),
+        CopyError::InUse => Outcome::Skipped(IN_USE_REASON.into()),
+        CopyError::Source(why) => Outcome::Skipped(format!("It could not be read ({why}).")),
         CopyError::Destination(e) => Outcome::Failed(format!("The copy could not be written ({e}).")),
     })?;
     // Readability is checked on the copy, so nothing but our read-only copy touches Medal's file.
     let Some(duration_ms) = media.probe(copy.path()) else {
         return Err(Outcome::Skipped(UNREADABLE_REASON.into()));
     };
-    let created = created_at(c);
-    let name = clip_name(c, &game.name, created);
 
     let clip = {
         let _gate = library_gate.lock().unwrap_or_else(|p| p.into_inner());
         let _names = crate::recorder::save::NAME_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let dest = unique_path(&folder, &name, "mp4", |p| p.exists());
+        // A name is free when no file and no library row has it (a row whose file is gone
+        // would make the insert fail on every run).
+        let dest = unique_path(&folder, &name, "mp4", |p| p.exists() || env.library.has_clip_at(p).unwrap_or(true));
         if dest.as_os_str().len() > MAX_DEST_PATH {
             return Err(Outcome::Skipped(LONG_PATH_REASON.into()));
         }
         copy::rename_no_replace(copy.path(), &dest).map_err(|e| Outcome::Failed(format!("The copy could not be named ({e}).")))?;
         copy.keep();
         let stem = dest.file_stem().map_or_else(|| name.clone(), |s| s.to_string_lossy().into_owned());
-        let added = env.library.add_imported_clip(
-            NewClip {
-                path: dest.clone(),
-                game_id: game.id.clone(),
-                game_name: game.name.clone(),
-                name: stem,
-                created_at: created,
-                duration_ms,
-                size_bytes: i64::try_from(c.size).unwrap_or(i64::MAX),
-                thumbnail_path: None,
-                tracks: Vec::new(),
-            },
-            &source_of(c),
-            env.now,
-        );
-        match added {
+        match env.library.add_imported_clip(new_clip(c, game, dest.clone(), stem, created, duration_ms), &source_of(c), env.now) {
             Ok(clip) => clip,
             Err(e) => {
                 // Our own copy, never Medal's file.

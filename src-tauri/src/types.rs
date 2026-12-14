@@ -380,6 +380,8 @@ pub struct ImportSummary {
     pub cloud_only: u32,
     /// Clips Medal lists as on this PC whose file is gone (not imported, not in `total`).
     pub missing: u32,
+    /// Whether Medal's clip list was read (else titles and dates came from the files).
+    pub index_found: bool,
     /// The user cancelled; `not_started` clips were not tried (a new import continues).
     pub cancelled: bool,
     pub not_started: u32,

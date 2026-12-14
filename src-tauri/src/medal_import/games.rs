@@ -14,6 +14,8 @@ use crate::types::{Game, GameSource};
 
 /// Least time between two store searches.
 pub const SEARCH_INTERVAL: Duration = Duration::from_secs(1);
+/// Largest store reply read (bytes).
+const REPLY_LIMIT: usize = 1024 * 1024;
 /// Waits after an HTTP 429, one per retry; then the game is left unmatched.
 pub const BACKOFF: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(10)];
 
@@ -155,6 +157,19 @@ impl<'a> StoreSearch<'a> {
         StoreSearch { get, clock, cancelled, last: None }
     }
 
+    /// Waits until a request to the store may be made ([`SEARCH_INTERVAL`] after the last),
+    /// and counts one as made now. Also for requests made elsewhere (the artwork pipeline
+    /// searches the store by name for a game without a Steam app id).
+    pub fn pace(&mut self) {
+        if let Some(last) = self.last {
+            let since = self.clock.now().saturating_duration_since(last);
+            if since < SEARCH_INTERVAL {
+                self.clock.sleep(SEARCH_INTERVAL - since);
+            }
+        }
+        self.last = Some(self.clock.now());
+    }
+
     /// The app id of an item named exactly `name` (normalised); `None` for no match, a
     /// failure, or too many 429s.
     pub fn app_id(&mut self, name: &str) -> Option<u32> {
@@ -164,13 +179,7 @@ impl<'a> StoreSearch<'a> {
             if (self.cancelled)() {
                 return None;
             }
-            if let Some(last) = self.last {
-                let since = self.clock.now().saturating_duration_since(last);
-                if since < SEARCH_INTERVAL {
-                    self.clock.sleep(SEARCH_INTERVAL - since);
-                }
-            }
-            self.last = Some(self.clock.now());
+            self.pace();
             match (self.get)(&url) {
                 HttpReply::Body(json) => {
                     return match search_match(&json, name) {
@@ -192,7 +201,18 @@ pub fn http_get(url: &str) -> HttpReply {
             return HttpReply::Failed;
         };
         match client.get(url).send().await {
-            Ok(r) if r.status().is_success() => r.text().await.map_or(HttpReply::Failed, HttpReply::Body),
+            Ok(mut r) if r.status().is_success() => {
+                // A search reply is a few kB; anything past the limit is not read.
+                let mut body = Vec::new();
+                loop {
+                    match r.chunk().await {
+                        Ok(Some(chunk)) if body.len() + chunk.len() <= REPLY_LIMIT => body.extend_from_slice(&chunk),
+                        Ok(Some(_)) | Err(_) => return HttpReply::Failed,
+                        Ok(None) => break,
+                    }
+                }
+                String::from_utf8(body).map_or(HttpReply::Failed, HttpReply::Body)
+            }
             Ok(r) => HttpReply::Status(r.status().as_u16()),
             Err(_) => HttpReply::Failed,
         }
@@ -361,4 +381,17 @@ mod tests {
         let mut search = StoreSearch::new(&get, &clock, &|| true);
         assert_eq!(search.app_id("Moss Lantern"), None);
     }
+
+    #[test]
+    fn artwork_lookups_are_paced_like_searches() {
+        let clock = FakeClock::new();
+        let get = |_: &str| HttpReply::Body(MOSS.into());
+        let never = || false;
+        let mut store = StoreSearch::new(&get, &clock, &never);
+        assert_eq!(store.app_id("Moss Lantern"), Some(777));
+        store.pace();
+        store.pace();
+        assert_eq!(*clock.slept.borrow(), [SEARCH_INTERVAL, SEARCH_INTERVAL]);
+    }
+
 }

@@ -109,8 +109,10 @@ export const medalDetect = () => invoke<string | null>("medal_detect");
 export const medalImportPreview = (folder: string) => invoke<ImportPreview>("medal_import_preview", { folder });
 
 /** Imports `folder`'s new clips; resolves when it ends (also when cancelled). Progress through
- *  `onMedalImportProgress`. Rejects with "[import-space] ..." or "[import-busy] ..." when refused. */
-export const medalImportStart = (folder: string) => invoke<ImportSummary>("medal_import_start", { folder });
+ *  `onMedalImportProgress`. Rejects with "[import-space] ...", "[import-busy] ..." or, when
+ *  `expectList` (the preview read Medal's list) and the list cannot be read now, "[import-list] ...". */
+export const medalImportStart = (folder: string, expectList: boolean) =>
+  invoke<ImportSummary>("medal_import_start", { folder, expectList });
 
 /** Stops a running import; nothing of the clip being copied is left. */
 export const medalImportCancel = () => invoke<void>("medal_import_cancel");

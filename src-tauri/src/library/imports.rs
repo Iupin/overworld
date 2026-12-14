@@ -99,6 +99,57 @@ impl Library {
         get_clip(&conn, id)
     }
 
+    /// Whether a clip row has this path (compared ignoring case), whether or not its file is
+    /// there (a name the import must not take).
+    pub fn has_clip_at(&self, path: &Path) -> Result<bool> {
+        let found = self
+            .conn()
+            .query_row("SELECT 1 FROM clips WHERE lower(path) = lower(?1)", [path_text(path)], |_| Ok(()))
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Takes over a file an import already put at `clip.path` but never recorded (the app
+    /// stopped between the rename and the database): the clip row there (added by a rescan,
+    /// with no origin) gets the origin and the record, or a row is added. Refused when the
+    /// row there is already another imported clip.
+    pub fn adopt_imported_file(&self, clip: NewClip, source: &ImportSource, imported_at: i64) -> Result<Clip> {
+        let existing: Option<(i64, Option<String>)> = self
+            .conn()
+            .query_row(
+                "SELECT id, origin FROM clips WHERE lower(path) = lower(?1)",
+                [path_text(&clip.path)],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((id, origin)) = existing else {
+            return self.add_imported_clip(clip, source, imported_at);
+        };
+        if origin.is_some() {
+            return Err(crate::error::AppError::InvalidInput("that file is another imported clip".into()));
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("UPDATE clips SET origin = ?1 WHERE id = ?2", params![source.origin.as_str(), id])?;
+        tx.execute(
+            "INSERT INTO imports (source_kind, source_key, source_name, source_path, size, mtime, \
+             clip_id, dest_path, imported_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                source.origin.as_str(),
+                source.key,
+                source_name(&source.path),
+                path_text(&source.path),
+                i64::try_from(source.size).unwrap_or(i64::MAX),
+                source.mtime,
+                id,
+                path_text(&clip.path),
+                imported_at
+            ],
+        )?;
+        tx.commit()?;
+        get_clip(&conn, id)
+    }
+
     /// Every game the library knows (also those without clips now): `(id, name)`, by id.
     pub fn game_names(&self) -> Result<Vec<(String, String)>> {
         let conn = self.conn();
@@ -110,20 +161,24 @@ impl Library {
     }
 }
 
-/// For a rescan that has just added clip `id` at `path`: if that file is an imported clip whose
-/// row was dropped earlier (its import record has no clip), the record points at the new row
-/// and the row gets the record's origin. Paths are compared ignoring case.
-pub(super) fn adopt_import(conn: &Connection, id: i64, path: &Path) -> Result<()> {
+/// For a rescan that has just added clip `id` at `path` (`size` bytes): if that file is an
+/// imported clip whose row was dropped earlier (its import record has no clip, names this path
+/// and has this size), the record points at the new row and the row gets the record's origin.
+/// Paths are compared ignoring case. Records of clips the user deleted name no path.
+pub(super) fn adopt_import(conn: &Connection, id: i64, path: &Path, size: i64) -> Result<()> {
     let wanted = path_text(path).to_lowercase();
-    let orphans: Vec<(i64, String, String)> = {
-        let mut stmt =
-            conn.prepare("SELECT id, source_kind, dest_path FROM imports WHERE clip_id IS NULL ORDER BY id DESC")?;
+    let orphans: Vec<(i64, String, String, i64)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, source_kind, dest_path, size FROM imports WHERE clip_id IS NULL AND dest_path <> '' ORDER BY id DESC",
+        )?;
         let rows = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows
     };
-    let Some((record, kind, _)) = orphans.into_iter().find(|(_, _, dest)| dest.to_lowercase() == wanted) else {
+    let Some((record, kind, _, _)) =
+        orphans.into_iter().find(|(_, _, dest, bytes)| dest.to_lowercase() == wanted && *bytes == size)
+    else {
         return Ok(());
     };
     conn.execute("UPDATE imports SET clip_id = ?1 WHERE id = ?2", params![id, record])?;
@@ -229,6 +284,33 @@ mod tests {
         assert!(lib.rescan(dir.path(), |_| None).unwrap());
         let dropped = lib.list_clips().unwrap().into_iter().find(|c| c.name == "dropped").unwrap();
         assert_eq!(dropped.origin, None);
+    }
+
+    #[test]
+    fn a_rescan_gives_the_origin_only_to_the_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let clip = import_one(&lib, dir.path(), "imported", "medal:a");
+        // The file goes away (the rescan drops its row); another file appears at its path.
+        fs::remove_file(&clip.path).unwrap();
+        assert!(lib.rescan(dir.path(), |_| None).unwrap());
+        fs::write(&clip.path, b"another recording, not the import").unwrap();
+        assert!(lib.rescan(dir.path(), |_| Some(1000)).unwrap());
+        assert_eq!(lib.list_clips().unwrap()[0].origin, None);
+    }
+
+    #[test]
+    fn a_file_where_a_deleted_import_was_is_not_taken_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let clip = import_one(&lib, dir.path(), "imported", "medal:a");
+        let bytes = fs::read(&clip.path).unwrap();
+        lib.delete_clip_with(clip.id, |p| Ok(fs::remove_file(p)?)).unwrap();
+        // A new file of the same size later at that path.
+        fs::write(&clip.path, &bytes).unwrap();
+        assert!(lib.rescan(dir.path(), |_| Some(1000)).unwrap());
+        assert_eq!(lib.list_clips().unwrap()[0].origin, None);
+        assert!(lib.was_imported(&source(dir.path(), "medal:a")).unwrap(), "the source is still known");
     }
 
     #[test]

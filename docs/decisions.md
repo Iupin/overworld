@@ -2632,3 +2632,55 @@ Design: `docs/superpowers/specs/2026-12-14-desktop-trim-screenshot-design.md`, s
 - **The FFmpeg test's HEVC clip** needs a working HEVC encoder in the bundled build; the
   software one (`libkvazaar`) crashed on the agent's PC and `hevc_mf` failed, so the test
   falls back to the hardware encoders, else a second H.264 clip.
+
+### Review fixes (2026-12-14, review 110-b)
+
+- **Folder overlap is checked on the resolved folders.** Both folders are resolved
+  (`fs::canonicalize`: links, junctions and drive aliases; `\\?\` removed; `..` and `/`
+  handled) and compared component by component ignoring case; as a backstop each folder's
+  volume serial number and file id is looked for among the other's ancestors. Same folder,
+  inside or around: refused, at the preview and again at the import. Tested with slashes, a
+  trailing separator, upper case, `\\?\`, `..`, an 8.3 short name and a junction; `subst` and
+  mapped drives are not created in tests (they change the machine's drive letters) and rely on
+  the same resolution and the identity backstop.
+- **No byte slicing of names; a crash inside one clip's import does not hang anything.** The
+  clip is reported failed ("An error inside Overworld stopped the import here"), the rest is
+  counted, background priority is switched off by a guard, and `flow::start` catches anything
+  else as a refusal.
+- **The summary always adds up**: imported + already imported + skipped + failed + not started
+  = clips found, for a full run, a cancel between files or mid-file, the drive filling, and a
+  crash; after a stop the rest is sorted into those categories.
+- **Medal's id decides "already imported"** (owner ruling on M2): a clip Medal changed in place
+  keeps counting as imported. Two files never share one list entry: a file at the entry's own
+  path takes it; a file elsewhere takes it by name only when it is the only such file.
+- **"In use"** now means modified within a minute either way (clock skew); an older file is
+  imported whatever size Medal's list gives (the copy still refuses a file that changes).
+- **Source errors keep their reason**: a sharing violation or a change during the copy is
+  "Medal may still be writing it"; anything else says "It could not be read (...)".
+- **Names are fitted before copying** (shortened at a character boundary so the path stays
+  within 250 characters, collision suffix included); a game folder too deep for any name is
+  skipped before anything is copied. A name is taken only if no file *and no library row* has it.
+- **A copy left by a crash between the rename and the database** (a file with the source's
+  size and modified time at the clip's name, with no record) is taken over by the next import
+  instead of copied again.
+- **Background mode is checked every chunk**, so a recording that starts during a long copy
+  lowers it at once. FFmpeg's probe and thumbnail children are not lowered; the dialog says
+  only "While a game is being recorded, copying runs at low priority."
+- **Artwork lookups are paced** with the store search (one request a second) when the game has
+  no Steam app id (the theme pipeline then searches by name). That pipeline has no 429 back-off
+  of its own; a 429 there only means no artwork for that game.
+- **The import refuses to go on without Medal's list** when the preview had read it
+  ("[import-list] … try again in a moment"); the preview and the summary say when titles and
+  dates come from the files.
+- **The dialog can be left and reopened**: the running import and its outcome live in the
+  dialog's module, so reopening shows the progress (and Cancel), or the summary that arrived
+  meanwhile until it is closed. A progress subscription that fails no longer leaves the dialog
+  stuck. (A window reload loses this; the import itself still finishes.)
+- **Thumbnail fill**: a request while it runs makes it go round once more; a file modified in
+  the last minute is left (not marked as tried) and the fill comes back after a minute.
+- **Limits on what is read**: `settings.json` 1 MiB, `clips.json`/`game.json` 64 MiB, a store
+  reply 1 MiB; clip times outside 2010–2100 are ignored (the file name's or file's time is used).
+- **Origin on rescan**: a re-found file gets the Medal origin only if its size matches the
+  record; a clip the user deleted no longer names a place in its record. An orphan record's
+  path is not moved by a later clips-folder move (the size check keeps a wrong match unlikely).
+

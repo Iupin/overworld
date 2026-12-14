@@ -3,8 +3,12 @@
 // import with a progress bar and Cancel, and a summary that stays until the user closes it.
 // Like `WhatsNew`: focus moves in and stays in (Tab cycles), Escape closes (not while copying),
 // and focus returns where it was. Nothing in Medal's folder is ever changed (copy only).
+//
+// A running import and its outcome live in this module, not in the dialog: if the dialog goes
+// away (Settings is left), opening it again shows the running import, or the summary that
+// arrived meanwhile until it is closed.
 
-import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from "react";
 import {
   medalDetect,
   medalImportCancel,
@@ -20,13 +24,65 @@ import LiveRegion, { announce } from "./LiveRegion";
 
 const FOCUSABLE = 'a[href], button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])';
 
-type Step =
-  | { kind: "folder" }
-  | { kind: "preview"; preview: ImportPreview }
-  | { kind: "importing"; preview: ImportPreview; progress: ImportProgress | null; cancelling: boolean }
-  | { kind: "summary"; summary: ImportSummary };
+type Step = { kind: "folder" } | { kind: "preview"; preview: ImportPreview };
+
+interface Running {
+  preview: ImportPreview;
+  progress: ImportProgress | null;
+  cancelling: boolean;
+}
+
+type Outcome = { kind: "summary"; summary: ImportSummary } | { kind: "refused"; preview: ImportPreview; message: string };
+
+interface Session {
+  running: Running | null;
+  /** How the last import ended, until the dialog shows it and it is closed. */
+  outcome: Outcome | null;
+}
+
+let session: Session = { running: null, outcome: null };
+const listeners = new Set<() => void>();
+function setSession(next: Session) {
+  session = next;
+  listeners.forEach((l) => l());
+}
+const subscribe = (l: () => void) => {
+  listeners.add(l);
+  return () => listeners.delete(l);
+};
+const getSession = () => session;
+
+/** Tests only: forget any import. */
+export function resetMedalImportSession() {
+  setSession({ running: null, outcome: null });
+}
+
+/** Runs an import; its progress and outcome go to the session (not to a dialog). */
+async function runImport(preview: ImportPreview) {
+  setSession({ running: { preview, progress: null, cancelling: false }, outcome: null });
+  let stop: (() => void) | null = null;
+  try {
+    stop = await onMedalImportProgress((progress) => {
+      if (session.running) setSession({ ...session, running: { ...session.running, progress } });
+    });
+  } catch {
+    // No progress events: the import still runs and ends with its summary.
+  }
+  let outcome: Outcome;
+  try {
+    const summary = await medalImportStart(preview.folder, preview.indexFound);
+    outcome = { kind: "summary", summary };
+    announce(summaryView(summary).headline);
+  } catch (e) {
+    outcome = { kind: "refused", preview, message: errorMessage(e) };
+  } finally {
+    stop?.();
+  }
+  setSession({ running: null, outcome });
+}
 
 export default function MedalImport({ onClose }: { onClose: () => void }) {
+  const current = useSyncExternalStore(subscribe, getSession);
   const box = useRef<HTMLDivElement>(null);
   const titleId = useId();
   const fieldId = useId();
@@ -58,18 +114,34 @@ export default function MedalImport({ onClose }: { onClose: () => void }) {
     };
   }, []);
 
+  // A refused import goes back to its preview with the reason.
+  useEffect(() => {
+    if (current.outcome?.kind !== "refused") return;
+    setStep({ kind: "preview", preview: current.outcome.preview });
+    setError(current.outcome.message);
+    setSession({ ...session, outcome: null });
+  }, [current.outcome]);
+
+  const importing = current.running !== null;
+  const summary = current.outcome?.kind === "summary" ? current.outcome.summary : null;
+  const shown = importing ? "importing" : summary ? "summary" : step.kind;
+
   // Focus goes to each step's first control.
   useEffect(() => {
     box.current?.querySelector<HTMLElement>("[data-autofocus]")?.focus();
-  }, [step.kind, detected]);
+  }, [shown, detected]);
 
-  const importing = step.kind === "importing";
+  /** Closes the dialog; a summary on show is then done with. */
+  function close() {
+    if (summary) setSession({ ...session, outcome: null });
+    onClose();
+  }
 
   function onKeyDown(e: KeyboardEvent<HTMLDivElement>) {
     e.stopPropagation();
     if (e.key === "Escape") {
       e.preventDefault();
-      if (!importing) onClose();
+      if (!importing) close();
       return;
     }
     if (e.key !== "Tab") return;
@@ -106,26 +178,13 @@ export default function MedalImport({ onClose }: { onClose: () => void }) {
     }
   }
 
-  async function start(preview: ImportPreview) {
+  function start(preview: ImportPreview) {
     setError(null);
-    setStep({ kind: "importing", preview, progress: null, cancelling: false });
-    const stop = await onMedalImportProgress((progress) =>
-      setStep((s) => (s.kind === "importing" ? { ...s, progress } : s)),
-    );
-    try {
-      const summary = await medalImportStart(preview.folder);
-      setStep({ kind: "summary", summary });
-      announce(summaryView(summary).headline);
-    } catch (e) {
-      setStep({ kind: "preview", preview });
-      setError(errorMessage(e));
-    } finally {
-      stop();
-    }
+    void runImport(preview);
   }
 
   function cancel() {
-    setStep((s) => (s.kind === "importing" ? { ...s, cancelling: true } : s));
+    if (session.running) setSession({ ...session, running: { ...session.running, cancelling: true } });
     void medalImportCancel();
   }
 
@@ -145,7 +204,7 @@ export default function MedalImport({ onClose }: { onClose: () => void }) {
           Import from Medal
         </h2>
 
-        {step.kind === "folder" && (
+        {shown === "folder" && (
           <>
             <div className="ow-whats-new-body ow-medal-body">
               <p className="ow-setting-desc">
@@ -183,7 +242,7 @@ export default function MedalImport({ onClose }: { onClose: () => void }) {
               )}
             </div>
             <div className="ow-whats-new-actions">
-              <button type="button" className="ow-button" onClick={onClose}>
+              <button type="button" className="ow-button" onClick={close}>
                 Cancel
               </button>
               <button
@@ -199,7 +258,7 @@ export default function MedalImport({ onClose }: { onClose: () => void }) {
           </>
         )}
 
-        {step.kind === "preview" && (
+        {shown === "preview" && step.kind === "preview" && (
           <PreviewStep
             preview={step.preview}
             error={error}
@@ -207,17 +266,17 @@ export default function MedalImport({ onClose }: { onClose: () => void }) {
               setError(null);
               setStep({ kind: "folder" });
             }}
-            onImport={() => void start(step.preview)}
+            onImport={() => start(step.preview)}
           />
         )}
 
-        {step.kind === "importing" && <Progress step={step} onCancel={cancel} />}
+        {current.running && <Progress step={current.running} onCancel={cancel} />}
 
-        {step.kind === "summary" && (
+        {shown === "summary" && summary && (
           <>
-            <Summary summary={step.summary} />
+            <Summary summary={summary} />
             <div className="ow-whats-new-actions">
-              <button type="button" className="ow-button ow-button-primary" onClick={onClose} data-autofocus>
+              <button type="button" className="ow-button ow-button-primary" onClick={close} data-autofocus>
                 Close
               </button>
             </div>
@@ -319,7 +378,9 @@ function Progress({
             {p ? `${formatBytes(p.bytesDone)} of ${formatBytes(p.bytesTotal)}` : `${percent}%`}
           </span>
         </div>
-        <p className="ow-setting-desc">You can keep using Overworld meanwhile. Recording is not slowed down.</p>
+        <p className="ow-setting-desc">
+          You can keep using Overworld meanwhile. While a game is being recorded, copying runs at low priority.
+        </p>
       </div>
       <div className="ow-whats-new-actions">
         <button type="button" className="ow-button" onClick={onCancel} disabled={step.cancelling} data-autofocus>
