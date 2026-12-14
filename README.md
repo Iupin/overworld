@@ -603,9 +603,47 @@ A saved clip contains:
 
 On Windows 10 the sources are `System sound` (everything you hear) and the microphone.
 
-Adding or removing the microphone or an application while a game is running restarts the
-recording, so clips start again from that moment. Switching to a different microphone
-does not.
+**Recorded at full level.** Windows can make what a recorder captures quieter than what you
+hear, or quieter than the game really is. Overworld undoes that while it records, so the
+`Game`, `System sound` and application tracks are the sound at its full level:
+
+- **The game's slider in the Windows volume mixer** (and each chosen application's) is undone:
+  a game turned down to 50 % so that voice chat is easier to hear is still recorded at 100 %.
+  The boost is at most +30 dB; if a program has several sounds at different volumes, the
+  loudest is used, so nothing is boosted above its full level. Changes are followed within a
+  quarter of a second and faded in, so nothing clicks. When everything is recorded together
+  (the whole desktop, or `System sound` on Windows 10 and with legacy capture), the sliders
+  are undone only as far as *every* program that is playing is turned down: with the game at
+  10 % and voice chat at 100 %, nothing is added, so chat is never boosted above its full level.
+- **The Windows master volume** is undone when the whole desktop is recorded (and on Windows 10
+  or with legacy capture), where it would otherwise make the clip quieter (at 50 % about 10 dB).
+  At most +40 dB. It does not affect a game recorded on its own. Not on the rare output device
+  whose volume is a hardware control (the log says `hardware volume`).
+- **Surround output devices** (5.1, 7.1, and "virtual 7.1" headsets that show up in Windows as
+  7.1) are recorded in stereo as before: Windows mixes them down, which makes them quieter
+  (5 to 16 dB, depending on where the sound is). **Normalise clip loudness** (see "Clip
+  loudness") brings the saved clip's mix back up. As an experiment, Settings, Audio,
+  **Record surround devices channel by channel (experimental)** (off by default) records them
+  in their own channels instead and mixes them down to stereo in Overworld: the centre
+  (dialogue), front and surround channels keep their balance and the low-frequency (LFE)
+  channel is left out. The mix-down leaves enough headroom that loud sound in every channel at
+  once cannot go over full scale, so it is only about 3 dB louder than Windows' own. It applies
+  when a recording starts; switching it while a game is recorded restarts the recording.
+  Stereo devices are recorded as before either way. *Not yet tested on real hardware; with it
+  on, the log shows the level of each channel Windows delivered (lines starting `audio
+  channels`) and says so when the channels do not look like real surround sound.*
+- **A muted program cannot be recorded.** If the game or a chosen application is muted in the
+  volume mixer (or its slider is at zero) and none of its sounds is audible, it is silence for
+  every recorder; the header then shows `<name> is muted in the Windows volume mixer` until it
+  is unmuted.
+- A limiter keeps these tracks below full scale while Overworld adds level (or mixes surround
+  down), so the extra level never clips. When nothing is added (sliders at 100 %, a game
+  recorded on its own, a stereo device) the tracks are exactly what Windows delivers, as
+  before. Your microphone and its volume, noise suppression and gate are not affected.
+
+Adding or removing the microphone or an application, or switching **Record surround devices
+channel by channel**, while a game is running restarts the recording, so clips start again from
+that moment. Switching to a different microphone does not.
 
 The header shows a microphone symbol while the microphone is being recorded. It shows
 `Missing: <source>` when a source has failed (for example an unplugged microphone),
@@ -632,6 +670,7 @@ name in that file.
 | Microphone volume (`audio.micVolume`) | 100 | 0–100 | Applies at once. |
 | Noise suppression (`audio.micNoiseSuppression`) | `off` | `off`, `on` | Applies at once. |
 | Noise gate (`audio.micNoiseGate`) | `{ "enabled": false, "thresholdDb": -45 }` | threshold -70 to -10 dB | Applies at once. A threshold outside the range is moved to the nearest end. |
+| Record surround devices channel by channel (`audio.surroundCapture`) | off | true, false | Experimental: a 5.1/7.1 output device is recorded in its own channels and mixed down by Overworld (see "Recorded at full level"). Applies when a recording starts; switching it while a game is recorded restarts the recording. Settings, Audio. |
 | Other applications (`audio.allowedApps`) | none | up to 6 exe names | Windows 11 only. The applications switched on; typed names get `.exe` added if missing. |
 | Start with Windows (`autostart`) | on | on, off | Starts minimised to the tray. |
 | Save sound (`saveSound`) | on | true, false | A short sound when a clip is saved, a different one when a save fails. Settings, Recording. |
@@ -640,32 +679,6 @@ name in that file.
 | Manually added games (`manualGames`) | none | exe paths | |
 | Ignored executables (`ignoredExes`) | none | exe names | Never treated as games. Stored as the file name only, in lower case, with `.exe` added if missing; a full path you paste is shortened to its file name. |
 | Whole desktop (`desktopCapture`) | off | true, false | Records a whole screen, game or no game (see "Recording the whole desktop"). Switched in the header; applies at once. |
-**Recorded at full level.** Windows can make what a recorder captures quieter than what you
-hear, or quieter than the game really is. Overworld undoes that while it records, so the
-`Game`, `System sound` and application tracks are the sound at its full level:
-
-- **The game's slider in the Windows volume mixer** (and each chosen application's) is undone:
-  a game turned down to 50 % so that voice chat is easier to hear is still recorded at 100 %.
-  The boost is at most +30 dB; if a program has several sounds at different volumes, the
-  loudest is used, so nothing is boosted above its full level. Changes are followed within a
-  quarter of a second and faded in, so nothing clicks. Not when the whole desktop is recorded:
-  that records every program together, and there it is not undone.
-- **The Windows master volume** is undone when the whole desktop is recorded (and on Windows 10
-  or with legacy capture), where it would otherwise make the clip quieter (at 50 % about 10 dB).
-  At most +40 dB. It does not affect a game recorded on its own. Not on the rare output device
-  whose volume is a hardware control (the log says `hardware volume`).
-- **Surround output devices** (5.1, 7.1, and "virtual 7.1" headsets that show up in Windows as
-  7.1) are recorded in their own channels and mixed down to stereo by Overworld, which keeps
-  the centre (dialogue) and front channels at their level. Windows' own mix-down makes them
-  10 to 16 dB quieter. The low-frequency (LFE) channel is left out. Stereo devices are recorded
-  as before. *Not yet tested on a real surround device; the log shows what was found.*
-- **A muted program cannot be recorded.** If the game or a chosen application is muted in the
-  volume mixer (or its slider is at zero), its sound is silence for every recorder; the header
-  then shows `<name> is muted in the Windows volume mixer` until it is unmuted.
-- A limiter keeps these tracks below full scale, so the extra level never clips. It does
-  nothing to sound that is already below full scale. Your microphone and its volume, noise
-  suppression and gate are not affected.
-
 | Screen (`desktopMonitor`) | none (the primary screen) | a screen's device name, e.g. `\\.\DISPLAY2` | The screen the whole desktop is recorded from. Kept while that screen is unplugged. |
 | Legacy capture (`forceLegacyCapture`) | off | true, false | Only in the settings file, for testing. Forces the Windows 10 path (monitor capture, all system sound). Needs an app restart. |
 
@@ -789,6 +802,32 @@ connected)". If a chosen application's sound is missing, see "Known limitations"
 Windows 10, clips contain
 all system sound and individual applications cannot be chosen.
 
+**Clips are quieter than what I hear.** Open the log (see "The log file") and look for the
+lines starting `audio level` written when the recording started (and when a volume changed).
+Each names the source and shows:
+
+- `output "<device>" N ch (mask 0x…) 48000 Hz, spatial sound on/off`: your output device's
+  format. `8 ch` or `6 ch` means a surround device. A virtual-surround headset that shows
+  `2 ch` and `spatial sound on` uses Windows spatial sound (Windows Sonic, Dolby Atmos, DTS)
+  instead; please report the log, as that case has not been measured.
+- `capture requested stereo, granted stereo`: how the sound was taken from Windows. On a
+  surround device it adds `(Windows mixes the device's 8 channels down)`, which costs level;
+  you can try **Record surround devices channel by channel (experimental)** in Settings,
+  Audio. With it on, the line says `capture requested 8 ch (mask 0x63f), granted 8 ch: mixed
+  down to stereo by Overworld`, and lines starting `audio channels` show each channel's level
+  for the first 10 seconds and then once a minute. A warning `only the first two channels
+  carry sound` means Windows delivered plain stereo in that layout: switch the setting off
+  again. Either way, please send the log.
+- `master 50 % (-10.5 dB)`: the Windows volume. With `master compensation +10.5 dB` it is undone
+  (whole-desktop recording); a game recorded on its own is not affected by it.
+- `sessions [50 %, …]` and `mixer compensation +6.0 dB`: the program's slider in the volume
+  mixer and how much was added back (for the whole desktop: every program on the device, and
+  only as far as all that play are turned down). `MUTED in the Windows volume mixer` means its
+  sound cannot be recorded; unmute it.
+
+If those look right and clips are still quiet, the game itself is quiet; please report it with
+the log attached.
+
 **A game is not detected.** Overworld detects Steam and Epic games, and games you add by
 hand. Add the game's exe in Settings, Games, **Add game**. Check that the exe is
 not under **Ignored executables**. The game needs a visible window. Games protected by some
@@ -824,24 +863,6 @@ to.
   (for example a separate background service) is not recorded. A chosen launcher that started
   the game is not recorded through the process that started the game, since that would
   record the game twice; the game's sound is in the Game track. A chosen program started by
-**Clips are quieter than what I hear.** Open the log (see "The log file") and look for the
-lines starting `audio level` written when the recording started (and when a volume changed).
-Each names the source and shows:
-
-- `output "<device>" N ch (mask 0x…) 48000 Hz, spatial sound on/off`: your output device's
-  format. `8 ch` or `6 ch` means a surround device: the line then also says `captured 8 ch,
-  mixed down to stereo by Overworld`. A virtual-surround headset that shows `2 ch` and
-  `spatial sound on` uses Windows spatial sound (Windows Sonic, Dolby Atmos, DTS) instead;
-  please report the log, as that case has not been measured.
-- `master 50 % (-10.5 dB)`: the Windows volume. With `master compensation +10.5 dB` it is undone
-  (whole-desktop recording); a game recorded on its own is not affected by it.
-- `sessions [50 %, …]` and `mixer compensation +6.0 dB`: the program's slider in the volume
-  mixer and how much was added back. `MUTED in the Windows volume mixer` means its sound cannot
-  be recorded; unmute it.
-
-If those look right and clips are still quiet, the game itself is quiet; please report it with
-the log attached.
-
   another chosen program is recorded in the track of the one that started it.
 - **Monitor capture** (Windows 10, or the fallback when window capture fails for a game)
   records the whole monitor at its native size, with no height cap. It pauses while the

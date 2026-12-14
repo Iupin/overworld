@@ -3120,3 +3120,63 @@ device whose mask is unusual, a channel dropped); the log line shows the layout 
 compensations are bounded by their caps and the limiter, and a user who wants the game quieter in
 clips has no switch for it (the design's choice: always full level; the per-source volumes of
 the Editor apply on top).
+
+### Review fixes (2026-12-14, review-audio I1–I3, M1–M3, M8)
+
+The lead's rulings on the review of part A change four points above; where they differ, these
+win.
+
+- **Surround is opt-in (I1).** Default, on every device: the stereo request of 1.1.3 for
+  process and endpoint loopback, Windows mixing down. Settings, Audio, "Record surround devices
+  channel by channel (experimental)" (`audio.surroundCapture`, default off; files without it
+  load with it off) asks for the device's layout and mixes down in Overworld. It applies when
+  the sources start: `AudioCapture::update` returns false when it changes, so the running
+  recording restarts like adding a source (no toast exists for that either; the Settings note
+  says so). With it on:
+  - the matrix is scaled so that the larger of its left/right sums of weights is 1: fully
+    correlated full-scale content in every channel gives exactly 0 dBFS before the limiter
+    (worst case before: 7.1 left = 1 + 3·0.707 = 3.121, +9.89 dB; 5.1: 2.414, +7.66 dB). Cost:
+    a lone front channel is 9.9 dB (7.1) / 7.7 dB (5.1) down, so the mix-down is only about 3 dB
+    louder than Windows' (research §2), not 10–16 dB; normalisation (part B) restores the level
+    of the mix, not of the Game track. The limiter is left for the rare overs of the gains;
+  - each capture's per-channel peak and RMS are logged (`audio channels <slot>`) for each 2 s
+    window of the first 10 s, then once a minute; a window where only the first two channels
+    carry sound ("Windows delivered a stereo mix in the surround layout"), where the front pair
+    is silent while others are not, with NaN/infinite samples or a peak above +12 dBFS is
+    logged as a warning. The meter runs on the capture thread (a few additions per sample, no
+    allocation except per reported window) and hands its window over with `try_lock`; the
+    supervisor writes the log.
+  - In both modes the level line states the device's channels/mask/rate, spatial sound, and
+    `capture requested …, granted …` with who mixes down and the setting's state.
+- **System mode compensates sliders only as far as everything playing is turned down (I2).**
+  The endpoint loopback reads every session on the *default* output device (not every device)
+  and applies the `session_gain` rule to all of them: the highest volume among the playing ones
+  is undone. The game's slider alone never boosts another program. Because that is safe without
+  knowing the game, it now also applies to whole-desktop recordings (game pid 0), which closes
+  the spec deviation M3. The chip in System mode follows the game's own sessions only (none on
+  the desktop).
+- **No Windows reads on the capture thread (I3).** Each loopback source starts a level thread
+  (`volumes::spawn`, its own COM apartment) that polls every 250 ms and re-lists devices,
+  default device and the process tree every 2 s; it publishes the gain as f32 bits in an
+  `AtomicU32` (NaN until the first reading) and the levels through the existing mutex. The
+  capture thread only loads the atomic and ramps. A failed read keeps the last gains (neutral
+  1 before any) and is logged at most once a minute, with a line when it works again; a panic
+  on the level thread is caught and logged, leaving the gain where it was. The thread ends when
+  the capture ends (a guard sets its stop flag) and is never joined, so a stuck COM call cannot
+  hold up stopping. The only extra COM work left on the capture thread is the device-format
+  read before the stream starts, and only with the surround setting on.
+- **Level-neutral ordinary path (M1).** The capture thread marks samples it changed (a gain not
+  exactly 1, or a mix-down) when it pushes them; the ring keeps the mark (conservatively: every
+  sample up to the last marked one). A loopback slot whose tick took no marked sample is mixed
+  exactly as in 1.1.3 (`mix`: sum, clamp at ±1) and is bit-identical to it (tested, including
+  0.97–1.0 samples and two sources summing over full scale). Marked ticks go through `sum` and the
+  limiter. After them a limiter still below 1 only releases (`Limiter::release_only`: fades back
+  to 1 over the plain mix, catches no new peaks), so near-full-scale game sound is not held down
+  once the boost ends. Found while testing: the limiter's release snapped to 1 only above
+  0.99999, which an f32 release step never reaches (it stalls near 0.99986), so after any over
+  the old limiter never returned to exactly 1; it now snaps at 0.9995 (a 0.004 dB step).
+- **Muted chip (M2).** Shown only when no considered session of the tree is audible; a tree
+  still heard from another session gets no chip.
+- **Tests (M8).** The level thread's arithmetic (`volumes::next_levels`, failure handling, the
+  gain link), the surround request rule and the ring's marks are now pinned by ordinary tests;
+  the Windows calls themselves are covered only by the ignored real-device tests.
