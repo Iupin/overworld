@@ -156,3 +156,56 @@ banner or tray.
 Component and module layout, how the "Desktop" entry is represented internally, the exact
 replace-file mechanism, the WGC plumbing, visual styling within the existing design
 tokens (controls must match the app's glass look and work with every game theme).
+
+## 4. Import from Medal (added 2026-12-14, owner approved the simple version)
+
+Background and on-disk facts: the research report
+`.superpowers/sdd/2026-12-12-overworld-clipper/medal-import-research.md` (git-ignored,
+local). Owner's words: clips only need to be playable; mark them as imported from Medal
+and hide Overworld-specific features that will not work on them.
+
+**What the owner sees**
+- Settings → Library → "Import from Medal…". Overworld finds the Medal clip folder from
+  Medal's settings; the user can browse to or paste another folder instead.
+- A short preview: clips found with a local file, how many games, total size, free space,
+  how many are already imported, and how many exist only in Medal's cloud ("download them
+  in Medal first"). Then "Import", a progress bar with Cancel, and a summary (imported,
+  skipped, failed with reasons).
+- Imported clips appear under their game with Medal's title (Overworld's usual name when
+  the title is empty or "Untitled") and Medal's original date, with artwork for the game.
+- Each imported clip carries an "Imported from Medal" mark (card and preview). For these
+  clips the audio-track switches and the Edit button are not shown; play, quick trim,
+  rename, tags, show in folder and delete work as for any clip.
+
+**Rules**
+- Copy only. Nothing under Medal's folders or `%APPDATA%\Medal` is ever written, moved,
+  renamed or deleted; files are opened read-only with sharing so Medal keeps working. No
+  Medal account, token or network API is used; credential files are never read.
+- Sources: Medal's local index for title, game and creation time; when the index is
+  missing or unreadable, fall back to scanning `Clips\<Game>\*.mp4` (folder name = game,
+  file time = date). Clips Medal is still writing, zero-length or unprobeable files are
+  skipped and listed.
+- Copy to a temporary name in the destination game folder (one the existing start-up
+  sweep cleans), check the size matches, then rename into place; a cancelled or failed
+  copy leaves nothing in the library. Free-space check before starting. Names follow the
+  library's naming and collision rules.
+- Idempotent: a record of imported sources (source identity + size + time) makes a
+  re-run skip clips already imported, including ones the user has since deleted from
+  Overworld. Cancel + re-run resumes.
+- Game matching, no confirmation screen: installed games (Steam/Epic catalogue) by
+  normalised name, then games already in the library, then a Steam store search by name
+  (at most about one request per second, backoff on HTTP 429, exact normalised-name
+  matches only), else the game goes in under Medal's name without artwork. Artwork and
+  theme are then fetched through the existing theme pipeline for each matched game,
+  including games not installed.
+- Thumbnails and hover previews are produced for imported clips like any other clip.
+  Also fix the existing gap the research found: clips added by a rescan get no thumbnail
+  when FFmpeg is already present at start-up.
+- Clips in codecs the app's player cannot decode are still imported; the player's
+  existing "could not be played" message covers them.
+- The import does not run during a folder move or rescan, takes part in the
+  update-install gate, and copies at low I/O priority while something is being recorded.
+- The library records each clip's origin (`medal` or none) so the mark and the hidden
+  features do not depend on file names.
+- Non-goals for this version: Medal screenshots and edits, audio conversion, other
+  recorders, a match-confirmation screen, checksum verification.
