@@ -82,7 +82,7 @@ fn samples(file: &Path, a: usize) -> Vec<f32> {
     let f = file.to_string_lossy();
     let map = format!("0:a:{a}");
     let raw = run(&["-v", "error", "-i", &f, "-map", &map, "-ac", "1", "-ar", "48000", "-f", "f32le", "-"]);
-    raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+    raw.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
 }
 
 fn rms_db(x: &[f32]) -> f64 {
@@ -96,7 +96,9 @@ fn frame_means(file: &Path) -> Vec<f64> {
     // passthrough: every decoded frame once (the rawvideo muxer would otherwise fill or
     // drop frames to a constant rate from time 0).
     let raw = run(&["-v", "error", "-i", &f, "-map", "0:v:0", "-vf", "scale=64:36", "-fps_mode", "passthrough", "-pix_fmt", "gray", "-f", "rawvideo", "-"]);
-    raw.chunks_exact(64 * 36)
+    raw.as_chunks::<{ 64 * 36 }>()
+        .0
+        .iter()
         .map(|fr| fr.iter().map(|&b| f64::from(b)).sum::<f64>() / (64.0 * 36.0))
         .collect()
 }

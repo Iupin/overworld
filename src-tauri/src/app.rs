@@ -26,6 +26,8 @@ use crate::audio;
 use crate::chime;
 use crate::clips_move::{self, same_path, LibraryMoves, MoveJournal, PendingRepoints, SwitchDeps};
 use crate::detect::watcher;
+use crate::editor::{self, export::FinishContext, graph::EncoderChoice, media::EditorMedia, model::EditProject, Editor};
+use crate::encoder::RateControl;
 use crate::engine::{self, Engine, RecorderInit, Shell};
 use crate::error::{AppError, Result};
 use crate::hotkey;
@@ -41,7 +43,7 @@ use crate::settings;
 use crate::theme;
 use crate::types::{
     events, About, CaptureMode, Clip, ClipSaveFailed, Game, InGameNotice, NoticeKind, RecorderStatus,
-    Settings, Theme,
+    Settings, Theme, VideoEncoder,
 };
 use crate::updater;
 
@@ -344,6 +346,13 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
 
     allow_asset_dir(&handle, &paths.thumbs_dir);
     allow_asset_dir(&handle, &paths.theme_cache_dir);
+    // The editor's preview media: cleared at every start (nothing in it is in use yet),
+    // readable by the webview. Its drafts folder is not.
+    let clip_editor = Editor::new(&data_dir);
+    clip_editor.sweep_cache();
+    let _ = fs::create_dir_all(clip_editor.cache_root());
+    allow_asset_dir(&handle, clip_editor.cache_root());
+    app.manage(clip_editor);
     if let Some(dir) = &settings.clips_dir {
         allow_asset_dir(&handle, dir);
     }
@@ -1194,11 +1203,17 @@ pub fn change_library<T>(app: &AppHandle, f: impl FnOnce(&Library) -> Result<T>)
 pub fn delete_clip(app: &AppHandle, id: i64) -> Result<()> {
     let state = state(app)?;
     let _no_scans_or_moves = no_scans_or_moves(&state.scan_or_move, &state.moving)?;
-    clips_move::delete_clip(&state.library, &state.pending, id, |path| {
-        trash::delete(path).map_err(|e| AppError::Io(io::Error::other(e.to_string())))
-    })?;
+    clips_move::delete_clip(&state.library, &state.pending, id, recycle)?;
+    if let Some(clip_editor) = app.try_state::<Editor>() {
+        clip_editor.clip_deleted(id);
+    }
     let _ = app.emit(events::LIBRARY_CHANGED, ());
     Ok(())
+}
+
+/// Moves a file to the Recycle Bin (undo allowed).
+fn recycle(path: &Path) -> Result<()> {
+    trash::delete(path).map_err(|e| AppError::Io(io::Error::other(e.to_string())))
 }
 
 /// Takes `scan_or_move` for a change to a clip's file or row: waits for a rescan (they are
@@ -1241,6 +1256,78 @@ pub fn set_clip_mix(app: &AppHandle, id: i64, tracks: &[u32]) -> Result<Clip> {
         library.set_mix(id, tracks, |clip, labels, mix| {
             recorder::remix_clip(&ffmpeg, clip, labels, mix)
         })
+    })
+}
+
+// ---- editor ----
+
+fn clip_editor(app: &AppHandle) -> Result<State<'_, Editor>> {
+    app.try_state::<Editor>()
+        .ok_or_else(|| AppError::Io(io::Error::other("the app is still starting")))
+}
+
+/// The clip's preview media and fitting draft (see `Editor::open`).
+pub fn editor_open(app: &AppHandle, id: i64) -> Result<EditorMedia> {
+    let clip = state(app)?.library.get(id)?;
+    clip_editor(app)?.open(&ffmpeg_path(), &clip)
+}
+
+pub fn editor_close(app: &AppHandle, clip_id: i64) -> Result<()> {
+    clip_editor(app)?.close(clip_id);
+    Ok(())
+}
+
+pub fn editor_save_draft(app: &AppHandle, project: &EditProject) -> Result<()> {
+    // Only for clips in the library.
+    state(app)?.library.get(project.clip_id)?;
+    clip_editor(app)?.save_draft(project)
+}
+
+pub fn editor_discard_draft(app: &AppHandle, clip_id: i64) -> Result<()> {
+    clip_editor(app)?.discard_draft(clip_id);
+    Ok(())
+}
+
+pub fn editor_cancel_export(app: &AppHandle) -> Result<()> {
+    clip_editor(app)?.cancel_export();
+    Ok(())
+}
+
+/// The encoder an export uses: the recorder's (with its CPU fallback and rate-control
+/// mode) at the user's quality setting; the CPU at constant bitrate while no encoder has
+/// been chosen yet.
+fn export_encoder(state: &AppState) -> EncoderChoice {
+    let (encoder, rate_control) = state
+        .recorder()
+        .map(Recorder::encoder_choice)
+        .unwrap_or((VideoEncoder::Cpu, RateControl::Constant));
+    EncoderChoice { encoder, rate_control, bitrate: state.settings().bitrate }
+}
+
+/// Exports an edit: renders it (progress as `editor-export-progress` events), then puts it
+/// in the library as a new clip or in place of the original (see `editor::export::finish`)
+/// under the same guard as deletes and renames (refused as busy during a clips-folder
+/// move). Emits `library-changed` whenever the library may have changed, also when
+/// finishing failed after keeping the edit as a new clip.
+pub fn editor_export(app: &AppHandle, project: &EditProject, name: &str, replace: bool) -> Result<Clip> {
+    let state = state(app)?;
+    let clip_editor = clip_editor(app)?;
+    let clip = state.library.get(project.clip_id)?;
+    let ffmpeg = ffmpeg_path();
+    let emit = |progress: editor::ExportProgress| {
+        let _ = app.emit(editor::EXPORT_PROGRESS_EVENT, progress);
+    };
+    clip_editor.export(&ffmpeg, &clip, project, export_encoder(&state), &emit, |rendered| {
+        let _no_scans_or_moves = no_scans_or_moves(&state.scan_or_move, &state.moving)?;
+        let context = FinishContext {
+            library: &state.library,
+            ffmpeg: &ffmpeg,
+            thumbs_dir: &state.paths.thumbs_dir,
+            recycle: &recycle,
+        };
+        let finished = editor::export::finish(rendered, name, replace, &context);
+        let _ = app.emit(events::LIBRARY_CHANGED, ());
+        finished
     })
 }
 

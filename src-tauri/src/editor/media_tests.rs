@@ -146,3 +146,45 @@ fn bench_preparation() {
         assert!(media.filmstrip.unwrap().count <= MAX_TILES);
     }
 }
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn open_returns_a_fitting_draft_and_drops_one_that_no_longer_fits() {
+    use super::model::tests::{seg, track};
+    use super::Editor;
+    let src = source(&spec(1280, 720, 30, 6.0, vec![tone("Game", 440.0, 0.2), tone("Microphone", 220.0, 0.2)], 0));
+    let data = src.dir.path().join("data");
+    let editor = Editor::new(&data);
+    let mut draft = super::model::tests::project(vec![seg(1.0, 4.0, 2.0)]);
+    draft.clip_id = 1;
+    draft.audio = vec![track(1, true, -3.0), track(2, false, 0.0)];
+    editor.save_draft(&draft).unwrap();
+    let media = editor.open(&ffmpeg(), &src.clip).unwrap();
+    assert_eq!(media.project.as_ref().map(|p| &p.segments), Some(&draft.segments));
+    assert!(media.tracks[0].audio_path.starts_with(editor.cache_root()));
+
+    // Past the clip's end: dropped, and its file removed.
+    draft.segments = vec![seg(1.0, 9.0, 1.0)];
+    editor.save_draft(&draft).unwrap();
+    assert_eq!(editor.open(&ffmpeg(), &src.clip).unwrap().project, None);
+    assert!(!data.join("editor-drafts").join("1.json").exists());
+
+    // Close removes the clip's preview media.
+    editor.close(1);
+    assert!(!media.tracks[0].audio_path.exists());
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn concurrent_opens_prepare_once() {
+    use super::Editor;
+    let src = source(&spec(1280, 720, 30, 10.0, vec![tone("Game", 440.0, 0.2)], 0));
+    let editor = Editor::new(&src.dir.path().join("data"));
+    let results: Vec<_> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..4).map(|_| s.spawn(|| editor.open(&ffmpeg(), &src.clip).unwrap())).collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert!(results.windows(2).all(|w| w[0] == w[1]));
+    // One folder, one build: every result points at the same files.
+    assert_eq!(std::fs::read_dir(editor.cache_root()).unwrap().count(), 1);
+}

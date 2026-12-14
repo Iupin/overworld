@@ -12,6 +12,8 @@ use tauri::AppHandle;
 
 use crate::app::{self, blocking};
 use crate::audio;
+use crate::editor::media::EditorMedia;
+use crate::editor::model::EditProject;
 use crate::error::Result;
 use crate::hotkey;
 use crate::types::{
@@ -135,6 +137,44 @@ pub async fn set_clip_mix(app: AppHandle, id: i64, tracks: Vec<u32>) -> Result<C
 #[tauri::command]
 pub async fn delete_clip(app: AppHandle, id: i64) -> Result<()> {
     blocking(move || app::delete_clip(&app, id)).await
+}
+
+/// Opens the editor on a clip: its preview media and saved draft (if it still fits).
+#[tauri::command]
+pub async fn editor_open(app: AppHandle, id: i64) -> Result<EditorMedia> {
+    blocking(move || app::editor_open(&app, id)).await
+}
+
+#[tauri::command]
+pub async fn editor_save_draft(app: AppHandle, project: EditProject) -> Result<()> {
+    blocking(move || app::editor_save_draft(&app, &project)).await
+}
+
+#[tauri::command]
+pub async fn editor_discard_draft(app: AppHandle, clip_id: i64) -> Result<()> {
+    blocking(move || app::editor_discard_draft(&app, clip_id)).await
+}
+
+/// Renders and saves the edit; progress arrives as `editor-export-progress` events.
+#[tauri::command]
+pub async fn editor_export(
+    app: AppHandle,
+    project: EditProject,
+    name: String,
+    replace_original: bool,
+) -> Result<Clip> {
+    blocking(move || app::editor_export(&app, &project, &name, replace_original)).await
+}
+
+#[tauri::command]
+pub async fn editor_cancel_export(app: AppHandle) -> Result<()> {
+    app::editor_cancel_export(&app)
+}
+
+/// The editor closed: its preview media is removed (the draft stays).
+#[tauri::command]
+pub async fn editor_close(app: AppHandle, clip_id: i64) -> Result<()> {
+    blocking(move || app::editor_close(&app, clip_id)).await
 }
 
 #[tauri::command]

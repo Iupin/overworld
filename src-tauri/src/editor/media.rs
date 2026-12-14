@@ -259,7 +259,7 @@ fn track_media(ffmpeg: &Path, clip: &Path, track: &SourceTrack, dir: &Path, coun
     )
     .collect();
     let raw = run_capture(ffmpeg, &args)?;
-    let samples: Vec<i16> = raw.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+    let samples: Vec<i16> = raw.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
     Ok(TrackMedia {
         index: track.index,
         label: track.label.clone(),

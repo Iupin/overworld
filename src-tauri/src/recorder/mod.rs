@@ -224,6 +224,17 @@ impl Recorder {
         result
     }
 
+    /// The encoder and rate-control mode the next session would record with (the CPU
+    /// after a proven hardware failure). The editor's export encodes with the same.
+    pub fn encoder_choice(&self) -> (VideoEncoder, RateControl) {
+        let encoder = if self.inner.cpu_fallback.load(Ordering::SeqCst) {
+            VideoEncoder::Cpu
+        } else {
+            self.inner.deps.encoder.clone()
+        };
+        (encoder, self.next_rate_control())
+    }
+
     /// The mode the next session records in: constant bitrate after a proven fallback, the
     /// quality mode after a successful re-probe, else the probed mode.
     fn next_rate_control(&self) -> RateControl {

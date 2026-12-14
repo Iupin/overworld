@@ -239,34 +239,29 @@ fn add_new(rendered: Rendered, base: &Clip, stem: &str, ctx: &FinishContext, not
     let folder = folder_of(&base.path)?.to_path_buf();
     let path = move_to_free_name(rendered.temp.path(), &folder, stem, not_free)?;
     let _temp = rendered.temp.keep();
-    let result = (|| {
-        let size_bytes = file_size(&path);
-        let thumbnail = thumbnail(ctx.ffmpeg, &path, ctx.thumbs_dir, rendered.duration_ms);
-        let clip = ctx.library.add_clip_with_tags(
-            NewClip {
-                name: file_stem(&path),
-                path: path.clone(),
-                game_id: base.game_id.clone(),
-                game_name: base.game_name.clone(),
-                created_at: base.created_at,
-                duration_ms: rendered.duration_ms,
-                size_bytes,
-                thumbnail_path: thumbnail.clone(),
-                tracks: tracks_of(&rendered.tracks),
-            },
-            &base.tags,
-        );
-        if clip.is_err() {
-            if let Some(t) = thumbnail {
-                let _ = std::fs::remove_file(t);
-            }
+    let size_bytes = file_size(&path);
+    let thumbnail = thumbnail(ctx.ffmpeg, &path, ctx.thumbs_dir, rendered.duration_ms);
+    let clip = ctx.library.add_clip_with_tags(
+        NewClip {
+            name: file_stem(&path),
+            path: path.clone(),
+            game_id: base.game_id.clone(),
+            game_name: base.game_name.clone(),
+            created_at: base.created_at,
+            duration_ms: rendered.duration_ms,
+            size_bytes,
+            thumbnail_path: thumbnail.clone(),
+            tracks: tracks_of(&rendered.tracks),
+        },
+        &base.tags,
+    );
+    if clip.is_err() {
+        if let Some(t) = thumbnail {
+            let _ = std::fs::remove_file(t);
         }
-        clip
-    })();
-    if result.is_err() {
         let _ = std::fs::remove_file(&path);
     }
-    result
+    clip
 }
 
 fn replace_original(rendered: Rendered, current: Clip, stem: &str, ctx: &FinishContext) -> Result<Clip> {
