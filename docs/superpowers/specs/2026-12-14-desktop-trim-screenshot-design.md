@@ -214,3 +214,34 @@ and hide Overworld-specific features that will not work on them.
   features do not depend on file names.
 - Non-goals for this version: Medal screenshots and edits, audio conversion, other
   recorders, a match-confirmation screen, checksum verification.
+
+## 5. Medal import: the Edits folder (added 2026-12-14, owner request)
+
+Owner's description: Medal's `Edits` folder sits beside `Clips`, has no per-game folders,
+and its files are named `MedalTV<GameName><digits>` with the game name squashed together
+in camel case (two words become one, an acronym stays in capitals).
+
+- The import also takes the videos in `<Medal folder>\Edits` (same copy-only rules, same
+  skip rules, same idempotence, same "Imported from Medal" mark and hidden features).
+  Other Medal folders (editor projects, temp, screenshots) stay out.
+- The preview and the summary count edits on their own line ("N clips, of which K edits")
+  and they are part of the totals that must add up.
+- The game of an edit is found in this order; the first that answers wins:
+  1. Medal's own list, when it has an entry for that file with a game.
+  2. The squashed name from the file name (prefix `MedalTV` and the trailing digits
+     removed) compared, ignoring case, spaces and punctuation, with the squashed names of
+     every game already known: Medal's game list, the `Clips\<Game>` folder names,
+     games in the Overworld library, installed games. Exactly one match is taken; when
+     several match, the longest name wins, and a tie is treated as no match.
+  3. The squashed name split into words (a capital after a lower-case letter or digit
+     starts a word; the last capital of a run of capitals starts a word when a lower-case
+     letter follows; digits stay with the word before them), then matched like any Medal
+     game name (installed, library, store search).
+  4. Otherwise the edit goes under a "Medal edits" entry without artwork.
+- Trailing digits: a game name may itself end in digits. When Medal's timestamp length is
+  known from the clips (17 digits), exactly that many are removed; only when fewer are
+  present are all trailing digits removed.
+- The title is Medal's title when its list has one, otherwise Overworld's usual
+  "<Game> date time" name; the date comes from Medal's list, else the file's time.
+- File types: whatever video files Edits holds that the importer already accepts; other
+  containers are listed as skipped with the reason.
