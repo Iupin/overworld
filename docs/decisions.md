@@ -2960,7 +2960,8 @@ clip's mix is brought to −23 LUFS integrated with one gain, in the background 
   the same order, length within 0.25 s) and measured again; if it is more than 6 LU from what
   the rule expected, it is thrown away (`[normalise-check] …`, the clip unchanged). Video
   and source tracks are identical by construction (stream copy; the FFmpeg tests compare the
-  packets' MD5).
+  packets' MD5). Since the final round also: the file's box layout and index, and both ends
+  of the copied streams packet for packet (see "Final fix round", N1).
 - **Replace.** `trim::replace_file` (flush, creation time kept, `MoveFileExW` with
   write-through, retries on a sharing violation). Before it, under the library gate: the row
   must still point at the same file with the same tracks, the file must have the same length
@@ -3030,7 +3031,7 @@ clip's mix is brought to −23 LUFS integrated with one gain, in the background 
 
 ### Review fixes (2026-12-14, review-audio I4–I7, M4, M5, M9, M10)
 
-- **I4, a clip held open.** Before measuring or writing, the job opens the clip for deletion,
+- **I4, a clip held open.** Before writing (since N6: after measuring), the job opens the clip for deletion,
   sharing everything (`job::replaceable`): Windows refuses exactly when another program has it
   open without allowing a rename or delete, which is what makes the replace fail. It waits up
   to 2 s for a player that was just told to let go. Refused: the job waits without work. A
@@ -3047,7 +3048,8 @@ clip's mix is brought to −23 LUFS integrated with one gain, in the background 
   **2 GiB** (`job::SPACE_MARGIN`), fixed and generous so the recorder's buffer and further
   saves on the same drive keep their room (2 GiB is several minutes of the buffer at the
   highest bitrate). Checked before measuring, so a full drive does no work at all (a clip
-  already on target is then also left "Not normalised" until there is room: accepted). The
+  already on target is then also left "Not normalised" until there is room: accepted). *Changed
+  in the final round (N6): checked after measuring, only when a write is needed.* The
   Editor export checks the same before its normalising step and keeps the edit as rendered
   when there is no room.
 - **I6, the Editor export.** Done the minimum way: the normalising step runs at normal
@@ -3093,6 +3095,82 @@ clip's mix is brought to −23 LUFS integrated with one gain, in the background 
   where it works today, and refusing would withhold the action; left as it is); M8 (no new
   tests for `host.rs`'s busy logic or the `app.rs` hold/pause wiring: they need a Tauri app);
   M1–M3 belong to part A (live capture), fixed separately.
+
+### Final fix round (2026-12-14, re-review N1–N11 and the live check)
+
+- **N1, a reserved index room that was too small never replaces anything.** Three independent
+  guards, for the job, the track switches and the Editor export alike (all go through
+  `loudness::write_checked`):
+  - *FFmpeg's message.* `reserved_moov_size is too small` in the write's error output voids the
+    result whatever the exit status (older FFmpeg versions exit 0), and the write is done
+    again with `+faststart`; that write printing it too is a failure. The bundled n9.1 exits
+    **−22** (`Error writing trailer: Invalid argument`) after
+    `reserved_moov_size is too small, needed 27873 additional`, and its file has an intact
+    `moov` followed by media bytes read as a box of 2 GB (`the_bundled_ffmpeg_fails_…`).
+    `-xerror` is not added: it does not change n9.1's answer here, and it would turn one
+    damaged audio frame in a clip (which FFmpeg skips) into a failed normalisation.
+  - *The file's own layout (`loudness::layout`).* Before anything else looks at the result, its
+    top-level boxes are walked: exactly `ftyp`, `moov`, any `free`/`wide`, then one `mdat`
+    ending at the last byte (32- and 64-bit sizes; a box without a size, stray bytes or a box
+    running past the end are refused), and every chunk offset of every track (`stco`/`co64`)
+    must lie inside that `mdat`'s data. An index that ran over its room cannot pass: the walk
+    finds the next box where the index ends, past the first chunk the index points at, or no
+    valid box at all. Cost: 2 ms (120 s clip), 8 ms (10 min, 1 MB index).
+  - *The media's ends.* The first 300 packets (5 s of 60 fps video, 6.4 s of AAC; counted, not
+    timed, so no timestamp decides the cut) and the last 5 s (`-seek_timestamp 1 -ss`, the
+    same absolute time in both files) of every stream the write copies — the video and the
+    separate tracks — are hashed by stream copy (`-f streamhash`, MD5, nothing decoded) in the
+    original and in the result and must be equal. An index written over the start of the
+    media changes the first packets (the video's first key frame comes first in the file);
+    the layout check already proves no chunk of any stream, the re-encoded mix included,
+    lies under the index. Chosen over decoding the first and last seconds with
+    `-err_detect explode`: decoding is slower and does not provably catch damage (garbage AAC
+    often decodes). Cost: **0.4–0.5 s** for four runs (120 s 1080p60 304 MB, either priority;
+    10-minute clip 0.47 s).
+  - The room's sizing holds for long clips: a 10-minute 3-track clip had a 1,049,437-byte
+    index, a 1,311,796-byte room and a rewrite index of the same 1,049,437 bytes (one write).
+- **The `clip-loudness` events arrive in order.** The queue hands every event to the app under
+  its lock (the app only posts it), so a clip's `running` can no longer overtake its
+  `queued` (the live check saw that once in about 20 jobs). Test with a slow event delivery.
+- **One log line per finished normalisation**, with the clip's id only (no file or game name):
+  `clip 12: loudness normalised from -31.2 to -23.0 LUFS (gain +8.2 dB, limiter off) in
+  2.31 s`, or `… on target, left as it is` / `… nearly silent, left as it is` / `no sound`.
+  The export logs `export of clip <id>: …`; the track switches `a clip's new mix (audio track
+  switches): …` (that function only has the file's path, which names the game).
+- **N3.** When the Player's 5-minute wait ends without an answer, it tells the backend again
+  that the clip is open (`set_open_clip`, unchanged): `Queue::set_open` with a clip takes back
+  any release given for it, also of a running job (the app's busy check reads
+  `Queue::is_released`). The job then waits until the Player closes.
+- **N4.** A clip-menu request's "Not normalised yet" toast shows once per request: not again
+  for the retries' `queued`, nor for the give-up `dropped` if a wait was already told.
+- **N5, free space that cannot be read counts as too little.** The job waits (counted, "The
+  free space on the clip's drive could not be checked…") and the export keeps the edit as
+  rendered. Reason: a full drive would stop the recorder's buffer, which costs a recording;
+  a deferred normalisation costs nothing. `GetDiskFreeSpaceExW` works on local, mapped and
+  UNC folders and fails only where the folder cannot be reached, where the write would fail
+  too.
+- **N6.** The replace and space checks now run after the measurement and only when a write
+  is needed: a clip on target, nearly silent or without sound is recorded as it is even while
+  another program has it open or the drive is full. Cost: a clip in use is measured (≈0.5 s
+  for 2 minutes) on each of its tries before it waits.
+- **N9.** The export's space message names the clip's drive (the render is beside the clip, so
+  it is that drive). When the normalising phase ran but the result came back not normalised,
+  the "Edited clip saved" toast says so and that **Normalise loudness** is in its menu.
+- **N10.** A clips-folder move (`Queue::pause`) removes every kept result first: they sit
+  beside the clips it moves, would keep an old game folder from being removed as empty, and
+  are stale once the clips moved. A crash otherwise leaves a kept result only beside its clip,
+  where the start-up sweep (every game folder of every folder holding clips) finds it.
+- **N11.** See "Recording at full level": the front-only channel result is a once-per-capture
+  note, worded neutrally.
+- **N2 (fixed).** The level thread skips a device whose sessions cannot be listed; the read
+  fails only when every device fails (`volumes::merge_devices`).
+- **N8 (partly).** Low priority also while the recorder is paused with the game still
+  running. The priority is still chosen once per job: a recording that starts during a job
+  of a few seconds does not lower it (changing a running FFmpeg's priority is not worth the
+  risk for that window).
+- **N7 (skipped).** The normalising phase's bar keeps three steps (measured, written, done):
+  the phase takes about 2–3 s for a 2-minute edit; parsing FFmpeg's `-progress` would add a
+  second output channel to every run for a bar that moves for seconds.
 
 ## The in-game card over full-screen games (2026-12-14)
 
@@ -3206,10 +3284,13 @@ win.
     louder than Windows' (research §2), not 10–16 dB; normalisation (part B) restores the level
     of the mix, not of the Game track. The limiter is left for the rare overs of the gains;
   - each capture's per-channel peak and RMS are logged (`audio channels <slot>`) for each 2 s
-    window of the first 10 s, then once a minute; a window where only the first two channels
-    carry sound ("Windows delivered a stereo mix in the surround layout"), where the front pair
-    is silent while others are not, with NaN/infinite samples or a peak above +12 dBFS is
-    logged as a warning. The meter runs on the capture thread (a few additions per sample, no
+    window of the first 10 s, then once a minute; a window where the front pair is silent
+    while others are not, with NaN/infinite samples or a peak above +12 dBFS is logged as a
+    warning. A window where only the front pair carries sound is logged once per capture as a
+    neutral note (N11, final fix round): a stereo game on a surround device without a virtual
+    upmix does exactly that, and so does a stereo mix delivered in the surround layout; the
+    levels cannot tell the two apart, and for a lone front channel the mix-down is louder than
+    Windows' own (−9.9 against −13.5 dB), not quieter. The meter runs on the capture thread (a few additions per sample, no
     allocation except per reported window) and hands its window over with `try_lock`; the
     supervisor writes the log.
   - In both modes the level line states the device's channels/mask/rate, spatial sound, and
