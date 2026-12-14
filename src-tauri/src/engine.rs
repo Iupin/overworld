@@ -579,7 +579,8 @@ impl<R: Recording> Engine<R> {
             applog::info("not recording: first-run setup is not complete");
             return false;
         }
-        let screens = (lock(&self.screens).clone())();
+        let list = lock(&self.screens).clone();
+        let screens = list();
         let had_error = lock(&self.start_error).take().is_some();
         let wanted = settings.desktop_monitor.as_deref();
         let Some((screen, missing)) = desktop::choose_screen(&screens, wanted) else {
@@ -669,7 +670,8 @@ impl<R: Recording> Engine<R> {
         if !desktop_wanted(&settings) {
             return;
         }
-        let screens = (lock(&self.screens).clone())();
+        let list = lock(&self.screens).clone();
+        let screens = list();
         if screens.is_empty() {
             return;
         }
