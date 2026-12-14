@@ -102,6 +102,8 @@ struct Fake {
     cut: Cut,
     replace_fails: bool,
     thumbnail: Option<PathBuf>,
+    /// Runs once when the thumbnail is made (after the replace, before the library update).
+    on_thumbnail: RefCell<Option<Box<dyn FnOnce()>>>,
     calls: RefCell<Vec<String>>,
 }
 
@@ -126,6 +128,7 @@ impl Fake {
             cut: Cut::Ok,
             replace_fails: false,
             thumbnail: None,
+            on_thumbnail: RefCell::new(None),
             calls: RefCell::new(Vec::new()),
         }
     }
@@ -172,6 +175,9 @@ impl TrimOps for Fake {
 
     fn thumbnail(&self, _clip: &Path, duration_ms: i64) -> Option<PathBuf> {
         self.calls.borrow_mut().push(format!("thumbnail {duration_ms}"));
+        if let Some(hook) = self.on_thumbnail.borrow_mut().take() {
+            hook();
+        }
         let path = self.thumbnail.clone()?;
         std::fs::write(&path, b"jpg").ok()?;
         Some(path)
@@ -384,6 +390,64 @@ fn a_replace_succeeds_once_the_other_program_lets_go() {
     assert_eq!(std::fs::read(&clip).unwrap(), TRIMMED);
 }
 
+/// Replace steps that record what they are asked to do.
+#[derive(Default)]
+struct Steps {
+    log: RefCell<Vec<String>>,
+    flush_fails: bool,
+}
+
+impl ReplaceSteps for Steps {
+    fn flush(&self, temp: &Path, created: Option<std::time::SystemTime>) -> std::io::Result<()> {
+        let name = temp.file_name().unwrap().to_string_lossy().into_owned();
+        self.log.borrow_mut().push(format!("flush {name} created {}", created.is_some()));
+        if self.flush_fails {
+            Err(std::io::Error::other("the disk is full"))
+        } else {
+            Ok(())
+        }
+    }
+    fn rename(&self, _temp: &Path, _clip: &Path) -> std::io::Result<()> {
+        self.log.borrow_mut().push("rename".into());
+        Ok(())
+    }
+}
+
+#[test]
+fn the_trimmed_file_is_on_disk_before_it_replaces_the_clip() {
+    let (_dir, clip) = clip_file();
+    let temp = clip.with_file_name(".overworld-trim-1-0.tmp.mp4");
+    let steps = Steps::default();
+    replace_with(&steps, &temp, &clip).unwrap();
+    assert_eq!(*steps.log.borrow(), ["flush .overworld-trim-1-0.tmp.mp4 created true", "rename"]);
+
+    // Also when the clip's creation time cannot be read.
+    let steps = Steps::default();
+    replace_with(&steps, &temp, &clip.with_file_name("gone.mp4")).unwrap();
+    assert_eq!(*steps.log.borrow(), ["flush .overworld-trim-1-0.tmp.mp4 created false", "rename"]);
+}
+
+#[test]
+fn a_trimmed_file_that_cannot_be_written_to_disk_never_replaces_the_clip() {
+    let (_dir, clip) = clip_file();
+    let temp = clip.with_file_name(".overworld-trim-1-0.tmp.mp4");
+    let steps = Steps { flush_fails: true, ..Steps::default() };
+    let err = replace_with(&steps, &temp, &clip).unwrap_err();
+    assert!(err.to_string().contains("the disk is full"), "{err}");
+    assert!(!steps.log.borrow().contains(&"rename".to_string()));
+}
+
+#[test]
+fn the_real_flush_keeps_the_creation_time_and_fails_for_a_missing_file() {
+    let (_dir, clip) = clip_file();
+    let temp = clip.with_file_name(".overworld-trim-1-0.tmp.mp4");
+    std::fs::write(&temp, TRIMMED).unwrap();
+    let created = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    DiskSteps.flush(&temp, Some(created)).unwrap();
+    assert_eq!(std::fs::metadata(&temp).unwrap().created().unwrap(), created);
+    assert!(DiskSteps.flush(&clip.with_file_name("missing.tmp.mp4"), None).is_err());
+}
+
 #[test]
 fn the_temporary_file_is_one_the_startup_sweep_and_the_rescan_know() {
     let name = recorder_temp_name(TEMP_KIND, 42, 7);
@@ -485,6 +549,31 @@ fn a_failed_trim_changes_neither_the_library_nor_the_draft() {
         assert!(discarded.borrow().is_empty());
         assert_untouched(&clip);
     }
+}
+
+#[test]
+fn a_trim_whose_library_update_fails_says_that_the_clip_was_trimmed() {
+    let (_dir, clip) = clip_file();
+    let (library, id) = library_with_clip(&clip, None);
+    let library = std::rc::Rc::new(library);
+    let gone = library.clone();
+    let replaced = std::rc::Rc::new(RefCell::new(Vec::new()));
+    let seen = replaced.clone();
+    let path = clip.clone();
+    // The row disappears between the replace and its update (deleting it takes the file).
+    let fake = Fake {
+        on_thumbnail: RefCell::new(Some(Box::new(move || {
+            *seen.borrow_mut() = std::fs::read(&path).unwrap();
+            gone.delete_clip(id).unwrap();
+        }))),
+        ..Fake::new()
+    };
+    let discarded = RefCell::new(Vec::new());
+    let err = trim_clip(&fake, &library, id, 3400, 7600, |id| discarded.borrow_mut().push(id)).unwrap_err();
+    let message = err.message();
+    assert!(message.starts_with("[trim-library] The clip was trimmed, but"), "{message}");
+    assert_eq!(*replaced.borrow(), TRIMMED, "the file was the trimmed one");
+    assert_eq!(*discarded.borrow(), vec![id], "the draft no longer fits it");
 }
 
 #[test]

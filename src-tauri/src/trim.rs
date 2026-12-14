@@ -9,15 +9,17 @@
 //!
 //! The clip is never lost: the cut is written to a temporary file beside the clip, checked
 //! (it must probe, have video, last more than 0 s and within [`MAX_DRIFT_MS`] of the asked
-//! span, and keep every audio track with its title), and only then renamed over the
-//! original (one rename on the same volume: a crash leaves either the old or the new file).
+//! span, and keep every audio track with its title), written to the disk, and only then
+//! renamed over the original (one write-through rename on the same volume: a crash or power
+//! loss leaves either the old or the new file, never one whose contents were lost; see
+//! [`replace_with`]).
 //! After a normal failure the temporary file is removed; one left by a crash is removed at
 //! the next start like the recorder's own (it is one of `RECORDER_TEMP_KINDS`).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::editor::probe::{self, Probed};
 use crate::error::{AppError, Result};
@@ -285,22 +287,36 @@ fn briefly_locked(e: &std::io::Error) -> bool {
         || matches!(e.raw_os_error(), Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION))
 }
 
-/// Puts `temp` in the place of `clip` with one rename (atomic on the same volume), retrying
-/// for a moment while Windows refuses because the clip is briefly open elsewhere. The file
-/// keeps the original's creation time (Explorer's "Date created"); its modified time is the
-/// trim's.
+/// Puts `temp` in the place of `clip` (see [`replace_with`]) on the real file system.
 pub fn replace_file(temp: &Path, clip: &Path) -> std::io::Result<()> {
-    if let Ok(created) = std::fs::metadata(clip).and_then(|m| m.created()) {
-        use std::os::windows::fs::FileTimesExt;
-        // Best effort: only the date Explorer shows.
-        let _ = std::fs::OpenOptions::new()
-            .write(true)
-            .open(temp)
-            .and_then(|f| f.set_times(std::fs::FileTimes::new().set_created(created)));
-    }
+    replace_with(&DiskSteps, temp, clip)
+}
+
+/// The two steps of a replace ([`DiskSteps`]; a fake in the tests).
+pub trait ReplaceSteps {
+    /// Gives `temp` the creation time `created` (best effort: only the date Explorer shows),
+    /// then writes it to the disk; an error if it could not be written.
+    fn flush(&self, temp: &Path, created: Option<SystemTime>) -> std::io::Result<()>;
+    /// Renames `temp` over `clip` in one step.
+    fn rename(&self, temp: &Path, clip: &Path) -> std::io::Result<()>;
+}
+
+/// Puts `temp` in the place of `clip`, as crash-safe as Windows allows:
+/// - the trimmed file is written to the disk first (FFmpeg's writes may still sit in the
+///   cache), so a crash or power loss after the rename cannot leave the clip's name on a
+///   file whose contents never reached the disk; if that fails the clip is not touched;
+/// - then one rename over the clip (atomic on the same volume), which returns only once it
+///   is on the disk too: a crash leaves either the old or the new file.
+///
+/// The rename is retried for a moment while Windows refuses because the clip is briefly
+/// open elsewhere. The file keeps the original's creation time (Explorer's "Date
+/// created"); its modified time is the trim's.
+pub fn replace_with(steps: &dyn ReplaceSteps, temp: &Path, clip: &Path) -> std::io::Result<()> {
+    let created = std::fs::metadata(clip).and_then(|m| m.created()).ok();
+    steps.flush(temp, created)?;
     let deadline = Instant::now() + REPLACE_RETRY;
     loop {
-        match std::fs::rename(temp, clip) {
+        match steps.rename(temp, clip) {
             Ok(()) => return Ok(()),
             Err(e) if briefly_locked(&e) && Instant::now() < deadline => std::thread::sleep(REPLACE_POLL),
             Err(e) => return Err(e),
@@ -308,10 +324,51 @@ pub fn replace_file(temp: &Path, clip: &Path) -> std::io::Result<()> {
     }
 }
 
+/// The real replace steps.
+pub struct DiskSteps;
+
+impl ReplaceSteps for DiskSteps {
+    fn flush(&self, temp: &Path, created: Option<SystemTime>) -> std::io::Result<()> {
+        use std::os::windows::fs::FileTimesExt;
+        let file = std::fs::OpenOptions::new().write(true).open(temp)?;
+        if let Some(created) = created {
+            let _ = file.set_times(std::fs::FileTimes::new().set_created(created));
+        }
+        // FlushFileBuffers: the contents and the metadata are on the disk when it returns.
+        file.sync_all()
+    }
+
+    fn rename(&self, temp: &Path, clip: &Path) -> std::io::Result<()> {
+        use windows::core::HSTRING;
+        use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+        // SAFETY: both strings are valid, NUL-terminated wide strings for the call's length.
+        unsafe {
+            MoveFileExW(
+                &HSTRING::from(temp.as_os_str()),
+                &HSTRING::from(clip.as_os_str()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        }
+        .map_err(|e| win32_io_error(&e))
+    }
+}
+
+/// A Windows error as an I/O error with its Win32 code (so `briefly_locked` sees it).
+fn win32_io_error(e: &windows::core::Error) -> std::io::Error {
+    let code = e.code().0 as u32;
+    if code & 0xFFFF_0000 == 0x8007_0000 {
+        std::io::Error::from_raw_os_error((code & 0xFFFF) as i32)
+    } else {
+        std::io::Error::other(e.message())
+    }
+}
+
 /// Trims library clip `id` and updates its row: duration, size and thumbnail change; id,
 /// name, game, tags, tracks and creation time stay (so does its place in the library, which
 /// is by creation time). `discard_draft` is called once the file was trimmed (an Editor
-/// draft no longer fits the shorter clip).
+/// draft no longer fits the shorter clip). If the row cannot be updated after the file was
+/// trimmed, the error says so (`[trim-library]`): the clip is trimmed, its row shows the old
+/// length and size.
 pub fn trim_clip(
     ops: &dyn TrimOps,
     library: &Library,
@@ -332,12 +389,21 @@ pub fn trim_clip(
         thumbnail_path: thumbnail.clone().or_else(|| clip.thumbnail_path.clone()),
         tracks: clip.tracks.clone(),
     };
-    library.replace_clip_file(id, file).inspect_err(|_| {
+    library.replace_clip_file(id, file).map_err(|e| {
         if let Some(new) = &thumbnail {
             let _ = std::fs::remove_file(new);
         }
+        crate::applog::error(&format!("clip {id} was trimmed, but its library entry was not updated: {e}"));
+        AppError::Io(std::io::Error::other(format!(
+            "{LIBRARY_NOT_UPDATED_MESSAGE} ({})",
+            e.message()
+        )))
     })
 }
+
+/// A trim that changed the file but not its library entry.
+pub const LIBRARY_NOT_UPDATED_MESSAGE: &str = "[trim-library] The clip was trimmed, but Overworld could not \
+     update it in the library, so its length and size there are the old ones";
 
 /// Takes the library gate (held by rescans, audio changes and clips-folder moves; the update
 /// install waits while it is held) for a trim: waits up to `wait` for it, then refuses with
