@@ -225,6 +225,32 @@ fn cuts_are_frame_accurate() {
 
 #[test]
 #[ignore = "runs the bundled ffmpeg (slow)"]
+fn a_late_first_cut_is_frame_accurate_with_the_input_seeked() {
+    // The input is opened 3 s before the first cut (between key frames: they are 1 s apart).
+    let src = source(&spec(1280, 720, 60, 14.0, beeping(), 1));
+    assert_eq!(flashes(&src.clip.path)[9..13], [540, 600, 660, 720]);
+    let p = project(&src, vec![seg(9.25, 10.25, 1.0), seg(11.5, 12.25, 1.0)], vec![]);
+    assert!(super::graph::build(&p, &probe::media_facts(&facts(&src.clip.path), &src.clip.tracks).unwrap(), &cpu(), Path::new("a"), Path::new("g"), Path::new("o")).seek_s > 6.2);
+    let r = export(&src, &p, cpu());
+    assert_eq!(frame_means(r.path()).len(), 105);
+    // Source frame 600 is output frame 45; source 720 is 60 + 30.
+    assert_eq!(flashes(r.path()), vec![45, 90]);
+    // The beeps (at each whole source second) are where their flashes are.
+    let mic = samples(r.path(), 1);
+    let beeps = onsets(&mic);
+    assert_eq!(beeps.len(), 2, "{beeps:?}");
+    for (b, frame) in beeps.iter().zip([45.0, 90.0]) {
+        assert!((b - frame / 60.0).abs() < 0.01, "beep at {b}, flash at {}", frame / 60.0);
+    }
+    // One frame later misses the flash; one frame earlier keeps one frame before it.
+    let r = export(&src, &project(&src, vec![seg(10.0 + 1.0 / 60.0, 10.5, 1.0)], vec![]), cpu());
+    assert_eq!(flashes(r.path()), Vec::<usize>::new());
+    let r = export(&src, &project(&src, vec![seg(10.0 - 1.0 / 60.0, 10.5, 1.0)], vec![]), cpu());
+    assert_eq!(flashes(r.path()), vec![1]);
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
 fn audio_follows_speed_in_sync_with_pitch_kept() {
     let src = source(&spec(1280, 720, 60, 10.0, beeping(), 5));
     for (speed, segment, beep_len) in [(2.0, seg(2.0, 6.0, 2.0), 0.02), (0.5, seg(2.0, 4.0, 0.5), 0.08), (0.25, seg(2.0, 3.0, 0.25), 0.15), (4.0, seg(0.0, 8.0, 4.0), 0.0)] {

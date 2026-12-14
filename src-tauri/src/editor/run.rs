@@ -17,17 +17,43 @@ use crate::recorder::child;
 
 const POLL: Duration = Duration::from_millis(50);
 /// A job that for this long has neither advanced its output time nor used real CPU (see
-/// [`MIN_CPU`]) is killed. Decoding up to a late first cut advances no output time for a
+/// [`MIN_CPU`]) is killed. Decoding across a gap between cuts advances no output time for a
 /// while, but it works the CPU.
 const STALL_AFTER: Duration = Duration::from_secs(120);
-/// However busy the CPU, a job whose output time has not advanced for this long is killed.
+/// However busy the CPU, a job whose output time has not advanced for this long is killed
+/// (at least; see [`Limits::new`]).
 const NO_OUTPUT_LIMIT: Duration = Duration::from_secs(600);
+/// Wall time allowed per second of source decoded with no output (0.25x real time: a
+/// 2160p60 decode at below-normal priority while a game holds most cores).
+const DECODE_ALLOWANCE: f64 = 4.0;
 /// How often the CPU time is checked.
 const CPU_CHECK: Duration = Duration::from_secs(5);
-/// CPU time per [`CPU_CHECK`] window that counts as work (a hung ffmpeg still writing its
-/// progress lines uses a few milliseconds).
-const MIN_CPU: Duration = Duration::from_millis(300);
+/// CPU time per [`CPU_CHECK`] window that counts as work. A hung ffmpeg still writing its
+/// progress lines uses a few milliseconds; a working one starved at below-normal priority
+/// (every core busy) still gets more than this.
+const MIN_CPU: Duration = Duration::from_millis(100);
 const STDERR_LINES: usize = 30;
+
+/// What one job may do before the watchdog stops it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Limits {
+    /// Longest time with no output progress, however busy the CPU.
+    pub no_output: Duration,
+    /// Output time (s) beyond which the job is a runaway.
+    pub max_out_s: f64,
+}
+
+impl Limits {
+    /// For a job whose result should be `expected_s` long and which decodes at most
+    /// `decode_ahead_s` of source in one go with no output (see `ExportCommand`): no output
+    /// for `max(10 min, 4 s per such source second)`, and output up to `expected × 1.5 + 10 s`.
+    pub fn new(expected_s: f64, decode_ahead_s: f64) -> Self {
+        Limits {
+            no_output: NO_OUTPUT_LIMIT.max(Duration::from_secs_f64((decode_ahead_s * DECODE_ALLOWANCE).max(0.0).ceil())),
+            max_out_s: expected_s * 1.5 + 10.0,
+        }
+    }
+}
 
 /// How a run ended.
 #[derive(Debug, PartialEq)]
@@ -40,10 +66,11 @@ pub enum RunEnd {
 
 /// Runs `ffmpeg args` (which must include `-progress pipe:1`), calling `on_snapshot` with
 /// every progress block, until it exits, `cancel` is set (it is killed within ~50 ms) or
-/// it stalls.
+/// it stalls or runs away (see [`Limits`]).
 pub fn run(
     ffmpeg: &Path,
     args: &[String],
+    limits: Limits,
     cancel: &AtomicBool,
     on_snapshot: &mut dyn FnMut(Snapshot),
 ) -> Result<RunEnd> {
@@ -75,7 +102,7 @@ pub fn run(
         })
     });
     let mut frames = 0;
-    let watchdog = std::cell::RefCell::new(Watchdog::new(Instant::now()));
+    let watchdog = std::cell::RefCell::new(Watchdog::new(Instant::now(), limits));
     let mut handle = |s: Snapshot, frames: &mut u64| {
         *frames = s.frames;
         watchdog.borrow_mut().output(Instant::now(), s.out_time_s);
@@ -131,6 +158,7 @@ pub fn run(
 
 /// Decides when a job has hung: from its output time and its CPU time (100 ns units).
 struct Watchdog {
+    limits: Limits,
     last_out: f64,
     out_moved: Instant,
     last_cpu: Option<u64>,
@@ -138,8 +166,8 @@ struct Watchdog {
 }
 
 impl Watchdog {
-    fn new(now: Instant) -> Self {
-        Watchdog { last_out: -1.0, out_moved: now, last_cpu: None, active: now }
+    fn new(now: Instant, limits: Limits) -> Self {
+        Watchdog { limits, last_out: -1.0, out_moved: now, last_cpu: None, active: now }
     }
 
     /// A progress block with output time `out_s`.
@@ -163,10 +191,16 @@ impl Watchdog {
         self.last_cpu = Some(cpu);
     }
 
-    /// Why the job counts as hung, if it does.
+    /// Why the job counts as hung (or runaway), if it does.
     fn stalled(&self, now: Instant) -> Option<String> {
-        if now.duration_since(self.out_moved) > NO_OUTPUT_LIMIT {
-            return Some(format!("ffmpeg wrote nothing for {} minutes", NO_OUTPUT_LIMIT.as_secs() / 60));
+        if self.last_out > self.limits.max_out_s {
+            return Some(format!(
+                "ffmpeg wrote more than expected ({:.0} s of at most {:.0} s)",
+                self.last_out, self.limits.max_out_s
+            ));
+        }
+        if now.duration_since(self.out_moved) > self.limits.no_output {
+            return Some(format!("ffmpeg wrote nothing for {} minutes", self.limits.no_output.as_secs().div_ceil(60)));
         }
         (now.duration_since(self.active) > STALL_AFTER)
             .then(|| format!("ffmpeg did nothing for {} s", STALL_AFTER.as_secs()))
@@ -196,11 +230,17 @@ fn process_cpu_time(pid: u32) -> Option<u64> {
 mod tests {
     use super::*;
 
+    /// A 60 s result whose first output comes right away (no long decode ahead).
+    fn short() -> Limits {
+        Limits::new(60.0, 3.0)
+    }
+
     /// Runs a watchdog for `secs` seconds with CPU samples every 5 s that grow by
-    /// `cpu_ms_per_window` and no output progress after the start; when it trips.
-    fn trips_after(cpu_ms_per_window: u64, output_every: Option<u64>, secs: u64) -> Option<(u64, String)> {
+    /// `cpu_ms_per_window` and, if `output_every` is set, the output time advancing by that
+    /// many seconds as often (otherwise none after the start); when it trips.
+    fn trips_after(limits: Limits, cpu_ms_per_window: u64, output_every: Option<u64>, secs: u64) -> Option<(u64, String)> {
         let t0 = Instant::now();
-        let mut w = Watchdog::new(t0);
+        let mut w = Watchdog::new(t0, limits);
         let mut cpu = 0u64;
         for s in (5..=secs).step_by(5) {
             let now = t0 + Duration::from_secs(s);
@@ -221,22 +261,54 @@ mod tests {
     #[test]
     fn creeping_cpu_does_not_keep_a_hung_job_alive() {
         // A few ms per window (progress lines only): killed after 120 s.
-        let (at, why) = trips_after(5, None, 3600).unwrap();
+        let (at, why) = trips_after(short(), 5, None, 3600).unwrap();
         assert!((120..=130).contains(&at), "{at}");
         assert!(why.contains("did nothing"));
     }
 
     #[test]
     fn real_decode_work_is_not_killed_until_the_ceiling() {
-        // A full core decoding up to a late first cut: alive, but not past 10 minutes
-        // without output.
-        let (at, why) = trips_after(5000, None, 3600).unwrap();
+        // A full core decoding with no output: alive, but not past 10 minutes without output.
+        let (at, why) = trips_after(short(), 5000, None, 3600).unwrap();
         assert!((600..=610).contains(&at), "{at}");
-        assert!(why.contains("10 minutes"));
+        assert!(why.contains("10 minutes"), "{why}");
         // Output advancing: never killed, even with no CPU samples growing.
-        assert_eq!(trips_after(0, Some(60), 3600), None);
-        // Busy CPU just over the threshold keeps a job alive before the ceiling.
-        assert_eq!(trips_after(300, None, 590), None);
+        assert_eq!(trips_after(short(), 0, Some(60), 85), None);
+        // Busy CPU just over the floor keeps a job alive before the ceiling.
+        assert_eq!(trips_after(short(), 100, None, 590), None);
+    }
+
+    #[test]
+    fn a_starved_job_at_below_normal_priority_is_not_killed() {
+        // Every core busy (a game): about 100-150 ms of CPU per 5 s still counts as work.
+        assert_eq!(trips_after(short(), 120, None, 590), None);
+        // A hung ffmpeg (a few ms) is still told apart.
+        assert!(trips_after(short(), 30, None, 590).is_some());
+    }
+
+    #[test]
+    fn the_no_output_limit_grows_with_the_source_decoded_before_output() {
+        // 285 s of source before the first output (a gap between cuts): 4 s per source
+        // second, 19 minutes.
+        let limits = Limits::new(15.0, 285.0);
+        assert_eq!(limits.no_output, Duration::from_secs(1140));
+        assert_eq!(trips_after(limits, 5000, None, 1135), None);
+        let (at, why) = trips_after(limits, 5000, None, 3600).unwrap();
+        assert!((1140..=1150).contains(&at), "{at}");
+        assert!(why.contains("19 minutes"), "{why}");
+        // Never below 10 minutes.
+        assert_eq!(Limits::new(15.0, 3.0).no_output, Duration::from_secs(600));
+    }
+
+    #[test]
+    fn output_far_beyond_the_expected_length_is_a_runaway() {
+        // A 60 s result may reach 100 s (x1.5 + 10 s); a job still writing past that is stopped.
+        let limits = Limits::new(60.0, 3.0);
+        assert_eq!(limits.max_out_s, 100.0);
+        assert_eq!(trips_after(limits, 5000, Some(5), 100), None);
+        let (at, why) = trips_after(limits, 5000, Some(5), 3600).unwrap();
+        assert_eq!(at, 105);
+        assert!(why.contains("more than expected"), "{why}");
     }
 
     #[test]

@@ -1,7 +1,10 @@
 //! The export command: a pure function from a validated edit, the clip's facts and the
 //! encoder choice to the complete ffmpeg argument list and filter graph.
 //!
-//! Pipeline (one input, one filter graph, re-encoded so every cut is frame-accurate):
+//! Pipeline (one input, one filter graph, re-encoded so every cut is frame-accurate). The
+//! input is opened 3 s before the first kept frame when that is past the start (`-ss` before
+//! `-i`, on the frame grid: ffmpeg decodes from the key frame before it and drops the frames
+//! up to it exactly), and the graph's frame numbers and audio times count from there:
 //! - video: `fps=F` (a constant frame grid, so a cut picks whole frames and the zoom's
 //!   input time is exact), then per segment `trim` by frame number (`start_pts`/`end_pts`
 //!   in the 1/F time base), the zoom (only where it zooms in), `settb=1/(1000F)` and
@@ -58,6 +61,11 @@ pub struct ExportCommand {
     pub args: Vec<String>,
     /// Length of the result in seconds, after snapping cuts to whole source frames.
     pub expected_s: f64,
+    /// Where the input is opened (source seconds; 0 when it is read from the start).
+    pub seek_s: f64,
+    /// The longest stretch of source (seconds) decoded while the output cannot advance: up
+    /// to the first cut from where the input is opened, or a gap between cuts.
+    pub decode_ahead_s: f64,
     /// Width and height of the result (the source's, rounded down to even numbers).
     pub size: (u32, u32),
     pub tracks: Vec<OutputTrack>,
@@ -69,6 +77,30 @@ struct Cut {
     first: i64,
     end: i64,
     speed: f64,
+}
+
+/// How far before the first kept frame the input is opened (when that is past the start):
+/// the decoder starts at the key frame before it and the input seek drops the frames up to
+/// it exactly, so the cuts, a few seconds on, are far from both.
+const SEEK_MARGIN_S: f64 = 3.0;
+
+/// The frame where the input is opened: [`SEEK_MARGIN_S`] before the first kept frame, or
+/// 0. On the frame grid, so the graph's frame numbers only shift by it.
+fn seek_frame(cuts: &[Cut], fps: Fps) -> i64 {
+    let first = cuts.iter().map(|c| c.first).min().unwrap_or(0);
+    (first - (SEEK_MARGIN_S * fps.as_f64()).round() as i64).max(0)
+}
+
+/// The longest source stretch (seconds) decoded with no output: from `seek` to the first
+/// segment's start, then each segment's start beyond everything kept before it.
+fn decode_ahead(cuts: &[Cut], seek: i64, fps: Fps) -> f64 {
+    let mut reached = seek;
+    let mut longest = 0;
+    for c in cuts {
+        longest = longest.max(c.first - reached);
+        reached = reached.max(c.end);
+    }
+    longest as f64 / fps.as_f64()
 }
 
 /// Snaps a segment to whole frames: the frames whose start lies in `start..end`, at least
@@ -112,6 +144,10 @@ pub fn build(
     let (w, h) = (facts.width & !1, facts.height & !1);
     let cuts: Vec<Cut> = project.segments.iter().map(|s| cut(s, fps)).collect();
     let n = cuts.len();
+    // The input is opened at frame `seek` (an input seek: timestamps then start there), so
+    // the graph counts frames and audio time from it. The zoom stays in source time: its
+    // `it` counts from each segment's own first frame.
+    let seek = seek_frame(&cuts, fps);
     let tracks: Vec<(usize, OutputTrack, f64)> = project
         .audio
         .iter()
@@ -141,10 +177,10 @@ pub fn build(
     for (i, c) in cuts.iter().enumerate() {
         // After `fps`, timestamps count frames exactly (time base 1/F): cut by frame number.
         let mut chain = format!("[v{i}]trim=");
-        if c.first > 0 {
-            chain.push_str(&format!("start_pts={}:", c.first));
+        if c.first - seek > 0 {
+            chain.push_str(&format!("start_pts={}:", c.first - seek));
         }
-        chain.push_str(&format!("end_pts={}", c.end));
+        chain.push_str(&format!("end_pts={}", c.end - seek));
         let (s0, s1) = (c.first as f64 / f, c.end as f64 / f);
         // Timestamps from 0 (zoompan numbers its output frames from 0 but passes its
         // input's end time on: the two must agree for `concat` to see the right length),
@@ -165,8 +201,8 @@ pub fn build(
         for (i, c) in cuts.iter().enumerate() {
             let mut chain = format!(
                 "[a{k}_{i}]atrim=start={}:end={},asetpts=PTS-STARTPTS",
-                num(c.first as f64 / f),
-                num(c.end as f64 / f)
+                num((c.first - seek) as f64 / f),
+                num((c.end - seek) as f64 / f)
             );
             for factor in atempo_chain(c.speed) {
                 chain.push_str(&format!(",atempo={}", num(factor)));
@@ -230,8 +266,13 @@ pub fn build(
         "-nostats",
         "-stats_period",
         "0.2",
-        "-i",
     ]);
+    let seek_s = seek as f64 / f;
+    if seek > 0 {
+        args.push("-ss".into());
+        args.push(num(seek_s));
+    }
+    args.push("-i".into());
     args.push(path_arg(clip));
     args.push("-/filter_complex".into());
     args.push(path_arg(graph_file));
@@ -282,6 +323,8 @@ pub fn build(
         graph,
         args,
         expected_s: snapped_length(&project.segments, fps),
+        seek_s,
+        decode_ahead_s: decode_ahead(&cuts, seek, fps),
         size: (w, h),
         tracks: tracks.into_iter().map(|(_, t, _)| t).collect(),
     }
@@ -554,6 +597,61 @@ mod tests {
             "[0:a:1]aresample=async=1:first_pts=0[a0_0];\n[a0_0]atrim=start=1:end=4,asetpts=PTS-STARTPTS,atempo=0.5,atempo=0.5,apad=whole_dur=12,atrim=end=12[sa0_0]"
         ));
         assert_eq!(cmd.expected_s, 12.0);
+    }
+
+    #[test]
+    fn a_late_first_cut_seeks_the_input_and_shifts_the_cut_times() {
+        // First kept frame 1200 (20 s): the input starts 3 s (180 frames) before it, and the
+        // graph's frame numbers and audio times count from there.
+        let mut p = project(vec![seg(20.0, 25.0, 1.0), seg(100.0, 110.0, 2.0)]);
+        p.audio = vec![track(1, true, 0.0)];
+        let mut f = facts(1920, 1080);
+        f.duration_s = 300.0;
+        f.tracks.truncate(1);
+        let cmd = build_for(&p, &f);
+        let a = cmd.args.join(" ");
+        assert!(a.contains("-stats_period 0.2 -ss 17 -i C:\\Clips\\Game\\a.mp4 "), "{a}");
+        assert!(cmd.graph.contains("[v0]trim=start_pts=180:end_pts=480,setpts=PTS-STARTPTS"), "{}", cmd.graph);
+        assert!(cmd.graph.contains("[v1]trim=start_pts=4980:end_pts=5580,"));
+        assert!(cmd.graph.contains("[a0_0]atrim=start=3:end=8,"));
+        assert!(cmd.graph.contains("[a0_1]atrim=start=83:end=93,"));
+        assert_eq!(cmd.seek_s, 17.0);
+        // The length is the cuts', not changed by the seek.
+        assert_eq!(cmd.expected_s, 10.0);
+        // Before output can advance: 3 s up to the first cut, then the 75 s gap.
+        assert_eq!(cmd.decode_ahead_s, 75.0);
+    }
+
+    #[test]
+    fn a_seek_keeps_the_zoom_in_source_time() {
+        let mut p = project(vec![seg(20.0, 22.0, 1.0)]);
+        p.audio = vec![];
+        p.zoom = vec![key(21.0, 2.0, 0.5, 0.5), key(23.0, 1.0, 0.5, 0.5)];
+        let mut f = facts(1920, 1080);
+        f.duration_s = 60.0;
+        f.tracks.clear();
+        let cmd = build_for(&p, &f);
+        assert_eq!(cmd.seek_s, 17.0);
+        // `it` counts from the segment's first frame (source 20 s), as without a seek.
+        assert!(cmd.graph.contains("zoompan=z='if(lt(it,1),2,if(lt(it,3),2+(-1)*(it-1)/2,1))'"), "{}", cmd.graph);
+    }
+
+    #[test]
+    fn an_early_first_cut_needs_no_seek() {
+        // Within 3 s of the start: decoded from the start as before.
+        let cmd = build_for(&project(vec![seg(2.5, 4.0, 1.0)]), &facts(1920, 1080));
+        assert!(!cmd.args.iter().any(|a| a == "-ss"));
+        assert!(cmd.graph.contains("trim=start_pts=150:end_pts=240"));
+        assert_eq!(cmd.seek_s, 0.0);
+        assert_eq!(cmd.decode_ahead_s, 2.5);
+        // An NTSC rate: the seek lands exactly on a frame (in microseconds).
+        let mut f = facts(1920, 1080);
+        f.fps = Fps { num: 30000, den: 1001 };
+        f.duration_s = 60.0;
+        let cmd = build_for(&project(vec![seg(10.01, 12.0, 1.0)]), &f);
+        // First frame round(10.01 * 29.97) = 300, seek 300 - 90 = 210 frames = 7.007 s.
+        assert!(cmd.args.join(" ").contains("-ss 7.007 -i"), "{:?}", cmd.args);
+        assert!(cmd.graph.contains("trim=start_pts=90:"), "{}", cmd.graph);
     }
 
     #[test]

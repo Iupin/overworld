@@ -1887,3 +1887,15 @@ run found:
   stops a replace with nothing changed. After that it is too late: the dialog says "Cancel works
   until the new clip is being saved", and for a replace that the original is then in the
   Recycle Bin.
+- **Input seek to the first cut.** The export opens its input `SEEK_MARGIN_S` = 3 s before the
+  first kept frame (`-ss` before `-i`, a whole number of frames, so the graph's frame numbers and
+  audio times only shift by it; the zoom stays in source time because its `it` counts from each
+  segment's own first frame). ffmpeg decodes from the key frame before that point and drops the
+  frames up to it exactly, so the cuts, 3 s on, are untouched by where it landed. Measured with
+  a first cut at 9.25 s (seek 6.25 s, between key frames) and a second at 11.5 s: frame-exact
+  flashes, beeps within 10 ms of them, and the one-frame-earlier/later checks as at the start.
+- **Watchdog limits per job.** No output for `max(10 min, 4 s per second of source decoded
+  before the output can advance)` (from the seek point to the first cut, and the largest gap
+  between cuts); the CPU floor that counts as work is 100 ms per 5 s (a below-normal job starved
+  by a game still gets more, a hung ffmpeg a few ms); output time beyond `expected × 1.5 + 10 s`
+  is a runaway ("ffmpeg wrote more than expected").

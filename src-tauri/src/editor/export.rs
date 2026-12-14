@@ -153,7 +153,8 @@ pub fn render(job: RenderJob, on_progress: &mut dyn FnMut(f64, Option<f64>)) -> 
         best = best.max(fraction(s.out_time_s, expected).min(0.999));
         on_progress(best, eta_s(started.elapsed(), best));
     };
-    let mut end = run::run(job.ffmpeg, &cmd.args, job.cancel, &mut report)?;
+    let limits = |cmd: &ExportCommand| run::Limits::new(cmd.expected_s, cmd.decode_ahead_s);
+    let mut end = run::run(job.ffmpeg, &cmd.args, limits(&cmd), job.cancel, &mut report)?;
     if let RunEnd::Failed { message, frames: 0 } = &end {
         if encoder.encoder != VideoEncoder::Cpu {
             // The hardware encoder did not open (e.g. its session limit while a game
@@ -168,7 +169,7 @@ pub fn render(job: RenderJob, on_progress: &mut dyn FnMut(f64, Option<f64>)) -> 
                 bitrate: encoder.bitrate,
             };
             cmd = build(&encoder);
-            end = run::run(job.ffmpeg, &cmd.args, job.cancel, &mut report)?;
+            end = run::run(job.ffmpeg, &cmd.args, limits(&cmd), job.cancel, &mut report)?;
         }
     }
     match end {
