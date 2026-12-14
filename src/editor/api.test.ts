@@ -40,10 +40,15 @@ describe("editor api", () => {
     expect(invoke).toHaveBeenLastCalledWith("editor_save_draft", { project });
     await discardEditorDraft(7);
     expect(invoke).toHaveBeenLastCalledWith("editor_discard_draft", { clipId: 7 });
-    await exportEdit(project, "Run (edited)", true);
-    expect(invoke).toHaveBeenLastCalledWith("editor_export", { project, name: "Run (edited)", replaceOriginal: true });
-    await cancelEditorExport();
-    expect(invoke).toHaveBeenLastCalledWith("editor_cancel_export");
+    await exportEdit(project, "Run (edited)", true, 1_800_000_000_001);
+    expect(invoke).toHaveBeenLastCalledWith("editor_export", {
+      project,
+      name: "Run (edited)",
+      replaceOriginal: true,
+      ticket: 1_800_000_000_001,
+    });
+    await cancelEditorExport(1_800_000_000_001);
+    expect(invoke).toHaveBeenLastCalledWith("editor_cancel_export", { ticket: 1_800_000_000_001 });
     await closeEditor(7);
     expect(invoke).toHaveBeenLastCalledWith("editor_close", { clipId: 7 });
   });

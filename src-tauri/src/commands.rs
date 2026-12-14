@@ -156,19 +156,22 @@ pub async fn editor_discard_draft(app: AppHandle, clip_id: i64) -> Result<()> {
 }
 
 /// Renders and saves the edit; progress arrives as `editor-export-progress` events.
+/// `ticket` names this export for `editor_cancel_export` (unique per export).
 #[tauri::command]
 pub async fn editor_export(
     app: AppHandle,
     project: EditProject,
     name: String,
     replace_original: bool,
+    ticket: u64,
 ) -> Result<Clip> {
-    blocking(move || app::editor_export(&app, &project, &name, replace_original)).await
+    blocking(move || app::editor_export(&app, &project, &name, replace_original, ticket)).await
 }
 
+/// Cancels the export with `ticket` (also one that has not started yet); never another.
 #[tauri::command]
-pub async fn editor_cancel_export(app: AppHandle) -> Result<()> {
-    app::editor_cancel_export(&app)
+pub async fn editor_cancel_export(app: AppHandle, ticket: u64) -> Result<()> {
+    app::editor_cancel_export(&app, ticket)
 }
 
 /// The editor closed: its preview media is removed (the draft stays).

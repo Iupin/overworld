@@ -242,6 +242,8 @@ pub struct FinishContext<'a> {
     pub thumbs_dir: &'a Path,
     /// Moves a file to the Recycle Bin.
     pub recycle: &'a dyn Fn(&Path) -> Result<()>,
+    /// Whether the export was cancelled: asked one last time before anything changes.
+    pub cancelled: &'a dyn Fn() -> bool,
 }
 
 /// Puts the render in the library: a new clip beside the original (same game, creation
@@ -249,7 +251,14 @@ pub struct FinishContext<'a> {
 /// Recycle Bin; the clip keeps its id and tags). A clip deleted meanwhile is finished as a
 /// new clip. If the original cannot be recycled, the render is kept as a new clip and the
 /// error says so ([`KEPT_AS_NEW_PREFIX`]).
+///
+/// A cancel that came before this point stops it (the render is removed, nothing changed);
+/// from here on a cancel is too late: the library and the original are being changed.
 pub fn finish(rendered: Rendered, name: &str, replace: bool, ctx: &FinishContext) -> Result<Clip> {
+    // The last check, immediately before the first step that cannot be taken back.
+    if (ctx.cancelled)() {
+        return Err(AppError::InvalidInput(CANCELLED_MESSAGE.into()));
+    }
     let current = ctx.library.get(rendered.original.id).ok();
     let stem = sanitize_file_name(name);
     match current {
@@ -517,6 +526,7 @@ mod tests {
             ffmpeg: Path::new(r"C:\no\ffmpeg.exe"),
             thumbs_dir: &s.root,
             recycle,
+            cancelled: &|| false,
         }
     }
 
@@ -541,6 +551,25 @@ mod tests {
         assert!(!temp.exists());
         assert_eq!(fs::read(&s.clip.path).unwrap(), b"original");
         assert_eq!(s.lib.get(s.clip.id).unwrap(), s.clip);
+    }
+
+    #[test]
+    fn a_cancel_that_arrives_just_before_finishing_changes_nothing() {
+        // Cancel pressed after the render was verified, while finishing had not yet begun
+        // (e.g. it was making the thumbnail or waiting for a folder move): still stopped.
+        for replace in [true, false] {
+            let s = setup();
+            let (mut r, temp) = rendered(&s);
+            let thumb = s.root.join("early.jpg");
+            fs::write(&thumb, b"jpg").unwrap();
+            r.thumbnail = Some(thumb.clone());
+            let context = FinishContext { cancelled: &|| true, ..ctx(&s, &never) };
+            let err = finish(r, &s.clip.name, replace, &context).unwrap_err();
+            assert_eq!(err.message(), CANCELLED_MESSAGE, "replace {replace}");
+            assert_eq!(fs::read(&s.clip.path).unwrap(), b"original");
+            assert_eq!(s.lib.list_clips().unwrap(), vec![s.clip.clone()]);
+            assert!(!temp.exists() && !thumb.exists(), "the render and its thumbnail go");
+        }
     }
 
     #[test]

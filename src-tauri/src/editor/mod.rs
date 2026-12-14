@@ -70,7 +70,12 @@ pub struct Editor {
     exporting: AtomicBool,
     /// The clip being exported, while an export runs.
     exporting_clip: Mutex<Option<i64>>,
+    /// Raised to stop the running export (read by the render and the finishing waits).
     cancel: AtomicBool,
+    /// The ticket the last cancel was asked for. Lock order: `asked`, then `running`.
+    asked: Mutex<Option<u64>>,
+    /// The running export's ticket.
+    running: Mutex<Option<u64>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -83,6 +88,7 @@ struct Exporting<'a>(&'a Editor);
 impl Drop for Exporting<'_> {
     fn drop(&mut self) {
         *lock(&self.0.exporting_clip) = None;
+        *lock(&self.0.running) = None;
         self.0.exporting.store(false, Ordering::SeqCst);
     }
 }
@@ -98,6 +104,8 @@ impl Editor {
             exporting: AtomicBool::new(false),
             exporting_clip: Mutex::new(None),
             cancel: AtomicBool::new(false),
+            asked: Mutex::new(None),
+            running: Mutex::new(None),
         }
     }
 
@@ -171,12 +179,29 @@ impl Editor {
         self.close(clip_id);
     }
 
+    /// Starts the export with `ticket` (refused with [`BUSY_MESSAGE`] while one runs): it is
+    /// the running one, cancelled from the outset if a cancel for its ticket came first.
+    fn begin(&self, ticket: u64, clip_id: i64) -> Result<Exporting<'_>> {
+        if self.exporting.swap(true, Ordering::SeqCst) {
+            return Err(AppError::InvalidInput(BUSY_MESSAGE.into()));
+        }
+        let exporting = Exporting(self);
+        *lock(&self.exporting_clip) = Some(clip_id);
+        let asked = lock(&self.asked);
+        *lock(&self.running) = Some(ticket);
+        self.cancel.store(*asked == Some(ticket), Ordering::SeqCst);
+        Ok(exporting)
+    }
+
     /// Renders `project` of `clip` and hands the verified result to `finish` (which puts it
     /// in the library); removes the draft once that succeeded. One export at a time: while
-    /// one runs, another is refused with [`BUSY_MESSAGE`]. `emit` gets progress at most
-    /// every 200 ms, and always the final 1.
+    /// one runs, another is refused with [`BUSY_MESSAGE`]. `ticket` names this export for
+    /// [`Editor::cancel_export`] (the caller makes it unique per export). `emit` gets
+    /// progress at most every 200 ms, and always the final 1.
+    #[allow(clippy::too_many_arguments)]
     pub fn export(
         &self,
+        ticket: u64,
         ffmpeg: &Path,
         clip: &Clip,
         project: &EditProject,
@@ -184,12 +209,10 @@ impl Editor {
         emit: &dyn Fn(ExportProgress),
         finish: impl FnOnce(Rendered) -> Result<Clip>,
     ) -> Result<Clip> {
-        if self.exporting.swap(true, Ordering::SeqCst) {
-            return Err(AppError::InvalidInput(BUSY_MESSAGE.into()));
+        let _exporting = self.begin(ticket, clip.id)?;
+        if self.cancel_requested() {
+            return Err(AppError::InvalidInput(export::CANCELLED_MESSAGE.into()));
         }
-        let _exporting = Exporting(self);
-        *lock(&self.exporting_clip) = Some(clip.id);
-        self.cancel.store(false, Ordering::SeqCst);
         let mut throttle = progress::Throttle::new(PROGRESS_PERIOD);
         let mut on_progress = |fraction: f64, eta_s: Option<f64>| {
             if throttle.ready(Instant::now(), fraction >= 1.0) {
@@ -240,11 +263,14 @@ impl Editor {
         self.exporting.load(Ordering::SeqCst)
     }
 
-    /// Stops the running export, if any (its temporary file is removed); the export
-    /// returns the cancelled error. A cancel after the render finished is too late and
-    /// does nothing.
-    pub fn cancel_export(&self) {
-        if self.exporting.load(Ordering::SeqCst) {
+    /// Stops the export with `ticket`: at once if it runs (its temporary file is removed and
+    /// it returns the cancelled error), or as soon as it starts if it has not yet. A cancel
+    /// for any other ticket never touches the running export. Once finishing has begun to
+    /// change the library (see `export::finish`) a cancel is too late and does nothing.
+    pub fn cancel_export(&self, ticket: u64) {
+        let mut asked = lock(&self.asked);
+        *asked = Some(ticket);
+        if *lock(&self.running) == Some(ticket) {
             self.cancel.store(true, Ordering::SeqCst);
         }
     }
@@ -272,6 +298,7 @@ mod tests {
         let clip = clip_stub();
         let err = editor
             .export(
+                1,
                 Path::new("ffmpeg.exe"),
                 &clip,
                 &project(vec![seg(0.0, 1.0, 1.0)]),
@@ -292,6 +319,7 @@ mod tests {
         editor.save_draft(&p).unwrap();
         // No such ffmpeg: the probe fails.
         let err = editor.export(
+            1,
             &dir.path().join("no-ffmpeg.exe"),
             &clip_stub(),
             &p,
@@ -334,6 +362,7 @@ mod tests {
         assert!(!editor.is_exporting(7) && !editor.is_busy());
         let seen = std::cell::Cell::new(false);
         let _ = editor.export(
+            1,
             &dir.path().join("no-ffmpeg.exe"),
             &clip_stub(),
             &project(vec![seg(0.0, 1.0, 1.0)]),
@@ -356,8 +385,86 @@ mod tests {
     fn cancel_does_nothing_when_no_export_runs() {
         let dir = tempfile::tempdir().unwrap();
         let editor = Editor::new(dir.path());
-        editor.cancel_export();
-        assert!(!editor.cancel.load(Ordering::SeqCst));
+        editor.cancel_export(1);
+        assert!(!editor.cancel_requested());
+    }
+
+    #[test]
+    fn a_cancel_before_the_start_stops_that_export_from_the_outset() {
+        let dir = tempfile::tempdir().unwrap();
+        let editor = Editor::new(dir.path());
+        editor.cancel_export(5);
+        let running = editor.begin(5, 7).unwrap();
+        assert!(editor.cancel_requested());
+        drop(running);
+        // ...and the export returns cancelled without rendering (no ffmpeg is even probed:
+        // without the early stop this would be the probe's error).
+        let p = project(vec![seg(0.0, 1.0, 1.0)]);
+        editor.save_draft(&p).unwrap();
+        let err = editor
+            .export(5, &dir.path().join("no-ffmpeg.exe"), &clip_stub(), &p, cpu(), &|_| {}, |_| unreachable!())
+            .unwrap_err();
+        assert_eq!(err.message(), export::CANCELLED_MESSAGE);
+        assert!(!editor.is_busy());
+        assert_eq!(editor.drafts.load(7), Some(p), "the draft stays");
+    }
+
+    #[test]
+    fn a_cancel_during_the_export_raises_the_flag_for_that_export_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let editor = Editor::new(dir.path());
+        let running = editor.begin(8, 7).unwrap();
+        assert!(!editor.cancel_requested());
+        editor.cancel_export(8);
+        assert!(editor.cancel_requested());
+        drop(running);
+    }
+
+    #[test]
+    fn a_cancel_for_an_old_ticket_never_touches_a_later_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let editor = Editor::new(dir.path());
+        // Export 1 was cancelled and ended.
+        let first = editor.begin(1, 7).unwrap();
+        editor.cancel_export(1);
+        drop(first);
+        // Export 2 runs: the cancel asked for 1 does not carry over, and a late repeat of it
+        // (a stale cancel arriving now) does nothing.
+        let second = editor.begin(2, 7).unwrap();
+        assert!(!editor.cancel_requested());
+        editor.cancel_export(1);
+        assert!(!editor.cancel_requested());
+        // Its own cancel still works.
+        editor.cancel_export(2);
+        assert!(editor.cancel_requested());
+        drop(second);
+        // A cancel for an export that never starts is harmless to the next one.
+        editor.cancel_export(3);
+        let fourth = editor.begin(4, 7).unwrap();
+        assert!(!editor.cancel_requested());
+        drop(fourth);
+    }
+
+    #[test]
+    fn a_cancel_racing_the_start_of_another_export_never_lands_on_it() {
+        // Cancels for ticket 1 while exports 2.. start and end on another thread: none of
+        // them is ever cancelled.
+        let dir = tempfile::tempdir().unwrap();
+        let editor = Editor::new(dir.path());
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(Ordering::SeqCst) {
+                    editor.cancel_export(1);
+                }
+            });
+            for ticket in 2..2000 {
+                let running = editor.begin(ticket, 7).unwrap();
+                assert!(!editor.cancel_requested(), "export {ticket} was cancelled");
+                drop(running);
+            }
+            done.store(true, Ordering::SeqCst);
+        });
     }
 
     #[test]

@@ -1870,3 +1870,20 @@ run found:
   `atempo`'s frame alignment (1× is exact), below what is noticeable. The backend resets its
   cancel flag when an export starts (a cancel in that instant would be lost); the dialog's
   repeated cancel covers it.
+
+## Clip editor: final review fixes (2026-12-14)
+
+- **Cancel by ticket** (replaces the dialog's repeated cancel). `editor_export` takes a
+  `ticket: u64` and `editor_cancel_export(ticket)` names it; the dialog makes a fresh ticket per
+  export (a counter seeded from `Date.now()`, so a page reload cannot reuse one) and sends one
+  cancel, with no timer. The backend keeps the ticket a cancel was last asked for (`asked`) and
+  the running export's (`running`), locked in that order: an export starts with `running = its
+  ticket` and is cancelled from the outset if `asked` is its ticket (a cancel that came first);
+  a cancel sets `asked` and raises the flag only if that ticket is running. A cancel for any
+  other ticket, also a stale one arriving during a later export, never touches it.
+- **The last moment a cancel counts:** `export::finish` checks the flag immediately before its
+  first irreversible step (moving the render into the library), so a cancel that arrives after
+  the render was verified, while the thumbnail is made or a folder move is waited for, still
+  stops a replace with nothing changed. After that it is too late: the dialog says "Cancel works
+  until the new clip is being saved", and for a replace that the original is then in the
+  Recycle Bin.

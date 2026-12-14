@@ -3,7 +3,7 @@
 // (or a track's <audio>) still has the file open. The preview pauses, drops its sources and
 // takes them back on restore (at the same playhead).
 //
-//   releasePreviewSource(store);   ...editor_export(project, name, true)...
+//   releasePreviewSource(store);   ...editor_export(project, name, true, ticket)...
 //   restorePreviewSource(store);   // on failure or cancel (on success the editor closes)
 
 import type { EditorStore } from "../model/store";

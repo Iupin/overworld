@@ -14,11 +14,15 @@ export const saveEditorDraft = (project: EditProject) => invoke<void>("editor_sa
 
 export const discardEditorDraft = (clipId: number) => invoke<void>("editor_discard_draft", { clipId });
 
-/** Renders the edit and adds it to the library (or replaces the original). Resolves with the clip. */
-export const exportEdit = (project: EditProject, name: string, replaceOriginal: boolean) =>
-  invoke<Clip>("editor_export", { project, name, replaceOriginal });
+/**
+ * Renders the edit and adds it to the library (or replaces the original). Resolves with the clip.
+ * `ticket` names this export for cancelEditorExport: a fresh one per export (nextExportTicket).
+ */
+export const exportEdit = (project: EditProject, name: string, replaceOriginal: boolean, ticket: number) =>
+  invoke<Clip>("editor_export", { project, name, replaceOriginal, ticket });
 
-export const cancelEditorExport = () => invoke<void>("editor_cancel_export");
+/** Cancels the export with `ticket`, also one asked for that has not started yet; never another. */
+export const cancelEditorExport = (ticket: number) => invoke<void>("editor_cancel_export", { ticket });
 
 /** Frees the cached preview media for that clip. */
 export const closeEditor = (clipId: number) => invoke<void>("editor_close", { clipId });

@@ -562,3 +562,88 @@ fn bench_export_speed() {
         println!("{name} with zoom: {secs:.1} s = {:.1}x real time", 58.0 / secs);
     }
 }
+
+// ---- cancelling by ticket (the editor's export, as the app runs it) ----
+
+/// Files left beside the source clip.
+fn left_beside(src: &Source) -> Vec<std::ffi::OsString> {
+    let folder = src.clip.path.parent().unwrap();
+    std::fs::read_dir(folder).unwrap().flatten().map(|e| e.file_name()).collect()
+}
+
+fn slow_project(src: &Source) -> EditProject {
+    project(src, vec![seg(0.0, 30.0, 0.25)], vec![])
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn a_cancel_during_the_render_stops_that_export() {
+    let src = source(&spec(1920, 1080, 60, 30.0, beeping(), 0));
+    let data = tempfile::tempdir().unwrap();
+    let editor = super::Editor::new(data.path());
+    let p = slow_project(&src);
+    let started = Instant::now();
+    let result = std::thread::scope(|s| {
+        let job = s.spawn(|| editor.export(11, &ffmpeg(), &src.clip, &p, cpu(), &|_| {}, |_| unreachable!()));
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        editor.cancel_export(11);
+        job.join().unwrap()
+    });
+    assert!(started.elapsed().as_secs() < 10);
+    assert_eq!(result.unwrap_err().message(), CANCELLED_MESSAGE);
+    assert_eq!(left_beside(&src).len(), 1, "only the clip is left");
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn a_cancel_for_an_old_ticket_does_not_stop_the_running_export() {
+    let src = source(&spec(1280, 720, 60, 3.0, beeping(), 1));
+    let data = tempfile::tempdir().unwrap();
+    let editor = super::Editor::new(data.path());
+    let p = project(&src, vec![seg(0.0, 2.0, 1.0)], vec![]);
+    let stale = AtomicBool::new(true);
+    let result = std::thread::scope(|s| {
+        // The previous export's cancel keeps arriving while export 21 runs.
+        s.spawn(|| {
+            while stale.load(std::sync::atomic::Ordering::SeqCst) {
+                editor.cancel_export(20);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        let r = editor.export(21, &ffmpeg(), &src.clip, &p, cpu(), &|_| {}, |rendered| {
+            Ok(Clip { duration_ms: rendered.duration_ms, ..rendered.original.clone() })
+        });
+        stale.store(false, std::sync::atomic::Ordering::SeqCst);
+        r
+    });
+    assert_eq!(result.unwrap().duration_ms, 2000);
+}
+
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn a_cancel_just_before_finishing_still_stops_a_replace() {
+    // The render is verified; the cancel arrives while finishing has not yet touched the
+    // library (as while the thumbnail is made or a folder move is waited for).
+    let src = source(&spec(1280, 720, 60, 3.0, beeping(), 1));
+    let data = tempfile::tempdir().unwrap();
+    let editor = super::Editor::new(data.path());
+    let library = crate::library::Library::open_in_memory().unwrap();
+    let p = project(&src, vec![seg(0.0, 2.0, 1.0)], vec![]);
+    let thumbs = data.path().join("thumbs");
+    let err = editor
+        .export(31, &ffmpeg(), &src.clip, &p, cpu(), &|_| {}, |rendered| {
+            editor.cancel_export(31);
+            let context = super::export::FinishContext {
+                library: &library,
+                ffmpeg: &ffmpeg(),
+                thumbs_dir: &thumbs,
+                recycle: &|_| panic!("must not recycle"),
+                cancelled: &|| editor.cancel_requested(),
+            };
+            super::export::finish(rendered, &src.clip.name, true, &context)
+        })
+        .unwrap_err();
+    assert_eq!(err.message(), CANCELLED_MESSAGE);
+    assert_eq!(left_beside(&src).len(), 1, "only the original is left");
+    assert!(library.list_clips().unwrap().is_empty());
+}

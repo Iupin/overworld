@@ -1346,8 +1346,8 @@ pub fn editor_discard_draft(app: &AppHandle, clip_id: i64) -> Result<()> {
     Ok(())
 }
 
-pub fn editor_cancel_export(app: &AppHandle) -> Result<()> {
-    clip_editor(app)?.cancel_export();
+pub fn editor_cancel_export(app: &AppHandle, ticket: u64) -> Result<()> {
+    clip_editor(app)?.cancel_export(ticket);
     Ok(())
 }
 
@@ -1371,7 +1371,7 @@ fn export_encoder(state: &AppState) -> EncoderChoice {
 /// under the same guard as deletes and renames (waiting for a clips-folder move to end;
 /// while an export runs, new moves and changes to the exported clip are refused). Emits `library-changed` whenever the library may have changed, also when
 /// finishing failed after keeping the edit as a new clip.
-pub fn editor_export(app: &AppHandle, project: &EditProject, name: &str, replace: bool) -> Result<Clip> {
+pub fn editor_export(app: &AppHandle, project: &EditProject, name: &str, replace: bool, ticket: u64) -> Result<Clip> {
     let state = state(app)?;
     let clip_editor = clip_editor(app)?;
     if state.moving.load(Ordering::SeqCst) {
@@ -1382,7 +1382,7 @@ pub fn editor_export(app: &AppHandle, project: &EditProject, name: &str, replace
     let emit = |progress: editor::ExportProgress| {
         let _ = app.emit(editor::EXPORT_PROGRESS_EVENT, progress);
     };
-    clip_editor.export(&ffmpeg, &clip, project, export_encoder(&state), &emit, |mut rendered| {
+    clip_editor.export(ticket, &ffmpeg, &clip, project, export_encoder(&state), &emit, |mut rendered| {
         // Before the guard: ffmpeg may take a while.
         rendered.make_thumbnail(&ffmpeg, &state.paths.thumbs_dir, name);
         // A move that was already running when the export started: wait for it (it can be
@@ -1401,6 +1401,7 @@ pub fn editor_export(app: &AppHandle, project: &EditProject, name: &str, replace
             ffmpeg: &ffmpeg,
             thumbs_dir: &state.paths.thumbs_dir,
             recycle: &recycle,
+            cancelled: &|| clip_editor.cancel_requested(),
         };
         let finished = editor::export::finish(rendered, name, replace, &context);
         let _ = app.emit(events::LIBRARY_CHANGED, ());

@@ -159,7 +159,7 @@ describe("Export dialog", () => {
     vi.mocked(exportEdit).mockReturnValue(new Promise((r) => (finish = r)));
     const { dialog, onExported } = await openDialog();
     await userEvent.click(within(dialog).getByRole("button", { name: "Export" }));
-    expect(exportEdit).toHaveBeenCalledWith(expect.objectContaining({ clipId: 7 }), "Run 2026-12-12 20-15-00 (edited)", false);
+    expect(exportEdit).toHaveBeenCalledWith(expect.objectContaining({ clipId: 7 }), "Run 2026-12-12 20-15-00 (edited)", false, expect.any(Number));
     expect(nameField(dialog)).toBeDisabled();
     expect(within(dialog).getByRole("status")).toHaveTextContent("Starting");
     act(() => progress?.({ clipId: 7, fraction: 0.42, etaS: 11.2 }));
@@ -217,7 +217,10 @@ describe("Export dialog", () => {
     const { dialog } = await openDialog();
     await userEvent.click(within(dialog).getByRole("button", { name: "Export" }));
     await userEvent.click(within(dialog).getByRole("button", { name: "Cancel export" }));
-    expect(cancelEditorExport).toHaveBeenCalled();
+    // one cancel, naming this export's ticket
+    const ticket = vi.mocked(exportEdit).mock.calls[0][3];
+    expect(cancelEditorExport).toHaveBeenCalledTimes(1);
+    expect(cancelEditorExport).toHaveBeenCalledWith(ticket);
     expect(within(dialog).getByRole("status")).toHaveTextContent("Cancelling");
     await act(async () => fail({ kind: "invalidInput", message: "the export was cancelled" }));
     await waitFor(() => expect(within(dialog).getByRole("status")).toHaveTextContent("Export cancelled. Nothing was changed."));
@@ -229,7 +232,7 @@ describe("Export dialog", () => {
     const { dialog, onExported } = await openDialog();
     await userEvent.click(within(dialog).getByRole("switch", { name: "Replace the original clip" }));
     await userEvent.click(within(dialog).getByRole("button", { name: "Export and replace" }));
-    expect(exportEdit).toHaveBeenCalledWith(expect.anything(), "Run 2026-12-12 20-15-00", true);
+    expect(exportEdit).toHaveBeenCalledWith(expect.anything(), "Run 2026-12-12 20-15-00", true, expect.any(Number));
     await waitFor(() => expect(onExported).toHaveBeenCalledWith(expect.objectContaining({ id: 7 }), { replaced: true }));
   });
 
@@ -326,21 +329,18 @@ describe("Export dialog", () => {
     expect(within(dialog).getByRole("button", { name: "Export and replace" })).toHaveFocus();
   });
 
-  it("Cancel just after the export was asked for (before the backend runs it) still stops it", async () => {
-    // The backend only cancels an export that is running; this one registers a moment later.
-    let running = false;
-    let fail!: (e: unknown) => void;
-    let succeed!: (c: Clip) => void;
+  it("Cancel just after the export was asked for (before the backend runs it) still stops it, with one call", async () => {
+    // The backend remembers a cancel for a ticket that has not started yet and stops that
+    // export as soon as it starts; this export registers a moment after it was asked for.
+    let asked: number | null = null;
     vi.mocked(exportEdit).mockImplementation(
-      () =>
+      (_p, _n, _r, ticket) =>
         new Promise<Clip>((resolve, reject) => {
-          fail = reject;
-          succeed = resolve;
-          setTimeout(() => (running = true), 150);
+          setTimeout(() => (asked === ticket ? reject({ kind: "invalidInput", message: "[export-cancelled] The export was cancelled." }) : resolve({ ...clip, id: 8 })), 150);
         }),
     );
-    vi.mocked(cancelEditorExport).mockImplementation(async () => {
-      if (running) fail({ kind: "invalidInput", message: "[export-cancelled] The export was cancelled." });
+    vi.mocked(cancelEditorExport).mockImplementation(async (ticket) => {
+      asked = ticket;
     });
     const { dialog, onExported } = await openDialog();
     await userEvent.click(within(dialog).getByRole("button", { name: "Export" }));
@@ -350,11 +350,38 @@ describe("Export dialog", () => {
       timeout: 2000,
     });
     expect(onExported).not.toHaveBeenCalled();
-    // no more cancels once the export has ended
-    const calls = vi.mocked(cancelEditorExport).mock.calls.length;
+    // no polling: one cancel, and none later
     await act(() => new Promise((r) => setTimeout(r, 400)));
-    expect(vi.mocked(cancelEditorExport).mock.calls.length).toBe(calls);
-    void succeed;
+    expect(cancelEditorExport).toHaveBeenCalledTimes(1);
+    expect(cancelEditorExport).toHaveBeenCalledWith(vi.mocked(exportEdit).mock.calls[0][3]);
+  });
+
+  it("gives every export its own ticket, so a cancel of one can never stop the next", async () => {
+    const fails: ((e: unknown) => void)[] = [];
+    vi.mocked(exportEdit).mockImplementation(() => new Promise<Clip>((_, reject) => fails.push(reject)));
+    const { dialog } = await openDialog();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Export" }));
+    await userEvent.click(within(dialog).getByRole("button", { name: "Cancel export" }));
+    await act(async () => fails[0]({ kind: "invalidInput", message: "[export-cancelled] The export was cancelled." }));
+    await waitFor(() => expect(within(dialog).getByRole("button", { name: "Export" })).toBeEnabled());
+    // The next export starts at once (e.g. a second Enter).
+    await userEvent.click(within(dialog).getByRole("button", { name: "Export" }));
+    await waitFor(() => expect(exportEdit).toHaveBeenCalledTimes(2));
+    const [first, second] = vi.mocked(exportEdit).mock.calls.map((c) => c[3]);
+    expect(second).toBeGreaterThan(first);
+    await act(() => new Promise((r) => setTimeout(r, 300)));
+    // the only cancel was for the first export's ticket
+    expect(vi.mocked(cancelEditorExport).mock.calls).toEqual([[first]]);
+    expect(within(dialog).getByRole("button", { name: "Cancel export" })).toBeEnabled();
+  });
+
+  it("says until when Cancel works (a replace that has begun finishing completes)", async () => {
+    vi.mocked(exportEdit).mockReturnValue(new Promise(() => {}));
+    const { dialog } = await openDialog();
+    await userEvent.click(within(dialog).getByRole("switch", { name: "Replace the original clip" }));
+    await userEvent.click(within(dialog).getByRole("button", { name: "Export and replace" }));
+    expect(dialog).toHaveTextContent("Cancel works until the new clip is being saved");
+    expect(dialog).toHaveTextContent("the original is in the Recycle Bin");
   });
 
   it("a double-click on Export starts one export and cannot cancel it", async () => {

@@ -46,8 +46,12 @@ export function formatEta(etaS: number | null): string | null {
 //   [export-unchanged]                   nothing to export
 //   [export-kept-as-new] [clip <id>]     replacing, the original could not go to the Recycle
 //                                        Bin: the edit was kept as new clip <id> (not a failure)
-/** How often a cancel is asked again while the export request is still unanswered. */
-const CANCEL_RETRY_MS = 100;
+
+// Every export gets its own ticket, which its cancel names: a cancel can only ever stop the
+// export it was meant for, also one that has not reached the backend yet. Seeded from the
+// clock so tickets stay unique across a reload of the page.
+let lastTicket = Date.now();
+const nextExportTicket = () => ++lastTicket;
 
 const isCancelledError = (e: unknown) => hasErrorMarker(e, "export-cancelled");
 const isBusy = (e: unknown) => hasErrorMarker(e, "export-busy");
@@ -67,8 +71,8 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
   const cancelled = useRef(false);
   /** An export is under way (from the click to its end): a second start is ignored. */
   const starting = useRef(false);
-  /** The export request is with the backend (sent, not yet answered). */
-  const inFlight = useRef(false);
+  /** The ticket of the export under way (see nextExportTicket). */
+  const ticket = useRef<number | null>(null);
   const mounted = useRef(true);
   const nameRef = useRef<HTMLInputElement>(null);
   const submitRef = useRef<HTMLButtonElement>(null);
@@ -104,6 +108,8 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
       return;
     }
     starting.current = true;
+    const mine = nextExportTicket();
+    ticket.current = mine;
     setInvalid(false);
     setError(null);
     setNote(null);
@@ -133,10 +139,7 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
         releasePreviewSource(store);
         released = true;
       }
-      inFlight.current = true;
-      const result = await exportEdit(selectProject(store.getState()), trimmed, replace).finally(() => {
-        inFlight.current = false;
-      });
+      const result = await exportEdit(selectProject(store.getState()), trimmed, replace, mine);
       if (!mounted.current) return;
       onExported(result, { replaced: replace });
     } catch (err) {
@@ -170,18 +173,11 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
   function cancel() {
     cancelled.current = true;
     setPhase("cancelling");
-    // The backend cancels only an export that is running: one asked for a moment ago may not
-    // have started yet. Ask again until the request is answered (an export ends it).
-    const ask = () => {
-      cancelEditorExport()
-        .then(() => {
-          if (inFlight.current) window.setTimeout(() => inFlight.current && ask(), CANCEL_RETRY_MS);
-        })
-        .catch((err) => {
-          if (mounted.current) setError({ title: "Could not cancel", message: errorMessage(err) });
-        });
-    };
-    ask();
+    // Once, for this export's ticket: the backend stops it if it runs, or as soon as it starts.
+    if (ticket.current === null) return;
+    cancelEditorExport(ticket.current).catch((err) => {
+      if (mounted.current) setError({ title: "Could not cancel", message: errorMessage(err) });
+    });
   }
 
   const running = phase === "running" || phase === "cancelling";
@@ -279,6 +275,10 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
                   : percent >= 99
                     ? "Finishing… checking the new file"
                     : `${percent}%${eta ? ` · ${eta}` : ""}`}
+            </p>
+            <p className="ow-export-hint">
+              Cancel works until the new clip is being saved. Pressed later, the export finishes
+              {replace ? " and the original is in the Recycle Bin." : "."}
             </p>
           </div>
         )}

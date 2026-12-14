@@ -104,7 +104,9 @@ interface EditorMedia {
 }
 editor_save_draft(project: EditProject) -> ()      // autosave; one draft per clip
 editor_discard_draft(clipId: i64) -> ()
-editor_export(project: EditProject, name: String, replaceOriginal: bool) -> Clip
+editor_export(project: EditProject, name: String, replaceOriginal: bool, ticket: u64) -> Clip
+  // `ticket` names this export for editor_cancel_export; the UI makes a fresh one per export
+  //   (a counter seeded from the clock).
   // Validates, renders to a temporary file, then adds it to the library.
   // Not replacing: a new clip in the same game, same createdAt as the original (call: the
   //   edit sits beside its source when sorted by date), name = `name`, tags = original's.
@@ -112,7 +114,12 @@ editor_export(project: EditProject, name: String, replaceOriginal: bool) -> Clip
   //   moved to the Recycle Bin (call) and the new file takes its place; the clip keeps its
   //   id and tags, takes `name`, its duration/size/thumbnail/tracks are refreshed.
   // The draft is removed on success. Errors leave the original untouched.
-editor_cancel_export() -> ()
+editor_cancel_export(ticket: u64) -> ()
+  // Cancels the export with that ticket: at once if it runs, or from the outset if it starts
+  //   later (a cancel can arrive before its export). A cancel for another ticket never touches
+  //   the running export; the UI sends one cancel, no repeats. Checked one last time just
+  //   before finishing changes the library or the original; from then on it is too late and
+  //   the export completes (a replaced original is in the Recycle Bin).
 editor_close(clipId: i64) -> ()                    // frees cached preview media for that clip
 event "editor-export-progress" { clipId: number; fraction: number /* 0..1 */; etaS: number | null }
 ```
