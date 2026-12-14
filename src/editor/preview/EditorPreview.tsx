@@ -1,0 +1,112 @@
+// The preview: the source clip in a muted <video> inside a clipping box with the clip's aspect
+// ratio, driven by PreviewEngine; one hidden <audio> per source track through Web Audio gains.
+// Follows the store (project, user seeks, play/pause) and reports playback back as "tick".
+// Pauses when the window is hidden (no playback, frames or timers then).
+
+import { convertFileSrc } from "@tauri-apps/api/core";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { isDocumentHidden, onVisibilityChange } from "../../lib/visibility";
+import { selectProject, type EditorClipInfo } from "../model/store";
+import { useEditorStore } from "../model/useEditor";
+import { createAudioGraph } from "./audioGraph";
+import { animationFrameScheduler, PreviewEngine } from "./engine";
+
+export default function EditorPreview({ media }: { media: EditorClipInfo }) {
+  const store = useEditorStore();
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const [failed, setFailed] = useState(false);
+  const ratio = media.width > 0 && media.height > 0 ? media.width / media.height : 16 / 9;
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    video.muted = true;
+
+    // Created here, not rendered: an element can feed only one Web Audio source ever, and a
+    // remount (or React's development double run) needs fresh ones.
+    const audios = new Map<number, HTMLAudioElement>();
+    for (const track of media.tracks) {
+      const el = document.createElement("audio");
+      el.crossOrigin = "anonymous";
+      el.preload = "auto";
+      el.src = convertFileSrc(track.audioPath);
+      audios.set(track.index, el);
+    }
+    const graph = createAudioGraph(audios);
+    const engine = new PreviewEngine({
+      video,
+      audio: audios,
+      output: graph,
+      scheduler: animationFrameScheduler,
+      callbacks: {
+        onTime: (t) => store.dispatch({ type: "tick", t }),
+        onPlayingChange: (playing) => store.dispatch({ type: "setPlaying", playing }),
+        onZoom: (transform) => {
+          video.style.transform = transform;
+        },
+      },
+    });
+
+    let last = store.getState();
+    engine.setProject(selectProject(last), media.fps);
+    engine.seek(last.playhead);
+    const off = store.subscribe(() => {
+      const s = store.getState();
+      const prev = last;
+      last = s; // before calling the engine: its reports dispatch (and land here) again
+      if (s.history.present !== prev.history.present) engine.setProject(s.history.present, media.fps);
+      if (s.seekSeq !== prev.seekSeq) engine.seek(s.playhead);
+      if (s.playing !== prev.playing) {
+        if (s.playing && isDocumentHidden()) store.dispatch({ type: "setPlaying", playing: false });
+        else if (s.playing) engine.play();
+        else engine.pause();
+      }
+    });
+    const offVisible = onVisibilityChange((visible) => {
+      if (!visible) store.dispatch({ type: "setPlaying", playing: false });
+    });
+    // The first frame at the playhead once the file is open.
+    const onLoaded = () => {
+      setFailed(false);
+      engine.seek(store.getState().playhead);
+    };
+    const onError = () => setFailed(true);
+    video.addEventListener("loadedmetadata", onLoaded);
+    video.addEventListener("error", onError);
+
+    return () => {
+      off();
+      offVisible();
+      video.removeEventListener("loadedmetadata", onLoaded);
+      video.removeEventListener("error", onError);
+      engine.dispose();
+      graph.dispose();
+      for (const el of audios.values()) {
+        el.pause();
+        el.removeAttribute("src");
+        el.load();
+      }
+      store.dispatch({ type: "setPlaying", playing: false });
+    };
+  }, [store, media]);
+
+  return (
+    <div className="ow-editor-frame" style={{ "--ratio": ratio } as CSSProperties} data-testid="editor-frame">
+      <video
+        ref={videoRef}
+        className="ow-editor-video"
+        src={convertFileSrc(media.videoPath)}
+        preload="auto"
+        playsInline
+        muted
+        disablePictureInPicture
+        hidden={failed}
+      />
+      {failed && (
+        <p className="ow-error ow-video-error" role="alert">
+          This clip could not be played: <span className="ow-path">{media.videoPath}</span>
+        </p>
+      )}
+    </div>
+  );
+}
