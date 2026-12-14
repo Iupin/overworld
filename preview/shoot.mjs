@@ -163,10 +163,10 @@ editorScene("editor-dark-1280", "theme=dark", { actions: [videoReady, ...seconds
 editorScene("editor-draft-segment-selected-1280", "theme=dark&draft=1", { actions: [videoReady, click('[data-segment="s-b"]'), wait(900)] });
 editorScene("editor-draft-default-1280", "theme=default&draft=1", { actions: [videoReady, ...seconds(8), wait(900)] });
 editorScene("editor-split-keyframe-1280", "theme=bright", {
-  actions: [videoReady, ...seconds(5), press("s"), ...seconds(2), press("s"), press("k"), wait(300), click("[data-segment]:nth-child(2)"), wait(800)],
+  actions: [videoReady, ...seconds(5), press("s"), ...seconds(2), press("s"), press("k"), wait(300), evaluate("document.querySelectorAll('[data-segment]')[1].setAttribute('data-shot', 'second')"), click("[data-shot=second]"), wait(800)],
 });
 editorScene("editor-playing-1280", "theme=bright&draft=1", { actions: [videoReady, press(" "), wait(2300)] });
-editorScene("editor-export-tooltip-1280", "theme=default", { actions: [videoReady, hover(".ow-editor-actions .ow-button-primary"), wait(900)] });
+editorScene("editor-export-tooltip-1280", "theme=default", { actions: [videoReady, hover(".ow-editor-export-wrap"), wait(900)] });
 editorScene("editor-focus-undo-1280", "theme=dark&draft=1", { actions: [videoReady, press("s"), evaluate("document.querySelector('.ow-editor-actions button').focus()"), key("Tab"), wait(400)] });
 editorScene("editor-loading-1280", "theme=bright&editor=loading", { actions: [wait(400)] });
 editorScene("editor-error-1280", "theme=dark&editor=error", { actions: [wait(400)] });
