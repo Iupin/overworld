@@ -23,6 +23,17 @@ vi.mock("../api", () => ({
   onLibraryChanged: vi.fn(),
 }));
 
+// The Editor itself is tested in src/editor; here only how the Library opens and closes it.
+vi.mock("../editor/Editor", () => ({
+  default: ({ clip, onClose }: { clip: Clip; onClose: (r: { draftKept: boolean }) => void }) => (
+    <div role="region" aria-label={`Editing ${clip.name}`}>
+      <button type="button" onClick={() => onClose({ draftKept: true })}>
+        Back
+      </button>
+    </div>
+  ),
+}));
+
 import {
   deleteClip,
   getSettings,
@@ -347,6 +358,24 @@ describe("Library", () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
+  it("opens the Editor from the player and from the clip menu; Back returns to the player", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.click(screen.getByRole("button", { name: "Play Chase" }));
+    await user.click(within(screen.getByRole("dialog", { name: "Chase" })).getByRole("button", { name: "Edit" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Editing Chase" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Back" }));
+    const dialog = screen.getByRole("dialog", { name: "Chase" });
+    expect(within(dialog).getByRole("status")).toHaveTextContent("kept as a draft");
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "More actions for Warthog" }));
+    await user.click(screen.getByRole("menuitem", { name: "Edit" }));
+    expect(screen.getByRole("region", { name: "Editing Warthog" })).toBeInTheDocument();
+  });
+
   // ---- the clip menu ----
 
   const menuItems = () => within(screen.getByRole("menu")).getAllByRole("menuitem").map((i) => i.textContent);
@@ -361,7 +390,7 @@ describe("Library", () => {
     });
     expect(event.defaultPrevented).toBe(true);
     expect(screen.getByRole("menu", { name: "Actions for Chase" })).toBeInTheDocument();
-    expect(menuItems()).toEqual(["Play", "Rename", "Edit tags", "Show in folder", "Delete"]);
+    expect(menuItems()).toEqual(["Play", "Edit", "Rename", "Edit tags", "Show in folder", "Delete"]);
     expect(screen.getByRole("menuitem", { name: "Play" })).toHaveFocus();
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
@@ -376,7 +405,7 @@ describe("Library", () => {
     await user.keyboard("{Shift>}{F10}{/Shift}");
     expect(screen.getByRole("menuitem", { name: "Play" })).toHaveFocus();
     await user.keyboard("{ArrowDown}{ArrowDown}");
-    expect(screen.getByRole("menuitem", { name: "Edit tags" })).toHaveFocus();
+    expect(screen.getByRole("menuitem", { name: "Rename" })).toHaveFocus();
     await user.keyboard("{ArrowUp}{ArrowUp}{ArrowUp}");
     expect(screen.getByRole("menuitem", { name: "Delete" })).toHaveFocus();
     await user.keyboard("{Enter}");

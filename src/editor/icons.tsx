@@ -65,6 +65,14 @@ export const FrameForwardIcon = ({ size }: IconProps) => (
   </Svg>
 );
 
+export const ScissorsIcon = ({ size }: IconProps) => (
+  <Svg size={size}>
+    <circle cx="6" cy="6.5" r="2.8" />
+    <circle cx="6" cy="17.5" r="2.8" />
+    <path d="M8.3 8.2 20 18.5M8.3 15.8 20 5.5" />
+  </Svg>
+);
+
 export const ExportIcon = ({ size }: IconProps) => (
   <Svg size={size}>
     <path d="M12 15V3.5" />

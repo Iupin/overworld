@@ -22,12 +22,15 @@ import GameIcon from "./GameIcon";
 import { useHoverPreview } from "./useHoverPreview";
 import { FolderIcon, MoreIcon, PlayIcon, TagIcon, TextIcon, TrashIcon } from "./Icons";
 import TagEditor from "./TagEditor";
+import { ScissorsIcon } from "../editor/icons";
 
 interface Props {
   clip: Clip;
   /** Known tags, for autocomplete. */
   allTags: string[];
   onOpen: () => void;
+  /** Opens the clip in the Editor; without it the menu has no Edit item. */
+  onEdit?: () => void;
   onChanged: (clip: Clip) => void;
   onDeleted: (id: number) => void;
 }
@@ -42,7 +45,7 @@ const longDate = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeS
 /** "Dec 12, 20:15"; the year only when it is not this year. */
 const formatDate = (d: Date) => (d.getFullYear() === new Date().getFullYear() ? shortDate : longDate).format(d);
 
-export default function ClipCard({ clip, allTags, onOpen, onChanged, onDeleted }: Props) {
+export default function ClipCard({ clip, allTags, onOpen, onEdit, onChanged, onDeleted }: Props) {
   const [editing, setEditing] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -125,6 +128,18 @@ export default function ClipCard({ clip, allTags, onOpen, onChanged, onDeleted }
 
   const menuItems: MenuItem[] = [
     { label: "Play", onSelect: open, icon: <PlayIcon size={15} /> },
+    ...(onEdit
+      ? [
+          {
+            label: "Edit",
+            onSelect: () => {
+              preview.stop();
+              onEdit();
+            },
+            icon: <ScissorsIcon size={16} />,
+          },
+        ]
+      : []),
     { label: "Rename", onSelect: () => setEditing(clip.name), icon: <TextIcon size={16} /> },
     { label: "Edit tags", onSelect: editTags, icon: <TagIcon size={16} /> },
     { label: "Show in folder", onSelect: showInFolder, icon: <FolderIcon size={16} /> },

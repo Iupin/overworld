@@ -21,6 +21,7 @@ import { deleteClip, revealClip, setClipMix } from "../api";
 import { errorMessage } from "../lib/errors";
 import { formatDuration } from "../lib/filter";
 import type { Clip } from "../types";
+import { ScissorsIcon } from "../editor/icons";
 import { AppIcon, BackIcon, FolderIcon, GamepadIcon, MicIcon, SpeakerIcon, TrashIcon } from "./Icons";
 
 interface Props {
@@ -30,6 +31,10 @@ interface Props {
   onChanged: (clip: Clip) => void;
   /** Called after the clip was deleted (the player is then closed by its owner). */
   onDeleted?: (id: number) => void;
+  /** Opens the clip in the Editor (shown in place of the player). */
+  onEdit?: () => void;
+  /** A short note for the details panel (e.g. that an edit is kept as a draft). */
+  notice?: string | null;
 }
 
 /** Longest the last frame is held once the source is back, if the video never reports back. */
@@ -51,7 +56,7 @@ function trackIcon(label: string): ReactNode {
   return <AppIcon size={18} />;
 }
 
-export default function Player({ clip, onClose, onChanged, onDeleted }: Props) {
+export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, notice }: Props) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const holdRef = useRef<HTMLCanvasElement>(null);
@@ -377,6 +382,12 @@ export default function Player({ clip, onClose, onChanged, onDeleted }: Props) {
               </div>
             ) : (
               <div className="ow-player-actions">
+                {onEdit && (
+                  <button type="button" className="ow-button" onClick={onEdit} disabled={mixBusy || deleting}>
+                    <ScissorsIcon size={16} />
+                    Edit
+                  </button>
+                )}
                 <button type="button" className="ow-button" onClick={showInFolder}>
                   <FolderIcon size={16} />
                   Show in folder
@@ -386,6 +397,11 @@ export default function Player({ clip, onClose, onChanged, onDeleted }: Props) {
                   Delete
                 </button>
               </div>
+            )}
+            {notice && (
+              <p className="ow-panel-note" role="status">
+                {notice}
+              </p>
             )}
             {revealError && (
               <p className="ow-error" role="alert">

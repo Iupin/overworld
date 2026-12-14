@@ -13,6 +13,7 @@ import {
 import ClipCard from "../components/ClipCard";
 import { LibraryIcon, SearchIcon } from "../components/Icons";
 import Player from "../components/Player";
+import Editor from "../editor/Editor";
 import TagEditor from "../components/TagEditor";
 import { errorMessage } from "../lib/errors";
 import { applyQuery, type SortKey } from "../lib/filter";
@@ -52,6 +53,10 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
   const [tagText, setTagText] = useState("");
   const [sortIndex, setSortIndex] = useState(0);
   const [playingId, setPlayingId] = useState<number | null>(null);
+  // The playing clip is open in the Editor (in place of the Player; Back returns to it).
+  const [editing, setEditing] = useState(false);
+  // Shown in the Player after the Editor closed with its changes kept as a draft.
+  const [draftNotice, setDraftNotice] = useState<string | null>(null);
 
   // Only the latest load applies. Clips saved while a load is in flight may be missing from
   // its result, so they are kept until a load that started after them has landed.
@@ -134,7 +139,16 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
     },
     [loadTags],
   );
-  const closePlayer = useCallback(() => setPlayingId(null), []);
+  const closePlayer = useCallback(() => {
+    setPlayingId(null);
+    setEditing(false);
+    setDraftNotice(null);
+  }, []);
+  const openEditor = useCallback((id: number) => {
+    setPlayingId(id);
+    setEditing(true);
+    setDraftNotice(null);
+  }, []);
 
   const gameName = gameId === null ? null : (clips?.find((c) => c.gameId === gameId)?.gameName ?? null);
   const count = shown.length;
@@ -220,6 +234,7 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
               clip={clip}
               allTags={allTags}
               onOpen={() => setPlayingId(clip.id)}
+              onEdit={() => openEditor(clip.id)}
               onChanged={onChanged}
               onDeleted={onDeleted}
             />
@@ -227,12 +242,24 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
         </div>
       )}
 
-      {playing && (
+      {playing && editing && (
+        <Editor
+          key={playing.id}
+          clip={playing}
+          onClose={({ draftKept }) => {
+            setEditing(false);
+            setDraftNotice(draftKept ? "Your edit is kept as a draft; Edit picks it up again." : null);
+          }}
+        />
+      )}
+      {playing && !editing && (
         <Player
           key={playing.id}
           clip={playing}
           onClose={closePlayer}
           onChanged={onChanged}
+          onEdit={() => openEditor(playing.id)}
+          notice={draftNotice}
           onDeleted={(id) => {
             closePlayer();
             onDeleted(id);
