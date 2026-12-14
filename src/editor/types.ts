@@ -78,4 +78,6 @@ export interface EditorExportProgress {
   /** 0..1 */
   fraction: number;
   etaS: number | null;
+  /** The last phase runs: the mix is brought to the clip loudness target (absent: false). */
+  normalising?: boolean;
 }

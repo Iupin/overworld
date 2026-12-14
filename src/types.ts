@@ -198,7 +198,8 @@ export type LoudnessPhase = "queued" | "running" | "done" | "failed" | "dropped"
 export interface ClipLoudnessEvent {
   clipId: number;
   phase: LoudnessPhase;
-  /** Why it failed (`failed` only). */
+  /** For the user: why it failed (`failed`), or why it has to wait (`queued` after a try) or
+   *  was given up (`dropped`); null otherwise. */
   message: string | null;
   /** The user asked for it (the "Normalise" action), not a save. */
   asked: boolean;

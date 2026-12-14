@@ -22,7 +22,7 @@ vi.mock("../api", () => ({
 import { deleteClip, editorHasDraft, normaliseClip, revealClip, setClipMix, trimClip } from "../api";
 import { receiveLoudnessEvent } from "../lib/loudness";
 import { setWindowShown } from "../lib/visibility";
-import Player from "./Player";
+import Player, { NORMALISE_WAIT_MS } from "./Player";
 
 const clip: Clip = {
   id: 7,
@@ -1055,6 +1055,50 @@ describe("Player loudness", () => {
       "Could not normalise the loudness: The result was not as expected; the clip was not changed.",
     );
     expect(video().getAttribute("src")).toMatch(/\?v=1000-30000-0$/);
+  });
+
+  it("ends the wait when the clip is in use elsewhere: plays it again, unlocks the controls and says why", async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+    await user.click(screen.getByRole("button", { name: "Normalise" }));
+    loudness("queued");
+    loudness("running");
+    loudness("queued", "This clip is in use; it will be normalised later.");
+    await vi.waitFor(() => expect(video().getAttribute("src")).toMatch(/\?v=1000-30000-0$/));
+    expect(screen.queryByText("Normalising loudness…")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Edit" })).toBeEnabled();
+    expect(screen.getByText("This clip is in use; it will be normalised later.")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("says why when the job was given up (e.g. no room on the drive)", async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+    await user.click(screen.getByRole("button", { name: "Normalise" }));
+    const why = "There is not enough free space on the clip's drive to normalise it: it needs 2.3 GB free, 1.0 GB is.";
+    loudness("dropped", why);
+    expect(await screen.findByText(why)).toBeInTheDocument();
+    expect(video().getAttribute("src")).toMatch(/\?v=1000-30000-0$/);
+    expect(screen.getByRole("button", { name: "Edit" })).toBeEnabled();
+  });
+
+  it("stops waiting when no answer comes, and plays the clip again", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      render(<Harness />);
+      await user.click(screen.getByRole("button", { name: "Normalise" }));
+      expect(screen.getByText("Normalising loudness…")).toBeInTheDocument();
+      await act(async () => {
+        vi.advanceTimersByTime(NORMALISE_WAIT_MS);
+      });
+      await vi.waitFor(() => expect(video().getAttribute("src")).toMatch(/\?v=1000-30000-0$/));
+      expect(screen.queryByText("Normalising loudness…")).not.toBeInTheDocument();
+      expect(screen.getByText(/taking longer than expected/)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Edit" })).toBeEnabled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("shows a clip queued in the background as waiting, and still lets the user start it now", async () => {

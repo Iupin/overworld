@@ -276,6 +276,17 @@ describe("Export dialog", () => {
     expect(within(dialog).getByRole("status")).toHaveTextContent("Finishing");
   });
 
+  it("shows normalising the loudness as the export's last, labelled phase", async () => {
+    vi.mocked(exportEdit).mockReturnValue(new Promise(() => {}));
+    const { dialog } = await openDialog();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Export" }));
+    act(() => progress?.({ clipId: 7, fraction: 0.85, etaS: null, normalising: true }));
+    expect(within(dialog).getByRole("progressbar")).toHaveAttribute("aria-valuenow", "85");
+    expect(within(dialog).getByRole("status")).toHaveTextContent("Normalising the loudness… 85%");
+    act(() => progress?.({ clipId: 7, fraction: 0.995, etaS: null, normalising: true }));
+    expect(within(dialog).getByRole("status")).toHaveTextContent("Normalising the loudness… 99%");
+  });
+
   it("a replace that could not recycle the original: kept as a new clip, said as such, then opens it", async () => {
     const message =
       '[export-kept-as-new] [clip 42] The original could not be moved to the Recycle Bin. The edit was saved as a new clip, "Run (2)".';

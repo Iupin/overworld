@@ -68,7 +68,7 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
   const [error, setError] = useState<{ title: string; message: string } | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [keptId, setKeptId] = useState<number | null>(null);
-  const [progress, setProgress] = useState<{ fraction: number; etaS: number | null } | null>(null);
+  const [progress, setProgress] = useState<{ fraction: number; etaS: number | null; normalising: boolean } | null>(null);
   const [invalid, setInvalid] = useState(false);
   const cancelled = useRef(false);
   /** An export is under way (from the click to its end): a second start is ignored. */
@@ -131,7 +131,7 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
     };
     try {
       unlisten = await onEditorExportProgress((p) => {
-        if (p.clipId === clip.id && mounted.current) setProgress({ fraction: p.fraction, etaS: p.etaS });
+        if (p.clipId === clip.id && mounted.current) setProgress({ fraction: p.fraction, etaS: p.etaS, normalising: p.normalising === true });
       }).catch(() => null);
       if (!mounted.current || stopIfCancelled()) return;
       await beforeExport?.();
@@ -275,7 +275,9 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
                 ? "Cancelling…"
                 : !progress
                   ? "Starting…"
-                  : percent >= 99
+                  : progress.normalising
+                    ? `Normalising the loudness… ${Math.min(percent, 99)}%`
+                    : percent >= 99
                     ? "Finishing… checking the new file"
                     : `${percent}%${eta ? ` · ${eta}` : ""}`}
             </p>

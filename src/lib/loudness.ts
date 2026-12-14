@@ -21,6 +21,10 @@ export function nextBusy(busy: ReadonlySet<number>, event: ClipLoudnessEvent): R
 export const isFinal = (event: ClipLoudnessEvent) =>
   event.phase === "done" || event.phase === "failed" || event.phase === "dropped";
 
+/** Whether `event` ends a wait for the clip's normalisation: it ended, or it has to wait (the
+ *  clip is in use elsewhere, the drive is full…; the message says why) and is done later. */
+export const endsWait = (event: ClipLoudnessEvent) => isFinal(event) || (event.phase === "queued" && event.message !== null);
+
 const lufs = (v: number) => `${v.toFixed(1).replace("-", "−")} LUFS`;
 
 /** The Player's "Loudness" line for a clip. */
@@ -54,7 +58,7 @@ function publish(next: ReadonlySet<number>) {
 
 function receive(event: ClipLoudnessEvent) {
   publish(nextBusy(busy, event));
-  if (!isFinal(event)) return;
+  if (!endsWait(event)) return;
   const waiting = waiters.get(event.clipId);
   waiters.delete(event.clipId);
   waiting?.forEach((w) => w(event));
@@ -93,13 +97,22 @@ export function useNormalising(): ReadonlySet<number> {
   );
 }
 
-/** Resolves with the event that ends clip `id`'s normalisation (done, failed or dropped).
- *  Call before asking for it, so the ending cannot be missed. */
-export function waitForLoudness(id: number): Promise<ClipLoudnessEvent> {
+/** Resolves with the event that ends the wait for clip `id`'s normalisation (see
+ *  [`endsWait`]), or with `null` when none came within `timeoutMs`. Call before asking for it,
+ *  so the ending cannot be missed. */
+export function waitForLoudness(id: number, timeoutMs?: number): Promise<ClipLoudnessEvent | null> {
   return new Promise((resolve) => {
     const set = waiters.get(id) ?? new Set();
-    set.add(resolve);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const done = (event: ClipLoudnessEvent | null) => {
+      clearTimeout(timer);
+      set.delete(done);
+      if (set.size === 0 && waiters.get(id) === set) waiters.delete(id);
+      resolve(event);
+    };
+    set.add(done);
     waiters.set(id, set);
+    if (timeoutMs !== undefined) timer = setTimeout(() => done(null), timeoutMs);
   });
 }
 

@@ -724,4 +724,23 @@ describe("Library", () => {
     expect(toast).toHaveTextContent("Could not normalise the loudness");
     expect(toast).toHaveTextContent("Chase: The result was off; the clip was not changed.");
   });
+
+  it("tells the user why a normalisation they asked for from a card has to wait", async () => {
+    let send: ((e: ClipLoudnessEvent) => void) | null = null;
+    vi.mocked(onClipLoudness).mockImplementation(async (h) => {
+      send = h;
+      return () => {};
+    });
+    await renderLibrary();
+    await vi.waitFor(() => expect(send).not.toBeNull());
+    // A saved clip's background job waiting says nothing.
+    act(() => send!({ clipId: 2, phase: "queued", message: "This clip is in use; it will be normalised later.", asked: false }));
+    expect(document.querySelector(".ow-toast")).toBeNull();
+    act(() => send!({ clipId: 2, phase: "queued", message: null, asked: true }));
+    expect(document.querySelector(".ow-toast")).toBeNull();
+    act(() => send!({ clipId: 2, phase: "queued", message: "This clip is in use; it will be normalised later.", asked: true }));
+    const toast = document.querySelector(".ow-toast") as HTMLElement;
+    expect(toast).toHaveTextContent("Not normalised yet");
+    expect(toast).toHaveTextContent("Chase: This clip is in use; it will be normalised later.");
+  });
 });

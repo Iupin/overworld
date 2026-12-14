@@ -137,20 +137,25 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
   const playing = clips?.find((c) => c.id === playingId) ?? null;
 
   // Clip loudness normalisation: which clips are queued (cards and the Player show it), and a
-  // failure the user asked for from a card's menu as a toast (the Player shows its own).
+  // failure or a wait (with its reason) the user asked for from a card's menu as a toast (the
+  // Player shows its own).
   const playingRef = useRef(playingId);
   playingRef.current = playingId;
   useEffect(() => {
     const stopTracking = trackLoudness();
     const stopListening = keepListening([
       onClipLoudness((e) => {
-        if (e.phase !== "failed" || !e.asked || e.clipId === playingRef.current) return;
+        if (!e.asked || e.clipId === playingRef.current) return;
         const name = clipsRef.current?.find((c) => c.id === e.clipId)?.name;
-        showToast({
-          title: "Could not normalise the loudness",
-          body: [name, errorMessage({ message: e.message ?? "" })].filter(Boolean).join(": "),
-          tone: "error",
-        });
+        if (e.phase === "failed") {
+          showToast({
+            title: "Could not normalise the loudness",
+            body: [name, errorMessage({ message: e.message ?? "" })].filter(Boolean).join(": "),
+            tone: "error",
+          });
+        } else if ((e.phase === "queued" || e.phase === "dropped") && e.message) {
+          showToast({ title: "Not normalised yet", body: [name, e.message].filter(Boolean).join(": "), tone: "info" });
+        }
       }),
     ]);
     return () => {

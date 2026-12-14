@@ -12,7 +12,7 @@ vi.mock("../api", () => ({
 }));
 
 import { normaliseQueue } from "../api";
-import { canNormalise, isFinal, loudnessText, nextBusy, trackLoudness, waitForLoudness } from "./loudness";
+import { canNormalise, endsWait, isFinal, loudnessText, nextBusy, trackLoudness, waitForLoudness } from "./loudness";
 
 const event = (clipId: number, phase: ClipLoudnessEvent["phase"], message: string | null = null): ClipLoudnessEvent => ({
   clipId,
@@ -86,5 +86,29 @@ describe("loudness", () => {
     stop();
     stop();
     expect(unlisten).toHaveBeenCalledTimes(1);
+  });
+
+  it("ends a wait when the job waits with a reason, and after a timeout when nothing comes", async () => {
+    expect(endsWait(event(1, "queued"))).toBe(false);
+    expect(endsWait(event(1, "running"))).toBe(false);
+    expect(endsWait(event(1, "queued", "This clip is in use; it will be normalised later."))).toBe(true);
+    expect(endsWait(event(1, "dropped"))).toBe(true);
+    const stop = trackLoudness();
+    await vi.waitFor(() => expect(handler).not.toBeNull());
+    const waiting = waitForLoudness(3);
+    handler!(event(3, "queued"));
+    handler!(event(3, "queued", "This clip is in use; it will be normalised later."));
+    await expect(waiting).resolves.toMatchObject({ phase: "queued", message: "This clip is in use; it will be normalised later." });
+    vi.useFakeTimers();
+    try {
+      const silent = waitForLoudness(4, 1000);
+      vi.advanceTimersByTime(1000);
+      await expect(silent).resolves.toBeNull();
+      // A late answer finds no waiter (and does no harm).
+      handler!(event(4, "done"));
+    } finally {
+      vi.useRealTimers();
+    }
+    stop();
   });
 });

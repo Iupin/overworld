@@ -49,6 +49,8 @@ interface Props {
 
 /** Longest the last frame is held once the source is back, if the video never reports back. */
 const HOLD_LIMIT_MS = 6000;
+/** How long "Normalise" waits for the job before it gives the video back (the job goes on). */
+export const NORMALISE_WAIT_MS = 5 * 60 * 1000;
 
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 
@@ -104,6 +106,8 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
   const [error, setError] = useState<{ kind: "mix" | "delete" | "trim" | "trimmed" | "normalise"; message: string } | null>(null);
   // The "Normalise" action runs (the file is let go until it ends).
   const [normalising, setNormalising] = useState(false);
+  // Why the clip was not normalised now (it will be later, or it was given up).
+  const [normaliseNote, setNormaliseNote] = useState<string | null>(null);
   // Queued or being normalised in the background (e.g. just saved); the action waits.
   const queued = useNormalising().has(clip.id);
   // The video's own length once known (the library's until then).
@@ -371,13 +375,20 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
     if (locked) return;
     setNormalising(true);
     setError(null);
+    setNormaliseNote(null);
     releaseFile();
     // Before asking, so the ending cannot be missed.
-    const ended = waitForLoudness(clip.id);
+    const ended = waitForLoudness(clip.id, NORMALISE_WAIT_MS);
     try {
       await normaliseClip(clip.id, true);
       const event = await ended;
-      if (event.phase === "failed") {
+      if (event === null) {
+        setNormaliseNote("Normalising is taking longer than expected; it goes on in the background.");
+      } else if (event.phase === "queued" || event.phase === "dropped") {
+        // It has to wait (in use elsewhere, no room on the drive…) or was given up: the clip
+        // plays as it is.
+        if (event.message) setNormaliseNote(event.message);
+      } else if (event.phase === "failed") {
         setError({ kind: "normalise", message: errorMessage({ message: event.message ?? "" }) });
       } else if (event.phase === "done") {
         // The file may be a new one (the library reloads the clip with its loudness).
@@ -652,6 +663,11 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
                   Delete
                 </button>
               </div>
+            )}
+            {normaliseNote && (
+              <p className="ow-panel-note" role="status">
+                {normaliseNote}
+              </p>
             )}
             {notice && !draftGone && (
               <p className="ow-panel-note" role="status">
