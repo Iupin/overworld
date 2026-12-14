@@ -58,6 +58,9 @@ export default function PlayerBar(props: Props) {
   const [media, setMedia] = useState<Media>(() => mediaOf(videoRef.current));
   const barRef = useRef<HTMLDivElement>(null);
   const actionsRef = useRef<HTMLDivElement>(null);
+  const trimRef = useRef<HTMLButtonElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  const wasConfirming = useRef(false);
   const refocusStart = useRef(false);
 
   // The event handlers below are attached once; they read the latest props from here.
@@ -115,6 +118,18 @@ export default function PlayerBar(props: Props) {
     id = video.requestVideoFrameCallback(step);
     return () => video.cancelVideoFrameCallback(id);
   }, [videoRef, media.paused]);
+
+  // The draft question takes the focus (on Cancel) when it opens; when it closes with the
+  // focus inside it (Cancel, Escape), the focus goes back to Trim instead of the page.
+  useEffect(() => {
+    if (props.confirming && !wasConfirming.current) {
+      cancelRef.current?.focus();
+    } else if (!props.confirming && wasConfirming.current) {
+      const active = document.activeElement;
+      if (!active || active === document.body) trimRef.current?.focus();
+    }
+    wasConfirming.current = props.confirming;
+  }, [props.confirming]);
 
   // After Reset the buttons are gone; the focus goes to the start handle instead of the page.
   useEffect(() => {
@@ -235,6 +250,7 @@ export default function PlayerBar(props: Props) {
               Reset
             </button>
             <button
+              ref={trimRef}
               type="button"
               className="ow-button ow-button-small ow-button-primary ow-trim-button"
               aria-disabled={locked}
@@ -247,10 +263,20 @@ export default function PlayerBar(props: Props) {
               <div className="ow-confirm ow-trim-confirm" role="group" aria-label="Confirm trim">
                 <span>This clip has unfinished edits in the Editor. Trimming discards them.</span>
                 <div className="ow-row">
-                  <button type="button" className="ow-button ow-button-small" onClick={props.onCancelConfirm}>
+                  <button
+                    ref={cancelRef}
+                    type="button"
+                    className="ow-button ow-button-small"
+                    onClick={props.onCancelConfirm}
+                  >
                     Cancel
                   </button>
-                  <button type="button" className="ow-button ow-button-small ow-button-primary" onClick={props.onConfirm}>
+                  <button
+                    type="button"
+                    className="ow-button ow-button-small ow-button-primary"
+                    aria-disabled={locked}
+                    onClick={() => !locked && props.onConfirm()}
+                  >
                     Trim
                   </button>
                 </div>

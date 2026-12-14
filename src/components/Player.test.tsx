@@ -21,10 +21,10 @@ import Player from "./Player";
 
 const clip: Clip = {
   id: 7,
-  path: "D:\\Clips\\Hades\\Hades 2026-12-12 20-15-00.mp4",
-  gameId: "steam:1145360",
-  gameName: "Hades",
-  name: "Hades 2026-12-12 20-15-00",
+  path: "D:\\Clips\\Lantern Deep\\Lantern Deep 2026-12-12 20-15-00.mp4",
+  gameId: "steam:4100010",
+  gameName: "Lantern Deep",
+  name: "Lantern Deep 2026-12-12 20-15-00",
   createdAt: 1_765_570_500,
   durationMs: 30_000,
   sizeBytes: 1_000,
@@ -526,6 +526,13 @@ describe("Player", () => {
       await user.keyboard(" ");
       expect(play).toHaveBeenCalledTimes(2);
 
+      // Space on a slider (a trim handle, the position) belongs to the slider.
+      screen.getByRole("slider", { name: "Trim start" }).focus();
+      await user.keyboard(" ");
+      screen.getByRole("slider", { name: "Position" }).focus();
+      await user.keyboard(" ");
+      expect(play).toHaveBeenCalledTimes(2);
+
       // Space on a track switch toggles the switch only.
       vi.mocked(setClipMix).mockReturnValue(new Promise(() => {}));
       screen.getByRole("checkbox", { name: "Game" }).focus();
@@ -877,6 +884,71 @@ describe("Player", () => {
       video().currentTime = 0;
       fireEvent.loadedMetadata(video());
       expect(video().currentTime).toBe(7);
+    });
+
+    it("keeps the audio switches still while the draft question is open", async () => {
+      vi.mocked(editorHasDraft).mockResolvedValue(true);
+      const user = userEvent.setup();
+      render(<Harness />);
+      await selectFourToSixteen(user);
+      await user.click(trimButton());
+      await screen.findByRole("group", { name: "Confirm trim" });
+      for (const name of ["Game", "Microphone"]) {
+        expect(screen.getByRole("checkbox", { name })).toHaveAttribute("aria-disabled", "true");
+      }
+      await user.click(screen.getByRole("checkbox", { name: "Game" }));
+      expect(setClipMix).not.toHaveBeenCalled();
+    });
+
+    it("trims the handles as they are when the draft check answers, not as they were when Trim was pressed", async () => {
+      const draft = deferred<boolean>();
+      vi.mocked(editorHasDraft).mockReturnValue(draft.promise);
+      vi.mocked(trimClip).mockResolvedValue(trimmed);
+      const user = userEvent.setup();
+      render(<Harness />);
+      await selectFourToSixteen(user);
+      await user.click(trimButton());
+      // The end handle moves while the check runs.
+      screen.getByRole("slider", { name: "Trim end" }).focus();
+      await user.keyboard("{Shift>}{ArrowLeft}{/Shift}");
+      await act(async () => draft.resolve(false));
+      expect(trimClip).toHaveBeenCalledWith(7, 4000, 15_000);
+    });
+
+    it("moves the focus into the draft question, and Escape closes the question, not the player", async () => {
+      vi.mocked(editorHasDraft).mockResolvedValue(true);
+      const onClose = vi.fn();
+      const user = userEvent.setup();
+      render(<Harness onClose={onClose} />);
+      await selectFourToSixteen(user);
+      await user.click(trimButton());
+      const confirm = await screen.findByRole("group", { name: "Confirm trim" });
+      expect(within(confirm).getByRole("button", { name: "Cancel" })).toHaveFocus();
+      await user.keyboard("{Escape}");
+      expect(screen.queryByRole("group", { name: "Confirm trim" })).toBeNull();
+      expect(onClose).not.toHaveBeenCalled();
+      expect(trimClip).not.toHaveBeenCalled();
+      expect(trimButton()).toHaveFocus();
+      await user.keyboard("{Escape}");
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it("shows a trim whose library update failed as trimmed, with the file reloaded", async () => {
+      vi.mocked(trimClip).mockRejectedValue({
+        kind: "io",
+        message:
+          "[trim-library] The clip was trimmed, but Overworld could not update it in the library, so its length and size there are the old ones (database is locked)",
+      });
+      const user = userEvent.setup();
+      render(<Harness />);
+      await selectFourToSixteen(user);
+      await user.click(trimButton());
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent(/^The clip was trimmed, but Overworld could not update it in the library/);
+      expect(alert).not.toHaveTextContent("Could not trim");
+      // The file changed: it is loaded again, from its start, with the handles at the ends.
+      expect(video().getAttribute("src")).toMatch(/-1$/);
+      expect(screen.queryByRole("button", { name: /^Trim to / })).toBeNull();
     });
 
     it("cannot trim while the mix is being updated", async () => {

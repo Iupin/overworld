@@ -24,11 +24,11 @@ describe("Toasts: screenshots", () => {
 
   it("a saved screenshot offers Show in folder and goes away by itself", () => {
     vi.useFakeTimers();
-    const path = "D:\\Clips\\Hades\\Screenshots\\Hades 2026-12-14 20-01-02.png";
-    const { onScreenshotExpired, onShowScreenshot } = renderShot({ id: 3, kind: "saved", path, gameName: "Hades" });
+    const path = "D:\\Clips\\Lantern Deep\\Screenshots\\Lantern Deep 2026-12-14 20-01-02.png";
+    const { onScreenshotExpired, onShowScreenshot } = renderShot({ id: 3, kind: "saved", path, gameName: "Lantern Deep" });
     const toast = screen.getByText("Screenshot saved").closest(".ow-toast") as HTMLElement;
     expect(toast).toHaveAttribute("role", "status");
-    expect(toast).toHaveTextContent("Hades");
+    expect(toast).toHaveTextContent("Lantern Deep");
     fireEvent.click(screen.getByRole("button", { name: "Show in folder" }));
     expect(onShowScreenshot).toHaveBeenCalledWith(path);
     act(() => {

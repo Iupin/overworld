@@ -19,7 +19,7 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import { deleteClip, editorHasDraft, revealClip, setClipMix, trimClip } from "../api";
-import { errorMessage } from "../lib/errors";
+import { errorMessage, hasErrorMarker } from "../lib/errors";
 import { clipVideoUrl, thumbnailUrl } from "../lib/clipUrls";
 import { formatDuration } from "../lib/filter";
 import { fullRange, isTrimmed, type TrimRange } from "../lib/trimRange";
@@ -59,7 +59,9 @@ function formatSize(bytes: number): string {
 function spaceIsTheControls(target: EventTarget | null): boolean {
   return (
     target instanceof Element &&
-    target.closest("button, input, select, textarea, a[href], [contenteditable=''], [contenteditable='true']") !== null
+    target.closest(
+      "button, input, select, textarea, a[href], [role=slider], [contenteditable=''], [contenteditable='true']",
+    ) !== null
   );
 }
 
@@ -95,13 +97,17 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
   // The ticks being saved; null when the clip's own `inMix` values are shown.
   const [pending, setPending] = useState<number[] | null>(null);
   const [toggling, setToggling] = useState<number | null>(null);
-  const [error, setError] = useState<{ kind: "mix" | "delete" | "trim"; message: string } | null>(null);
+  // "trimmed": the file was trimmed, but the library entry was not updated.
+  const [error, setError] = useState<{ kind: "mix" | "delete" | "trim" | "trimmed"; message: string } | null>(null);
   // The video's own length once known (the library's until then).
   const [mediaDuration, setMediaDuration] = useState<number | null>(null);
   // The trim handles; null while they are at the ends.
   const [range, setRange] = useState<TrimRange | null>(null);
   const [trimming, setTrimming] = useState(false);
   const [confirmingTrim, setConfirmingTrim] = useState(false);
+  // Read by the Escape handler, which is attached once.
+  const confirmingTrimRef = useRef(false);
+  confirmingTrimRef.current = confirmingTrim;
   const checkingDraft = useRef(false);
   // Once a trim is done the Editor draft it discarded is gone (its note goes too).
   const [draftGone, setDraftGone] = useState(false);
@@ -137,8 +143,10 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
     dialogRef.current?.focus();
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      // The trim question is answered "Cancel", as a click on the background does.
+      if (confirmingTrimRef.current) setConfirmingTrim(false);
       // In full screen Escape only leaves it (where the webview lets the page see the key).
-      if (document.fullscreenElement) void document.exitFullscreen?.().catch(() => {});
+      else if (document.fullscreenElement) void document.exitFullscreen?.().catch(() => {});
       else onCloseRef.current();
     };
     const onFullscreenChange = () =>
@@ -178,9 +186,10 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
   const ticked = pending ?? clip.tracks.filter((t) => t.inMix).map((t) => t.index);
 
   async function toggle(index: number, on: boolean) {
-    // The switches do nothing while a change runs (aria-disabled, so focus stays on them), so
-    // changes never overlap and the result is always the last choice.
-    if (pending !== null || trimming) return;
+    // The switches do nothing while a change runs or a trim is being confirmed (aria-disabled,
+    // so focus stays on them), so changes never overlap and the result is always the last
+    // choice.
+    if (pending !== null || trimming || confirmingTrim) return;
     const next = on ? [...ticked, index].sort((a, b) => a - b) : ticked.filter((i) => i !== index);
     setPending(next);
     setToggling(index);
@@ -271,6 +280,9 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
   const noSource = released || unplayable;
   // A rewrite of the file runs (or the clip is going): nothing else may start one.
   const locked = mixBusy || trimming || deleting;
+  // The latest handles and lock, for a trim that starts after an await (the draft check).
+  const live = useRef({ selection, locked });
+  live.current = { selection, locked };
 
   function togglePlayback() {
     const video = videoRef.current;
@@ -300,7 +312,9 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
   }
 
   async function runTrim() {
-    const cut = selection;
+    // As they are now: the handles may have moved while the draft was checked.
+    const { selection: cut, locked: busy } = live.current;
+    if (busy) return;
     setConfirmingTrim(false);
     setTrimming(true);
     setError(null);
@@ -320,7 +334,19 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
       // The real length: the start may have moved back to a key frame.
       announce(`Trimmed. The clip is now ${formatDuration(updated.durationMs)} long.`);
     } catch (e) {
-      setError({ kind: "trim", message: errorMessage(e) });
+      if (hasErrorMarker(e, "trim-library")) {
+        // The file is the trimmed one; only its library entry is out of date. It plays from
+        // its start, like any trimmed clip.
+        resume.current = { time: 0, paused: resume.current?.paused ?? true };
+        setUnplayable(false);
+        setVersion((v) => v + 1);
+        setMediaDuration(null);
+        setRange(null);
+        setDraftGone(true);
+        setError({ kind: "trimmed", message: errorMessage(e) });
+      } else {
+        setError({ kind: "trim", message: errorMessage(e) });
+      }
     } finally {
       setTrimming(false);
       setReleased(false); // the source comes back: the trimmed file on success, else the old one
@@ -485,7 +511,7 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
                         type="checkbox"
                         className="ow-switch"
                         checked={on}
-                        aria-disabled={mixBusy || trimming}
+                        aria-disabled={mixBusy || trimming || confirmingTrim}
                         aria-busy={toggling === t.index}
                         onChange={(e) => void toggle(t.index, e.target.checked)}
                       />
@@ -580,12 +606,15 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
 
           {error && (
             <p className="ow-error" role="alert">
-              {error.kind === "delete"
-                ? "Could not delete the clip"
-                : error.kind === "trim"
-                  ? "Could not trim the clip"
-                  : "Could not change the audio"}
-              : {error.message}
+              {error.kind === "trimmed"
+                ? error.message
+                : `${
+                    error.kind === "delete"
+                      ? "Could not delete the clip"
+                      : error.kind === "trim"
+                        ? "Could not trim the clip"
+                        : "Could not change the audio"
+                  }: ${error.message}`}
             </p>
           )}
         </aside>
