@@ -7,6 +7,6 @@ src-tauri/binaries/*.exe
 preview/public/
 preview/shots/
 __pycache__/
-release/
-# Release files collected by scripts/make-release.ps1
+# Release files collected by scripts/make-release.ps1, and the licence-text download cache
+# of scripts/make-third-party-notices.ps1 (release/cache/)
 release/

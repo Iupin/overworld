@@ -2034,3 +2034,37 @@ once.
 - The app's code is MIT-licensed (owner's decision); `LICENSE` is installed as
   `resources\LICENSE.txt` and shown in About.
 
+
+## Third-party notices for the app's own dependencies (2026-12-14)
+
+- `scripts/make-third-party-notices.ps1` generates `src-tauri/resources/THIRD-PARTY-NOTICES.txt`.
+  This replaces the hand-written file, which covered only nnnoiseless; it settles the "complete
+  third-party notices file" item under "Owed before public release". About shows the file
+  (Show notices; compiled in, rendered only when opened), and the installer ships it as before.
+- What is listed:
+  - The Rust crates in the program: `cargo metadata --locked --offline` for
+    x86_64-pc-windows-msvc, following normal dependencies from `overworld`. Build and dev
+    dependencies and proc-macro crates run only at compile time, so they are left out (300
+    crates as of this entry).
+  - The npm packages reachable from `package.json` `dependencies` (12).
+  - For each: version, licence, crates.io/npm link, repository, and its licence files (LICENSE*,
+    COPYING*, NOTICE*, ... from the local cargo registry or `node_modules`, Apache NOTICE files
+    included). Identical texts are printed once and numbered. The MPL-2.0 crates (cssparser,
+    dtoa-short, option-ext, selectors) are listed with their source links; they are used unmodified.
+- Packages without a licence file stop the script, unless they are in its reviewed table. There
+  are five such crates, down from six when the table was written:
+  - webview2-com, webview2-com-sys, alloc-stdlib and profiling: the licence files from their
+    repositories, at the commit each crate's `.cargo_vcs_info.json` records. Fetched anonymously
+    and cached in the git-ignored `release/cache/licences/`.
+  - selectors: states MPL-2.0 only in its file headers, so the standard MPL-2.0 text is
+    reproduced (cssparser's copy).
+  - zune-inflate, the sixth, was under Zlib from its repository. It left the graph with the
+    `image` change below, and its entry was removed.
+- Stale check: the file records SHA-256 hashes of `Cargo.lock` and `package-lock.json` with LF
+  line endings. `src/thirdPartyNotices.test.ts` fails when either lock file changes and the
+  script has not been re-run.
+- `image` is built with `default-features = false, features = ["jpeg", "png"]`. The theme code
+  decodes only Steam's JPEG artwork and PNG logos, and encodes PNG in tests. The default features
+  also compiled in an AVIF/AV1 encoder (rav1e) and other unused codecs. 63 packages left
+  `Cargo.lock`. Cost: artwork in any other format (for example WebP) now fails to decode, and
+  for files that need a palette it counts as no image.

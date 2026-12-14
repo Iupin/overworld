@@ -715,9 +715,15 @@ download address and hashes are in `scripts/fetch-ffmpeg.ps1`.
 A legal check of the H.264 and AAC encoders contained in the bundled ffmpeg binary is still
 owed before the first public release.
 
-**Noise suppression.** Overworld includes `nnnoiseless` (a Rust port of RNNoise, BSD-3-Clause)
-and the small MIT-licensed libraries it uses. Their notices are installed as
-`%LOCALAPPDATA%\Overworld\resources\THIRD-PARTY-NOTICES.txt`.
+**Third-party notices.** `THIRD-PARTY-NOTICES.txt` lists every third-party Rust crate in the
+program and every npm package in its interface. For each one it gives the version, licence,
+source link and full licence text. Among them is `nnnoiseless`, a Rust port of RNNoise
+(BSD-3-Clause), which does the noise suppression. The installer puts the file at
+`%LOCALAPPDATA%\Overworld\resources\THIRD-PARTY-NOTICES.txt`, and the About screen shows it
+(Show notices). The four MPL-2.0 crates (cssparser, dtoa-short, option-ext, selectors) are
+used unmodified; the file links to their source. `scripts/make-third-party-notices.ps1`
+generates the file from `Cargo.lock` and `package-lock.json`. Re-run it after any dependency
+change: a test fails while the file is out of date.
 
 ## More documentation
 
