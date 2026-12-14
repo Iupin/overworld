@@ -3,6 +3,23 @@
 All notable changes to Overworld. The release notes shown in the app and on GitHub for each
 version are in `docs/releases/v<version>.md`.
 
+## 1.1.3 — 2026-12-14
+
+### Fixed
+
+- **AMD hardware encoding.** The start-up probe now feeds each hardware encoder D3D11 frames like
+  the recorder does, and each hardware encoder has input paths (direct, GPU conversion for AMF,
+  download) tried in order. A zero-frame encoder failure while recording steps down to the next
+  path within seconds, then to the CPU encoder; what worked is remembered in `encoder.json`.
+  Transient failures are retried as before and never remembered. Failure log lines keep the
+  encoder's own error.
+- **In-game card over full screen.** The card is shown when Windows reports a Direct3D
+  full-screen app too (Windows hides its notifications then); it never activates.
+
+### Added
+
+- A log line per save and screenshot: outcome, sound, where the notice went, Windows' state.
+
 ## 1.1.2 — 2026-12-14
 
 ### Added
