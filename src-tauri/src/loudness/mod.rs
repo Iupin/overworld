@@ -561,13 +561,14 @@ impl MixSource {
 }
 
 /// The MD5 of the packets of `maps` in `file` (written to FFmpeg's error output): the first
-/// [`START_CHECK_PACKETS`] of each when `from` is `None`, else every packet from `from` s (an
-/// absolute timestamp, the same in the original and the result) to the end. Stream copy: nothing
-/// is decoded.
+/// [`START_CHECK_PACKETS`] of each when `from` is `None`, else every packet from `from` s after
+/// the file's own start to the end. Relative, not absolute: the write moves the copied streams
+/// by minus the original's start time, so the same offset names the same packets in both.
+/// Stream copy: nothing is decoded.
 pub fn ends_args(file: &Path, maps: &[String], from: Option<f64>) -> Vec<String> {
     let mut args = strings(&["-hide_banner", "-nostdin", "-v", "error"]);
     if let Some(from) = from {
-        args.extend(strings(&["-seek_timestamp", "1", "-ss"]));
+        args.push("-ss".into());
         args.push(format!("{from:.3}"));
     }
     args.push("-i".into());
@@ -585,41 +586,78 @@ pub fn ends_args(file: &Path, maps: &[String], from: Option<f64>) -> Vec<String>
     args
 }
 
-/// The `stream, size, hash` lines of a `streamhash` run's output.
+/// One stream's MD5 from a line of a `streamhash` run, as `<index>,<hex>` (lower case), in
+/// either known line shape: `<index>, <size>, <hex>` (FFmpeg n9.1, `#version: 2`) or
+/// `<index>,<type>,MD5=<hex>` (earlier releases).
+fn hash_line(line: &str) -> Option<String> {
+    let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+    let [index, middle, hash] = parts[..] else { return None };
+    index.parse::<u32>().ok()?;
+    let hex = match hash.split_once('=') {
+        Some((algo, hex)) if algo.eq_ignore_ascii_case("md5") && !middle.is_empty() && middle.bytes().all(|b| b.is_ascii_alphabetic()) => hex,
+        None if middle.parse::<u64>().is_ok() => hash,
+        _ => return None,
+    };
+    (hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| format!("{index},{}", hex.to_ascii_lowercase()))
+}
+
+/// The per-stream MD5s of a `streamhash` run's output, keyed on the stream ([`hash_line`]).
 pub fn hash_lines(stderr: &str) -> Vec<String> {
-    stderr
+    stderr.lines().map(str::trim).filter(|l| !l.starts_with('#')).filter_map(hash_line).collect()
+}
+
+/// The last lines of a hash run's error output that are not hashes or headers, with the paths
+/// of the files it read replaced by `<original>` and `<result>` (the log names the clip by id).
+fn hash_run_said(stderr: &str, file: &Path, out: &Path) -> String {
+    let said: String = stderr
         .lines()
         .map(str::trim)
-        .filter(|line| {
-            let parts: Vec<&str> = line.split(',').map(str::trim).collect();
-            parts.len() == 3
-                && parts[0].parse::<u32>().is_ok()
-                && parts[1].parse::<u64>().is_ok()
-                && parts[2].len() == 32
-                && parts[2].bytes().all(|b| b.is_ascii_hexdigit())
-        })
-        .map(|line| line.split_whitespace().collect::<String>())
-        .collect()
+        .filter(|l| !l.starts_with('#') && hash_line(l).is_none())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tail = crate::applog::last_lines(&said, 3);
+    // The longer path first, in case one contains the other.
+    let mut paths = [(path_arg(file), "<original>"), (path_arg(out), "<result>")];
+    paths.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
+    paths.iter().filter(|(p, _)| !p.is_empty()).fold(tail, |t, (p, name)| t.replace(p.as_str(), name))
 }
 
 /// Whether the start and the end of every stream the write copied are the original's, packet
 /// for packet ([`ends_args`]). An index written over the start of the media changes the first
 /// packets; anything else that damaged either end does too. Cheap: stream copy of a few
-/// seconds, four short FFmpeg runs.
+/// seconds, four short FFmpeg runs. A refusal carries the last lines FFmpeg printed.
 fn check_media_ends(tools: &dyn Tools, file: &Path, out: &Path, source: &MixSource, duration_s: f64, cancel: &AtomicBool) -> Result<()> {
     let maps = source.copied_streams();
     let end_from = (duration_s - END_CHECK_S).max(0.0);
     for (region, from) in [("start", None), ("end", Some(end_from))] {
-        let hashes = |f: &Path| -> Result<Vec<String>> {
+        // The hashes (none when the run failed) and what FFmpeg said besides.
+        let hashes = |f: &Path| -> Result<(Vec<String>, String)> {
             let run = tools.run(&ends_args(f, &maps, from), cancel)?;
-            Ok(if run.status.success() { hash_lines(&run.stderr) } else { Vec::new() })
+            let found = if run.status.success() { hash_lines(&run.stderr) } else { Vec::new() };
+            let mut said = hash_run_said(&run.stderr, file, out);
+            if !run.status.success() {
+                said = format!("exit status {:?}: {said}", run.status.code());
+            }
+            Ok((found, said))
         };
-        let (was, now) = (hashes(file)?, hashes(out)?);
+        let ((was, was_said), (now, now_said)) = (hashes(file)?, hashes(out)?);
+        let ffmpeg_said = |runs: &[(&str, &str)]| -> String {
+            let said: Vec<String> = runs.iter().filter(|(_, s)| !s.is_empty()).map(|(w, s)| format!("{w}: {s}")).collect();
+            if said.is_empty() { String::new() } else { format!("; FFmpeg said: {}", said.join("; ")) }
+        };
         if was.len() != maps.len() || now.len() != maps.len() {
-            return Err(check_failed(&format!("the {region} of its streams could not be compared")));
+            let failed: Vec<(&str, &str)> = [("the original", &was, was_said.as_str()), ("the result", &now, now_said.as_str())]
+                .into_iter()
+                .filter(|(_, h, _)| h.len() != maps.len())
+                .map(|(w, _, s)| (w, if s.is_empty() { "no stream hashes" } else { s }))
+                .collect();
+            return Err(check_failed(&format!("the {region} of its streams could not be compared{}", ffmpeg_said(&failed))));
         }
         if was != now {
-            return Err(check_failed(&format!("the {region} of its video or tracks differs from the original's")));
+            return Err(check_failed(&format!(
+                "the {region} of its video or tracks differs from the original's{}",
+                ffmpeg_said(&[("the result", now_said.as_str())])
+            )));
         }
     }
     Ok(())

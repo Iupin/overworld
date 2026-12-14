@@ -8,7 +8,8 @@
 //! - the encoder probe (`encoder.rs`): the `color` source and the `null` muxer;
 //! - the editor (`editor/graph.rs`, `editor/media.rs`): its filter graph, FLAC preview audio,
 //!   raw peaks, the filmstrip;
-//! - thumbnails: JPEG through `image2`.
+//! - thumbnails: JPEG through `image2`;
+//! - clip loudness normalisation (`loudness/`): the per-stream hashes of `streamhash`.
 //!
 //! The hardware H.264 encoders (NVENC, AMF, Quick Sync) are optional, as the encoder probe
 //! decides which one works; at least one H.264 encoder must be present (Windows' Media
@@ -26,8 +27,9 @@ pub const H264_ENCODERS: &[&str] = &["h264_nvenc", "h264_amf", "h264_qsv", "h264
 /// Decoders that must be present: the recorder's audio pipe (32-bit float PCM) and every
 /// clip's H.264 video and AAC audio.
 pub const REQUIRED_DECODERS: &[&str] = &["h264", "aac", "pcm_f32le"];
-/// Muxers that must be present.
-pub const REQUIRED_MUXERS: &[&str] = &["segment", "mpegts", "mp4", "image2", "flac", "s16le", "null"];
+/// Muxers that must be present (`streamhash`: the check of a normalised clip's ends,
+/// `loudness::check_media_ends`).
+pub const REQUIRED_MUXERS: &[&str] = &["segment", "mpegts", "mp4", "image2", "flac", "s16le", "null", "streamhash"];
 /// Demuxers that must be present (`mov` reads MP4 clips).
 pub const REQUIRED_DEMUXERS: &[&str] = &["lavfi", "f32le", "mov", "mpegts"];
 /// Filters that must be present.
@@ -276,6 +278,14 @@ mod tests {
             missing(&l),
             ["encoder aac", "muxer segment", "filter gfxcapture", "filter zoompan"]
         );
+    }
+
+    #[test]
+    fn an_ffmpeg_without_streamhash_is_refused() {
+        // The check of a normalised clip's ends compares per-stream hashes from `streamhash`.
+        let mut l = complete();
+        l.muxers.retain(|m| m != "streamhash");
+        assert_eq!(missing(&l), ["muxer streamhash"]);
     }
 
     #[test]

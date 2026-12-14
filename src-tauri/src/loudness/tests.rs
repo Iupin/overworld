@@ -213,6 +213,10 @@ struct FakeTools {
     written_bytes: Vec<u8>,
     /// The region ("start" or "end") of the copied streams that differs in the result.
     damaged: Option<&'static str>,
+    /// Hash runs print the older `<index>,<type>,MD5=<hex>` line shape.
+    old_hash_shape: bool,
+    /// The hash runs over the original fail with this error output (after a line naming it).
+    hash_failure: Option<&'static str>,
     written: Probed,
     runs: RefCell<Vec<String>>,
 }
@@ -240,11 +244,24 @@ impl Tools for FakeTools {
             };
             (0, summary(m))
         } else if joined.contains("streamhash") {
-            let region = if joined.contains("-seek_timestamp") { "end" } else { "start" };
-            let hash = if !input.ends_with("in.mp4") && self.damaged == Some(region) { "f00d" } else { "0123" };
+            let region = if joined.contains("-ss ") { "end" } else { "start" };
+            if let (Some(failure), true) = (self.hash_failure, input.ends_with("in.mp4")) {
+                return Ok(child::RunOutput {
+                    status: ExitStatus::from_raw(1),
+                    stderr: format!("{input}: Invalid data found when processing input\n{failure}\n"),
+                });
+            }
+            let damaged = !input.ends_with("in.mp4") && self.damaged == Some(region);
+            let hash = if damaged { "f00d" } else { "0123" };
             let maps = args.iter().filter(|a| *a == "-map").count();
-            let lines: String = (0..maps).map(|s| format!("{s},      1000, {hash}{}\n", "0".repeat(28))).collect();
-            (0, format!("#format: stream checksums\n{lines}"))
+            let lines: String = (0..maps)
+                .map(|s| {
+                    let hex = format!("{hash}{}", "0".repeat(28));
+                    if self.old_hash_shape { format!("{s},v,MD5={hex}\n") } else { format!("{s},      1000, {hex}\n") }
+                })
+                .collect();
+            let warning = if damaged { format!("[h264 @ 0] {input}: Invalid NAL unit size (1 > 2).\n") } else { String::new() };
+            (0, format!("#format: stream checksums\n{warning}{lines}"))
         } else {
             // A write: its output is the last argument.
             std::fs::write(args.last().unwrap(), &self.written_bytes).unwrap();
@@ -270,6 +287,8 @@ fn fake(before: Measured, after: Measured) -> FakeTools {
         room_too_small_exit: (-22i32) as u32,
         written_bytes: super::layout::sample::file(2000, 5000),
         damaged: None,
+        old_hash_shape: false,
+        hash_failure: None,
         written: probed(&["Mix", "Game"]),
         runs: RefCell::new(Vec::new()),
     }
@@ -504,15 +523,63 @@ fn the_ends_are_compared_by_stream_copy_of_the_copied_streams() {
         "-hide_banner -nostdin -v error -i o.mp4 -map 0:v:0 -map 0:a:1 -map 0:a:2 -c copy -frames:v 300 -frames:a 300 \
          -f streamhash -hash md5 pipe:2"
     );
+    // Sought relative to each file's own start: a write shifts the copied streams by minus the
+    // original's start time, so an absolute timestamp would name other packets in the two.
     assert_eq!(
         ends_args(Path::new("o.mp4"), &maps, Some(25.0)).join(" "),
-        "-hide_banner -nostdin -v error -seek_timestamp 1 -ss 25.000 -i o.mp4 -map 0:v:0 -map 0:a:1 -map 0:a:2 -c copy \
+        "-hide_banner -nostdin -v error -ss 25.000 -i o.mp4 -map 0:v:0 -map 0:a:1 -map 0:a:2 -c copy \
          -f streamhash -hash md5 pipe:2"
     );
-    let out = "#format: stream checksums\n#extradata 0,  40, 1dd28d1e97fe1871b1b863125bc9cf8a\n\
-               [h264 @ 0] Invalid NAL unit size (1 > 2).\n0,      117184, 7b4feb3010aa069a8c22e6a6154cecbe\n\
-               1,       29404, 17448b5b339b670e6b3e2bc3e0207435\n";
-    assert_eq!(hash_lines(out), ["0,117184,7b4feb3010aa069a8c22e6a6154cecbe", "1,29404,17448b5b339b670e6b3e2bc3e0207435"]);
+}
+
+#[test]
+fn stream_hashes_are_read_in_both_known_line_shapes() {
+    // FFmpeg n9.1 (`#version: 2`): `<index>, <size>, <hex>`, with `#` header lines.
+    let v2 = "#format: stream checksums\n#version: 2\n#hash: MD5\n#extradata 0,  40, 1dd28d1e97fe1871b1b863125bc9cf8a\n\
+              [h264 @ 0] Invalid NAL unit size (1 > 2).\n#stream#, size, hash\n0,      117184, 7b4feb3010aa069a8c22e6a6154cecbe\n\
+              1,       29404, 17448B5B339B670E6B3E2BC3E0207435\n";
+    // Earlier releases: `<index>,<type>,<ALGO>=<hex>`.
+    let v1 = "[aac @ 0] a warning\n0,v,MD5=7b4feb3010aa069a8c22e6a6154cecbe\n1,a,MD5=17448b5b339b670e6b3e2bc3e0207435\n";
+    let keyed = ["0,7b4feb3010aa069a8c22e6a6154cecbe", "1,17448b5b339b670e6b3e2bc3e0207435"];
+    assert_eq!(hash_lines(v2), keyed);
+    assert_eq!(hash_lines(v1), keyed);
+    // Neither shape: nothing (the comparison then cannot be made).
+    assert!(hash_lines("0,v,SHA256=abc\nx, 1, 7b4feb3010aa069a8c22e6a6154cecbe\n0, 1, 7b4f\n").is_empty());
+}
+
+#[test]
+fn an_ffmpeg_printing_the_older_hash_shape_still_normalises_and_still_catches_damage() {
+    let mut tools = fake(m(-31.0, -12.0), m(-23.0, -4.0));
+    tools.old_hash_shape = true;
+    assert!(run_transform(&tools, false).unwrap().written);
+    for region in ["start", "end"] {
+        tools.damaged = Some(region);
+        let e = run_transform(&tools, false).unwrap_err();
+        assert!(e.message().contains(&format!("the {region} of its video or tracks differs")), "{e}");
+    }
+}
+
+#[test]
+fn a_comparison_that_cannot_be_made_says_what_ffmpeg_said_without_the_paths() {
+    let mut tools = fake(m(-31.0, -12.0), m(-23.0, -4.0));
+    tools.hash_failure = Some("[out#0 @ 1] Unknown output format: 'streamhash'\nError opening output file pipe:2.");
+    let e = run_transform(&tools, false).unwrap_err();
+    let msg = e.message();
+    assert!(msg.starts_with("[normalise-check]") && msg.contains("the start of its streams could not be compared"), "{msg}");
+    assert!(msg.contains("Unknown output format: 'streamhash'") && msg.contains("Error opening output file pipe:2."), "{msg}");
+    // FFmpeg names the files it read; the reason names neither (the log names the clip by id).
+    assert!(msg.contains("<original>: Invalid data found") && !msg.contains("in.mp4"), "{msg}");
+    assert!(!msg.contains("out.mp4"), "{msg}");
+}
+
+#[test]
+fn a_difference_says_what_ffmpeg_said_about_the_result() {
+    let mut tools = fake(m(-31.0, -12.0), m(-23.0, -4.0));
+    tools.damaged = Some("end");
+    let e = run_transform(&tools, false).unwrap_err();
+    assert!(e.message().contains("the end of its video or tracks differs from the original's"), "{e}");
+    assert!(e.message().contains("<result>: Invalid NAL unit size"), "{e}");
+    assert!(!e.message().contains("out.mp4") && !e.message().contains("#format"), "{e}");
 }
 
 #[test]

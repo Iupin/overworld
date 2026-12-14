@@ -604,6 +604,77 @@ fn a_result_whose_media_start_was_overwritten_is_caught() {
     assert!(e.message().contains("the end of its video or tracks differs"), "{e}");
 }
 
+/// `src` copied to `dst` with every stream's timestamps moved by `offset_s` (as a file from
+/// another muxer whose container start time is not 0).
+fn with_start_offset(src: &Path, dst: &Path, offset_s: f64) {
+    let run = Command::new(ffmpeg())
+        .args(["-hide_banner", "-v", "error", "-y", "-i"])
+        .arg(src)
+        .args(["-map", "0", "-c", "copy", "-output_ts_offset", &format!("{offset_s}")])
+        .arg(dst)
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+}
+
+/// The container start time `ffmpeg -i` reports for `file`.
+fn start_time(file: &Path) -> f64 {
+    let out = Command::new(ffmpeg()).args(["-hide_banner", "-i"]).arg(file).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stderr);
+    let at = text.find(", start: ").expect("a start time") + ", start: ".len();
+    text[at..].split(',').next().unwrap().trim().parse().unwrap()
+}
+
+/// Files whose container start time is not 0 (shifted by more than a GOP of 1 s, so an
+/// absolute seek in the original and the result would land on different key frames): a clip
+/// laid out as the recorder writes it and a single-track clip as another app writes it. A good
+/// result passes the check of its ends; one with a damaged end still fails it.
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow)"]
+fn a_clip_whose_start_time_is_not_zero_is_compared_from_its_own_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("Ember Run");
+    let recorded = folder.join("recorded.mp4");
+    custom_clip(&recorded, 12.0, &[("Game", "0.02*sin(2*PI*440*t)"), ("Microphone", "0.05*sin(2*PI*880*t)")], &[1, 2]);
+    let imported = folder.join("imported.mp4");
+    single_track_clip(&imported, 12.0, 0.02);
+    let tracks = |labels: &[&str]| -> Vec<ClipTrack> {
+        labels.iter().zip(1u32..).map(|(l, index)| ClipTrack { index, label: l.to_string(), in_mix: true }).collect()
+    };
+    for (name, made, labels) in [("recorded", &recorded, vec!["Game", "Microphone"]), ("imported", &imported, vec![])] {
+        let path = folder.join(format!("{name}.shifted.mp4"));
+        with_start_offset(made, &path, 2.5);
+        let start = start_time(&path);
+        assert!(start > 2.0, "{name}: start {start}");
+        let probed = probe(&path);
+        let source = MixSource::of(&tracks(&labels), &probed).expect("it has sound");
+        let out = folder.join(format!("{name}.out.mp4"));
+        let cancel = AtomicBool::new(false);
+        let done = transform(&tools(), &path, &probed, &out, &source, true, &cancel, &mut |_| {})
+            .unwrap_or_else(|e| panic!("{name} (start {start} s): {e}"));
+        assert!(done.written);
+        println!("{name}: start {start} s -> {} s; normalised {:?}", start_time(&out), done.loudness());
+        check_media_ends(&tools(), &path, &out, &source, probed.duration_s, &cancel).unwrap();
+        // Its last bytes (the end of the media) damaged: refused.
+        let mut bytes = std::fs::read(&out).unwrap();
+        let len = bytes.len();
+        for b in &mut bytes[len - 4096..] {
+            *b = 0x5A;
+        }
+        std::fs::write(&out, &bytes).unwrap();
+        let e = check_media_ends(&tools(), &path, &out, &source, probed.duration_s, &cancel).unwrap_err();
+        println!("{name}, damaged end: {e}");
+        assert!(e.message().contains("the end of its video or tracks differs"), "{e}");
+    }
+    // Through the job, as an import is normalised in the library.
+    let path = folder.join("imported.shifted.mp4");
+    with_start_offset(&imported, &path, 2.5);
+    let (host, clip) = host_with(&path, &[]);
+    let (_, orig, _) = normalise(&host, &clip);
+    assert_on_target(loudness_of(&path, 0));
+    assert_eq!(stream_hashes(&orig, &["0:v:0".into()]), stream_hashes(&path, &["0:v:0".into()]));
+}
+
 /// A 10-minute clip (320×180, three tracks): the index room sized from the original's index
 /// holds the rewrite's index (one write, no fallback); the cost of the check of the ends.
 #[test]
