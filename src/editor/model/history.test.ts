@@ -68,3 +68,17 @@ describe("history", () => {
     expect(h.past).toEqual([6, 7, 8, 9]);
   });
 });
+
+describe("history: a no-op gesture", () => {
+  it("keeps the redo steps when a drag ends where it began", () => {
+    let h = createHistory({ n: 0 });
+    h = commit(h, { n: 1 });
+    h = undo(h);
+    expect(canRedo(h)).toBe(true);
+    h = commit(h, { n: 5 }, "drag");
+    h = commit(h, { n: 0 }, "drag");
+    h = endGesture(h);
+    expect(canRedo(h)).toBe(true);
+    expect(redo(h).present).toEqual({ n: 1 });
+  });
+});

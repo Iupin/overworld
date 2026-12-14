@@ -105,4 +105,95 @@ describe("draft autosave", () => {
     await vi.advanceTimersByTimeAsync(500);
     expect(save).not.toHaveBeenCalled();
   });
+
+  it("keeps a failed save pending, retries with backoff, and flush retries too", async () => {
+    const save = vi
+      .fn()
+      .mockRejectedValueOnce({ kind: "io", message: "disk full" })
+      .mockRejectedValueOnce({ kind: "io", message: "disk full" })
+      .mockResolvedValue(undefined);
+    const onError = vi.fn();
+    const a = createDraftAutosave({ initial: p(30), hasDraft: false, save, discard: vi.fn(), delayMs: 100, retryDelaysMs: [1000, 4000], onError });
+    a.update(p(20), false);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(save).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(save).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(save).toHaveBeenCalledTimes(2); // the retry, with the same project
+    expect(save).toHaveBeenLastCalledWith(p(20));
+    expect(await a.flush()).toEqual({ ok: true });
+    expect(save).toHaveBeenCalledTimes(3);
+    expect(a.hasDraft()).toBe(true);
+    a.dispose();
+  });
+
+  it("reports a final flush that fails, keeping the edit pending", async () => {
+    const save = vi.fn().mockRejectedValue({ kind: "io", message: "disk full" });
+    const a = createDraftAutosave({ initial: p(30), hasDraft: false, save, discard: vi.fn(), delayMs: 100 });
+    a.update(p(20), false);
+    expect(await a.flush()).toEqual({ ok: false, error: { kind: "io", message: "disk full" } });
+    expect(await a.flush()).toEqual({ ok: false, error: { kind: "io", message: "disk full" } });
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(save).toHaveBeenLastCalledWith(p(20));
+    a.dispose();
+  });
+
+  it("tells when a save succeeds", async () => {
+    const onSaved = vi.fn();
+    const a = createDraftAutosave({ initial: p(30), hasDraft: false, save: vi.fn().mockResolvedValue(undefined), discard: vi.fn(), delayMs: 100, onSaved });
+    a.update(p(20), false);
+    await a.flush();
+    expect(onSaved).toHaveBeenCalledTimes(1);
+    a.dispose();
+  });
+
+  it("runs a discard after a save in flight, so the discard wins", async () => {
+    const order: string[] = [];
+    let finishSave!: () => void;
+    const save = vi.fn(() => new Promise<void>((r) => (finishSave = () => { order.push("save"); r(); })));
+    const discard = vi.fn(async () => { order.push("discard"); });
+    const a = createDraftAutosave({ initial: p(30), hasDraft: false, save, discard, delayMs: 100 });
+    a.update(p(20), false);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(save).toHaveBeenCalledTimes(1);
+    a.update(p(30), true); // back to unchanged while the save runs
+    await vi.advanceTimersByTimeAsync(10);
+    expect(discard).not.toHaveBeenCalled();
+    finishSave();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(order).toEqual(["save", "discard"]);
+    expect(a.hasDraft()).toBe(false);
+    a.dispose();
+  });
+
+  it("makes flush wait for the save in flight", async () => {
+    let finishSave!: () => void;
+    const save = vi.fn(() => new Promise<void>((r) => (finishSave = r)));
+    const a = createDraftAutosave({ initial: p(30), hasDraft: false, save, discard: vi.fn(), delayMs: 100 });
+    a.update(p(20), false);
+    await vi.advanceTimersByTimeAsync(100);
+    let flushed = false;
+    const done = a.flush().then((r) => {
+      flushed = true;
+      return r;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(flushed).toBe(false);
+    finishSave();
+    expect(await done).toEqual({ ok: true });
+    expect(a.hasDraft()).toBe(true);
+    expect(save).toHaveBeenCalledTimes(1);
+    a.dispose();
+  });
+
+  it("still finishes a flush asked for before dispose (leaving)", async () => {
+    const save = vi.fn().mockResolvedValue(undefined);
+    const a = createDraftAutosave({ initial: p(30), hasDraft: false, save, discard: vi.fn(), delayMs: 100 });
+    a.update(p(20), false);
+    const done = a.flush();
+    a.dispose();
+    expect(await done).toEqual({ ok: true });
+    expect(save).toHaveBeenCalledTimes(1);
+  });
 });

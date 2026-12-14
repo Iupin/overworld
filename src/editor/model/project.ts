@@ -98,7 +98,9 @@ export function normalizeProject(raw: EditProject | null, media: ProjectMedia): 
     return {
       index: t.index,
       included: a ? a.included !== false : true,
-      gainDb: a ? clamp(finite(a.gainDb, a.gainDb > 0 ? GAIN_MAX_DB : GAIN_MIN_DB), GAIN_MIN_DB, GAIN_MAX_DB) : 0,
+      // A missing or NaN gain is read as 0 dB (a corrupt draft must not silence a track);
+      // +/-Infinity clamps to the range's ends.
+      gainDb: a && typeof a.gainDb === "number" && !Number.isNaN(a.gainDb) ? clamp(a.gainDb, GAIN_MIN_DB, GAIN_MAX_DB) : 0,
     };
   });
 

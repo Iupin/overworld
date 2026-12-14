@@ -178,4 +178,37 @@ describe("editor store", () => {
     s.dispatch({ type: "seek", t: 3 });
     expect(listener).toHaveBeenCalledTimes(1);
   });
+
+  it("counts shortcut suspensions (nested dialogs)", () => {
+    const s = store();
+    expect(s.getState().shortcutsSuspended).toBe(0);
+    s.dispatch({ type: "suspendShortcuts" });
+    s.dispatch({ type: "suspendShortcuts" });
+    s.dispatch({ type: "resumeShortcuts" });
+    expect(s.getState().shortcutsSuspended).toBe(1);
+    s.dispatch({ type: "resumeShortcuts" });
+    s.dispatch({ type: "resumeShortcuts" });
+    expect(s.getState().shortcutsSuspended).toBe(0);
+  });
+
+  it("releases the source (pausing) and takes it back", () => {
+    const s = store();
+    s.dispatch({ type: "setPlaying", playing: true });
+    s.dispatch({ type: "setSourceReleased", released: true });
+    expect(s.getState().sourceReleased).toBe(true);
+    expect(s.getState().playing).toBe(false);
+    s.dispatch({ type: "togglePlay" });
+    expect(s.getState().playing).toBe(false); // nothing to play while released
+    s.dispatch({ type: "setSourceReleased", released: false });
+    expect(s.getState().sourceReleased).toBe(false);
+  });
+
+  it("lists tracks the preview could not play, once each", () => {
+    const s = store();
+    s.dispatch({ type: "setTrackUnavailable", index: 2 });
+    s.dispatch({ type: "setTrackUnavailable", index: 2 });
+    expect(s.getState().unavailableTracks).toEqual([2]);
+    // The edit is unaffected: the track stays included for export.
+    expect(selectProject(s.getState()).audio[1].included).toBe(true);
+  });
 });

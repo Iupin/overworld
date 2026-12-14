@@ -117,6 +117,23 @@ describe("normalisation", () => {
     expect(p.zoom[0]).toMatchObject({ t: 0, scale: 1, cx: 0.5 });
     expect(p.audio[0].gainDb).toBe(-60);
   });
+
+  it("reads a missing or NaN gain as 0 dB, not as silence", () => {
+    const p = normalizeProject(
+      {
+        version: 1,
+        clipId: 7,
+        segments: [{ id: "a", start: 0, end: 10, speed: 1 }],
+        zoom: [],
+        audio: [
+          { index: 1, included: true, gainDb: Number.NaN },
+          { index: 2, included: true } as unknown as { index: number; included: boolean; gainDb: number },
+        ],
+      },
+      media,
+    );
+    expect(p.audio.map((a) => a.gainDb)).toEqual([0, 0]);
+  });
 });
 
 describe("validation", () => {

@@ -11,12 +11,22 @@ import {
   MIN_SEGMENT_S,
   SCALE_MAX,
   SCALE_MIN,
+  GAIN_STEP_DB,
+  roundTo,
   SPEED_MAX,
   SPEED_MIN,
+  SPEED_STEP,
+  ZOOM_STEP,
 } from "./constants";
 import { isUnchanged, newId } from "./project";
 import { segmentIndexAtTimeline, timelineToSource } from "./timeMap";
 import { clampView, zoomAt, type ZoomView } from "./zoom";
+
+const roundView = (v: ZoomView): ZoomView => ({
+  scale: roundTo(v.scale, ZOOM_STEP),
+  cx: roundTo(v.cx, ZOOM_STEP),
+  cy: roundTo(v.cy, ZOOM_STEP),
+});
 
 function replaceSegment(p: EditProject, i: number, next: EditSegment): EditProject {
   const old = p.segments[i];
@@ -74,7 +84,7 @@ export function trimEnd(p: EditProject, id: string, end: number, durationS: numb
 export function setSegmentSpeed(p: EditProject, id: string, speed: number): EditProject {
   const i = segmentIndex(p, id);
   if (i < 0 || !Number.isFinite(speed)) return p;
-  return replaceSegment(p, i, { ...p.segments[i], speed: clamp(speed, SPEED_MIN, SPEED_MAX) });
+  return replaceSegment(p, i, { ...p.segments[i], speed: clamp(roundTo(speed, SPEED_STEP), SPEED_MIN, SPEED_MAX) });
 }
 
 const keyframeIndex = (p: EditProject, id: string) => p.zoom.findIndex((k) => k.id === id);
@@ -96,7 +106,7 @@ export function addKeyframe(
   id: string = newId("k"),
 ): EditProject {
   if (!Number.isFinite(t) || keyframeNear(p, t)) return p;
-  const view = clampView({ ...zoomAt(p.zoom, t), ...values });
+  const view = roundView(clampView({ ...zoomAt(p.zoom, t), ...values }));
   const zoom = [...p.zoom, { id, t, ...view }].sort((a, b) => a.t - b.t);
   return { ...p, zoom };
 }
@@ -119,11 +129,13 @@ export function updateKeyframe(p: EditProject, id: string, values: Partial<ZoomV
   const i = keyframeIndex(p, id);
   if (i < 0) return p;
   const old = p.zoom[i];
-  const view = clampView({
-    scale: clamp(values.scale ?? old.scale, SCALE_MIN, SCALE_MAX),
-    cx: values.cx ?? old.cx,
-    cy: values.cy ?? old.cy,
-  });
+  const view = roundView(
+    clampView({
+      scale: clamp(values.scale ?? old.scale, SCALE_MIN, SCALE_MAX),
+      cx: values.cx ?? old.cx,
+      cy: values.cy ?? old.cy,
+    }),
+  );
   if (view.scale === old.scale && view.cx === old.cx && view.cy === old.cy) return p;
   const zoom = p.zoom.slice();
   zoom[i] = { ...old, ...view };
@@ -152,7 +164,7 @@ export function setTrackIncluded(p: EditProject, index: number, included: boolea
 /** Sets a track's gain, clamped to -60..12 dB. */
 export function setTrackGain(p: EditProject, index: number, gainDb: number): EditProject {
   if (!Number.isFinite(gainDb)) return p;
-  return replaceTrack(p, index, { gainDb: clamp(gainDb, GAIN_MIN_DB, GAIN_MAX_DB) });
+  return replaceTrack(p, index, { gainDb: clamp(roundTo(gainDb, GAIN_STEP_DB), GAIN_MIN_DB, GAIN_MAX_DB) });
 }
 
 /** Back to the unchanged project (the same tracks). */

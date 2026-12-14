@@ -57,6 +57,13 @@ export interface EditorState {
   /** Goes up on every user seek; the preview seeks the media when it changes. */
   seekSeq: number;
   view: TimelineView;
+  /** Shortcuts are off while > 0 (a modal dialog is open; see useSuspendEditorShortcuts). */
+  shortcutsSuspended: number;
+  /** The preview has let go of the source files (before a replacing export); see
+   *  preview/release.ts. Nothing plays meanwhile. */
+  sourceReleased: boolean;
+  /** Source tracks the preview could not load (shown as unavailable; export is unaffected). */
+  unavailableTracks: number[];
 }
 
 type Gesture = { gesture?: string };
@@ -90,7 +97,12 @@ export type EditorAction =
   | { type: "tick"; t: number } // the preview's report
   | { type: "setPlaying"; playing: boolean }
   | { type: "togglePlay" }
-  | { type: "setView"; view: Partial<TimelineView> };
+  | { type: "setView"; view: Partial<TimelineView> }
+  | { type: "suspendShortcuts" }
+  | { type: "resumeShortcuts" }
+  | { type: "setSourceReleased"; released: boolean }
+  /** The preview's report: a track's file failed to load. */
+  | { type: "setTrackUnavailable"; index: number };
 
 export const selectProject = (s: EditorState) => s.history.present;
 export const selectTotal = (s: EditorState) => timelineLength(s.history.present.segments);
@@ -101,6 +113,8 @@ export const selectSelection = (s: EditorState) => s.selection;
 export const selectPlayhead = (s: EditorState) => s.playhead;
 export const selectPlaying = (s: EditorState) => s.playing;
 export const selectView = (s: EditorState) => s.view;
+export const selectSourceReleased = (s: EditorState) => s.sourceReleased;
+export const selectUnavailableTracks = (s: EditorState) => s.unavailableTracks;
 
 export function createEditorState(media: EditorMedia | EditorClipInfo, project: EditProject): EditorState {
   const { project: _draft, ...info } = media as EditorMedia;
@@ -112,6 +126,9 @@ export function createEditorState(media: EditorMedia | EditorClipInfo, project: 
     playing: false,
     seekSeq: 0,
     view: { pxPerSecond: 40, scrollS: 0 },
+    shortcutsSuspended: 0,
+    sourceReleased: false,
+    unavailableTracks: [],
   };
 }
 
@@ -204,9 +221,11 @@ export function editorReducer(state: EditorState, action: EditorAction): EditorS
       return playhead === state.playhead ? state : { ...state, playhead };
     }
     case "setPlaying":
+      if (action.playing && state.sourceReleased) return state;
       return action.playing === state.playing ? state : { ...state, playing: action.playing };
     case "togglePlay": {
       if (state.playing) return { ...state, playing: false };
+      if (state.sourceReleased) return state;
       // At the end, play starts over.
       if (state.playhead >= selectTotal(state) - TIME_EPS) return { ...seekTo(state, 0), playing: true };
       return { ...state, playing: true };
@@ -217,6 +236,16 @@ export function editorReducer(state: EditorState, action: EditorAction): EditorS
       if (pxPerSecond === state.view.pxPerSecond && scrollS === state.view.scrollS) return state;
       return { ...state, view: { pxPerSecond, scrollS } };
     }
+    case "suspendShortcuts":
+      return { ...state, shortcutsSuspended: state.shortcutsSuspended + 1 };
+    case "resumeShortcuts":
+      return state.shortcutsSuspended === 0 ? state : { ...state, shortcutsSuspended: state.shortcutsSuspended - 1 };
+    case "setSourceReleased":
+      if (action.released === state.sourceReleased) return state;
+      return { ...state, sourceReleased: action.released, playing: action.released ? false : state.playing };
+    case "setTrackUnavailable":
+      if (state.unavailableTracks.includes(action.index)) return state;
+      return { ...state, unavailableTracks: [...state.unavailableTracks, action.index].sort((a, b) => a - b) };
   }
 }
 

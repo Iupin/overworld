@@ -170,3 +170,18 @@ describe("reset", () => {
     expect(resetProject(clean, D)).toBe(clean);
   });
 });
+
+describe("slider values are rounded", () => {
+  it("rounds speed to 0.01, gain to 0.1 dB and zoom to 0.001", () => {
+    const p = cut();
+    expect(setSegmentSpeed(p, "a", 1.0000000001)).toBe(p);
+    expect(setSegmentSpeed(p, "a", 1.23456).segments[0].speed).toBe(1.23);
+    const q = project();
+    expect(setTrackGain(q, 1, 0.0000001)).toBe(q);
+    expect(setTrackGain(q, 1, -3.14159).audio[0].gainDb).toBe(-3.1);
+    const k = addKeyframe(project(), 2, { scale: 2.123456, cx: 0.4444444, cy: 0.55555 }, "a");
+    expect(k.zoom[0]).toMatchObject({ scale: 2.123, cx: 0.444, cy: 0.556 });
+    expect(updateKeyframe(k, "a", { scale: 2.1234 })).toBe(k);
+    expect(isUnchanged(setTrackGain(setTrackGain(q, 1, -0.3), 1, 0.00001), D)).toBe(true);
+  });
+});
