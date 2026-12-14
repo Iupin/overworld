@@ -321,3 +321,92 @@ fn e2e_watcher_engine_recorder_save_and_stop_with_a_real_window() {
     engine.shutdown();
     let _ = to_first_segment;
 }
+
+/// The first stream line of `kind` (`Video` or `Audio`) in `ffmpeg -i` output.
+fn stream_line<'a>(info: &'a str, kind: &str) -> &'a str {
+    info.lines()
+        .find(|l| l.contains("Stream #") && l.contains(&format!(": {kind}:")))
+        .unwrap_or_else(|| panic!("no {kind} stream in {info}"))
+}
+
+#[test]
+#[ignore = "records the primary screen and the PC's sound for ~10 s with the bundled ffmpeg (ddagrab, WASAPI loopback); the clips go to a temporary folder"]
+fn e2e_desktop_capture_records_the_screen_and_games_change_only_the_attribution() {
+    let root = tempfile::tempdir().unwrap();
+    let clips_dir = root.path().join("clips");
+    let thumbs_dir = root.path().join("thumbs");
+    std::fs::create_dir_all(&clips_dir).unwrap();
+    std::fs::create_dir_all(&thumbs_dir).unwrap();
+    let settings = Settings {
+        setup_complete: true,
+        clips_dir: Some(clips_dir.clone()),
+        clip_seconds: 15,
+        desktop_capture: true,
+        ..Settings::default()
+    };
+    let source = settings.clone();
+    let shell = Arc::new(RecordingShell::default());
+    let engine: Arc<Engine<Recorder>> = Engine::new(
+        shell.clone(),
+        Arc::new(move || source.clone()),
+        Arc::new(|g: &Game| Theme { game_id: Some(g.id.clone()), ..theme::default_theme() }),
+    );
+    let (primary, _) = desktop::choose_screen(&crate::platform::list_screens(), None).expect("a screen");
+    init_recorder(
+        &engine,
+        RecorderInit {
+            ffmpeg: ffmpeg_exe(),
+            ffmpeg_version: "e2e".into(),
+            buffer_root: root.path().join("buffer"),
+            encoder_cache: root.path().join("encoder.json"),
+            app_version: "e2e".into(),
+        },
+    );
+    let recorder = engine.recorder().expect("an encoder works on this machine");
+    wait_for("desktop buffering", Duration::from_secs(15), || {
+        matches!(engine.status(), RecorderStatus::Buffering { desktop: Some(_), .. })
+    });
+    wait_for("first video segment", Duration::from_secs(15), || {
+        segment_count(recorder.buffer_dir(), "v_") > 0
+    });
+    std::thread::sleep(Duration::from_secs(3));
+    let video_pid = recorder.pids().0.expect("video ffmpeg");
+
+    // A game starting: no restart, the clip is filed under it.
+    let game = Game {
+        id: "manual:e2e-desktop".into(),
+        name: "Ember Run".into(),
+        install_dir: PathBuf::new(),
+        source: crate::types::GameSource::Manual,
+        steam_app_id: None,
+    };
+    let target = CaptureTarget { pid: 1, hwnd: 0, monitor_index: 0, exe: PathBuf::new(), width: 1, height: 1 };
+    engine.on_detect(DetectEvent::GameStarted { game: game.clone(), target });
+    let (filed, saved) = engine.save_clip(&settings, &thumbs_dir).expect("save with a game");
+    assert_eq!(filed, game);
+    assert_eq!(saved.path.parent(), Some(clips_dir.join("Ember Run").as_path()));
+    assert_eq!(recorder.pids().0, Some(video_pid), "a game start does not restart the recording");
+
+    // The game stopping: still no restart, the next clip is filed under Desktop.
+    engine.on_detect(DetectEvent::GameStopped);
+    std::thread::sleep(Duration::from_secs(1));
+    let (filed, saved) = engine.save_clip(&settings, &thumbs_dir).expect("save without a game");
+    assert_eq!(filed, desktop::desktop_game());
+    assert_eq!(saved.path.parent(), Some(clips_dir.join("Desktop").as_path()));
+    assert_eq!(recorder.pids().0, Some(video_pid), "a game stop does not restart the recording");
+
+    let (info, duration) = probe(&saved.path);
+    let video = stream_line(&info, "Video");
+    println!("desktop clip: {duration:.2} s; {video}");
+    let size = format!("{}x{}", primary.monitor.width, primary.monitor.height);
+    assert!(video.contains(&size), "native size {size}: {video}");
+    assert_eq!(command::parse_track_titles(&info), ["System sound"]);
+    assert!(duration >= 3.0, "duration {duration}");
+
+    let pids: Vec<u32> = [recorder.pids().0, recorder.pids().1].into_iter().flatten().collect();
+    engine.shutdown();
+    wait_for("ffmpeg processes gone", Duration::from_secs(5), || {
+        pids.iter().all(|&p| !process_alive(p))
+    });
+    assert!(lock(&shell.stopped).is_empty(), "{:?}", lock(&shell.stopped));
+}
