@@ -19,6 +19,13 @@
 //!     goes with the entry and is removed when it is dropped.
 //!   - The `queued` event after a wait carries what the user is told, and a player that let go
 //!     of the file takes it back (the job then waits until the player closes).
+//! - Events are handed to the runner under the queue's lock, so a clip's events arrive in the
+//!   order its state changed (never `running` before `queued`). The runner only posts them.
+//! - The player saying again that it has a clip open ([`Queue::set_open`]) takes back a
+//!   release it gave, also for a running job (the app's `busy` check reads
+//!   [`Queue::is_released`]).
+//! - A clips-folder move ([`Queue::pause`]) removes kept results: they are beside the clips it
+//!   moves.
 //! - [`Queue::shutdown`] (quitting, an update install) stops the running job and waits briefly
 //!   for it: the clip stays as it was saved, its temporary file is removed (a crash leaves it
 //!   to the start-up sweep).
@@ -216,7 +223,6 @@ impl Queue {
     /// Queues clip `req.clip_id` (once: asking again for a queued or running clip only adds
     /// that the user asked, or that the player let go of the file). Returns at once.
     pub fn enqueue(&self, req: Request) {
-        let mut events = Vec::new();
         {
             let mut state = self.shared.lock();
             if state.closed {
@@ -228,25 +234,25 @@ impl Queue {
                 return;
             }
             let now = Instant::now();
-            match state.waiting.iter_mut().find(|w| w.req.clip_id == req.clip_id) {
+            let queued = match state.waiting.iter_mut().find(|w| w.req.clip_id == req.clip_id) {
                 Some(w) => {
                     w.req.asked |= req.asked;
                     w.req.released |= req.released;
                     if req.asked {
                         w.not_before = now;
                     }
-                    events.push(event(&w.req, LoudnessPhase::Queued, None));
+                    event(&w.req, LoudnessPhase::Queued, None)
                 }
                 None => {
                     state.waiting.push(Waiting::new(req));
-                    events.push(event(&req, LoudnessPhase::Queued, None));
+                    event(&req, LoudnessPhase::Queued, None)
                 }
-            }
+            };
+            // Handed over under the lock, so the worker cannot report the job running before
+            // it is reported queued (see `work`).
+            self.shared.runner.event(queued);
         }
         self.shared.changed.notify_all();
-        for e in events {
-            self.shared.runner.event(e);
-        }
     }
 
     /// Clips queued or being normalised, the running one first.
@@ -291,6 +297,11 @@ impl Queue {
             }
         }
         self.shared.wait_until(STOP_WAIT, |s| s.running.is_none());
+        // Kept results go now: they are beside the clips the move takes away (and would keep
+        // an old game folder from being removed as empty), and the moved clips make them
+        // stale anyway.
+        let kept: Vec<Kept> = self.shared.lock().waiting.iter_mut().filter_map(|w| w.kept.take()).collect();
+        drop(kept);
         Pause { shared: self.shared.clone() }
     }
 
@@ -298,11 +309,30 @@ impl Queue {
     /// meanwhile unless the player let go of it for the job; it is once it closes.
     pub fn set_open(&self, clip_id: Option<i64>) {
         let mut state = self.shared.lock();
+        if let Some(id) = clip_id {
+            // The player has the file (again): a release it gave for a job is over, also when
+            // it was already open (it took the file back after its wait timed out).
+            if let Some(running) = state.running.as_mut().filter(|r| r.req.clip_id == id) {
+                running.req.released = false;
+            }
+            for w in state.waiting.iter_mut().filter(|w| w.req.clip_id == id) {
+                w.req.released = false;
+            }
+        }
         if state.open != clip_id {
             state.open = clip_id;
             retry_now(&mut state);
             self.shared.changed.notify_all();
         }
+    }
+
+    /// Whether the player let go of clip `clip_id`'s file for its queued or running job (and
+    /// has not taken it back).
+    pub fn is_released(&self, clip_id: i64) -> bool {
+        let state = self.shared.lock();
+        let running = state.running.as_ref().filter(|r| r.req.clip_id == clip_id).map(|r| r.req.released);
+        let waiting = state.waiting.iter().find(|w| w.req.clip_id == clip_id).map(|w| w.req.released);
+        running.or(waiting).unwrap_or(false)
     }
 
     /// Whether `clip_id` is open in the player or the Editor.
@@ -352,6 +382,8 @@ fn work(shared: &Shared) {
                     let kept = w.kept.take();
                     let cancel = Arc::new(AtomicBool::new(false));
                     state.running = Some(Running { req: w.req, cancel: cancel.clone() });
+                    // Under the lock, as every event: a clip's events arrive in order.
+                    shared.runner.event(event(&w.req, LoudnessPhase::Running, None));
                     break (w, kept, cancel);
                 }
                 let wait = state
@@ -364,14 +396,13 @@ fn work(shared: &Shared) {
                 state = shared.changed.wait_timeout(state, wait).unwrap_or_else(|p| p.into_inner()).0;
             }
         };
-        shared.runner.event(event(&entry.req, LoudnessPhase::Running, None));
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shared.runner.run(&entry.req, kept, &cancel)))
             .unwrap_or_else(|_| Outcome::Failed(crate::error::AppError::Io(std::io::Error::other("the normalisation crashed"))));
-        let ended = {
+        {
             let mut state = shared.lock();
             // The request as it is now (asking again while it ran may have added to it).
             let mut current = state.running.take().map_or(entry.req, |r| r.req);
-            match outcome {
+            let ended = match outcome {
                 Outcome::Done(_) => event(&current, LoudnessPhase::Done, None),
                 Outcome::Gone | Outcome::Skipped => event(&current, LoudnessPhase::Dropped, None),
                 Outcome::Failed(e) => {
@@ -418,10 +449,10 @@ fn work(shared: &Shared) {
                         event(&current, LoudnessPhase::Queued, Some(message))
                     }
                 }
-            }
-        };
+            };
+            shared.runner.event(ended);
+        }
         shared.changed.notify_all();
-        shared.runner.event(ended);
     }
 }
 

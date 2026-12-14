@@ -71,7 +71,10 @@ impl job::Host for AppHost<'_> {
         if self.app.try_state::<Editor>().is_some_and(|e| e.is_exporting(clip.id)) {
             return Some(EXPORTING.into());
         }
-        if !released && queue(self.app).is_some_and(|q| q.is_open(clip.id)) {
+        // The release counts only while the player has not taken the file back meanwhile.
+        let queue = queue(self.app);
+        let released = released && queue.as_ref().is_none_or(|q| q.is_released(clip.id));
+        if !released && queue.is_some_and(|q| q.is_open(clip.id)) {
             return Some(OPEN.into());
         }
         None
@@ -86,9 +89,11 @@ impl job::Host for AppHost<'_> {
     }
 
     fn tools(&self) -> Result<Box<dyn JobTools + '_>> {
-        // Low CPU and I/O priority only while the recorder runs (its buffer and the game come
-        // first); otherwise normal, so the job is done in seconds.
-        let recording = matches!(self.state.engine.status(), RecorderStatus::Buffering { .. });
+        // Low CPU and I/O priority only while the recorder runs or is paused with the game
+        // still running (its buffer and the game come first); otherwise normal, so the job is
+        // done in seconds. Chosen once per job (N8: a recording that starts during a job of a
+        // few seconds does not lower it).
+        let recording = matches!(self.state.engine.status(), RecorderStatus::Buffering { .. } | RecorderStatus::Paused { .. });
         Ok(Box::new(LeasedTools { lease: crate::ffmpeg::acquire(self.app)?, background: recording }))
     }
 

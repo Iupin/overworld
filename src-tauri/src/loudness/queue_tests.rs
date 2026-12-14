@@ -15,6 +15,8 @@ struct FakeRunner {
     events: Mutex<Vec<ClipLoudnessEvent>>,
     /// (clip, started, ended) of every run.
     runs: Mutex<Vec<(i64, Instant, Instant)>>,
+    /// How long handing over a `queued` event takes (a slow event delivery).
+    queued_delay: Duration,
 }
 
 impl Runner for FakeRunner {
@@ -26,6 +28,9 @@ impl Runner for FakeRunner {
         outcome
     }
     fn event(&self, event: ClipLoudnessEvent) {
+        if event.phase == LoudnessPhase::Queued {
+            std::thread::sleep(self.queued_delay);
+        }
         self.events.lock().unwrap().push(event);
     }
 }
@@ -36,6 +41,7 @@ fn runner(behaviour: impl Fn(&Request, Option<Kept>, &AtomicBool, u32) -> Outcom
         calls: AtomicU32::new(0),
         events: Mutex::new(Vec::new()),
         runs: Mutex::new(Vec::new()),
+        queued_delay: Duration::ZERO,
     })
 }
 
@@ -515,4 +521,97 @@ mod slow {
             gate().lock().ok()
         }
     }
+}
+
+#[test]
+fn a_clips_events_arrive_in_order_even_when_handing_one_over_is_slow() {
+    // The live check saw `running` before `queued` once: the enqueuing thread handed its
+    // event over after the worker had already started the job.
+    let r = Arc::new(FakeRunner { queued_delay: Duration::from_millis(30), ..Arc::into_inner(runner(|_, _, _, _| done())).unwrap() });
+    let q = Queue::start(r.clone());
+    for id in 1..=8 {
+        q.enqueue(req(id));
+    }
+    assert!(wait_for(LONG, || (1..=8).all(|id| finished(&r, id))));
+    for id in 1..=8 {
+        assert_eq!(phases(&r, id), [LoudnessPhase::Queued, LoudnessPhase::Running, LoudnessPhase::Done], "clip {id}");
+    }
+    q.shutdown();
+}
+
+#[test]
+fn the_player_taking_its_file_back_ends_the_release() {
+    // N3: the Player let go of clip 3 for "Normalise", then (its wait timed out) took the file
+    // back: the job waits again until the player closes.
+    let gate = Arc::new(AtomicBool::new(false));
+    let open = gate.clone();
+    let r = runner(move |req, _, cancel, _| {
+        if req.clip_id == 1 {
+            while !open.load(Ordering::SeqCst) && !cancel.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        done()
+    });
+    let q = Queue::start(r.clone());
+    q.enqueue(req(1));
+    assert!(wait_for(LONG, || q.is_running()));
+    q.set_open(Some(3));
+    q.enqueue(Request { clip_id: 3, asked: true, released: true });
+    assert!(q.is_released(3));
+    q.set_open(Some(3)); // the player has the file again
+    assert!(!q.is_released(3));
+    gate.store(true, Ordering::SeqCst);
+    assert!(wait_for(LONG, || finished(&r, 1)));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!finished(&r, 3), "normalised while the player had the file");
+    q.set_open(None);
+    assert!(wait_for(LONG, || finished(&r, 3)));
+    q.shutdown();
+}
+
+#[test]
+fn a_running_job_sees_the_player_take_its_file_back() {
+    let gate = Arc::new(AtomicBool::new(false));
+    let open = gate.clone();
+    let r = runner(move |_, _, cancel, _| {
+        while !open.load(Ordering::SeqCst) && !cancel.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        done()
+    });
+    let q = Queue::start(r.clone());
+    q.set_open(Some(5));
+    q.enqueue(Request { clip_id: 5, asked: true, released: true });
+    assert!(wait_for(LONG, || q.is_running()));
+    assert!(q.is_released(5));
+    q.set_open(Some(5));
+    assert!(!q.is_released(5), "the running job still counts on the release");
+    gate.store(true, Ordering::SeqCst);
+    q.shutdown();
+}
+
+#[test]
+fn a_folder_move_removes_kept_results() {
+    // N10: a kept result beside the clip would keep the old game folder from being removed as
+    // empty after the move (and no start-up sweep would reach it there after a crash).
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(".overworld-loudness-1-0.tmp.mp4");
+    let path = file.clone();
+    let r = runner(move |_, kept, _, _| {
+        let kept = kept.unwrap_or_else(|| {
+            std::fs::write(&path, b"verified").unwrap();
+            Kept::for_tests(path.clone())
+        });
+        Outcome::Deferred(Deferral { kept: Some(kept), ..Deferral::new(WaitKind::InUse, "open elsewhere") })
+    });
+    let q = Queue::start_with_pauses(r.clone(), [Duration::from_secs(60); MAX_ATTEMPTS as usize - 1]);
+    q.enqueue(req(2));
+    assert!(wait_for(LONG, || phases(&r, 2).len() >= 3));
+    assert!(file.exists());
+    let pause = q.pause();
+    assert!(!file.exists(), "the kept result outlived the start of the move");
+    drop(pause);
+    assert_eq!(q.pending(), [2], "the job itself waits on");
+    q.shutdown();
 }
