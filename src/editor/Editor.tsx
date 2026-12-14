@@ -1,7 +1,9 @@
-// The Editor view: replaces the Player over the stage. Header (Back, clip name, Undo/Redo,
-// Discard changes, Export), the preview with its transport, the inspector at the right and the
-// timeline across the bottom. Opens the clip's preview media (editor_open), restores a saved
-// draft, autosaves changes as a draft and frees the media (editor_close) when it goes.
+// The Editor view: replaces the Player over the stage. Header (Back, clip name, a "Draft
+// restored" notice, Discard changes, Export), the preview with its transport (and zoom editing
+// in the picture), the inspector at the right and the timeline (with Undo/Redo) across the
+// bottom. Opens the clip's preview media (editor_open), restores a saved draft, autosaves
+// changes as a draft and frees the media (editor_close) when it goes. Export opens the export
+// dialog unless the owner passes its own `onExport`.
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { BackIcon, CloseIcon } from "../components/Icons";
@@ -294,6 +296,7 @@ function Workspace({
           beforeExport={beforeExport}
           onClose={() => setDialog(null)}
           onExported={(result, how) => onExported?.(result, how)}
+          onLeave={onBack}
         />
       )}
     </>

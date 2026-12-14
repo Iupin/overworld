@@ -21,9 +21,11 @@ export interface ExportDialogProps {
   beforeExport?: () => Promise<unknown>;
   onClose: () => void;
   onExported: (clip: Clip, result: { replaced: boolean }) => void;
+  /** Leaves the editor (after an export that was kept as a new clip instead of replacing). */
+  onLeave?: () => void;
 }
 
-type Phase = "form" | "running" | "cancelling";
+type Phase = "form" | "running" | "cancelling" | "kept";
 
 export const editedName = (name: string) => `${name} (edited)`;
 
@@ -35,13 +37,22 @@ export function formatEta(etaS: number | null): string | null {
   return `about ${Math.round(etaS / 60)} min left`;
 }
 
+/**
+ * Replacing, the render succeeded but the original could not go to the Recycle Bin: the backend
+ * kept the edit as a new clip (and says so, with its name). Not a failure.
+ */
+function isKeptAsNew(e: unknown, replacing: boolean): boolean {
+  const kind = typeof e === "object" && e !== null && "kind" in e ? String((e as { kind: unknown }).kind) : "";
+  return replacing && kind === "io" && /new clip/i.test(errorMessage(e));
+}
+
 /** Another export is running (the backend allows one at a time). */
 function isBusy(e: unknown): boolean {
   const kind = typeof e === "object" && e !== null && "kind" in e ? String((e as { kind: unknown }).kind) : "";
   return kind === "exportInProgress" || kind === "busy" || /another export|already (running|exporting)|in progress/i.test(errorMessage(e));
 }
 
-export default function ExportDialog({ clip, media, store, beforeExport, onClose, onExported }: ExportDialogProps) {
+export default function ExportDialog({ clip, media, store, beforeExport, onClose, onExported, onLeave }: ExportDialogProps) {
   const [name, setName] = useState(() => editedName(clip.name));
   const [touched, setTouched] = useState(false);
   const [replace, setReplace] = useState(false);
@@ -98,6 +109,11 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
     } catch (err) {
       if (replace) restorePreviewSource(store);
       if (!mounted.current) return;
+      if (isKeptAsNew(err, replace)) {
+        setNote(errorMessage(err));
+        setPhase("kept");
+        return;
+      }
       if (cancelled.current) setNote("Export cancelled. Nothing was changed.");
       else if (isBusy(err))
         setError({ title: "Another export is running", message: `${errorMessage(err)} Wait for it to finish, then try again.` });
@@ -116,12 +132,12 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
     });
   }
 
-  const running = phase !== "form";
+  const running = phase === "running" || phase === "cancelling";
   const percent = Math.round(Math.min(Math.max(progress?.fraction ?? 0, 0), 1) * 100);
   const eta = formatEta(progress?.etaS ?? null);
 
   return (
-    <Dialog labelledBy="ow-export-title" onEscape={running ? undefined : onClose} className="ow-export">
+    <Dialog labelledBy="ow-export-title" onEscape={running ? undefined : phase === "kept" ? onLeave : onClose} className="ow-export">
       <h3 id="ow-export-title" className="ow-editor-dialog-title">
         <ExportIcon size={18} />
         Export the edit
@@ -133,7 +149,7 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
             ref={nameRef}
             className="ow-input"
             value={name}
-            disabled={running}
+            disabled={running || phase === "kept"}
             data-autofocus
             aria-invalid={invalid}
             aria-describedby={invalid ? "ow-export-name-error" : undefined}
@@ -156,7 +172,7 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
             role="switch"
             className="ow-switch"
             checked={replace}
-            disabled={running}
+            disabled={running || phase === "kept"}
             onChange={(ev) => onReplace(ev.target.checked)}
           />
           <span>Replace the original clip</span>
@@ -198,7 +214,13 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
               <div className="ow-export-bar-fill" style={{ transform: `scaleX(${percent / 100})` }} />
             </div>
             <p className="ow-export-status" role="status">
-              {phase === "cancelling" ? "Cancelling…" : progress ? `${percent}%${eta ? ` · ${eta}` : ""}` : "Starting…"}
+              {phase === "cancelling"
+                ? "Cancelling…"
+                : !progress
+                  ? "Starting…"
+                  : percent >= 99
+                    ? "Finishing… checking the new file"
+                    : `${percent}%${eta ? ` · ${eta}` : ""}`}
             </p>
           </div>
         )}
@@ -209,14 +231,25 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
             <span>{error.message}</span>
           </div>
         )}
-        {note && (
-          <p className="ow-export-note" role="status">
-            {note}
-          </p>
+        {note && phase === "kept" ? (
+          <div className="ow-export-kept" role="alert">
+            <strong>Saved as a new clip</strong>
+            <span>{note}</span>
+          </div>
+        ) : (
+          note && (
+            <p className="ow-export-note" role="status">
+              {note}
+            </p>
+          )
         )}
 
         <div className="ow-editor-dialog-actions">
-          {running ? (
+          {phase === "kept" ? (
+            <button type="button" className="ow-button ow-button-primary" onClick={onLeave ?? onClose}>
+              Back to the clip
+            </button>
+          ) : running ? (
             <button type="button" className="ow-button" disabled={phase === "cancelling"} onClick={cancel}>
               Cancel export
             </button>

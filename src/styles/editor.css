@@ -918,3 +918,14 @@
   background: var(--ow-accent-soft);
   color: var(--ow-accent);
 }
+.ow-export-kept {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--ow-space-2) var(--ow-space-3);
+  border-radius: var(--ow-radius-sm);
+  border: 1px solid var(--ow-accent-line);
+  background: var(--ow-accent-soft);
+  font-size: var(--ow-fs-sm);
+  overflow-wrap: anywhere;
+}

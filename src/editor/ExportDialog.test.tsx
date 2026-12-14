@@ -165,7 +165,7 @@ describe("Export dialog", () => {
   });
 
   it("says plainly when another export is running", async () => {
-    vi.mocked(exportEdit).mockRejectedValue({ kind: "invalidInput", message: "Another export is still in progress." });
+    vi.mocked(exportEdit).mockRejectedValue({ kind: "invalidInput", message: "another export is still running" });
     const { dialog } = await openDialog();
     await userEvent.click(within(dialog).getByRole("button", { name: "Export" }));
     expect(await within(dialog).findByRole("alert")).toHaveTextContent("Another export is running");
@@ -205,6 +205,34 @@ describe("Export dialog", () => {
     await userEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Discard changes" }));
     expect(screen.getByText("/ 0:30.00")).toBeInTheDocument();
     expect(screen.queryByText("Draft restored")).not.toBeInTheDocument();
+  });
+
+  it("says Finishing near the end rather than sitting at 99%", async () => {
+    vi.mocked(exportEdit).mockReturnValue(new Promise(() => {}));
+    const { dialog } = await openDialog();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Export" }));
+    act(() => progress?.({ clipId: 7, fraction: 0.995, etaS: 0 }));
+    expect(within(dialog).getByRole("status")).toHaveTextContent("Finishing");
+  });
+
+  it("a replace that could not recycle the original: kept as a new clip, said as such, then leaves", async () => {
+    vi.mocked(exportEdit).mockRejectedValue({
+      kind: "io",
+      message: "The original could not be moved to the Recycle Bin; the edit was saved as a new clip: Run (edited 2).",
+    });
+    const onClose = vi.fn();
+    render(<Editor clip={clip} onClose={onClose} />);
+    await screen.findByRole("group", { name: "Playback" });
+    await userEvent.click(screen.getByRole("button", { name: "Export" }));
+    const dialog = screen.getByRole("dialog", { name: "Export the edit" });
+    await userEvent.click(within(dialog).getByRole("switch", { name: "Replace the original clip" }));
+    await userEvent.click(within(dialog).getByRole("button", { name: "Export and replace" }));
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert).toHaveTextContent("Saved as a new clip");
+    expect(alert).toHaveTextContent("the edit was saved as a new clip: Run (edited 2).");
+    expect(within(dialog).queryByRole("button", { name: "Export and replace" })).not.toBeInTheDocument();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Back to the clip" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
   });
 
   it("formats the time left", () => {

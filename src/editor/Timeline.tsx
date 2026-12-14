@@ -548,6 +548,8 @@ function TimelineMenu({
     });
     items.push({ label: "Delete keyframe", danger: true, onSelect: () => dispatch({ type: "deleteKeyframe", id: k.id }) });
   }
-  return <ContextMenu label={target.kind === "segment" ? "Segment" : "Zoom keyframe"} items={items} x={menu.x} y={menu.y} onClose={onClose} />;
+  // Every item gets the check column, so the labels line up.
+  const aligned = items.map((item) => (item.icon ? item : { ...item, icon: <span className="ow-tl-menu-check" /> }));
+  return <ContextMenu label={target.kind === "segment" ? "Segment" : "Zoom keyframe"} items={aligned} x={menu.x} y={menu.y} onClose={onClose} />;
 }
 

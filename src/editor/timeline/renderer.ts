@@ -86,6 +86,8 @@ export class TimelineRenderer {
 
   start(): void {
     this.stops.push(this.store.subscribe(() => this.onState()));
+    // Changes made before subscribing (the first fit happens in a layout effect) count too.
+    this.onState();
     this.stops.push(
       onVisibilityChange((visible) => {
         if (visible) this.invalidate();
@@ -170,6 +172,7 @@ export class TimelineRenderer {
 
   /** Draws now (after React rendered new items, so they are placed before paint). */
   flush(): void {
+    this.onState(); // never paint from an older snapshot than the store's
     if (isDocumentHidden()) return;
     this.paint(performance.now());
   }
@@ -177,6 +180,7 @@ export class TimelineRenderer {
   private onState(): void {
     const s = this.store.getState();
     const prev = this.last;
+    if (s === prev) return;
     this.last = s;
     const p = s.history.present;
     if (p.segments !== prev.history.present.segments) {

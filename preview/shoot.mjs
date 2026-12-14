@@ -50,6 +50,18 @@ for (const [name, args] of editorMedia) {
   spawnSync(ffmpeg, ["-hide_banner", "-loglevel", "error", "-y", ...args, file], { stdio: "inherit" });
 }
 
+// The editor's filmstrip: one tile every 0.5 s of the sample, 8 x 3 tiles of 160 x 90.
+const filmstrip = join(root, "preview", "public", "editor-filmstrip.jpg");
+if (!existsSync(filmstrip)) {
+  const ffmpeg = join(root, "src-tauri", "binaries", "ffmpeg-x86_64-pc-windows-msvc.exe");
+  spawnSync(
+    ffmpeg,
+    ["-hide_banner", "-loglevel", "error", "-y", "-i", join(root, "preview", "public", "editor-sample.webm"),
+      "-vf", "fps=2,scale=160:90,tile=8x3", "-frames:v", "1", "-q:v", "4", filmstrip],
+    { stdio: "inherit" },
+  );
+}
+
 // ---- scenes ----
 const S = { default: 1280, wide: 1920, narrow: 960 };
 const size = (w) => (w === 1920 ? [1920, 1080] : w === 960 ? [960, 600] : [1280, 800]);
@@ -160,6 +172,36 @@ editorScene("editor-loading-1280", "theme=bright&editor=loading", { actions: [wa
 editorScene("editor-error-1280", "theme=dark&editor=error", { actions: [wait(400)] });
 editorScene("editor-error-960", "theme=default&editor=error", { width: 960, actions: [wait(400)] });
 
+// Editor, part 2: timeline, inspector, zoom editing, export (prefix p2-). These run without
+// React's StrictMode (strict=0): its development double mount leaves the preview's <video>
+// without its source (EditorPreview's unmount release; reported to its owner).
+const p2 = (name, query, opts) => editorScene(name, `${query}&strict=0`, opts);
+const times = (n, a) => Array.from({ length: n }, () => a);
+const zoomIn = click('[aria-label="Zoom in"]');
+const exportOpen = click(".ow-editor-actions .ow-button-primary");
+const exportGo = click(".ow-export .ow-button-primary");
+for (const [w, theme] of [[1280, "bright"], [1920, "dark"]]) {
+  p2(`p2-timeline-fit-${theme}-${w}`, `theme=${theme}&draft=1`, { width: w, actions: [videoReady, ...seconds(3), wait(900)] });
+  p2(`p2-segment-selected-inspector-${theme}-${w}`, `theme=${theme}&draft=1`, { width: w, actions: [videoReady, click('[data-segment="s-b"]'), wait(900)] });
+  p2(`p2-keyframe-selected-preview-zoomed-${theme}-${w}`, `theme=${theme}&draft=1`, { width: w, actions: [videoReady, click('[data-tl-kf="k-2"]'), wait(1200)] });
+  p2(`p2-export-dialog-${theme}-${w}`, `theme=${theme}&draft=1`, { width: w, actions: [videoReady, exportOpen, wait(600)] });
+  p2(`p2-export-progress-${theme}-${w}`, `theme=${theme}&draft=1&export=progress`, { width: w, actions: [videoReady, exportOpen, wait(300), exportGo, wait(800)] });
+  p2(`p2-export-error-${theme}-${w}`, `theme=${theme}&draft=1&export=error`, { width: w, actions: [videoReady, exportOpen, wait(300), exportGo, wait(600)] });
+}
+p2("p2-timeline-zoom-mid-1280", "theme=bright&draft=1", { actions: [videoReady, ...seconds(4), ...times(2, zoomIn), wait(900)] });
+p2("p2-timeline-zoom-max-1280", "theme=bright&draft=1", { actions: [videoReady, ...seconds(4), ...times(9, zoomIn), wait(900)] });
+p2("p2-timeline-zoom-mid-dark-1920", "theme=dark&draft=1", { width: 1920, actions: [videoReady, ...seconds(2), ...times(2, zoomIn), wait(900)] });
+p2("p2-segments-speeds-default-1280", "theme=default&draft=1", { actions: [videoReady, ...seconds(6), wait(900)] });
+p2("p2-tracks-omitted-quiet-dark-1280", "theme=dark&draft=1&audio=quiet", { actions: [videoReady, wait(900)] });
+p2("p2-tracks-five-bright-1280", "theme=bright&tracks=5", { actions: [videoReady, wait(900)] });
+p2("p2-tracks-five-dark-1920", "theme=dark&tracks=5&draft=1", { width: 1920, actions: [videoReady, wait(900)] });
+p2("p2-export-replace-dark-1280", "theme=dark&draft=1", { actions: [videoReady, exportOpen, wait(300), click(".ow-export .ow-switch"), wait(500)] });
+p2("p2-export-busy-bright-1280", "theme=bright&draft=1&export=busy", { actions: [videoReady, exportOpen, wait(300), exportGo, wait(600)] });
+p2("p2-discard-confirm-dark-1280", "theme=dark&draft=1", { actions: [videoReady, click(".ow-editor-draft-discard"), wait(500)] });
+p2("p2-segment-menu-bright-1280", "theme=bright&draft=1", { actions: [videoReady, { do: "rightclick", selector: '[data-segment="s-c"]', fx: 0.4, fy: 0.5 }, wait(400)] });
+p2("p2-unchanged-default-960", "theme=default", { width: 960, actions: [videoReady, ...seconds(5), wait(900)] });
+p2("p2-draft-segment-960", "theme=dark&draft=1", { width: 960, actions: [videoReady, click('[data-segment="s-a"]'), wait(900)] });
+
 // ---- DevTools protocol ----
 class Cdp {
   constructor(url) {
@@ -223,6 +265,8 @@ async function run(cdp, a) {
       return sleep(a.ms);
     case "eval":
       return evalJs(cdp, a.js);
+    case "log":
+      return console.log(`  ${a.js} ->`, JSON.stringify(await evalJs(cdp, a.js)));
     case "hover": {
       const r = await rectOf(cdp, a.selector);
       return mouse(cdp, "mouseMoved", r.x + r.w * a.fx, r.y + r.h * 0.5);
