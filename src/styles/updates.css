@@ -179,6 +179,7 @@
   color: var(--ow-warn);
 }
 .ow-update-notes {
+  flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
   padding: var(--ow-space-2) var(--ow-space-3);
@@ -293,7 +294,8 @@
   flex-direction: column;
   gap: var(--ow-space-3);
   width: min(560px, 100%);
-  max-height: 100%;
+  /* The notes scroll; the title and the button always show. */
+  max-height: calc(100vh - 2 * var(--ow-space-6));
   padding: var(--ow-space-5);
   border-radius: var(--ow-radius-lg);
   border: 1px solid var(--ow-hairline-strong);
@@ -309,6 +311,7 @@
   font-weight: 650;
 }
 .ow-whats-new-body {
+  flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
   padding-right: var(--ow-space-2);

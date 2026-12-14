@@ -14,8 +14,7 @@ with a bundled copy of ffmpeg.
 
 ## Status
 
-**Pre-release, version 0.1.0.** The app is built, but it has not yet been used with a real
-game by anyone.
+**Version 1.0.0**, the first public release. See `CHANGELOG.md` and `docs/releases/`.
 
 What has been verified, all on one development machine (an NVIDIA RTX 3080 system on
 Windows 11):
@@ -39,7 +38,10 @@ What has **not** been verified:
   run on real hardware. An AMD test by a volunteer is planned after release.
 - Windows 10. The Windows 10 behaviour is built but untested.
 - The SmartScreen prompt, the About page and the tray menu were not looked at on screen.
-- Auto-update. No release repository exists yet, so update checks are switched off.
+- An update from one published release to the next on a real installation: there is no
+  second release yet. Discovery, download, signature check and the "What's new" dialog were
+  run against a local test server with the real signed 1.0.0 installer, stopping before the
+  install (see `docs/work-log.md`).
 
 ## Requirements
 
@@ -109,7 +111,8 @@ the buttons minimise, maximise or restore, and close). Closing hides the window 
 as before; **Quit** in the tray menu ends the app.
 
 - **The sidebar** on the left: **All clips**, one tile per game with its clip count (the
-  library only), and at the bottom **Library**, **Settings** and **About**. A game's tile
+  library only), and at the bottom **Library**, **Settings**, **About** and the **update
+  button** (see "Updates" below). A game's tile
   shows its artwork (the same pictures the theme uses), or its initials when it has none.
   Point at a tile for its name.
 - **The header** at the top shows the game being recorded, its artwork or logo, the
@@ -279,6 +282,29 @@ are removed when you leave the editor.
   be exported. While a clip is exported it cannot be renamed, deleted or have its mix
   changed.
 
+### Updates
+
+The round button with a down arrow at the bottom left of the window is the update button.
+
+- **Quiet by default.** Overworld looks for a new version about half a minute after it starts,
+  then every 6 hours while it runs (and when you open the window if the last look is older than
+  that). It only looks: nothing is downloaded or installed until you say so. You can press the
+  button any time to look at once; it then says "You're up to date — version X" or what went
+  wrong.
+- **When an update is out**, the button turns into the theme's accent colour with a dot and a
+  gentle pulse. Press it to see the new version, its release notes and its size, then choose
+  **Update now** or **Later**.
+- **Update now** downloads the new installer in the background (the button shows the
+  progress), checks its signature, closes Overworld, installs the new version without any setup
+  pages or administrator prompt, and starts Overworld again. Your settings, clips, library and
+  drafts are kept. Each update downloads the whole installer of the new version (about 50 MB);
+  there are no partial patches.
+- **Never during a game.** If a game is being recorded, a clip is being saved, an export is
+  running or the clips folder is being moved, the update waits ("Will install when recording
+  stops") and installs as soon as that is over. Pressing the button tries again at once.
+- **What's new.** After an update, a "What's new in X" window shows that version's notes once.
+  About has **What's new in this version** to read them again.
+
 ## Audio sources and tracks
 
 - **Game audio** is always recorded and cannot be removed. On Windows 11 this is the sound
@@ -376,12 +402,15 @@ with the defaults for that session. A file that can be read but is damaged is ke
   - `encoder.json`: which encoder worked, and whether in its quality mode or at a constant
     bitrate, so it is not tested again at every start;
   - `overworld.log` and `overworld.log.1`: the log;
+  - `whats-new.json`: the release notes of the version just installed by an update, and the
+    last version whose "What's new" you have seen;
   - `pending-repoints.json` and `move-in-progress.json`: present only if moving the clips
     folder was interrupted or partly failed. Overworld uses them to repair the library.
 - **Rolling recording:** `%TEMP%\overworld-buffer`. It holds about the clip length plus 5
   seconds of recording, and it is deleted when the game exits.
-- **The app itself:** `%LOCALAPPDATA%\Overworld`, including `ffmpeg.exe` and
-  `resources\FFMPEG-LICENSE.txt`.
+- **The app itself:** `%LOCALAPPDATA%\Overworld`, including `ffmpeg.exe`,
+  `resources\FFMPEG-LICENSE.txt`, `resources\THIRD-PARTY-NOTICES.txt` and
+  `resources\LICENSE.txt`.
 
 ### The log file
 
@@ -483,15 +512,18 @@ Overworld has no account and no telemetry. Your recordings stay on your disk. No
 suppression runs on your PC with a model built into the app. The microphone test plays your
 microphone straight back to you and keeps nothing.
 
-The app makes network requests for two things only:
+The app makes network requests for these things only:
 
 - **Game artwork, from Steam's servers.** For a Steam game, the artwork is requested by its
   Steam app id. For other games, the game's name is sent to Steam's public store search.
   For a game you added by hand, that name is the exe's file name.
-- **Update checks**, once an update address is configured (it is not yet). The check goes
-  to the project's GitHub releases, once, about 15 seconds after start-up. Overworld asks
-  before installing, and never installs while a game is being recorded: if a game is being
-  recorded when the download finishes, the update is postponed to the next app start.
+- **Update checks and updates, from GitHub.** A plain download of
+  `https://github.com/Iupin/overworld/releases/latest/download/latest.json` (about half a minute
+  after start-up, every 6 hours, and when you press the update button), and the installer it
+  names when you press **Update now**. Nothing about you, your PC or your settings is sent; the
+  only identification is the updater's generic client name.
+- **Release notes, from GitHub's API**, for "What's new" when the notes were not stored by an
+  update (for example after a manual install): one request for the running version's release.
 
 Artwork is cached, so a game's artwork is normally downloaded once.
 
@@ -592,6 +624,20 @@ sample failure card on the main monitor a few seconds after start (`OVERWORLD_DE
 also lets screenshots see the card, which is otherwise excluded from capture; with
 `OVERWORLD_DEBUG_NOTICE_HWND=<window handle>` a third sample goes to that window's monitor).
 
+### Testing updates without installing (debug builds only)
+
+Four switches exist only in debug builds (they are compiled out of release builds):
+
+- `OVERWORLD_UPDATE_ENDPOINT`: another `latest.json` address, e.g. `http://127.0.0.1:8765/latest.json`
+  from a local test server;
+- `OVERWORLD_UPDATE_DRY_RUN=1`: download and verify the update, but never run the installer;
+- `OVERWORLD_UPDATE_PRETEND_VERSION=0.9.0`: compare against this version instead of the app's,
+  so the current version's own signed installer can be offered as an update (the version in
+  `latest.json` must be the one the installer was signed for);
+- `OVERWORLD_RELEASES_API`: another address for the GitHub API used for "What's new".
+
+Use them with `OVERWORLD_DATA_DIR` and `OVERWORLD_NO_DETECTION=1`.
+
 ### The save sounds
 
 `src-tauri/sounds/saved.wav` and `failed.wav` are synthesised by `src-tauri/src/chime.rs`;
@@ -630,32 +676,24 @@ looks for installed games and sends nothing to Steam.
 
 ## Releasing (maintainers)
 
-The full list for the first public release is in `docs/release-checklist.md`. In short:
+The steps are in `docs/release-checklist.md`. In short: bump the version, write
+`docs/releases/v<version>.md`, build the signed installer with `npm run tauri build` (the
+updater key's path in `TAURI_SIGNING_PRIVATE_KEY`), run `scripts\make-release.ps1` to collect
+the installer, its `.sig` and `latest.json` in `release\v<version>\`, then create and publish
+the GitHub release `v<version>` with those three files as the latest release (not a draft, not
+a pre-release). Installed copies read
+`https://github.com/Iupin/overworld/releases/latest/download/latest.json`.
 
-1. **Updater endpoint.** There is one place to fill in: `plugins.updater.endpoints` in
-   `src-tauri/tauri.conf.json`. It is an empty list now, which switches update checks off
-   (the app logs one line, `update checks off: no update endpoint is configured`). Put the
-   release repository's manifest address there:
-   `https://github.com/<OWNER>/<REPO>/releases/latest/download/latest.json`. A placeholder
-   text that is not a URL would stop the app from starting, which is why the list is empty.
-2. **Updater key.** Update files are signed with the project's own updater key pair (made
-   with `tauri signer generate`; this is not a code-signing certificate). The public key is
-   `plugins.updater.pubkey` in `tauri.conf.json`. The private key is kept by the maintainer
-   outside the repository. Add it to the GitHub repository as the secret
-   `TAURI_SIGNING_PRIVATE_KEY`. The key has no password.
-3. **Tag.** Set the version in `src-tauri/tauri.conf.json` (the workflow checks that the tag
-   matches it), then push a tag `v<version>`, for example `v0.1.0`. The workflow
-   `.github/workflows/release.yml` has two jobs. The `build` job has read-only repository
-   access: it fetches ffmpeg, runs the Rust and interface tests, builds the installer, signs
-   the update file with the `TAURI_SIGNING_PRIVATE_KEY` secret, writes `latest.json`, and
-   uploads the files as a workflow artifact. The `release` job has write access and runs no
-   project code: it downloads that artifact and attaches the installer, its `.sig` and
-   `latest.json` to a **draft** release. Check the draft and publish it by hand.
+Update files are signed with the project's own updater key pair (made with
+`tauri signer generate`; this is not a code-signing certificate). The public key is
+`plugins.updater.pubkey` in `src-tauri/tauri.conf.json`; the private key is kept by the
+maintainer outside the repository.
 
-**The release workflow has not yet been run on GitHub**, because the repository does not
-exist yet. Expect to fix small problems on the first run.
+`.github/workflows/release.yml` can build a draft release on GitHub instead, but only when run
+by hand (it has never run and needs the `TAURI_SIGNING_PRIVATE_KEY` secret). Creating a release
+in the web UI does not start it.
 
-The installer is unsigned on purpose; no certificate steps exist in the workflow.
+The installer is unsigned on purpose; no certificate steps exist.
 
 ## Licences
 

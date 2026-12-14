@@ -1246,7 +1246,8 @@ certificate from the environment when present was dropped.
   `overworld-updater.key`, and is never committed. For releases it goes into the repository
   secret `TAURI_SIGNING_PRIVATE_KEY`. `requireSignedVersion` is on, so a replayed manifest cannot
   pair a new version number with an older signed installer.
-- **When.** One check, 15 s after start-up, in the background. It is skipped while a game is being
+- **When.** *Superseded on 2026-12-14 by "Updates: the update button, no silent installs" at the
+  end of this file; kept for the record.* One check, 15 s after start-up, in the background. It is skipped while a game is being
   recorded (`Buffering` or `Paused`; the gate is `updater::should_check_updates`). A failed recorder
   does not block it, since an update may be the fix. It asks "Install / Later" before installing,
   checks the recording state again after the answer, downloads the update, and checks once more
@@ -1255,7 +1256,8 @@ certificate from the environment when present was dropped.
   `update postponed: a game is being recorded`), the download is dropped, and the update is
   offered again at the next app start. Otherwise the watcher and recorder are stopped, the
   installer runs in passive mode, and the app restarts.
-- **Release workflow.** `.github/workflows/release.yml`, on a `v*` tag, has two jobs.
+- **Release workflow.** `.github/workflows/release.yml` has two jobs. *Since 2026-12-14 it runs
+  only by hand (`workflow_dispatch`), see the end of this file.*
   - `build` (Windows, read-only repository token): checks the tag matches the version in
     `tauri.conf.json`, fetches the pinned ffmpeg, runs `cargo test` and `npm test`, runs
     `tauri build` with the `TAURI_SIGNING_PRIVATE_KEY` secret (which signs the update file),
@@ -1277,6 +1279,9 @@ because updater artifacts are switched on; local builds without the key use `--n
 `latest.json` download URL works only once the draft is published.
 
 ### The update endpoint is an empty list until the repository exists
+
+*Superseded on 2026-12-14: the endpoint is now set to the repository's latest release (see
+"Updates: the update button, no silent installs" at the end of this file).*
 
 **Decision.** `plugins.updater.endpoints` in `src-tauri/tauri.conf.json` is `[]`. An empty list
 means "no update source": no check runs and nothing is reported as an error (one informational log
@@ -1920,3 +1925,112 @@ run found:
   are then the same mix).
 - **No modification time in the version:** `Clip` carries none (the shared types are frozen),
   so a rewrite that keeps both the size and the length would keep its URL. Left as noted.
+
+## Updates: the update button, no silent installs (2026-12-14)
+
+### Discover automatically, install only when asked
+
+**Decision (lead).** Automatic checks only discover a new version and light up the sidebar's
+update button. Nothing is downloaded or installed until the user presses **Update now** in the
+button's panel. The earlier flow asked with a native "Install / Later" dialog 15 s after start
+and then downloaded and installed; that dialog is gone.
+
+- **When.** The first automatic check runs 20–30 s after start-up on the async runtime (start-up
+  never waits for it), then every 6 hours ± 30 minutes while the app runs, and also when the
+  window is shown if the last check (automatic or manual) is 6 hours old or older
+  (`updater/schedule.rs`, tested with a fake clock). Checks run also while a game is recorded:
+  they are one small GET and change nothing.
+- **Failures.** A failed automatic check is only logged; the button keeps its state. A check
+  the user asked for shows "checking", then "You're up to date — version X" for 4 s or the error
+  in plain words with a retry.
+- **The gate.** The install never starts while a game is being recorded (`Buffering` or
+  `Paused`), a clip is being saved, an editor export runs, or (added) the clips folder is being
+  moved; the button then says e.g. "Will install when recording stops". The flow re-checks every
+  3 s and installs at the first safe moment; pressing the button tries at once. The gate is
+  checked right before the installer starts; the plugin's `on_before_exit` then stops the
+  microphone test, the watcher and any recording.
+- **Endpoint.** `https://github.com/Iupin/overworld/releases/latest/download/latest.json`
+  (`plugins.updater.endpoints`). `releases/latest` resolves to the newest release that is
+  published and neither a draft nor a pre-release. The repository is public, so the manifest and
+  the installer download anonymously.
+- **What is sent.** A plain GET. The plugin sends `User-Agent: tauri-plugin-updater/2.14.1` and
+  `Accept: application/json` (manifest) or `application/octet-stream` (installer); no headers of
+  our own, no version or machine data in the address (the endpoint has no `{{…}}` variables).
+  The release-notes fetch sends `User-Agent: Overworld-Updater` (GitHub's API refuses requests
+  without one) and `Accept: application/vnd.github+json`. No credentials.
+- **Size.** `latest.json` carries the installer's size in an extra `size` field of the
+  `windows-x86_64` entry, written by `scripts/make-release.ps1`; the plugin ignores unknown
+  fields, the panel shows it.
+- **Debug-only switches** (`#[cfg(debug_assertions)]`, absent from release builds):
+  `OVERWORLD_UPDATE_ENDPOINT` (another manifest address, e.g. a local server),
+  `OVERWORLD_UPDATE_DRY_RUN` (download and verify, never install),
+  `OVERWORLD_UPDATE_PRETEND_VERSION` (compare against another running version, so this
+  version's own signed installer can be offered; the signed version must match the manifest's,
+  since `requireSignedVersion` is on) and `OVERWORLD_RELEASES_API` (another GitHub API address
+  for release notes).
+
+**Why.** An unexpected restart costs the user whatever they were doing; a lit button costs
+nothing. The owner asked for incremental, in-app updates without surprises.
+
+### What an update actually downloads and runs
+
+Checked in the plugin's source (`tauri-plugin-updater` 2.14.1, `src/updater.rs` and
+`src/config.rs`) and the NSIS template inside the Tauri CLI 2.13.0 used here:
+
+- **It is the full installer, not a patch.** With `bundle.createUpdaterArtifacts: true` (not
+  `"v1Compatible"`), the build signs the NSIS installer itself and writes
+  `Overworld_<version>_x64-setup.exe.sig` beside it; there is no `.nsis.zip` and no delta format.
+  The plugin downloads that whole file (50,951,338 bytes, about 49 MiB, for 1.0.0; most of it ffmpeg), keeps it in
+  memory, and verifies it with minisign against `plugins.updater.pubkey`, including the version
+  in the signature's trusted comment (`requireSignedVersion`). The plugin offers no smaller
+  artifact for Windows; a hand-made patch system was ruled out by the lead.
+- **Install.** It writes the installer to a temporary folder and starts it with
+  `/P /UPDATE /R /ARGS <the app's own arguments>` (install mode `passive`), then exits the app.
+  `/P` shows only a progress window, no wizard pages or questions, and closes the running app
+  without asking. `/UPDATE` installs over the existing version without uninstalling it first and
+  never runs the "delete app data" step, so `%LOCALAPPDATA%\app.overworld.clipper` (settings,
+  library, drafts) and the clips are untouched. `installMode: currentUser` means
+  `RequestExecutionLevel user`: no administrator prompt. `/R` starts the new version when the
+  install ends. The installer is not downloaded through a browser, so it carries no
+  "downloaded from the internet" mark; SmartScreen is not expected to prompt during an update
+  (not seen on a real machine yet).
+- **Back in the window.** The restart reuses the old arguments, so an app that was started
+  minimised by autostart would come back hidden in the tray; when "What's new" notes for the
+  new version are waiting, the window is shown anyway.
+
+### "What's new" once per version
+
+**Decision.** Right before the installer starts, the target version and its notes (the
+manifest's `notes`, i.e. `docs/releases/v<version>.md`) are stored in `whats-new.json` in the data
+folder, so the new version shows them after the restart even offline. If the install does not
+start, the previous record is put back. At start-up, once setup is complete and the shell shows:
+stored notes for the running version that is newer than the acknowledged one show in a dialog;
+without stored notes (a manual install or a first install) the body of the GitHub release
+`v<version>` is fetched from `https://api.github.com/repos/Iupin/overworld/releases/tags/v<version>`
+(anonymous, 8 s timeout); a failure shows nothing and is retried at the next start, three
+starts at most. Closing the dialog records the version as acknowledged (temporary file, then
+rename; it never moves back). Nothing shows before setup is complete. About shows the running
+version's notes on demand (stored, else fetched).
+
+**Markdown.** Notes are rendered by a small subset parser (`src/lib/markdown.tsx`): headings,
+bullet and numbered lists, paragraphs, fenced code, bold, italic, inline code, and links. It
+builds React elements from text; there is no HTML path at all, so raw HTML shows as text. Links
+must be absolute http(s) and open in the default browser through the shell plugin.
+
+**Cost.** A first install shows "What's new in 1.0.0" right after setup (the release body),
+once.
+
+### Release 1.0.0 and the release workflow
+
+- Version 1.0.0 in `tauri.conf.json`, `Cargo.toml`/`Cargo.lock` and `package.json`/lockfile.
+- `scripts/make-release.ps1` collects the installer, its `.sig` and a generated `latest.json`
+  into `release/v<version>/` (git-ignored), checks the signature's trusted comment names this
+  file and version, validates the JSON, and prints the files with their SHA-256. It never touches
+  the private key. The installer name `Overworld_<version>_x64-setup.exe` has only characters
+  GitHub keeps in asset names, so the `url` in `latest.json` is the uploaded asset's name.
+- `.github/workflows/release.yml` now runs only by hand (`workflow_dispatch` with a `tag` input).
+  The owner creates releases in the web UI, which creates the tag; with a tag trigger that would
+  start a second build (and, without the signing secret, a failing one).
+- The app's code is MIT-licensed (owner's decision); `LICENSE` is installed as
+  `resources\LICENSE.txt` and shown in About.
+

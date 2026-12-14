@@ -737,3 +737,34 @@ gain).
 - **M-9:** no mtime on `Clip`; noted. Owner row E7 added; README notes drives without a Recycle Bin.
 - The app was not launched in this round (the owner may be playing); everything was checked by
   unit tests and the bundled ffmpeg on synthetic clips.
+
+## 2026-12-14 — Updates and release 1.0.0 (on `shell`)
+
+- **Update button** at the bottom of the sidebar (`src/components/UpdateButton.tsx`, view model
+  `src/lib/updateView.ts`): idle, checking, up to date, available (accent, dot, pulse that stops
+  under reduced motion and in a hidden window), downloading (ring and bar), waiting, installing,
+  error. The panel shows version, date, size and the notes (safe Markdown subset,
+  `src/lib/markdown.tsx`, no raw HTML).
+- **Rust** (`src-tauri/src/updater/`): `machine.rs` (states, semver compare), `flow.rs` (check,
+  download, gate, install over a `Port` trait, tested with a scripted fake), `schedule.rs`
+  (20–30 s after start, every 6 h ± 30 min, on show when overdue; fake-clock tests),
+  `whats_new.rs` (record in `whats-new.json`, written atomically; shown once per version; fetched
+  from the releases API up to 3 launches when not stored). Automatic checks only discover.
+- **Gate:** recording, saving, exporting, moving the clips folder; the update waits and polls
+  every 3 s. Before the installer runs the microphone and engine are shut down.
+- **What an update downloads:** the whole signed NSIS installer (50,951,338 bytes for 1.0.0),
+  verified with minisign against the public key, run with `/P /UPDATE /R` (passive, per-user, no
+  admin, data kept, relaunch). No delta.
+- **Release 1.0.0:** version bumped, endpoint set, `CHANGELOG.md`, `docs/releases/v1.0.0.md`,
+  `scripts/make-release.ps1`, workflow manual-only, MIT licence. The signed installer was built
+  and collected in `release/v1.0.0/` (git-ignored); the ignored test
+  `release_files_verify_with_our_public_key` passed on it. Nothing was installed, published or
+  pushed.
+- **Local e2e** (debug build, `OVERWORLD_UPDATE_*` debug switches, a 127.0.0.1 server serving
+  the real installer): automatic check found 1.0.0, panel and notes, download progress, signature
+  verified, dry run stopped before the install; tampered file refused; up-to-date and failed
+  checks; What's new once; About's What's new fetched from the local API. Requests carried only
+  `accept`, `user-agent` and `host`. Screenshots in the SDD folder `update-shots/`.
+- Fixed during the run: the What's new dialog grew past the window on a tall notes text; it now
+  scrolls the notes and keeps "Got it" visible.
+
