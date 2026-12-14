@@ -3117,8 +3117,8 @@ clip's mix is brought to −23 LUFS integrated with one gain, in the background 
     finds the next box where the index ends, past the first chunk the index points at, or no
     valid box at all. Cost: 2 ms (120 s clip), 8 ms (10 min, 1 MB index).
   - *The media's ends.* The first 300 packets (5 s of 60 fps video, 6.4 s of AAC; counted, not
-    timed, so no timestamp decides the cut) and the last 5 s (`-seek_timestamp 1 -ss`, the
-    same absolute time in both files) of every stream the write copies — the video and the
+    timed, so no timestamp decides the cut) and the last 5 s (`-ss`, relative to each file's
+    own start; see "Final fix round 2", F2) of every stream the write copies — the video and the
     separate tracks — are hashed by stream copy (`-f streamhash`, MD5, nothing decoded) in the
     original and in the result and must be equal. An index written over the start of the
     media changes the first packets (the video's first key frame comes first in the file);
@@ -3171,6 +3171,38 @@ clip's mix is brought to −23 LUFS integrated with one gain, in the background 
 - **N7 (skipped).** The normalising phase's bar keeps three steps (measured, written, done):
   the phase takes about 2–3 s for a 2-minute edit; parsing FFmpeg's `-progress` would add a
   second output channel to every run for a bar that moves for seconds.
+
+### Final fix round 2 (2026-12-14, re-review F1–F4)
+
+- **F1, the ends check reads both known `streamhash` line shapes, and `streamhash` is
+  required.** Kept `streamhash` (one run per region and file for all copied streams) rather
+  than `-f hash`/`-f md5` per stream (one run per stream: up to four times the runs) or
+  `framecrc` (CRC-32 per packet, weaker, and its line shape changed too). Each line is keyed on
+  the stream index and the MD5: `<index>, <size>, <hex>` (n9.1, `#version: 2`) and
+  `<index>,<type>,MD5=<hex>` (earlier releases); the size is not compared (the MD5 covers the
+  bytes). `streamhash` is now in the FFmpeg capability check's required muxers, so a user's own
+  FFmpeg without it is refused up front, with the other missing components, instead of failing
+  every normalisation later. Only n9.1's shape was run here; the older shape is from FFmpeg's
+  documentation and is pinned by a unit test.
+- **F2.** The end window is sought with a plain `-ss` (relative to each file's start). The write
+  (no `-copyts`) moves the copied streams by minus the original's start time, so an absolute
+  time named other key frames in the two files when the original did not start at 0 (an import
+  from another muxer). Real-FFmpeg test with clips starting at 2.48 s, recorder-shaped and
+  single-track: the good result passes, a damaged end still fails (the absolute seek failed the
+  good result).
+- **F3.** The Player's wait acts only while that Player is still open and showing that clip
+  (`mountedRef` and the shown clip's id): a wait that ends after the Player was closed, or
+  replaced by another clip's, does nothing, so the backend's open clip stays what the Library
+  set (none, or the other clip).
+- **F4.** A refused or impossible comparison carries the last three lines FFmpeg printed besides
+  the hashes (with the exit status when the run failed), in the `[normalise-check]` reason the
+  job logs with the clip's id. The paths of the original and the result are replaced by
+  `<original>` and `<result>`.
+- **Not done: the Player's "Not normalised" for about 110 ms after a done event.** The
+  `clip-loudness` event carries no loudness, so the line has nothing to show until the library
+  reloads the clip; fixing it needs either a shared type change (frozen) or holding the
+  "Normalising…" state until the new clip arrives (an effect plus a fallback, not a one-line
+  ordering change).
 
 ## The in-game card over full-screen games (2026-12-14)
 
