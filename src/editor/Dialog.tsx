@@ -26,7 +26,16 @@ export function Dialog({ labelledBy, describedBy, onEscape, role = "dialog", cla
     const el = box.current;
     const first = el?.querySelector<HTMLElement>("[data-autofocus]") ?? el?.querySelector<HTMLElement>(FOCUSABLE);
     (first ?? el)?.focus();
+    // Focus that fell out (its button went away or got disabled) comes back in on Tab.
+    const onTab = (e: globalThis.KeyboardEvent) => {
+      const box_ = box.current;
+      if (e.key !== "Tab" || !box_ || box_.contains(document.activeElement)) return;
+      e.preventDefault();
+      (box_.querySelector<HTMLElement>(FOCUSABLE) ?? box_).focus();
+    };
+    document.addEventListener("keydown", onTab, true);
     return () => {
+      document.removeEventListener("keydown", onTab, true);
       if (before && before.isConnected) before.focus();
     };
   }, []);

@@ -324,7 +324,10 @@ function Workspace({
           store={store}
           beforeExport={beforeExport}
           onClose={() => setDialog(null)}
-          onExported={(result, how) => onExported?.(result, how)}
+          onExported={(result, how) => {
+            setDialog(null);
+            onExported?.(result, how);
+          }}
           onKeptAsNew={onKeptAsNew}
         />
       )}

@@ -251,6 +251,62 @@ describe("Export dialog", () => {
     expect(discardEditorDraft).toHaveBeenCalledWith(7);
   });
 
+  it("Cancel while the export is still starting stops it before the render (nothing is released or replaced)", async () => {
+    let subscribed!: (stop: () => void) => void;
+    vi.mocked(onEditorExportProgress).mockReturnValue(new Promise((r) => (subscribed = r)));
+    vi.mocked(exportEdit).mockResolvedValue({ ...clip, id: 8 });
+    const { dialog, onExported } = await openDialog();
+    await userEvent.click(within(dialog).getByRole("switch", { name: "Replace the original clip" }));
+    await userEvent.click(within(dialog).getByRole("button", { name: "Export and replace" }));
+    expect(within(dialog).getByRole("status")).toHaveTextContent("Starting");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Cancel export" }));
+    await act(async () => subscribed(() => {}));
+    expect(exportEdit).not.toHaveBeenCalled();
+    expect(onExported).not.toHaveBeenCalled();
+    expect(within(dialog).getByRole("status")).toHaveTextContent("Export cancelled. Nothing was changed.");
+    expect(document.querySelector("video")?.getAttribute("src")).toContain("asset.localhost"); // never released
+    // back to the form, focus on the Export button
+    expect(within(dialog).getByRole("button", { name: "Export and replace" })).toHaveFocus();
+  });
+
+  it("a double-click on Export starts one export and cannot cancel it", async () => {
+    vi.mocked(exportEdit).mockReturnValue(new Promise(() => {}));
+    const { dialog } = await openDialog();
+    const exportButton = within(dialog).getByRole("button", { name: "Export" });
+    await userEvent.dblClick(exportButton);
+    fireEvent.submit(nameField(dialog).closest("form")!);
+    expect(exportEdit).toHaveBeenCalledTimes(1);
+    expect(cancelEditorExport).not.toHaveBeenCalled();
+    // where Export was there is now a disabled "Exporting…"
+    expect(within(dialog).getByRole("button", { name: "Exporting…" })).toBeDisabled();
+  });
+
+  it("gives Cancel export the focus when the export starts", async () => {
+    vi.mocked(exportEdit).mockReturnValue(new Promise(() => {}));
+    const { dialog } = await openDialog();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Export" }));
+    expect(within(dialog).getByRole("button", { name: "Cancel export" })).toHaveFocus();
+  });
+
+  it("keeps focus in the dialog during the export (Tab from outside comes back in)", async () => {
+    vi.mocked(exportEdit).mockReturnValue(new Promise(() => {}));
+    const { dialog } = await openDialog();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Export" }));
+    act(() => (document.activeElement as HTMLElement | null)?.blur());
+    await userEvent.tab();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+  });
+
+  it("closes itself after a success when no owner takes the result", async () => {
+    vi.mocked(exportEdit).mockResolvedValue({ ...clip, id: 8 });
+    render(<Editor clip={clip} onClose={() => {}} />);
+    await screen.findByRole("group", { name: "Playback" });
+    await userEvent.click(screen.getByRole("button", { name: "Export" }));
+    const dialog = screen.getByRole("dialog", { name: "Export the edit" });
+    await userEvent.click(within(dialog).getByRole("button", { name: "Export" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Export the edit" })).not.toBeInTheDocument());
+  });
+
   it("formats the time left", () => {
     expect(formatEta(null)).toBeNull();
     expect(formatEta(0.4)).toBe("almost done");

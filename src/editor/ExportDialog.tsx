@@ -65,8 +65,14 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
   const [progress, setProgress] = useState<{ fraction: number; etaS: number | null } | null>(null);
   const [invalid, setInvalid] = useState(false);
   const cancelled = useRef(false);
+  /** An export is under way (from the click to its end): a second start is ignored. */
+  const starting = useRef(false);
   const mounted = useRef(true);
   const nameRef = useRef<HTMLInputElement>(null);
+  const submitRef = useRef<HTMLButtonElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  const keptRef = useRef<HTMLButtonElement>(null);
+  const wasRunning = useRef(false);
   useEffect(
     () => () => {
       mounted.current = false;
@@ -86,12 +92,14 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
 
   async function start(e?: FormEvent) {
     e?.preventDefault();
+    if (starting.current) return;
     const trimmed = name.trim();
     if (!trimmed) {
       setInvalid(true);
       nameRef.current?.focus();
       return;
     }
+    starting.current = true;
     setInvalid(false);
     setError(null);
     setNote(null);
@@ -99,18 +107,33 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
     setPhase("running");
     cancelled.current = false;
     let unlisten: (() => void) | null = null;
+    let released = false;
+    // Cancel pressed before the render started: stop here (the backend has nothing to cancel yet).
+    const stopIfCancelled = () => {
+      if (!cancelled.current) return false;
+      if (mounted.current) {
+        setNote("Export cancelled. Nothing was changed.");
+        setPhase("form");
+      }
+      return true;
+    };
     try {
       unlisten = await onEditorExportProgress((p) => {
         if (p.clipId === clip.id && mounted.current) setProgress({ fraction: p.fraction, etaS: p.etaS });
       }).catch(() => null);
+      if (!mounted.current || stopIfCancelled()) return;
       await beforeExport?.();
+      if (!mounted.current || stopIfCancelled()) return;
       // Replacing: the preview lets go of the original so it can go to the Recycle Bin.
-      if (replace) releasePreviewSource(store);
+      if (replace) {
+        releasePreviewSource(store);
+        released = true;
+      }
       const result = await exportEdit(selectProject(store.getState()), trimmed, replace);
       if (!mounted.current) return;
       onExported(result, { replaced: replace });
     } catch (err) {
-      if (replace) restorePreviewSource(store);
+      if (released) restorePreviewSource(store);
       if (!mounted.current) return;
       if (isKeptAsNew(err, replace)) {
         setNote(errorMessage(err));
@@ -124,8 +147,17 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
       setPhase("form");
     } finally {
       unlisten?.();
+      starting.current = false;
     }
   }
+
+  // Focus never falls out of the dialog: Cancel export while running, then back to Export.
+  useEffect(() => {
+    if (phase === "running") cancelRef.current?.focus();
+    else if (phase === "kept") keptRef.current?.focus();
+    else if (phase === "form" && wasRunning.current) submitRef.current?.focus();
+    if (phase === "running" || phase === "cancelling") wasRunning.current = true;
+  }, [phase]);
 
   function cancel() {
     cancelled.current = true;
@@ -250,19 +282,26 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
 
         <div className="ow-editor-dialog-actions">
           {phase === "kept" ? (
-            <button type="button" className="ow-button ow-button-primary" onClick={leaveKept}>
+            <button ref={keptRef} type="button" className="ow-button ow-button-primary" onClick={leaveKept}>
               Back to the clip
             </button>
           ) : running ? (
-            <button type="button" className="ow-button" disabled={phase === "cancelling"} onClick={cancel}>
-              Cancel export
-            </button>
+            // Cancel export takes Cancel's place; where Export was there is a disabled button, so
+            // the second click of a double-click on Export lands on nothing.
+            <>
+              <button ref={cancelRef} type="button" className="ow-button" disabled={phase === "cancelling"} onClick={cancel}>
+                Cancel export
+              </button>
+              <button type="button" className="ow-button ow-button-primary" disabled>
+                Exporting…
+              </button>
+            </>
           ) : (
             <>
               <button type="button" className="ow-button" onClick={onClose}>
                 Cancel
               </button>
-              <button type="submit" className="ow-button ow-button-primary" disabled={!name.trim()}>
+              <button ref={submitRef} type="submit" className="ow-button ow-button-primary" disabled={!name.trim()}>
                 {replace ? "Export and replace" : "Export"}
               </button>
             </>
