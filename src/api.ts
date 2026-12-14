@@ -10,6 +10,9 @@ import type {
   Clip,
   ClipSaveFailed,
   GameCount,
+  ImportPreview,
+  ImportProgress,
+  ImportSummary,
   MicLevel,
   MicTestEnded,
   Monitor,
@@ -96,6 +99,26 @@ export const deleteClip = (id: number) => invoke<void>("delete_clip", { id });
 export const revealClip = (id: number) => invoke<void>("reveal_clip", { id });
 
 export const rescanLibrary = () => invoke<Clip[]>("rescan_library");
+
+// ---- Import from Medal ----
+
+/** Medal's clips folder from Medal's own settings; null when Medal is not found. */
+export const medalDetect = () => invoke<string | null>("medal_detect");
+
+/** What importing `folder` would do. Rejects with "[import-folder] ..." for a folder that cannot be used. */
+export const medalImportPreview = (folder: string) => invoke<ImportPreview>("medal_import_preview", { folder });
+
+/** Imports `folder`'s new clips; resolves when it ends (also when cancelled). Progress through
+ *  `onMedalImportProgress`. Rejects with "[import-space] ..." or "[import-busy] ..." when refused. */
+export const medalImportStart = (folder: string) => invoke<ImportSummary>("medal_import_start", { folder });
+
+/** Stops a running import; nothing of the clip being copied is left. */
+export const medalImportCancel = () => invoke<void>("medal_import_cancel");
+
+export const MEDAL_IMPORT_PROGRESS = "medal-import-progress";
+
+export const onMedalImportProgress = (handler: (progress: ImportProgress) => void) =>
+  listen<ImportProgress>(MEDAL_IMPORT_PROGRESS, (e) => handler(e.payload));
 
 export const getAbout = () => invoke<About>("get_about");
 

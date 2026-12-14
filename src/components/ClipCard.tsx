@@ -129,9 +129,11 @@ export default function ClipCard({ clip, allTags, onOpen, onEdit, onChanged, onD
     card.current?.querySelector<HTMLInputElement>(".ow-tag-input")?.focus();
   }
 
+  // A clip imported from Medal cannot be opened in the Editor (the backend refuses it too).
+  const imported = clip.origin === "medal";
   const menuItems: MenuItem[] = [
     { label: "Play", onSelect: open, icon: <PlayIcon size={15} /> },
-    ...(onEdit
+    ...(onEdit && !imported
       ? [
           {
             label: "Edit",
@@ -271,6 +273,7 @@ export default function ClipCard({ clip, allTags, onOpen, onEdit, onChanged, onD
               {formatDate(date)}
             </time>
           </span>
+          {imported && <span className="ow-origin-mark">Imported from Medal</span>}
         </div>
         <div className="ow-card-foot">
           <TagEditor

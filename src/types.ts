@@ -169,6 +169,62 @@ export interface Clip {
   thumbnailPath: string | null;
   tags: string[];
   tracks: ClipTrack[];
+  /** Where a clip Overworld did not record came from; absent for Overworld's own clips. An
+   *  imported clip keeps quick trim but has no audio-track switches and no Editor. */
+  origin?: ClipOrigin | null;
+}
+
+export type ClipOrigin = "medal";
+
+/** A clip file an import leaves out or could not bring in, and why (for the user). */
+export interface ImportIssue {
+  file: string;
+  reason: string;
+}
+
+/** What importing a Medal folder would do (`medalImportPreview`). */
+export interface ImportPreview {
+  folder: string;
+  /** Whether Medal's clip list was read (else the folders alone were scanned). */
+  indexFound: boolean;
+  /** Clip files found on this PC. */
+  clips: number;
+  /** Of those, the ones an import would copy. */
+  newClips: number;
+  /** Games the new clips belong to. */
+  games: number;
+  totalBytes: number;
+  /** Free space in the clips folder's drive; null when unknown. */
+  freeBytes: number | null;
+  /** Free space the import needs (the new clips plus a margin); 0 when nothing is new. */
+  neededBytes: number;
+  alreadyImported: number;
+  /** Clips Medal lists that are only in Medal's cloud (not on this PC). */
+  cloudOnly: number;
+  skipped: ImportIssue[];
+}
+
+/** Payload of the `medal-import-progress` event. */
+export interface ImportProgress {
+  /** Clips finished (imported, skipped or failed). */
+  done: number;
+  total: number;
+  bytesDone: number;
+  bytesTotal: number;
+}
+
+/** How an import ended (`medalImportStart`). */
+export interface ImportSummary {
+  imported: number;
+  /** Clip files found on this PC. */
+  total: number;
+  alreadyImported: number;
+  skipped: ImportIssue[];
+  failed: ImportIssue[];
+  cloudOnly: number;
+  cancelled: boolean;
+  /** Clips not reached because of the cancel. */
+  notStarted: number;
 }
 
 export interface GameCount {

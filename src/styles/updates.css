@@ -413,3 +413,38 @@
   font-size: var(--ow-fs-2xs);
   text-align: center;
 }
+
+/* "Import from Medal" (the What's new dialog's frame). */
+.ow-medal-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ow-space-2);
+  font-size: var(--ow-fs-sm);
+}
+.ow-medal-body p {
+  margin: 0;
+}
+.ow-medal-folder {
+  flex: 1;
+  min-width: 0;
+}
+.ow-medal-headline {
+  margin: 0;
+  font-size: var(--ow-fs-md);
+  font-weight: 650;
+}
+.ow-medal-cloud {
+  padding: var(--ow-space-2) var(--ow-space-3);
+  border-radius: var(--ow-radius-sm);
+  border: 1px solid var(--ow-hairline-strong);
+  background: var(--ow-field);
+}
+.ow-medal-issues {
+  margin: 0;
+  padding-left: 1.3em;
+  max-height: 10em;
+  overflow-y: auto;
+}
+.ow-medal-issues .ow-path {
+  word-break: break-all;
+}

@@ -892,3 +892,22 @@ describe("Player", () => {
     });
   });
 });
+
+describe("Player for a clip imported from Medal", () => {
+  const imported: Clip = { ...clip, origin: "medal" };
+
+  it("shows the mark and hides the audio switches and Edit; quick trim stays", () => {
+    render(<Harness initial={imported} />);
+    expect(screen.getByText("Imported from Medal")).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Audio in this clip" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Show in folder" })).toBeInTheDocument();
+  });
+
+  it("an Overworld clip has no mark and keeps Edit", () => {
+    render(<Harness />);
+    expect(screen.queryByText("Imported from Medal")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Edit" })).toBeInTheDocument();
+  });
+});

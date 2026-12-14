@@ -202,3 +202,28 @@ describe("ClipCard hover preview", () => {
     expect(previewIn("Boss run")).toBeNull();
   });
 });
+
+describe("ClipCard for a clip imported from Medal", () => {
+  const menuFor = (c: Clip, onEdit?: () => void) => {
+    render(<ClipCard clip={c} allTags={[]} onOpen={() => {}} onEdit={onEdit} onChanged={() => {}} onDeleted={() => {}} />);
+    fireEvent.contextMenu(screen.getByRole("article", { name: c.name }));
+    return screen.getByRole("menu");
+  };
+
+  it("carries the Imported from Medal mark", () => {
+    render(<ClipCard clip={{ ...clip(5, "Old run"), origin: "medal" }} allTags={[]} onOpen={() => {}} onChanged={() => {}} onDeleted={() => {}} />);
+    expect(within(screen.getByRole("article", { name: "Old run" })).getByText("Imported from Medal")).toBeInTheDocument();
+  });
+
+  it("has no Edit item, while an Overworld clip has one", () => {
+    const imported = menuFor({ ...clip(5, "Old run"), origin: "medal" }, () => {});
+    expect(within(imported).queryByRole("menuitem", { name: "Edit" })).not.toBeInTheDocument();
+    expect(within(imported).getByRole("menuitem", { name: "Rename" })).toBeInTheDocument();
+  });
+
+  it("an Overworld clip has no mark and keeps Edit", () => {
+    const own = menuFor(clip(6, "New run"), () => {});
+    expect(within(own).getByRole("menuitem", { name: "Edit" })).toBeInTheDocument();
+    expect(screen.queryByText("Imported from Medal")).not.toBeInTheDocument();
+  });
+});

@@ -24,6 +24,7 @@ import {
 import { HotkeyInput } from "../components/HotkeyInput";
 import { useHotkeyStatus } from "../lib/hotkeyStatus";
 import MicTest from "../components/MicTest";
+import MedalImport from "../components/MedalImport";
 import {
   CloseIcon,
   DriveIcon,
@@ -831,11 +832,41 @@ export default function Settings({ settings, onChange, initialSection = "recordi
                 </div>
               )}
             </div>
+            <MedalImportSetting disabled={!settings.clipsDir || pendingDir !== null} />
           </div>
         )}
 
         {section === "about" && <About embedded />}
       </div>
+    </div>
+  );
+}
+
+/** "Import from Medal…": copies Medal's clips into the library (see `MedalImport`). */
+function MedalImportSetting({ disabled }: { disabled: boolean }) {
+  const [showing, setShowing] = useState(false);
+  return (
+    <div className="ow-setting-block ow-field">
+      <div className="ow-setting-text">
+        <span className="ow-setting-label" id="settings-medal-label">
+          Clips from Medal
+        </span>
+        <p className="ow-setting-desc">
+          Copies the clips Medal saved on this PC into your library. Medal's own files are left as they are.
+        </p>
+      </div>
+      <div className="ow-row">
+        <button
+          type="button"
+          className="ow-button"
+          onClick={() => setShowing(true)}
+          disabled={disabled}
+          aria-describedby="settings-medal-label"
+        >
+          Import from Medal…
+        </button>
+      </div>
+      {showing && <MedalImport onClose={() => setShowing(false)} />}
     </div>
   );
 }

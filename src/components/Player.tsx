@@ -360,6 +360,8 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
   }
 
   const date = new Date(clip.createdAt * 1000);
+  // A clip imported from Medal: no audio-track switches and no Editor (the backend refuses both).
+  const imported = clip.origin === "medal";
 
   return (
     <div
@@ -394,6 +396,7 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
           <h2 className="ow-player-title">{clip.name}</h2>
           <span className="ow-player-sub">
             {clip.gameName} · {dateFormat.format(date)}
+            {imported && <span className="ow-origin-mark">Imported from Medal</span>}
           </span>
         </div>
       </div>
@@ -463,7 +466,7 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
         </div>
 
         <aside className="ow-player-side" aria-label="Clip details">
-          {clip.tracks.length > 0 && (
+          {clip.tracks.length > 0 && !imported && (
             <fieldset className="ow-panel" aria-busy={mixBusy || trimming}>
               <legend className="ow-panel-title ow-sr-only">Audio in this clip</legend>
               <span className="ow-panel-title" aria-hidden="true">
@@ -542,7 +545,7 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
               </div>
             ) : (
               <div className="ow-player-actions">
-                {onEdit && (
+                {onEdit && !imported && (
                   <button type="button" className="ow-button" onClick={onEdit} disabled={locked}>
                     <ScissorsIcon size={16} />
                     Edit

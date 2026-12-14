@@ -334,3 +334,19 @@
 .ow-card .ow-error {
   margin-top: 4px;
 }
+
+/* "Imported from Medal" on a card and in the player's heading. */
+.ow-origin-mark {
+  flex: none;
+  margin-left: auto;
+  padding: 0 6px;
+  border-radius: var(--ow-radius-pill);
+  border: 1px solid var(--ow-hairline-strong);
+  color: var(--ow-text-muted);
+  font-size: var(--ow-fs-xs);
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.ow-player-sub .ow-origin-mark {
+  margin-left: var(--ow-space-2);
+}
