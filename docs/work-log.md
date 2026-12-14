@@ -752,7 +752,8 @@ gain).
   from the releases API up to 3 launches when not stored). Automatic checks only discover.
 - **Gate:** recording, saving, exporting, moving the clips folder; the update waits and polls
   every 3 s. Before the installer runs the microphone and engine are shut down.
-- **What an update downloads:** the whole signed NSIS installer (50,982,705 bytes for 1.0.0),
+- **What an update downloads:** the whole signed NSIS installer (7,011,298 bytes for 1.0.0;
+  50,982,705 before FFmpeg left the installer),
   verified with minisign against the public key, run with `/P /UPDATE /R` (passive, per-user, no
   admin, data kept, relaunch). No delta.
 - **Release 1.0.0:** version bumped, endpoint set, `CHANGELOG.md`, `docs/releases/v1.0.0.md`,
@@ -768,3 +769,35 @@ gain).
 - Fixed during the run: the What's new dialog grew past the window on a tall notes text; it now
   scrolls the notes and keeps "Got it" visible.
 
+## 2026-12-14 — FFmpeg downloaded on first start; update review fixes; 1.0.0 rebuilt (on `shell`)
+
+- **FFmpeg is no longer shipped** (`src-tauri/src/ffmpeg/`, `src/lib/ffmpeg.ts`,
+  `src/components/Ffmpeg.tsx`). Setup step 1 downloads it from its publisher (FFmpeg-Builds):
+  the pinned asset `autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-9.1.zip`
+  (178,485,182 bytes, zip SHA-256 `b6542fbb…72536`, `bin/ffmpeg.exe` SHA-256
+  `4924d3c5…8f6722`). Fallback only on 404/410: the publisher's `latest` n9.1 LGPL asset,
+  checked against its `checksums.sha256`, shown as an untested build. Only GitHub hosts, a
+  generic user agent, resume with `Range`, a 45 s stall limit, cancel, a zip-path check, then a
+  capability check (encoders, decoders, muxers, demuxers, filters) before the file is used.
+  The user may pick their own `ffmpeg.exe` instead (Settings > Recording).
+- **Without FFmpeg** games are detected but nothing records; a banner, "Thumbnail needs FFmpeg"
+  and "Editing needs FFmpeg" show; when it arrives, thumbnails and durations are backfilled and
+  the editor opens by itself. An existing install without FFmpeg is offered the download once.
+- **About** lists the FFmpeg version, source, location and the LGPL statement (the fields
+  `ffmpegVersion`, `ffmpegLicense` and `ffmpegSourceUrl` were removed).
+- **E2E** (debug build, temp data root): two real downloads from GitHub (about 24 s each, cancel
+  works); a local server drove the fallback, a wrong hash, a hostile zip, a stall with resumed
+  Retry, and cancel; the own-file path accepted the real exe and refused a non-FFmpeg exe.
+- **Update review fixes:** What's new ignores backdrop presses; failed automatic checks retry
+  after 2, 5, 15, 60 min then 6 h; a late check keeps a downloaded update; the install is
+  claimed atomically; the gate also waits for a mix change or a library rescan; "Later" while
+  waiting really puts the install off; the panel focuses "Later"; notes link https only and are
+  bounded; clearer install-failure and unreadable-manifest messages; a press during an automatic
+  check shows checking; no What's new on a fresh install; `whats-new.json` written under its
+  lock and flushed; `make-release.ps1` verifies the signature and fails otherwise.
+- **1.0.0 rebuilt and collected** as `docs/release-checklist.md` says: installer 7,011,298 bytes
+  (SHA-256 `a951eb2c55bdaeb3f254c4675d3c7e217d73c197d953c7d79897d69cc8c7bc4f`), `.sig`
+  `324bfe9e4cc6b8b844d99d812e779b1c49539f8dfca667bc76165701f60964cf`, `latest.json`
+  `fa88022ac182ed7182d2abf518dbf469d86fa1c51032e8f13ca576ddb587e718` (that one changes with each
+  run: it carries the date). Unpacked: no `ffmpeg.exe`. The signature verified with the public
+  key. Nothing was installed, published or pushed.
