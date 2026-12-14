@@ -173,6 +173,11 @@ and hide Overworld-specific features that will not work on them.
   skipped, failed with reasons).
 - Imported clips appear under their game with Medal's title (Overworld's usual name when
   the title is empty or "Untitled") and Medal's original date, with artwork for the game.
+- The summary at the end is explicit (owner requirement): "Imported N of M clips" as the
+  headline, then separate counts for already imported, skipped (with reasons), failed
+  (with reasons) and "K clips are only in Medal's cloud and were not imported — download
+  them in Medal, then run the import again". The cloud count and that advice are shown
+  both in the preview and in the summary, and the summary stays until the user closes it.
 - Each imported clip carries an "Imported from Medal" mark (card and preview). For these
   clips the audio-track switches and the Edit button are not shown; play, quick trim,
   rename, tags, show in folder and delete work as for any clip.
