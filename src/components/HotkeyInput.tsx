@@ -47,6 +47,7 @@ export function formatHotkey(e: KeyboardEvent): string | null {
 }
 
 export const RECORDING_PROMPT = "Press a key combination…";
+const RECORDING_ANNOUNCEMENT = "Recording: press a key combination. Escape cancels.";
 const NEEDS_MODIFIER_HINT = "Add Ctrl, Alt, Shift or Win: only F1–F24 work on their own.";
 const HELD_ELSEWHERE_HINT = "Another program uses that combination, so Overworld cannot see it. Try another.";
 
@@ -64,8 +65,11 @@ type Phase = "idle" | "recording" | "saving";
 interface Props {
   id: string;
   value: string;
-  /** Called with the recorded combination; resolve false if it was not saved. */
-  onChange: (hotkey: string) => void | Promise<boolean>;
+  /**
+   * Called with the recorded combination. Resolve false if it was not saved (the field then
+   * announces that the old hotkey stays); anything else counts as saved.
+   */
+  onChange: (hotkey: string) => void | Promise<boolean | void>;
   /**
    * Unregister the app's save hotkey while recording, so its keys can be recorded and do
    * not save a clip; registered again when recording ends however it ends. Leave off when
@@ -85,6 +89,10 @@ export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: P
   const [recorded, setRecorded] = useState<string | null>(null);
   const [hint, setHint] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** What the polite live region says: recording started, hints, the result. */
+  const [announcement, setAnnouncement] = useState("");
+  const valueRef = useRef(value);
+  valueRef.current = value;
 
   const phaseRef = useRef<Phase>("idle");
   const mounted = useRef(true);
@@ -104,11 +112,24 @@ export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: P
     if (mounted.current) setError(errorMessage(e));
   }
 
+  function showHint(text: string) {
+    setHint(text);
+    setAnnouncement(text);
+  }
+
+  function announce(text: string) {
+    if (mounted.current) setAnnouncement(text);
+  }
+
   /** Registers the app's hotkey again if this recording suspended it. */
   function restoreAppHotkey(): Promise<void> {
     if (!suspension.current) return Promise.resolve();
     suspension.current = null;
-    return queueHotkeyOp(resumeHotkey).catch(showError);
+    return queueHotkeyOp(resumeHotkey).catch((e) => {
+      if (mounted.current) {
+        setError(`The save hotkey is off: ${errorMessage(e)}. Pick another combination to turn it on again.`);
+      }
+    });
   }
 
   function start() {
@@ -116,6 +137,7 @@ export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: P
     setHint(null);
     setError(null);
     setHeldModifiers([]);
+    setAnnouncement(RECORDING_ANNOUNCEMENT);
     setPhase("recording");
     if (suspendRef.current) suspension.current = queueHotkeyOp(suspendHotkey).catch(showError);
   }
@@ -124,6 +146,7 @@ export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: P
     if (phaseRef.current !== "recording") return;
     setHint(null);
     setHeldModifiers([]);
+    announce(`Cancelled. The save hotkey stays ${valueRef.current}`);
     setPhase("idle");
     void restoreAppHotkey();
   }
@@ -134,8 +157,9 @@ export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: P
     setHint(null);
     // The new hotkey is registered only once the old one is out of the way.
     await suspension.current;
+    let saved = false;
     try {
-      await onChange(hotkey);
+      saved = (await onChange(hotkey)) !== false;
     } catch (e) {
       showError(e);
     }
@@ -145,6 +169,7 @@ export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: P
       setRecorded(null);
       setHeldModifiers([]);
     }
+    announce(saved ? `Save hotkey set to ${hotkey}` : `Not saved. The save hotkey stays ${valueRef.current}`);
     setPhase("idle");
   }
 
@@ -173,7 +198,7 @@ export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: P
     } else if (MODIFIER_KEYS.has(e.key)) {
       setHeldModifiers(mods);
     } else if (!IGNORED_KEYS.has(e.key)) {
-      setHint(NEEDS_MODIFIER_HINT);
+      showHint(NEEDS_MODIFIER_HINT);
     }
   }
 
@@ -183,7 +208,7 @@ export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: P
     setHeldModifiers(modifierNames(e));
     // A release without its press: the system gave the press to another program's global
     // hotkey, so this combination can never be recorded (nor registered).
-    if (!seenPress && !MODIFIER_KEYS.has(e.key) && !IGNORED_KEYS.has(e.key)) setHint(HELD_ELSEWHERE_HINT);
+    if (!seenPress && !MODIFIER_KEYS.has(e.key) && !IGNORED_KEYS.has(e.key)) showHint(HELD_ELSEWHERE_HINT);
   }
 
   // Hiding the page (minimised, or behind a game) ends a recording.
@@ -229,7 +254,6 @@ export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: P
         readOnly
         value={shown}
         placeholder={recording ? RECORDING_PROMPT : undefined}
-        aria-busy={phase === "idle" ? undefined : true}
         aria-describedby={note ? noteId : undefined}
         onClick={start}
         onKeyDown={onKeyDown}
@@ -243,10 +267,13 @@ export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: P
           {error}
         </p>
       ) : hint ? (
-        <p id={noteId} className="ow-hotkey-note" role="status">
+        <p id={noteId} className="ow-hotkey-note">
           {hint}
         </p>
       ) : null}
+      <span className="ow-sr-only" aria-live="polite">
+        {announcement}
+      </span>
     </div>
   );
 }

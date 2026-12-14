@@ -61,6 +61,11 @@ describe("formatHotkey", () => {
   });
 });
 
+/** The visible note under the field (hint or error), "" when none. */
+const noteText = () => document.querySelector(".ow-hotkey-note")?.textContent ?? "";
+/** The always-present polite live region. */
+const live = () => document.querySelector('[aria-live="polite"]');
+
 /** Lets queued promise callbacks run. */
 const settle = () => act(async () => {});
 
@@ -100,7 +105,7 @@ describe("HotkeyInput", () => {
     await startRecording(input);
     expect(input).toHaveValue("");
     expect(input).toHaveAttribute("placeholder", "Press a key combination…");
-    expect(input).toHaveAttribute("aria-busy", "true");
+    expect(input).toHaveClass("is-recording");
     expect(input.className).toContain("is-recording");
     expect(suspendHotkey).toHaveBeenCalledTimes(1);
   });
@@ -130,7 +135,7 @@ describe("HotkeyInput", () => {
 
     expect(onChange).toHaveBeenCalledWith("Ctrl+Shift+S");
     expect(order).toEqual(["save Ctrl+Shift+S", "resume"]);
-    expect(input).not.toHaveAttribute("aria-busy");
+    expect(input).not.toHaveClass("is-recording");
   });
 
   it("saves only after the suspension has gone through", async () => {
@@ -162,12 +167,12 @@ describe("HotkeyInput", () => {
     await startRecording(input);
     fireEvent.keyDown(input, { key: "k", code: "KeyK" });
     expect(onChange).not.toHaveBeenCalled();
-    expect(screen.getByText(/add ctrl, alt, shift or win/i)).toBeInTheDocument();
-    expect(input).toHaveAttribute("aria-busy", "true");
+    expect(noteText()).toMatch(/add ctrl, alt, shift or win/i);
+    expect(input).toHaveClass("is-recording");
     fireEvent.keyDown(input, { key: "k", code: "KeyK", altKey: true });
     await settle();
     expect(onChange).toHaveBeenCalledWith("Alt+K");
-    expect(screen.queryByText(/add ctrl, alt, shift or win/i)).toBeNull();
+    expect(noteText()).toBe("");
   });
 
   it("says so when a key is released whose press never arrived (another program holds the combination)", async () => {
@@ -176,9 +181,9 @@ describe("HotkeyInput", () => {
     fireEvent.keyDown(input, { key: "Alt", altKey: true });
     // The system delivered only the release of F10: its press went to another program's hotkey.
     fireEvent.keyUp(input, { key: "F10", code: "F10", altKey: true });
-    expect(screen.getByText(/another program/i)).toBeInTheDocument();
+    expect(noteText()).toMatch(/another program/i);
     expect(onChange).not.toHaveBeenCalled();
-    expect(input).toHaveAttribute("aria-busy", "true");
+    expect(input).toHaveClass("is-recording");
   });
 
   it("a normal press and release shows no such note", async () => {
@@ -187,7 +192,7 @@ describe("HotkeyInput", () => {
     await startRecording(input);
     fireEvent.keyDown(input, { key: "k", code: "KeyK" });
     fireEvent.keyUp(input, { key: "k", code: "KeyK" });
-    expect(screen.queryByText(/another program/i)).toBeNull();
+    expect(noteText()).not.toMatch(/another program/i);
   });
 
   it("Escape cancels, restores the old value and resumes the hotkey", async () => {
@@ -197,7 +202,7 @@ describe("HotkeyInput", () => {
     fireEvent.keyDown(input, { key: "Escape" });
     await settle();
     expect(input).toHaveValue("Alt+F10");
-    expect(input).not.toHaveAttribute("aria-busy");
+    expect(input).not.toHaveClass("is-recording");
     expect(onChange).not.toHaveBeenCalled();
     expect(resumeHotkey).toHaveBeenCalledTimes(1);
   });
@@ -264,7 +269,7 @@ describe("HotkeyInput", () => {
     expect(onChange).toHaveBeenCalledWith("Alt+F10");
     expect(resumeHotkey).toHaveBeenCalledTimes(1);
     expect(input).toHaveValue("Alt+F10");
-    expect(input).not.toHaveAttribute("aria-busy");
+    expect(input).not.toHaveClass("is-recording");
   });
 
   it("says so when the old hotkey cannot be restored", async () => {
@@ -276,7 +281,45 @@ describe("HotkeyInput", () => {
     await startRecording(input);
     fireEvent.keyDown(input, { key: "Escape" });
     await settle();
-    expect(screen.getByRole("alert")).toHaveTextContent("hotkey Alt+F10 is already in use");
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("The save hotkey is off");
+    expect(alert).toHaveTextContent("hotkey Alt+F10 is already in use");
+    expect(alert).toHaveTextContent(/pick another combination/i);
+  });
+
+  it("never marks the field aria-busy (that would hold announcements)", async () => {
+    const { input } = setup();
+    await startRecording(input);
+    expect(input).not.toHaveAttribute("aria-busy");
+  });
+
+  it("announces recording, hints and the result in an always-present polite live region", async () => {
+    const { input } = setup();
+    expect(live()).toBeInTheDocument();
+    expect(live()).toHaveTextContent("");
+    await startRecording(input);
+    expect(live()).toHaveTextContent("Recording: press a key combination");
+    fireEvent.keyDown(input, { key: "k", code: "KeyK" });
+    expect(live()).toHaveTextContent(/add ctrl, alt, shift or win/i);
+    fireEvent.keyDown(input, { key: "F9" });
+    await settle();
+    expect(live()).toHaveTextContent("Save hotkey set to F9");
+  });
+
+  it("announces a cancel with the hotkey that stays", async () => {
+    const { input } = setup();
+    await startRecording(input);
+    fireEvent.keyDown(input, { key: "Escape" });
+    await settle();
+    expect(live()).toHaveTextContent("Cancelled. The save hotkey stays Alt+F10");
+  });
+
+  it("uses onChange's false result: announces that nothing was saved", async () => {
+    const { input } = setup({ onChange: vi.fn(async () => false) });
+    await startRecording(input);
+    fireEvent.keyDown(input, { key: "F9" });
+    await settle();
+    expect(live()).toHaveTextContent("Not saved. The save hotkey stays Alt+F10");
   });
 
   it("does not touch the app's hotkey when told not to (first-run setup)", async () => {
