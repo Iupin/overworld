@@ -18,11 +18,12 @@ export interface DraftAutosaveHooks {
 export function useDraftAutosave(
   store: EditorStore | null,
   openedWithDraft: boolean,
-  hooks: DraftAutosaveHooks = {},
+  /** The hooks, or (older form) only `onError`. */
+  hooks: DraftAutosaveHooks | ((error: unknown) => void) = {},
 ): RefObject<DraftAutosave | null> {
   const autosave = useRef<DraftAutosave | null>(null);
-  const hooksRef = useRef(hooks);
-  hooksRef.current = hooks;
+  const hooksRef = useRef<DraftAutosaveHooks>({});
+  hooksRef.current = typeof hooks === "function" ? { onError: hooks } : hooks;
 
   useEffect(() => {
     if (!store) return;
