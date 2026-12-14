@@ -84,8 +84,9 @@ field reports diagnosable, since those paths could not be tested here.
 exists, not that the capture chain works with it. The first AMD field report showed exactly that
 gap (see "Hardware encoders are probed with capture-like frames, on input paths, and step down
 while recording"): since then a hardware encoder's probe is fed D3D11 frames through the
-recorder's own filters. In the worst case probing takes about 40 s (four timeouts); it runs on a
-background thread at start-up.
+recorder's own filters. Probing is bounded (see "Probe worst case" below): under 70 s in all, and
+at most 40 s for probes that hang (one timeout per encoder); it runs on a background thread at
+start-up.
 
 ### The CPU encoder is Windows' `h264_mf` in software mode
 
@@ -298,9 +299,16 @@ only while recording costs one failed start per app run.
   needs a lost event and Monitor mode; having the watcher re-report the foreground after every
   `GameStarted` would close it, and is left for later.
 - *Probe worst case*: thirteen probes since the input paths (NVENC two paths, AMF three, each in
-  two modes; QSV two paths; CPU) at up to 10 s each is about 130 s on a machine where everything
-  hangs. Missing encoders fail in well under a second, so a real machine takes a few seconds. It
-  runs in the background, once per driver and app version.
+  two modes; QSV two paths; CPU), each killed at 10 s, would be 130 s unbounded. Two rules bound
+  it (`encoder::select`, `ENCODER_PROBE_BUDGET`): a probe that times out ends its encoder's
+  probes (a hang is rarely path-specific), and an encoder's next probe starts only while its
+  earlier probes took under 10 s in all. So an encoder takes under 20 s (the CPU encoder, one
+  probe, at most 10 s): **under 70 s in all, and at most 40 s (one timeout per encoder) when
+  probes hang.** A selection made after a timeout or a cut-short encoder is not cached, so the
+  next start probes again. Missing encoders fail in well under a second, so a real machine takes
+  a few seconds. It runs in the background, once per driver and app version. The start-up probe
+  cannot be cancelled (as before); the quality re-probe, which runs while recording is idle, is
+  cancelled by a start as before.
 
 ---
 
@@ -486,14 +494,24 @@ was lost because the log kept only the last 6 lines.
    - `Download`: `fps=N,hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=tv,format=nv12`,
      the CPU encoder's chain, then the hardware encoder: the frames the 1.1.2 probe proved on the
      AMD machine. NVENC, AMF, QSV; the CPU encoder always takes this path.
+   - *Addition beyond the brief, accepted by the lead: QSV's `Download` path.* The brief kept QSV
+     on its existing chain only. With the faithful probe, QSV `Direct` may fail *because of the
+     probe*: `hwupload` frames need not have the capture's bind flags or texture pool, which
+     `hwmap=derive_device=qsv` may need. Without a second path Intel would then fall to the CPU
+     encoder; with it, Intel records through `Download`. Trade-off: the download and the CPU-side
+     NV12 conversion cost CPU time compared with 1.1.2's `Direct` on such a machine (never run
+     here: no Intel graphics).
 2. *Faithful probe* (`encoder::probe_args`): a hardware encoder gets
    `-init_hw_device d3d11va=probe -filter_hw_device probe -f lavfi -i color=c=black:s=1280x720:r=60
    -frames:v 30 -vf format=bgra,hwupload,<the path's recorder filters at 60 fps> <the recorder's codec
    arguments> -f null -`. No screen is captured. The CPU probe is unchanged. Order: each encoder in
    the existing order, each of its paths, each rate-control mode; the first that works wins, so a
-   hardware encoder on a slower path beats the CPU encoder. Rejection/failure, cancellation,
-   timeouts and cacheability are as before, per encoder and path (a transient quality failure of
-   the chosen path is not cached).
+   hardware encoder on a slower path beats the CPU encoder. Rejection/failure and cancellation
+   are as before, per encoder and path. Not cached (probed again next start): a transient quality
+   failure of the chosen path; a faster path of the chosen encoder that failed for a reason that
+   may pass (`encoder::is_transient_failure`: the encoder session could not be opened
+   (`OpenEncodeSessionEx`, the session limit), out of memory, the device removed, hung, reset or
+   lost; or the probe was cancelled); any timeout (see "Probe worst case").
 3. *Cache* (`encoder.json`) gains `path`. A cache without it (1.1.2 and earlier) is not trusted
    and the encoders are probed again (the app version in the key already forces that after an
    update; the rule also covers a hand-copied file).
@@ -501,22 +519,39 @@ was lost because the log kept only the last 6 lines.
    run that ends within 5 s having encoded nothing (final `frame=` count 0, or ffmpeg's "nothing
    was encoded" / "Could not open encoder" / "Error selecting an encoder" messages) and shows no
    capture error (an error line of `gfxcapture`, `ddagrab` or `in#0`, or "Error during demuxing")
-   is an encoder/path failure. It does not count towards the window-to-monitor fallback or the
-   backoff: the same path is retried after 1 s, and after two in a row the session switches to the
-   next path (`encoder::next_step`), then to the CPU encoder, with fresh retries. A quality-mode
-   rejection still switches to constant bitrate on the same path first. Timing with the field
-   report's 0.8 s failures: about 2.6 s per path, so the download path records after about 5 s
-   (CPU after about 8 s if that fails too), instead of 43 s.
-5. *Remembered*: when the stepped run has recorded 3 s, later sessions of the app run start with
-   it, and it is written to the encoder cache for the same driver key and app version (encoder,
-   path, current rate-control mode), so the next start does not repeat the failures; a driver
-   change re-probes as before. The quality re-probe is not run after a step (it would write the
-   old path back).
+   and no failure that may pass (`encoder::is_transient_failure`, as in 2: session could not be
+   opened, out of memory, device removed/hung/reset/lost) is an encoder/path failure. It does not
+   count towards the window-to-monitor fallback or the backoff: the same path is retried after
+   1 s, and after two in a row the session switches to the next path (`encoder::next_step`), then
+   to the CPU encoder, with fresh retries. Everything else (failures after frames, capture errors,
+   failures that may pass, a window that closed) keeps 1.1.2's route: retries after 1, 2 and 4 s,
+   the window-to-monitor fallback, then the CPU encoder for this app run only, never written to
+   disk (`supervisor::on_exit`). A quality-mode rejection still switches to constant bitrate on
+   the same path first, but only on the session's first path: after a path step an encoder-open
+   error (AMF's `Init() failed`) counts as that path's failure, and each step records in the
+   rate-control mode the session began with (constant bitrate only once proven in this app run;
+   the CPU encoder always constant bitrate), so the mode written to disk is the mode in use
+   (`supervisor::step_mode`). Timing with the field report's 0.8 s failures: about 2.6 s per
+   path, so the download path records after about 5 s (CPU after about 8 s if that fails too),
+   instead of 43 s.
+5. *Remembered* (`supervisor::persist_step`): a step counts as proven only when its run has
+   lasted 3 s **and closed at least one video segment** (a run that stays alive without output,
+   such as a filter stalled on its first frame or a minimised window, proves nothing). Then later
+   sessions of the app run start with it, and a step to another path of the hardware encoder is
+   written to the encoder cache for the same driver key and app version (encoder, path,
+   rate-control mode), so the next start does not repeat the failures. A step to the CPU encoder
+   is written only if the hardware encoder's own `Download` probe (capture-independent, about
+   0.5 s, on a thread of its own) fails at that moment too; if it passes, the CPU encoder is used
+   for this app run only. A driver change re-probes as before, and deleting `encoder.json` makes
+   the next start probe again (README, Troubleshooting); there is no UI for it. The quality
+   re-probe is not run after a step (it would write the old path back).
 6. *Diagnostics*: a capture's stderr keeps, besides its last 20 lines, its first 6 error lines and
-   first 6 lines naming an encoder (`amf`, `nvenc`, `qsv`, …), each line cut at 400 bytes; the exit
-   log line shows those first lines (when not among the last 6) and the last 6, at most 2000 bytes;
-   paths are left as before. Probe failure reasons use the same summary (the AMF runtime's missing
-   DLL line, for instance, is far from the end). Start-up logs `encoder chosen: h264_amf (direct
+   first 6 lines naming an encoder (whole names: `h264_amf`, `h264_nvenc`, `h264_qsv`, `[AMF @`,
+   `nvEncodeAPI`, `vpp_amf`, `vpp_qsv`), each line cut at 400 bytes; the exit log line shows those
+   first lines (when not among the last 6) and the last 6, at most 2000 bytes; paths are left as
+   before. The exit is judged by all kept lines; a "Recording stopped" message shows only the last
+   lines, as in 1.1.2. Probe failure reasons use the same summary (the AMF runtime's missing DLL
+   line, for instance, is far from the end). Start-up logs `encoder chosen: h264_amf (direct
    path, Quality rate control)`; each step-down and what was remembered are logged.
 
 **Why.** The probe must test what recording does, or it chooses an encoder that cannot record; and
@@ -528,7 +563,9 @@ and `Download` in both modes; a deliberately broken chain (GPU frames into a sof
 fails the probe; the AMF probes on all three paths fail cleanly with the DLL line kept. A recorder
 test with a test source whose "hardware encoder" works only on the download path steps from
 direct to GPU conversion to download in about 4 s, keeps the hardware encoder, remembers the
-download path, and the next session starts on it.
+download path, and the next session starts on it. A test source whose "hardware encoder" records
+1 s of frames and then ends takes the ordinary retries and reaches the CPU encoder after about
+12 s, for this run only, with nothing written or probed.
 
 **Unverified (no AMD hardware here).** Whether `vpp_amf` accepts the capture's D3D11 frames and
 derives its AMF device from them; whether its `color_profile`/`out_color_range` give BT.709
@@ -538,7 +575,8 @@ on one adapter and recording fail on the other, which the runtime step-down then
 probe's uploaded frames also need not have the same D3D11 bind flags as the capture's. The
 zero-frame classification depends on ffmpeg's message wording, and a capture error worded
 without "error"/"fail"/"closed"/"lost"/"invalid"/"denied" would be taken for an encoder failure
-(cost: a slower path remembered until the next driver or app update).
+(cost: a slower path remembered until the next driver or app update, or until encoder.json is
+deleted).
 
 ---
 
@@ -1033,7 +1071,7 @@ read-only file left behind. It took four fix rounds.
   background encoder re-probe cannot leave a recording running with no game.
 - A game that is already running (or starts) before the recorder is ready is remembered, and is
   recorded as soon as the recorder becomes ready, without the game having to restart. On a first
-  launch the encoder has to be chosen first, which can take up to about 40 s; later launches use
+  launch the encoder has to be chosen first, which can take up to about 70 s; later launches use
   the cached choice.
 - After the engine has shut down, no late recording start can happen.
 
@@ -1067,7 +1105,7 @@ If it finds an encoder, the recorder is created and the game that is current at 
 recorded, at its latest target.
 
 **Why.** A driver update or a fixed install should not need an app restart, and the watcher thread
-must not wait up to 40 s for a probe.
+must not wait up to 70 s for a probe.
 
 **Cost.** None found. (A game seen while the first probe at start-up is still running is covered
 by the "already running" rule above.)
@@ -1117,7 +1155,7 @@ callback form, parented to the main window. The encoder probe and the first libr
 a start-up thread, so the window appears at once.
 
 **Why.** A synchronous command that opened a dialog could deadlock the main thread, and the probe
-can take up to about 40 s.
+can take up to about 70 s.
 
 **Cost.** None found.
 

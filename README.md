@@ -230,7 +230,8 @@ and the rolling recording is deleted.
 
 A game that is already running when Overworld starts is recorded too; you do not have to
 restart it. On the very first launch, recording begins only after Overworld has tested the
-video encoders, which can take up to about 40 seconds. Later launches reuse the result.
+video encoders, which usually takes a few seconds and at most about 70 seconds. Later launches
+reuse the result.
 
 Only one game is recorded at a time. If a second game starts, recording stays with the first
 until it exits.
@@ -689,12 +690,22 @@ to a constant bitrate on the same encoder (the log says `retrying with constant 
 If the graphics-card encoder encodes nothing at all (each attempt ends within a few seconds
 without a frame), Overworld tries the next way of handing it the frames after two such
 attempts, and then the CPU encoder (the log says `encoded nothing 2 times in a row … trying
-…`); the way that works is remembered for this graphics driver (`remembered … later starts
-begin with it`), so the next start does not repeat the failures. After a driver update
-Overworld tests again. If the hardware encoder keeps failing after it had recorded, Overworld
-switches that recording to the CPU encoder once before it gives up (the log says `retrying
-with the CPU encoder`); if that works, it keeps using the CPU encoder until Overworld is
-restarted, without remembering it. Please report it with the log attached.
+…`). Once the way that works has recorded, it is remembered for this graphics driver
+(`remembered … later starts begin with it`), so the next start does not repeat the failures.
+The CPU encoder is remembered only if the graphics-card encoder also fails its test encode at
+that moment; otherwise it is used until Overworld is restarted. Failures that may pass (the
+encoder could not open a session, memory ran out, the graphics device was reset) never change
+the remembered choice. After a driver update Overworld tests again. If the hardware encoder
+keeps failing after it had recorded, Overworld switches that recording to the CPU encoder once
+before it gives up (the log says `retrying with the CPU encoder`); if that works, it keeps
+using the CPU encoder until Overworld is restarted, without remembering it. Please report it
+with the log attached.
+
+**Recording uses a slower path or the CPU encoder although the graphics card should work.**
+Overworld remembers the encoder and path that worked in `encoder.json` in the data folder
+`%LOCALAPPDATA%\app.overworld.clipper`. To make it test the encoders again, quit Overworld,
+delete `encoder.json`, and start Overworld: the next start tests every encoder as on the first
+start.
 
 **The save sound is not heard.** Overworld plays it as a Windows system sound, and the log
 says for each save whether Windows started it (`sound: started`), refused it or the sound is
