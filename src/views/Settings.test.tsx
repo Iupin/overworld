@@ -837,6 +837,17 @@ describe("Settings", () => {
     await vi.waitFor(() => expect(lastUpdate()?.saveSound).toBe(false));
   });
 
+  it("turns clip loudness normalisation off in Audio (absent in older settings: on)", async () => {
+    const user = userEvent.setup();
+    renderSettings();
+    openSection("Audio");
+    const normalise = await screen.findByRole("checkbox", { name: "Normalise clip loudness" });
+    expect(normalise).toBeChecked();
+    expect(normalise).toHaveAccessibleDescription(/same loudness in the background/);
+    await user.click(normalise);
+    await vi.waitFor(() => expect(lastUpdate()?.normaliseLoudness).toBe(false));
+  });
+
   it("turns the in-game notification off and on", async () => {
     const user = userEvent.setup();
     renderSettings();

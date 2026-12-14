@@ -1,13 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import type { Clip, Settings } from "../types";
+import type { Clip, ClipLoudnessEvent, Settings } from "../types";
 
 vi.mock("@tauri-apps/api/core", () => ({
   convertFileSrc: (path: string) => `http://asset.localhost/${encodeURIComponent(path)}`,
 }));
 
 vi.mock("../api", () => ({
+  normaliseClip: vi.fn(async () => {}),
+  normaliseQueue: vi.fn(async () => []),
+  setOpenClip: vi.fn(async () => {}),
+  onClipLoudness: vi.fn(async () => () => {}),
   // Game artwork for the icons: none cached (the default theme).
   getTheme: vi.fn(async () => ({ gameId: null, dominant: "#1b1d23", accent: "#7aa2f7", surface: "#111318", text: "#f2f2f2", heroPath: null, coverPath: null, logoPath: null })),
   listClips: vi.fn(),
@@ -68,6 +72,8 @@ import {
   onLibraryChanged,
   renameClip,
   rescanLibrary,
+  onClipLoudness,
+  setOpenClip,
   revealClip,
   setClipTags,
 } from "../api";
@@ -491,7 +497,7 @@ describe("Library", () => {
     });
     expect(event.defaultPrevented).toBe(true);
     expect(screen.getByRole("menu", { name: "Actions for Chase" })).toBeInTheDocument();
-    expect(menuItems()).toEqual(["Play", "Edit", "Rename", "Edit tags", "Show in folder", "Delete"]);
+    expect(menuItems()).toEqual(["Play", "Edit", "Rename", "Edit tags", "Normalise loudness", "Show in folder", "Delete"]);
     expect(screen.getByRole("menuitem", { name: "Play" })).toHaveFocus();
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
@@ -691,5 +697,31 @@ describe("Library", () => {
     expect(rescanLibrary).toHaveBeenCalled();
     await vi.waitFor(() => expect(cardNames()).toEqual(["Warthog"]));
     expect(onLibraryMutated).toHaveBeenCalled();
+  });
+  it("tells the backend which clip is open, so it is not normalised meanwhile", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    await vi.waitFor(() => expect(setOpenClip).toHaveBeenLastCalledWith(null));
+    await user.click(screen.getByRole("button", { name: "Play Chase" }));
+    await vi.waitFor(() => expect(setOpenClip).toHaveBeenLastCalledWith(2));
+    await user.keyboard("{Escape}");
+    await vi.waitFor(() => expect(setOpenClip).toHaveBeenLastCalledWith(null));
+  });
+
+  it("shows a normalisation the user asked for from a card that failed as an error toast", async () => {
+    let send: ((e: ClipLoudnessEvent) => void) | null = null;
+    vi.mocked(onClipLoudness).mockImplementation(async (h) => {
+      send = h;
+      return () => {};
+    });
+    await renderLibrary();
+    await vi.waitFor(() => expect(send).not.toBeNull());
+    // One saved clip's background job failing says nothing (it is retried by asking again).
+    act(() => send!({ clipId: 2, phase: "failed", message: "[normalise-check] Off.", asked: false }));
+    expect(document.querySelector(".ow-toast-error")).toBeNull();
+    act(() => send!({ clipId: 2, phase: "failed", message: "[normalise-check] The result was off; the clip was not changed.", asked: true }));
+    const toast = document.querySelector(".ow-toast-error") as HTMLElement;
+    expect(toast).toHaveTextContent("Could not normalise the loudness");
+    expect(toast).toHaveTextContent("Chase: The result was off; the clip was not changed.");
   });
 });

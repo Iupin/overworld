@@ -7,6 +7,8 @@
 // refuses to rewrite a file that is open elsewhere). The frame keeps its size throughout: its
 // box comes from the clip's aspect ratio, and the last frame is held over it until the new
 // file has loaded (at the old position after a mix change, at its start after a trim).
+// "Normalise" (in the details, for a clip whose loudness is not normalised yet) lets go of the
+// file the same way while the background job normalises this clip, then plays the new file.
 
 import {
   useEffect,
@@ -18,10 +20,11 @@ import {
   type ReactNode,
 } from "react";
 import { flushSync } from "react-dom";
-import { deleteClip, editorHasDraft, revealClip, setClipMix, trimClip } from "../api";
+import { deleteClip, editorHasDraft, normaliseClip, revealClip, setClipMix, trimClip } from "../api";
 import { errorMessage, hasErrorMarker } from "../lib/errors";
 import { clipVideoUrl, thumbnailUrl } from "../lib/clipUrls";
 import { formatDuration } from "../lib/filter";
+import { canNormalise, loudnessText, useNormalising, waitForLoudness } from "../lib/loudness";
 import { fullRange, isTrimmed, type TrimRange } from "../lib/trimRange";
 import { onVisibilityChange } from "../lib/visibility";
 import type { Clip } from "../types";
@@ -98,7 +101,11 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
   const [pending, setPending] = useState<number[] | null>(null);
   const [toggling, setToggling] = useState<number | null>(null);
   // "trimmed": the file was trimmed, but the library entry was not updated.
-  const [error, setError] = useState<{ kind: "mix" | "delete" | "trim" | "trimmed"; message: string } | null>(null);
+  const [error, setError] = useState<{ kind: "mix" | "delete" | "trim" | "trimmed" | "normalise"; message: string } | null>(null);
+  // The "Normalise" action runs (the file is let go until it ends).
+  const [normalising, setNormalising] = useState(false);
+  // Queued or being normalised in the background (e.g. just saved); the action waits.
+  const queued = useNormalising().has(clip.id);
   // The video's own length once known (the library's until then).
   const [mediaDuration, setMediaDuration] = useState<number | null>(null);
   // The trim handles; null while they are at the ends.
@@ -279,7 +286,7 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
   const mixBusy = pending !== null;
   const noSource = released || unplayable;
   // A rewrite of the file runs (or the clip is going): nothing else may start one.
-  const locked = mixBusy || trimming || deleting;
+  const locked = mixBusy || trimming || deleting || normalising;
   // The latest handles and lock, for a trim that starts after an await (the draft check).
   const live = useRef({ selection, locked, mixBusy });
   live.current = { selection, locked, mixBusy };
@@ -357,6 +364,32 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
     } finally {
       setTrimming(false);
       setReleased(false); // the source comes back: the trimmed file on success, else the old one
+    }
+  }
+
+  async function normalise() {
+    if (locked) return;
+    setNormalising(true);
+    setError(null);
+    releaseFile();
+    // Before asking, so the ending cannot be missed.
+    const ended = waitForLoudness(clip.id);
+    try {
+      await normaliseClip(clip.id, true);
+      const event = await ended;
+      if (event.phase === "failed") {
+        setError({ kind: "normalise", message: errorMessage({ message: event.message ?? "" }) });
+      } else if (event.phase === "done") {
+        // The file may be a new one (the library reloads the clip with its loudness).
+        setUnplayable(false);
+        setVersion((v) => v + 1);
+        announce("Loudness normalised.");
+      }
+    } catch (e) {
+      setError({ kind: "normalise", message: errorMessage(e) });
+    } finally {
+      setNormalising(false);
+      setReleased(false); // the source comes back: the normalised file, else the old one
     }
   }
 
@@ -472,10 +505,10 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
                 This clip could not be played: <span className="ow-path">{clip.path}</span>
               </p>
             )}
-            {(mixBusy || trimming) && (
+            {(mixBusy || trimming || normalising) && (
               <span className="ow-video-busy" role="status">
                 <span className="ow-spinner" aria-hidden="true" />
-                {trimming ? "Trimming…" : "Updating mix…"}
+                {trimming ? "Trimming…" : normalising ? "Normalising loudness…" : "Updating mix…"}
               </span>
             )}
           </div>
@@ -541,6 +574,27 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
               <dd>{formatSize(clip.sizeBytes)}</dd>
               <dt>Saved</dt>
               <dd>{dateFormat.format(date)}</dd>
+              {(clip.loudness || canNormalise(clip)) && (
+                <>
+                  <dt>Loudness</dt>
+                  <dd className="ow-loudness">
+                    <span>{normalising ? "Normalising…" : queued ? "Waiting to normalise" : loudnessText(clip)}</span>
+                    {canNormalise(clip) && !normalising && (
+                      // Also while queued: a queued clip waits while it is open here, and this
+                      // lets go of the file so it runs now.
+                      <button
+                        type="button"
+                        className="ow-button ow-button-small"
+                        disabled={locked}
+                        data-tip="Bring this clip's sound to the same loudness as other clips"
+                        onClick={() => void normalise()}
+                      >
+                        Normalise
+                      </button>
+                    )}
+                  </dd>
+                </>
+              )}
               {clip.tags.length > 0 && (
                 <>
                   <dt>Tags</dt>
@@ -620,7 +674,9 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
                       ? "Could not delete the clip"
                       : error.kind === "trim"
                         ? "Could not trim the clip"
-                        : "Could not change the audio"
+                        : error.kind === "normalise"
+                          ? "Could not normalise the loudness"
+                          : "Could not change the audio"
                   }: ${error.message}`}
             </p>
           )}

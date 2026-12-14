@@ -2,12 +2,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
-import type { Clip } from "../types";
+import type { Clip, ClipLoudnessEvent } from "../types";
 
 vi.mock("@tauri-apps/api/core", () => ({
   convertFileSrc: (path: string) => `http://asset.localhost/${encodeURIComponent(path)}`,
 }));
 vi.mock("../api", () => ({
+  normaliseClip: vi.fn(async () => {}),
+  normaliseQueue: vi.fn(async () => []),
+  setOpenClip: vi.fn(async () => {}),
+  onClipLoudness: vi.fn(async () => () => {}),
   setClipMix: vi.fn(),
   deleteClip: vi.fn(),
   revealClip: vi.fn(),
@@ -15,7 +19,8 @@ vi.mock("../api", () => ({
   editorHasDraft: vi.fn(),
 }));
 
-import { deleteClip, editorHasDraft, revealClip, setClipMix, trimClip } from "../api";
+import { deleteClip, editorHasDraft, normaliseClip, revealClip, setClipMix, trimClip } from "../api";
+import { receiveLoudnessEvent } from "../lib/loudness";
 import { setWindowShown } from "../lib/visibility";
 import Player from "./Player";
 
@@ -998,5 +1003,71 @@ describe("Player for a clip imported from Medal", () => {
     render(<Harness />);
     expect(screen.queryByText("Imported from Medal")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Edit" })).toBeInTheDocument();
+  });
+});
+
+describe("Player loudness", () => {
+  const loudness = (phase: ClipLoudnessEvent["phase"], message: string | null = null) =>
+    act(() => receiveLoudnessEvent({ clipId: 7, phase, message, asked: true }));
+  const facts = () => screen.getByRole("region", { name: "Details" });
+
+  beforeEach(() => {
+    vi.mocked(normaliseClip).mockReset().mockResolvedValue(undefined);
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+    vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    loudness("dropped");
+    vi.restoreAllMocks();
+  });
+
+  it("shows a normalised clip's loudness before and after, with no button", () => {
+    render(<Harness initial={{ ...clip, loudness: { beforeLufs: -31.2, afterLufs: -23 } }} />);
+    expect(within(facts()).getByText("−31.2 LUFS → −23.0 LUFS")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Normalise" })).not.toBeInTheDocument();
+  });
+
+  it("normalises on request: lets go of the file, waits for the job, then plays the new file", async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+    expect(within(facts()).getByText("Not normalised")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Normalise" }));
+    expect(normaliseClip).toHaveBeenCalledWith(7, true);
+    expect(video()).not.toHaveAttribute("src");
+    expect(screen.getByText("Normalising loudness…")).toBeInTheDocument();
+    // Other rewrites wait meanwhile.
+    expect(screen.getByRole("button", { name: "Edit" })).toBeDisabled();
+    loudness("queued");
+    loudness("running");
+    expect(video()).not.toHaveAttribute("src");
+    loudness("done");
+    await vi.waitFor(() => expect(video().getAttribute("src")).toMatch(/\?v=1000-30000-1$/));
+    expect(screen.queryByText("Normalising loudness…")).not.toBeInTheDocument();
+  });
+
+  it("says why when normalising failed, and plays the clip as it was", async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+    await user.click(screen.getByRole("button", { name: "Normalise" }));
+    loudness("failed", "[normalise-check] The result was not as expected; the clip was not changed.");
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not normalise the loudness: The result was not as expected; the clip was not changed.",
+    );
+    expect(video().getAttribute("src")).toMatch(/\?v=1000-30000-0$/);
+  });
+
+  it("shows a clip queued in the background as waiting, and still lets the user start it now", async () => {
+    render(<Harness />);
+    loudness("queued");
+    expect(within(facts()).getByText("Waiting to normalise")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Normalise" })).toBeEnabled();
+  });
+
+  it("offers nothing for a clip without sound", () => {
+    render(<Harness initial={{ ...clip, tracks: [] }} />);
+    expect(within(facts()).queryByText("Loudness")).not.toBeInTheDocument();
+    render(<Harness initial={{ ...clip, tracks: [], loudness: { beforeLufs: null, afterLufs: null } }} />);
+    expect(screen.getByText("No sound")).toBeInTheDocument();
   });
 });

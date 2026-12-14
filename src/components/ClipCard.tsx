@@ -13,15 +13,16 @@ import {
   type KeyboardEvent,
   type MouseEvent,
 } from "react";
-import { deleteClip, renameClip, revealClip, setClipTags } from "../api";
+import { deleteClip, normaliseClip, renameClip, revealClip, setClipTags } from "../api";
 import { errorMessage } from "../lib/errors";
 import { formatDuration } from "../lib/filter";
+import { canNormalise, useNormalising } from "../lib/loudness";
 import type { Clip } from "../types";
 import ContextMenu, { type MenuItem } from "./ContextMenu";
 import { useFfmpeg } from "./Ffmpeg";
 import GameIcon from "./GameIcon";
 import { useHoverPreview } from "./useHoverPreview";
-import { FolderIcon, MoreIcon, PlayIcon, TagIcon, TextIcon, TrashIcon } from "./Icons";
+import { FolderIcon, MoreIcon, PlayIcon, SpeakerIcon, TagIcon, TextIcon, TrashIcon } from "./Icons";
 import TagEditor from "./TagEditor";
 import { ScissorsIcon } from "../editor/icons";
 
@@ -125,12 +126,19 @@ export default function ClipCard({ clip, allTags, onOpen, onEdit, onChanged, onD
     void run(() => revealClip(clip.id));
   }
 
+  function normalise() {
+    // Runs in the background; how it ends comes as a clip-loudness event (the Library shows a
+    // failure as a toast, and reloads the clip when it is done).
+    void run(() => normaliseClip(clip.id, false));
+  }
+
   function editTags() {
     card.current?.querySelector<HTMLInputElement>(".ow-tag-input")?.focus();
   }
 
   // A clip imported from Medal cannot be opened in the Editor (the backend refuses it too).
   const imported = clip.origin === "medal";
+  const normalising = useNormalising().has(clip.id);
   const menuItems: MenuItem[] = [
     { label: "Play", onSelect: open, icon: <PlayIcon size={15} /> },
     ...(onEdit && !imported
@@ -147,6 +155,9 @@ export default function ClipCard({ clip, allTags, onOpen, onEdit, onChanged, onD
       : []),
     { label: "Rename", onSelect: () => setEditing(clip.name), icon: <TextIcon size={16} /> },
     { label: "Edit tags", onSelect: editTags, icon: <TagIcon size={16} /> },
+    ...(canNormalise(clip) && !normalising
+      ? [{ label: "Normalise loudness", onSelect: normalise, icon: <SpeakerIcon size={16} /> }]
+      : []),
     { label: "Show in folder", onSelect: showInFolder, icon: <FolderIcon size={16} /> },
     { label: "Delete", onSelect: () => setConfirmingDelete(true), danger: true, icon: <TrashIcon size={16} /> },
   ];
@@ -274,6 +285,11 @@ export default function ClipCard({ clip, allTags, onOpen, onEdit, onChanged, onD
             </time>
           </span>
           {imported && <span className="ow-origin-mark">Imported from Medal</span>}
+          {normalising && (
+            <span className="ow-origin-mark" role="status">
+              Normalising…
+            </span>
+          )}
         </div>
         <div className="ow-card-foot">
           <TagEditor

@@ -589,6 +589,18 @@ export default function Settings({ settings, onChange, initialSection = "recordi
         {section === "recording" && <FfmpegSetting />}
 
         {section === "audio" && (
+          <div className="ow-card-group">
+            <h3 className="ow-card-group-title">Clips</h3>
+            <SwitchSetting
+              id="settings-normalise-loudness"
+              label="Normalise clip loudness"
+              description="Each saved clip's sound is brought to the same loudness in the background, a few seconds after the save; quiet clips get louder, loud ones quieter. The separate tracks stay as recorded."
+              checked={settings.normaliseLoudness ?? true}
+              onChange={(on) => void setField("normaliseLoudness", on)}
+            />
+          </div>
+        )}
+        {section === "audio" && (
           <AudioSection
             settings={settings}
             mics={mics}

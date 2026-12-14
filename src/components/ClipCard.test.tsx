@@ -6,6 +6,10 @@ vi.mock("@tauri-apps/api/core", () => ({
   convertFileSrc: (path: string) => `http://asset.localhost/${encodeURIComponent(path)}`,
 }));
 vi.mock("../api", () => ({
+  normaliseClip: vi.fn(async () => {}),
+  normaliseQueue: vi.fn(async () => []),
+  setOpenClip: vi.fn(async () => {}),
+  onClipLoudness: vi.fn(async () => () => {}),
   // Game artwork for the icons: none cached (the default theme).
   getTheme: vi.fn(async () => ({ gameId: null, dominant: "#1b1d23", accent: "#7aa2f7", surface: "#111318", text: "#f2f2f2", heroPath: null, coverPath: null, logoPath: null })),
   deleteClip: vi.fn(),
@@ -14,6 +18,8 @@ vi.mock("../api", () => ({
   setClipTags: vi.fn(),
 }));
 
+import { normaliseClip } from "../api";
+import { receiveLoudnessEvent } from "../lib/loudness";
 import { PREVIEW_DELAY_MS } from "../lib/preview";
 import ClipCard from "./ClipCard";
 
@@ -225,5 +231,39 @@ describe("ClipCard for a clip imported from Medal", () => {
     const own = menuFor(clip(6, "New run"), () => {});
     expect(within(own).getByRole("menuitem", { name: "Edit" })).toBeInTheDocument();
     expect(screen.queryByText("Imported from Medal")).not.toBeInTheDocument();
+  });
+});
+
+describe("ClipCard loudness normalisation", () => {
+  const withSound = (id: number, name: string): Clip => ({ ...clip(id, name), tracks: [{ index: 1, label: "Game", inMix: true }] });
+  const menuFor = (c: Clip) => {
+    render(<ClipCard clip={c} allTags={[]} onOpen={() => {}} onChanged={() => {}} onDeleted={() => {}} />);
+    fireEvent.contextMenu(screen.getByRole("article", { name: c.name }));
+    return screen.getByRole("menu");
+  };
+  afterEach(() => receiveLoudnessEvent({ clipId: 8, phase: "dropped", message: null, asked: false }));
+
+  it("offers Normalise loudness for a clip not normalised yet and queues it when chosen", async () => {
+    const menu = menuFor(withSound(8, "Quiet run"));
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Normalise loudness" }));
+    await vi.waitFor(() => expect(normaliseClip).toHaveBeenCalledWith(8, false));
+  });
+
+  it("does not offer it for a normalised clip, or one without sound", () => {
+    const normalised = menuFor({ ...withSound(8, "Done run"), loudness: { beforeLufs: -30, afterLufs: -23 } });
+    expect(within(normalised).queryByRole("menuitem", { name: "Normalise loudness" })).not.toBeInTheDocument();
+    fireEvent.keyDown(normalised, { key: "Escape" });
+  });
+
+  it("shows Normalising… while the clip is queued, and takes the item away meanwhile", () => {
+    render(<ClipCard clip={withSound(8, "Busy run")} allTags={[]} onOpen={() => {}} onChanged={() => {}} onDeleted={() => {}} />);
+    const card = screen.getByRole("article", { name: "Busy run" });
+    expect(within(card).queryByText("Normalising…")).not.toBeInTheDocument();
+    act(() => receiveLoudnessEvent({ clipId: 8, phase: "queued", message: null, asked: false }));
+    expect(within(card).getByText("Normalising…")).toBeInTheDocument();
+    fireEvent.contextMenu(card);
+    expect(within(screen.getByRole("menu")).queryByRole("menuitem", { name: "Normalise loudness" })).not.toBeInTheDocument();
+    act(() => receiveLoudnessEvent({ clipId: 8, phase: "done", message: null, asked: false }));
+    expect(within(card).queryByText("Normalising…")).not.toBeInTheDocument();
   });
 });

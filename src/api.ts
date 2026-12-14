@@ -8,6 +8,7 @@ import type {
   AudioApp,
   AudioDevice,
   Clip,
+  ClipLoudnessEvent,
   ClipSaveFailed,
   GameCount,
   ImportPreview,
@@ -91,6 +92,20 @@ export const setClipMix = (id: number, tracks: number[]) =>
 export const trimClip = (clipId: number, startMs: number, endMs: number) =>
   invoke<Clip>("trim_clip", { clipId, startMs, endMs });
 
+/**
+ * The "Normalise" action: queues the clip's loudness normalisation (it runs in the
+ * background; `onClipLoudness` tells how it goes). `released`: the player that has the clip
+ * open let go of its file for this (otherwise the clip waits until the player closes).
+ */
+export const normaliseClip = (id: number, released: boolean) =>
+  invoke<void>("normalise_clip", { id, released });
+
+/** Clips queued for normalisation or being normalised now. */
+export const normaliseQueue = () => invoke<number[]>("normalise_queue");
+
+/** The clip open in the player (null: none); it is not normalised while open. */
+export const setOpenClip = (id: number | null) => invoke<void>("set_open_clip", { id });
+
 /** Whether the clip has an unfinished Editor edit (a trim discards it). */
 export const editorHasDraft = (clipId: number) => invoke<boolean>("editor_has_draft", { clipId });
 
@@ -151,6 +166,7 @@ export const EVENTS = {
   screenshotSaved: "screenshot-saved",
   screenshotFailed: "screenshot-failed",
   screenshotNothing: "screenshot-nothing",
+  clipLoudness: "clip-loudness",
 } as const;
 
 function subscribe<T>(event: string, handler: (payload: T) => void): Promise<UnlistenFn> {
@@ -195,6 +211,10 @@ export const onScreenshotFailed = (handler: (failed: ScreenshotFailed) => void) 
 /** The screenshot hotkey was pressed while nothing is being recorded. */
 export const onScreenshotNothing = (handler: () => void) =>
   subscribe<null>(EVENTS.screenshotNothing, () => handler());
+
+/** A clip's loudness normalisation was queued, started, finished, failed or dropped. */
+export const onClipLoudness = (handler: (event: ClipLoudnessEvent) => void) =>
+  subscribe(EVENTS.clipLoudness, handler);
 
 /** Shows a saved screenshot (its `ScreenshotSaved.path`) selected in Explorer. */
 export const revealScreenshot = (path: string) => invoke<void>("reveal_screenshot", { path });

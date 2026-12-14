@@ -6,9 +6,11 @@ import {
   getSettings,
   listClips,
   listTags,
+  onClipLoudness,
   onClipSaved,
   onLibraryChanged,
   rescanLibrary,
+  setOpenClip,
 } from "../api";
 import ClipCard from "../components/ClipCard";
 import { LibraryIcon, SearchIcon } from "../components/Icons";
@@ -20,6 +22,7 @@ import { errorMessage } from "../lib/errors";
 import { hotkeyLabel } from "../lib/hotkeys";
 import { applyQuery, type SortKey } from "../lib/filter";
 import { keepListening } from "../lib/listeners";
+import { trackLoudness } from "../lib/loudness";
 import type { Clip } from "../types";
 
 interface Props {
@@ -46,6 +49,8 @@ const upsert = (clips: Clip[], clip: Clip) =>
 
 export default function Library({ gameId, onLibraryMutated }: Props) {
   const [clips, setClips] = useState<Clip[] | null>(null);
+  const clipsRef = useRef(clips);
+  clipsRef.current = clips;
   const [allTags, setAllTags] = useState<string[]>([]);
   const [hotkey, setHotkey] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -130,6 +135,34 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
     [clips, gameId, filterTags, tagText, text, sort, ascending],
   );
   const playing = clips?.find((c) => c.id === playingId) ?? null;
+
+  // Clip loudness normalisation: which clips are queued (cards and the Player show it), and a
+  // failure the user asked for from a card's menu as a toast (the Player shows its own).
+  const playingRef = useRef(playingId);
+  playingRef.current = playingId;
+  useEffect(() => {
+    const stopTracking = trackLoudness();
+    const stopListening = keepListening([
+      onClipLoudness((e) => {
+        if (e.phase !== "failed" || !e.asked || e.clipId === playingRef.current) return;
+        const name = clipsRef.current?.find((c) => c.id === e.clipId)?.name;
+        showToast({
+          title: "Could not normalise the loudness",
+          body: [name, errorMessage({ message: e.message ?? "" })].filter(Boolean).join(": "),
+          tone: "error",
+        });
+      }),
+    ]);
+    return () => {
+      stopListening();
+      stopTracking();
+    };
+  }, [showToast]);
+  // The clip open in the Player or the Editor is not normalised in the background meanwhile.
+  useEffect(() => {
+    setOpenClip(playingId).catch(() => {});
+  }, [playingId]);
+  useEffect(() => () => void setOpenClip(null).catch(() => {}), []);
 
   const onChanged = useCallback(
     (clip: Clip) => {

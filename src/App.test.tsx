@@ -16,6 +16,10 @@ const appWindow = {
 vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => appWindow }));
 
 vi.mock("./api", () => ({
+  normaliseClip: vi.fn(async () => {}),
+  normaliseQueue: vi.fn(async () => []),
+  setOpenClip: vi.fn(async () => {}),
+  onClipLoudness: vi.fn(async () => () => {}),
   getSettings: vi.fn(),
   getStatus: vi.fn(),
   getTheme: vi.fn(),

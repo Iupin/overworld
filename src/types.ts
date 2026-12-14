@@ -68,6 +68,9 @@ export interface Settings {
   desktopMonitor?: string | null;
   /** The screenshot hotkey (same form as `hotkey`); null/absent = none. Cannot equal `hotkey`. */
   screenshotHotkey?: string | null;
+  /** Bring each saved clip's mixed track to the same loudness in the background (and the
+   *  mixes the audio-track switches and the Editor write). Absent = true. */
+  normaliseLoudness?: boolean;
 }
 
 /** A screen desktop capture can record (`listMonitors`). */
@@ -172,9 +175,31 @@ export interface Clip {
   /** Where a clip Overworld did not record came from; absent for Overworld's own clips. An
    *  imported clip keeps quick trim but has no audio-track switches and no Editor. */
   origin?: ClipOrigin | null;
+  /** Set once the clip's mix (an imported clip's one track) is normalised; absent/null for
+   *  clips not normalised (recorded before, the setting off, not finished yet). */
+  loudness?: ClipLoudness | null;
 }
 
 export type ClipOrigin = "medal";
+
+/** A normalised clip's mix: integrated loudness before and after, LUFS. Both null: the clip
+ *  has no sound. Equal: it needed no change (on target, or near silence). */
+export interface ClipLoudness {
+  beforeLufs: number | null;
+  afterLufs: number | null;
+}
+
+export type LoudnessPhase = "queued" | "running" | "done" | "failed" | "dropped";
+
+/** Event `clip-loudness`: where a clip's normalisation is. */
+export interface ClipLoudnessEvent {
+  clipId: number;
+  phase: LoudnessPhase;
+  /** Why it failed (`failed` only). */
+  message: string | null;
+  /** The user asked for it (the "Normalise" action), not a save. */
+  asked: boolean;
+}
 
 /** A clip file an import leaves out or could not bring in, and why (for the user). */
 export interface ImportIssue {
