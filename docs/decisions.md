@@ -1838,3 +1838,35 @@ QSV on a machine without it).
   none is in the mix, which cannot happen in an export (omitted tracks are not written).
 - **Temp-file errors:** only a missing folder is reported as the clips folder being
   unavailable; other errors creating the export's file are reported as they are.
+
+## Clip editor: integration run (2026-12-14)
+
+The whole editor was run end to end in the debug app with a temporary profile and synthetic
+sample clips, driven over WebView2's DevTools protocol. Decisions taken while fixing what the
+run found:
+
+- **Filmstrip's last picture:** the `fps` filter dropped the key frame of the last slot at the
+  end of the input (the last tile was black). It now runs with `round=down:eof_action=pass`.
+- **Cancel just after Export:** the backend's cancel only reaches an export that has started,
+  so a cancel pressed before that was lost and the export completed. The dialog keeps asking
+  (every 100 ms) until the export call returns. The backend contract is unchanged.
+- **Export dialog under StrictMode:** a mount flag set only once stayed false after React's
+  development remount, so the dialog never exported in `tauri dev`. It is set on every mount.
+- **Editor messages after Back or an export** are drawn on the page itself (a portal), since
+  the library they belonged to is hidden under the player.
+- **One "Discard changes":** the header button; the draft notice no longer repeats it.
+- **Double-click on the Zoom lane:** a press captures the pointer on the lanes' view, so the
+  browser sends the double-click to the view. The view handles it and checks what the press
+  was on.
+- **Thumbnails carry a version** (`?v=<size>-<length>`): the webview reuses an image it has
+  shown for the same URL without asking again (checked: a changed file under the same URL
+  still showed the old picture), and a clip replaced twice gets its first thumbnail's name
+  again. The video already had `?v=`; the asset protocol sends no cache headers.
+- **Left as found:** a "ResizeObserver loop completed with undelivered notifications" error
+  event fires when the player opens or closes. No page code runs in that loop (checked with
+  a wrapper around every ResizeObserver), it is not written to the console, and nothing
+  visible goes wrong; it comes from the webview's own video controls layout. In exports, the
+  sound in slowed (0.5×) segments is about 20 ms early and in 2× segments 5–8 ms early, from
+  `atempo`'s frame alignment (1× is exact), below what is noticeable. The backend resets its
+  cancel flag when an export starts (a cancel in that instant would be lost); the dialog's
+  repeated cancel covers it.

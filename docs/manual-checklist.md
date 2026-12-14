@@ -150,6 +150,22 @@ size is in the library card; `ffmpeg -i clip.mp4` prints the bitrate.
 | Q8 | While a game is recorded, change the frame rate (60 → 30), then the maximum height (e.g. 1440 → 720), each time wait ~10 s and save; also change two of them at once | Each change shows the toast once (two changed at once: one toast) and the header returns to `Buffering`; each clip starts after the change and has the new frame rate / height (`ffmpeg -i clip.mp4`: `30 fps`, `…x720`); the game keeps running smoothly | NOT RUN — for the owner. Engine unit tests and the bundled-ffmpeg test `a_save_in_progress_finishes_on_the_old_footage_when_video_settings_restart_the_recording` cover the restart and a save that was running |
 | Q9 | Press the save hotkey and change the frame rate within a second | The clip is saved (with the footage from before the change) and the recording restarts | NOT RUN — for the owner (covered by the bundled-ffmpeg test above) |
 
+## Clip editor (2026-12-14)
+
+The integration run (debug app, temporary profile and synthetic sample clips with a flash and a
+beep each second; details in `docs/work-log.md`) checked these by measurement. What only a
+person can judge is left for the owner.
+
+| # | Step | Expected | Result |
+|---|------|----------|--------|
+| E1 | Open a real game clip in the editor (**Edit** in the player and in the clip menu); play it at 1×, then set a segment to 0.25×, 0.5×, 2× and 4× and play across the boundaries | Sound and picture stay together by ear and eye at every speed (a gunshot or a footstep against its picture); every track is heard; the speed changes at the cut without a jump | PARTLY VERIFIED — sample clips, audio element vs video time during playback: 1× mean −2 ms (p95 23 ms); 0.25× −20 ms of real time; 0.5× +16 ms; 2× ±23 ms; 4× ±30 ms (p95 about 45 ms of real time at 2×); each track's analyser showed its tone at its level. By ear and eye on a real clip: NOT RUN — for the owner |
+| E2 | Add two zoom keyframes (1× and 2–4×, a few seconds apart) on a real clip; play the stretch, then export and play the result | The zoom moves smoothly in the preview and in the exported clip, without steps or a jump at either keyframe | PARTLY VERIFIED — preview scale sampled each frame rose linearly from 1 to 4 with no jumps (frame time p95 8 ms); the export's zoomed frame was checked. Smoothness by eye: NOT RUN — for the owner |
+| E3 | While a game is recorded, export an edit of an older clip | The game keeps running smoothly and the recording continues (header still "Buffering"); the export finishes; a clip saved meanwhile is complete | NOT RUN — for the owner (no game may be run by the agent) |
+| E4 | Export an edit with **Replace the original** | The clip keeps its place, tags and game; the player and the card show the new content and thumbnail at once; the old file is in the Recycle Bin; reopening the editor shows no draft | VERIFIED in the debug app on a sample clip (id and tag kept, 10 s result played, old file in the Recycle Bin, draft gone, thumbnail refreshed); on a real clip: NOT RUN — for the owner |
+| E5 | Edit a clip, press **Back**; open it again; quit Overworld from the tray and start it again; open it again; then **Discard changes** | "Edit saved as a draft" appears after Back; the draft is restored each time ("Draft restored"); Discard asks, then the clip is as recorded | VERIFIED in the debug app (toast, restore after a restart, Discard with confirmation, undo afterwards); with a real clip: NOT RUN — for the owner |
+| E6 | Start an export and press **Cancel** at once, and once halfway | "Export cancelled. Nothing was changed."; no new clip; the original untouched | VERIFIED in the debug app (both; the immediate cancel needed a fix, see the work log) |
+| H1 | In Settings, click the hotkey field (it records), then switch to another program with Alt+Tab or a click and press the save hotkey there; come back and leave Settings | While the field records, the hotkey does not save a clip (it is free); after leaving the field or Settings it saves again | PARTLY VERIFIED — while recording, `RegisterHotKey` for the same keys from another process succeeded (suspended); after leaving Settings it failed (held by Overworld again). Switching programs while recording and pressing it in a game: NOT RUN — for the owner |
+
 ## Platform and hardware
 
 | # | Step | Expected | Result |

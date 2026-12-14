@@ -216,7 +216,7 @@ tags. The game tiles in the sidebar choose one game's clips; **All clips** shows
   Delete key on a selected clip. It asks for confirmation, then deletes the clip. The file goes
   to the Recycle Bin if its drive has one.
 - **Clip menu:** right-click a clip, or press the Menu key or Shift+F10 on a selected clip, or
-  click its **⋯** button, for Play, Rename, Edit tags, Show in folder and Delete. Use the arrow
+  click its **⋯** button, for Play, Edit, Rename, Edit tags, Show in folder and Delete. Use the arrow
   keys and Enter to choose; Escape or a click elsewhere closes it. Text fields keep Windows'
   own copy-and-paste menu; elsewhere the browser's right-click menu does not appear.
 
@@ -239,6 +239,42 @@ the video keeps its place and size and shows "Updating mix…"; playback continu
 point afterwards. Only the mix track is
 rebuilt. The video and the source tracks are not changed, so you can always change your mind.
 New clips mix every source.
+
+### Editing a clip
+
+Open the editor with the **Edit** button in the player, or with **Edit** in a
+clip's menu. Opening a clip first prepares its preview: one audio file per track, waveforms
+and a strip of pictures. This takes about a second for a minute of video. The prepared files
+are removed when you leave the editor.
+
+- **Timeline:** a ruler, the **Zoom** lane, the **Video** lane with the clip's segments, and
+  one lane per audio track with its waveform. Click or drag on the ruler to move the playhead.
+  Ctrl+mouse wheel zooms the timeline around the pointer; the wheel scrolls it.
+- **Cut:** **S** splits at the playhead. Drag a segment's edge to trim it. Edges snap to the
+  playhead, keyframes and other cuts (hold Alt to stop snapping, or switch the magnet off).
+  **Delete** removes the selected segment. Escape cancels a drag.
+- **Speed:** select a segment and choose 0.25×, 0.5×, 1×, 2× or 4× in the panel on the right,
+  or any speed in between with the slider. The sound keeps its pitch.
+- **Zoom:** **K**, or a double-click on the Zoom lane, adds a zoom keyframe at the playhead.
+  Set its zoom and centre in the panel, or with the mouse wheel and a drag on the picture.
+  The zoom moves smoothly from one keyframe to the next.
+- **Audio:** switch a track off to leave it out of the export, or change its volume
+  (−60 to +12 dB) with the slider in its lane. The preview plays the tracks as they will be mixed.
+- **Keys:** Space plays and pauses; ←/→ step one frame, Shift+←/→ one second; Home and End
+  go to the start and end; Ctrl+Z undoes and Ctrl+Y or Ctrl+Shift+Z redoes. Tab moves
+  through the timeline's items; the arrow keys move between segments.
+- **Drafts:** every change is saved as a draft. **Back** keeps it ("Edit saved as a draft");
+  opening the clip again restores it, also after a restart. **Discard changes** returns the
+  clip to how it was recorded (undo can still bring the changes back while the editor is
+  open).
+- **Export:** **Export** asks for a name and whether to save the edit as a **new clip**
+  (the original stays) or to **replace the original** (the original file goes to the Recycle
+  Bin; the clip keeps its place, tags and game). The result has the source's resolution and
+  frame rate, a Mix track and the tracks you kept, with their names; its tags, game and date
+  are the original's. A progress bar shows the time left; **Cancel** stops the export and
+  leaves everything as it was. Only one export runs at a time, and an unchanged clip cannot
+  be exported. While a clip is exported it cannot be renamed, deleted or have its mix
+  changed.
 
 ## Audio sources and tracks
 

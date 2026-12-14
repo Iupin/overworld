@@ -692,3 +692,29 @@ See decisions, "Clip editor: backend". Commands `editor_open`, `editor_save_draf
   below-normal priority on 3 workers, changes to an exporting clip refused, finishing waits for a
   running move, drafts pruned after rescans and dropped when the edit was kept as a new clip,
   stale temps swept in older clips folders, thumbnail made outside the library guard.
+
+## 2026-12-14 — Clip editor integration run (on `shell`)
+
+Debug build with `OVERWORLD_DATA_DIR` set to a temporary folder, `OVERWORLD_NO_DETECTION=1`,
+a temporary clips folder and synthetic sample clips (the developer helper now also writes a
+5-minute clip with five tracks and a clip without audio), driven over WebView2's DevTools
+protocol. Nothing was played aloud above a whisper (the page's audio went through a quiet
+gain).
+
+- **Checked:** opening from the player and the clip menu; every track heard through Web Audio
+  (an analyser per track); filmstrip and waveforms against the video; preview speeds and A/V
+  sync (1×: mean −2 ms, p95 23 ms; 0.25× −20 ms, 0.5× +16 ms, 2× ±23 ms, 4× ±30 ms of real
+  time); zoom keyframes; frame stepping across cuts; the end; pausing when minimised;
+  timeline editing with real pointer and key input (split, delete, trim with snapping and
+  Escape, speeds, keyframes, undo/redo, Ctrl+wheel zoom at the pointer, scrolling, no page
+  zoom, focus order); frame times on the 5-minute clip with five tracks (scrub, trim drag and
+  zoom: p50 7.4–7.5 ms, p95 8.0 ms, none over 17 ms); exports as new and replacing (length
+  within a frame, source resolution and frame rate, Mix plus the kept tracks with names,
+  tags, game and date kept, the old file in the Recycle Bin, drafts removed); cancel halfway
+  and at once; busy; unchanged; no audio; every track left out; drafts across Back, a restart
+  and Discard; library, player and the hotkey field afterwards.
+- **Fixed:** the filmstrip's black last picture (backend); the export dialog under StrictMode;
+  a cancel pressed right after Export; focusing the playhead's grip when scrolled away; arrow
+  keys between segments; the invisible toast after Back or an export; the duplicate Discard;
+  double-click on the Zoom lane with a real pointer; stale thumbnails after a replace.
+- **Owner rows** E1–E6 and H1 in `docs/manual-checklist.md`.
