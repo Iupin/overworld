@@ -47,6 +47,10 @@
 .PARAMETER NoSignatureCheck
   Skip step 5 (for the script's own unit tests, whose signatures are fake). Never for a
   release: the release checklist requires the signature check.
+.PARAMETER Cargo
+  The cargo executable step 5 runs. Default: cargo (a stand-in only for the script's own
+  unit tests). Step 5 passes only if exactly the test release_files_verify_with_our_public_key
+  ran and passed.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\make-release.ps1
@@ -59,8 +63,10 @@ param(
     [string]$NotesFile,
     [string]$Repository = 'Iupin/overworld',
     [switch]$NoSourceChecks,
-    [switch]$NoSignatureCheck
+    [switch]$NoSignatureCheck,
+    [string]$Cargo = 'cargo'
 )
+$SignatureTest = 'updater::tests::release_files_verify_with_our_public_key'
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -166,14 +172,32 @@ if ($NoSignatureCheck) {
 } else {
 Write-Host "Verifying the installer's signature with the public key in tauri.conf.json..."
 $env:OVERWORLD_RELEASE_DIR = (Resolve-Path -LiteralPath $OutDir).Path
+$cargoLog = Join-Path ([System.IO.Path]::GetTempPath()) ("overworld-make-release-{0}.log" -f [guid]::NewGuid())
+$savedPreference = $ErrorActionPreference
 try {
-    & cargo test --manifest-path (Join-Path $repoRoot 'src-tauri\Cargo.toml') --lib --quiet `
-        release_files_verify_with_our_public_key -- --ignored --exact updater::tests::release_files_verify_with_our_public_key
-    $verified = $LASTEXITCODE -eq 0
+    # cargo prints its build progress on stderr (which must not stop the script); only the
+    # test output (stdout) is parsed.
+    $ErrorActionPreference = 'Continue'
+    $testOutput = & $Cargo test --manifest-path (Join-Path $repoRoot 'src-tauri\Cargo.toml') --lib `
+        $SignatureTest -- --ignored --exact $SignatureTest 2>$cargoLog
+    $exitCode = $LASTEXITCODE
 } finally {
+    $ErrorActionPreference = $savedPreference
     Remove-Item Env:OVERWORLD_RELEASE_DIR -ErrorAction SilentlyContinue
 }
-if (-not $verified) {
+$testOutput | ForEach-Object { Write-Host "  $_" }
+$text = ($testOutput | Out-String)
+# Exactly this test, and it passed: a renamed or moved test runs zero tests and exits 0.
+$ranOnce = $text -match ('(?m)^test ' + [regex]::Escape($SignatureTest) + ' \.\.\. ok\s*$') -and
+    $text -match 'test result: ok\. 1 passed; 0 failed'
+if ($exitCode -eq 0 -and -not $ranOnce) {
+    throw "The signature test $SignatureTest did not run (renamed or moved?). The signature was NOT verified; fix the script before uploading anything."
+}
+if ($exitCode -ne 0 -and (Test-Path -LiteralPath $cargoLog)) {
+    Get-Content -LiteralPath $cargoLog | Select-Object -Last 15 | ForEach-Object { Write-Host "  $_" }
+}
+Remove-Item -LiteralPath $cargoLog -ErrorAction SilentlyContinue
+if ($exitCode -ne 0) {
     throw "The installer's signature does not verify with the public key in tauri.conf.json. Do not upload these files; rebuild with the right key."
 }
 Write-Host "Signature verified."

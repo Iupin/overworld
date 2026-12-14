@@ -715,17 +715,19 @@ mod tests {
     /// shaped like the build's) and returns its exit success and the output folder.
     #[cfg(windows)]
     fn run_make_release(version: &str, signed_version: &str, notes: &str) -> (bool, tempfile::TempDir) {
-        run_make_release_with(version, signed_version, notes, true).0
+        run_make_release_with(version, signed_version, notes, None).0
     }
 
-    /// The same; `skip_signature`: with `-NoSignatureCheck` (the fake signature cannot
-    /// verify). Also returns the script's output.
+    /// The same. `cargo`: `None` runs it with `-NoSignatureCheck` (the fake signature cannot
+    /// verify); `Some((stdout, exit code))` runs the signature step against a stand-in for
+    /// cargo that prints `stdout` and exits with that code (a nested `cargo test` cannot
+    /// rebuild the test binary that is running). Also returns the script's output.
     #[cfg(windows)]
     fn run_make_release_with(
         version: &str,
         signed_version: &str,
         notes: &str,
-        skip_signature: bool,
+        cargo: Option<(&str, i32)>,
     ) -> ((bool, tempfile::TempDir), String) {
         use base64::Engine as _;
         let dir = tempfile::tempdir().unwrap();
@@ -751,8 +753,16 @@ mod tests {
             .arg(dir.path().join("out"))
             .arg("-NotesFile")
             .arg(&notes_file);
-        if skip_signature {
-            command.arg("-NoSignatureCheck");
+        match cargo {
+            None => {
+                command.arg("-NoSignatureCheck");
+            }
+            Some((stdout, code)) => {
+                std::fs::write(dir.path().join("cargo-out.txt"), stdout).unwrap();
+                let fake = dir.path().join("fake-cargo.cmd");
+                std::fs::write(&fake, format!("@echo off\r\ntype \"%~dp0cargo-out.txt\"\r\nexit /b {code}\r\n")).unwrap();
+                command.arg("-Cargo").arg(&fake);
+            }
         }
         let output = command.output().unwrap();
         let text = format!(
@@ -805,9 +815,33 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn make_release_refuses_a_signature_that_does_not_verify() {
-        let ((ok, _dir), output) = run_make_release_with("9.8.7", "9.8.7", "notes", false);
+        let failed = "running 1 test\ntest updater::tests::release_files_verify_with_our_public_key ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n";
+        let ((ok, _dir), output) = run_make_release_with("9.8.7", "9.8.7", "notes", Some((failed, 101)));
         assert!(!ok, "{output}");
         assert!(output.contains("signature does not verify"), "{output}");
+        assert!(!output.contains("Signature verified"), "{output}");
+    }
+
+    /// And the passing case, so the two refusals above are not refusing everything.
+    #[cfg(windows)]
+    #[test]
+    fn make_release_accepts_the_signature_test_passing_once() {
+        let passed = "running 1 test\ntest updater::tests::release_files_verify_with_our_public_key ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 870 filtered out\n";
+        let ((ok, _dir), output) = run_make_release_with("9.8.7", "9.8.7", "notes", Some((passed, 0)));
+        assert!(ok, "{output}");
+        assert!(output.contains("Signature verified"), "{output}");
+    }
+
+    /// The signature check counts only if exactly the expected test ran and passed: a
+    /// renamed or moved test (zero tests run, exit code 0) must not read as "verified".
+    #[cfg(windows)]
+    #[test]
+    fn make_release_fails_when_the_signature_test_does_not_run() {
+        let none = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 871 filtered out\n";
+        let ((ok, _dir), output) = run_make_release_with("9.8.7", "9.8.7", "notes", Some((none, 0)));
+        assert!(!ok, "{output}");
+        assert!(output.contains("did not run"), "{output}");
+        assert!(!output.contains("Signature verified"), "{output}");
     }
 
     #[cfg(windows)]
