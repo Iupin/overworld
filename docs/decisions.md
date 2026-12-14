@@ -1899,3 +1899,7 @@ run found:
   between cuts); the CPU floor that counts as work is 100 ms per 5 s (a below-normal job starved
   by a game still gets more, a hung ffmpeg a few ms); output time beyond `expected × 1.5 + 10 s`
   is a runaway ("ffmpeg wrote more than expected").
+- **A clips-folder move has its own marker:** an export refused because the clips folder is
+  being moved now starts with `[export-folder-moving]` (it carried `[export-busy]`, so the dialog
+  titled it "Another export is running"); the dialog titles it "The clips folder is being
+  moved". `[export-busy]` stays for a second export.

@@ -44,7 +44,7 @@ const PROGRESS_PERIOD: Duration = Duration::from_millis(200);
 pub const BUSY_MESSAGE: &str = "[export-busy] Wait for another export to finish first.";
 /// The error message when an export is asked for while the clips folder is being moved.
 pub const MOVE_RUNNING_MESSAGE: &str =
-    "[export-busy] The clips folder is being moved. Export when the move has finished.";
+    "[export-folder-moving] The clips folder is being moved. Export when the move has finished.";
 /// The error message for a change to a clip that is being exported (rename, delete, mix).
 pub const CLIP_EXPORTING_MESSAGE: &str =
     "[export-in-progress] This clip is being exported. Try again when the export has finished.";
@@ -288,6 +288,12 @@ mod tests {
             serde_json::to_value(&p).unwrap(),
             serde_json::json!({ "clipId": 4, "fraction": 0.5, "etaS": null })
         );
+    }
+
+    #[test]
+    fn a_folder_move_and_a_second_export_have_their_own_markers() {
+        assert!(BUSY_MESSAGE.starts_with("[export-busy] "));
+        assert!(MOVE_RUNNING_MESSAGE.starts_with("[export-folder-moving] "), "{MOVE_RUNNING_MESSAGE}");
     }
 
     #[test]

@@ -43,6 +43,7 @@ export function formatEta(etaS: number | null): string | null {
 // The backend starts these errors with fixed markers (errors.ts strips them from the text):
 //   [export-cancelled]                   the export was cancelled
 //   [export-busy]                        another export is running
+//   [export-folder-moving]               the clips folder is being moved (export later)
 //   [export-unchanged]                   nothing to export
 //   [export-kept-as-new] [clip <id>]     replacing, the original could not go to the Recycle
 //                                        Bin: the edit was kept as new clip <id> (not a failure)
@@ -55,6 +56,7 @@ const nextExportTicket = () => ++lastTicket;
 
 const isCancelledError = (e: unknown) => hasErrorMarker(e, "export-cancelled");
 const isBusy = (e: unknown) => hasErrorMarker(e, "export-busy");
+const isFolderMoving = (e: unknown) => hasErrorMarker(e, "export-folder-moving");
 const isUnchangedError = (e: unknown) => hasErrorMarker(e, "export-unchanged");
 const isKeptAsNew = (e: unknown) => hasErrorMarker(e, "export-kept-as-new");
 
@@ -153,6 +155,7 @@ export default function ExportDialog({ clip, media, store, beforeExport, onClose
       }
       if (cancelled.current || isCancelledError(err)) setNote("Export cancelled. Nothing was changed.");
       else if (isBusy(err)) setError({ title: "Another export is running", message: errorMessage(err) });
+      else if (isFolderMoving(err)) setError({ title: "The clips folder is being moved", message: errorMessage(err) });
       else if (isUnchangedError(err)) setError({ title: "Nothing to export", message: errorMessage(err) });
       else setError({ title: "The export failed", message: errorMessage(err) });
       setPhase("form");

@@ -211,6 +211,21 @@ describe("Export dialog", () => {
     expect(await within(dialog).findByRole("alert")).toHaveTextContent("Another export is running");
   });
 
+  it("says the clips folder is being moved (not that another export runs) when a move blocks it", async () => {
+    vi.mocked(exportEdit).mockRejectedValue({
+      kind: "invalidInput",
+      message: "[export-folder-moving] The clips folder is being moved. Export when the move has finished.",
+    });
+    const { dialog } = await openDialog();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Export" }));
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert).toHaveTextContent("The clips folder is being moved");
+    expect(alert).toHaveTextContent("Export when the move has finished.");
+    expect(alert).not.toHaveTextContent("Another export is running");
+    expect(alert).not.toHaveTextContent("The export failed");
+    expect(alert).not.toHaveTextContent("[");
+  });
+
   it("cancels: asks the backend, then says nothing changed", async () => {
     let fail!: (e: unknown) => void;
     vi.mocked(exportEdit).mockReturnValue(new Promise((_, r) => (fail = r)));
