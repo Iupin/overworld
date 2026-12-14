@@ -1,7 +1,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { open } from "@tauri-apps/plugin-shell";
-import { Markdown, parseBlocks, parseInline, safeHref } from "./markdown";
+import { MAX_NOTES_LENGTH, Markdown, parseBlocks, parseInline, safeHref } from "./markdown";
 
 vi.mock("@tauri-apps/plugin-shell", () => ({ open: vi.fn() }));
 
@@ -33,9 +33,9 @@ describe("parseInline", () => {
 });
 
 describe("safeHref", () => {
-  it("allows only http and https", () => {
+  it("allows only https (the only scheme the app may open)", () => {
     expect(safeHref("https://github.com/Iupin/overworld")).toBe("https://github.com/Iupin/overworld");
-    expect(safeHref("http://example.test/")).toBe("http://example.test/");
+    expect(safeHref("http://example.test/")).toBeNull();
     expect(safeHref("javascript:alert(1)")).toBeNull();
     expect(safeHref(" JaVaScRiPt:alert(1)")).toBeNull();
     expect(safeHref("data:text/html,<script>")).toBeNull();
@@ -114,5 +114,28 @@ describe("Markdown", () => {
     expect(container.querySelector("strong")).toHaveTextContent("bold");
     expect(container.querySelector("em")).toHaveTextContent("it");
     expect(container.querySelector("code")).toHaveTextContent("code");
+  });
+});
+
+describe("hostile notes", () => {
+  it("stay quick and plain: a huge paragraph of marks, and notes past the length cap", () => {
+    const started = performance.now();
+    const blocks = parseBlocks("[".repeat(100_000) + "*".repeat(50_000) + "`".repeat(50_000));
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect(blocks).toHaveLength(1);
+    const para = blocks[0];
+    expect(para.t === "p" && para.c.every((n) => n.t === "text")).toBe(true);
+    const long = parseBlocks("- item\n".repeat(MAX_NOTES_LENGTH));
+    const items = long[0].t === "ul" ? long[0].items.length : 0;
+    expect(items).toBeLessThan(MAX_NOTES_LENGTH);
+  });
+
+  it("links open only through the browser, also on a middle click", () => {
+    render(<Markdown text="[site](https://example.test/)" />);
+    const link = screen.getByRole("link", { name: "site" });
+    expect(link).not.toHaveAttribute("target");
+    const aux = new MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 1 });
+    link.dispatchEvent(aux);
+    expect(aux.defaultPrevented).toBe(true);
   });
 });

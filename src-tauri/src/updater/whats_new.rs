@@ -117,6 +117,15 @@ impl Record {
         self.fetch_attempts = None;
     }
 
+    /// First-run setup finished on `current`: a fresh install has nothing new to tell, so
+    /// `current` counts as seen (only if nothing was acknowledged yet). Its notes still show
+    /// from About.
+    pub fn setup_completed(&mut self, current: &str) {
+        if self.acknowledged.is_none() {
+            self.acknowledged = Some(current.to_string());
+        }
+    }
+
     /// The stored notes of `version`, if any.
     pub fn notes_for(&self, version: &str) -> Option<&Notes> {
         self.notes
@@ -140,14 +149,23 @@ pub fn load(path: &Path) -> Record {
         .unwrap_or_default()
 }
 
-/// Writes the record atomically: a temporary file beside it, then a rename over it.
+/// Writes the record atomically: a temporary file beside it, flushed to disk, then a rename
+/// over it (a power loss leaves the old record or the new one, never an empty file). Callers
+/// hold the record lock (`Updates::record`).
 pub fn save(path: &Path, record: &Record) -> io::Result<()> {
+    use std::io::Write as _;
     let json = serde_json::to_vec_pretty(record).map_err(io::Error::other)?;
     let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, json)?;
-    fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
-    })
+    let written = (|| {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(&json)?;
+        file.sync_all()
+    })();
+    written
+        .and_then(|()| fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
 }
 
 /// The GitHub API address of release `v<version>` (anonymous, public).
@@ -208,6 +226,19 @@ mod tests {
         assert!(!r.just_updated_to("1.0.1"));
         // Still there for About.
         assert_eq!(r.notes_for("1.0.1"), Some(&notes("1.0.1")));
+    }
+
+    #[test]
+    fn a_fresh_install_shows_nothing_after_setup_only_after_an_update() {
+        let mut r = Record::default();
+        r.setup_completed("1.0.0");
+        assert_eq!(r.startup("1.0.0", true), Startup::Nothing, "a new user is not told what changed");
+        // The next update's notes show once.
+        r.remember(notes("1.0.1"));
+        assert_eq!(r.startup("1.0.1", true), Startup::Show(notes("1.0.1")));
+        // Setup again (a reset settings file) does not move the record backwards or forwards.
+        r.setup_completed("1.0.1");
+        assert_eq!(r.acknowledged.as_deref(), Some("1.0.0"));
     }
 
     #[test]

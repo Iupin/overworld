@@ -18,8 +18,12 @@
          platforms  windows-x86_64: signature (the .sig file's text), url (the GitHub
                     download address of the uploaded installer) and size (bytes; read by
                     Overworld's update panel, ignored by the updater plugin)
-    4. reads latest.json back, validates it, and prints the files to upload with their
-       sizes and SHA-256.
+    4. reads latest.json back and validates it;
+    5. verifies the installer's signature cryptographically against the public key in
+       src-tauri/tauri.conf.json, the way the app will (the ignored cargo test
+       release_files_verify_with_our_public_key), and fails if it does not verify (an
+       installer rebuilt over an older .sig, for example);
+    6. prints the files to upload with their sizes and SHA-256.
 
   It never reads, prints or needs the updater's private key: the signature is already in the
   .sig file the build wrote.
@@ -40,6 +44,9 @@
   owner/name on GitHub. Default: Iupin/overworld.
 .PARAMETER NoSourceChecks
   Skip the check that package.json and Cargo.toml carry the version (for tests).
+.PARAMETER NoSignatureCheck
+  Skip step 5 (for the script's own unit tests, whose signatures are fake). Never for a
+  release: the release checklist requires the signature check.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\make-release.ps1
@@ -51,7 +58,8 @@ param(
     [string]$OutDir,
     [string]$NotesFile,
     [string]$Repository = 'Iupin/overworld',
-    [switch]$NoSourceChecks
+    [switch]$NoSourceChecks,
+    [switch]$NoSignatureCheck
 )
 
 Set-StrictMode -Version Latest
@@ -151,6 +159,25 @@ if ($entry.signature -ne $signature) { $problems += 'signature' }
 if ($entry.url -ne $url -or -not $entry.url.EndsWith("/$installerName")) { $problems += 'url' }
 if ([int64]$entry.size -ne $size) { $problems += 'size' }
 if ($problems.Count -gt 0) { throw "latest.json failed its check: $($problems -join ', ')." }
+
+# The signature, checked with the public key the installed app uses.
+if ($NoSignatureCheck) {
+    Write-Warning "Signature check skipped (-NoSignatureCheck): these files are not checked for release."
+} else {
+Write-Host "Verifying the installer's signature with the public key in tauri.conf.json..."
+$env:OVERWORLD_RELEASE_DIR = (Resolve-Path -LiteralPath $OutDir).Path
+try {
+    & cargo test --manifest-path (Join-Path $repoRoot 'src-tauri\Cargo.toml') --lib --quiet `
+        release_files_verify_with_our_public_key -- --ignored --exact updater::tests::release_files_verify_with_our_public_key
+    $verified = $LASTEXITCODE -eq 0
+} finally {
+    Remove-Item Env:OVERWORLD_RELEASE_DIR -ErrorAction SilentlyContinue
+}
+if (-not $verified) {
+    throw "The installer's signature does not verify with the public key in tauri.conf.json. Do not upload these files; rebuild with the right key."
+}
+Write-Host "Signature verified."
+}
 
 Write-Host ""
 Write-Host "Release v$Version is ready in $OutDir"

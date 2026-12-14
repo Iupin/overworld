@@ -237,6 +237,12 @@ pub async fn update_install(app: AppHandle) -> Result<()> {
     updater::update_now(&app)
 }
 
+/// "Later" while the install waits: it no longer installs by itself; resolves with the state.
+#[tauri::command]
+pub async fn update_later(app: AppHandle) -> Result<UpdateState> {
+    updater::later(&app)
+}
+
 /// The notes to show once at this start ("What's new in X"), if any.
 #[tauri::command]
 pub async fn whats_new_startup(app: AppHandle) -> Result<Option<Notes>> {

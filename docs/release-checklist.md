@@ -60,11 +60,14 @@ users when it is published as the latest release with exactly the files listed b
 
    It copies the installer and its `.sig` to `release\v1.0.0\` (not in git), writes
    `release\v1.0.0\latest.json` (version, the notes from `docs/releases/v1.0.0.md`, the date,
-   the signature, the download address and the size), checks it, and prints the three files
-   with their SHA-256. It never reads the private key.
-5. Optional, recommended: `cd src-tauri; cargo test --lib release_files -- --ignored` verifies
-   the signature in `latest.json` against the installer with the public key, the same way the
-   app will.
+   the signature, the download address and the size), checks it, verifies the installer's
+   signature with the public key in `tauri.conf.json` (it runs the ignored test
+   `release_files_verify_with_our_public_key`), and prints the three files with their
+   SHA-256. It never reads the private key.
+5. **Mandatory:** the script must end with "Signature verified." and the file list. If it
+   stops with "The installer's signature does not verify", do not upload anything: rebuild
+   with the right key. (To run the same check by hand:
+   `cd src-tauri; cargo test --lib release_files_verify_with_our_public_key -- --ignored`.)
 
 ### A3. Create the release on GitHub (web UI)
 
@@ -110,10 +113,10 @@ Ask volunteers with an AMD or Intel graphics card, or Windows 10, for reports wi
 
 ## Part B: every later release
 
-1. **Bump the version** to the new number (for example `1.0.1`) in all four places:
-   `src-tauri/tauri.conf.json` (`version`), `src-tauri/Cargo.toml` (`version`, then run any
-   `cargo build` so `Cargo.lock` follows), and `package.json` (then `npm install` so
-   `package-lock.json` follows). The app compares versions as semantic versions: the new one
+1. **Bump the version** to the new number (for example `1.0.1`) in three files, and let the
+   two lock files follow: `src-tauri/tauri.conf.json` (`version`), `src-tauri/Cargo.toml`
+   (`version`, then run any `cargo build` so `Cargo.lock` follows), and `package.json` (then
+   `npm install` so `package-lock.json` follows). The app compares versions as semantic versions: the new one
    must be higher.
 2. **Write the notes** as `docs/releases/v<version>.md` (user-facing, plain language; this is
    both the GitHub release description and the "What's new" text in the app), and add an entry

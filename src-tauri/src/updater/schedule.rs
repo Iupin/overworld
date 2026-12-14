@@ -1,6 +1,7 @@
 //! When automatic update checks run: shortly after start-up (without delaying it), then every
 //! 6 hours with jitter while the app runs, and when the window is shown if the last check is
-//! older than that. Pure: times are offsets from an arbitrary start (`Duration`), and the
+//! older than that. A failed check is not a check: the next one comes soon, backing off
+//! ([`RETRY_BACKOFF`], then the interval), and showing the window tries again. Pure: times are offsets from an arbitrary start (`Duration`), and the
 //! jitter is passed in as a number in `0.0..=1.0`, so tests drive it with a fake clock.
 
 use std::time::Duration;
@@ -12,12 +13,26 @@ pub const STARTUP_JITTER: Duration = Duration::from_secs(10);
 pub const INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 pub const INTERVAL_JITTER: Duration = Duration::from_secs(30 * 60);
 
+/// After a failed check, the next automatic one comes this long later (the n-th failure in
+/// a row uses the n-th entry); after the last entry, [`INTERVAL`].
+pub const RETRY_BACKOFF: [Duration; 4] = [
+    Duration::from_secs(2 * 60),
+    Duration::from_secs(5 * 60),
+    Duration::from_secs(15 * 60),
+    Duration::from_secs(60 * 60),
+];
+/// After a failure, showing the window checks again, but not sooner than this after it.
+pub const SHOW_RETRY_GAP: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Schedule {
-    /// When the last check (automatic or manual) ran, if one has.
+    /// When the last successful check (automatic or manual) ran, if one has.
     last_check: Option<Duration>,
     /// When the next automatic check is due.
     next_due: Duration,
+    /// Failed checks since the last successful one, and when the last one failed.
+    failures: u32,
+    last_failure: Option<Duration>,
 }
 
 impl Schedule {
@@ -26,6 +41,8 @@ impl Schedule {
         Schedule {
             last_check: None,
             next_due: start + STARTUP_DELAY + STARTUP_JITTER.mul_f64(clamp(jitter)),
+            failures: 0,
+            last_failure: None,
         }
     }
 
@@ -42,17 +59,32 @@ impl Schedule {
         now >= self.next_due
     }
 
-    /// Whether showing the window at `now` should check: only once a check has run (the
-    /// start-up check covers a window shown at start) and it is [`INTERVAL`] old or older.
+    /// Whether showing the window at `now` should check: after a failed check (at least
+    /// [`SHOW_RETRY_GAP`] after it), or once a check has run (the start-up check covers a
+    /// window shown at start) and it is [`INTERVAL`] old or older.
     pub fn due_on_show(&self, now: Duration) -> bool {
+        if let Some(failed) = self.last_failure {
+            return now.saturating_sub(failed) >= SHOW_RETRY_GAP;
+        }
         self.last_check
             .is_some_and(|last| now.saturating_sub(last) >= INTERVAL)
     }
 
-    /// A check ran at `now`: the next automatic one is [`INTERVAL`] later, moved by up to
-    /// [`INTERVAL_JITTER`] either way (`jitter` 0.0 is the earliest, 1.0 the latest).
+    /// A check failed at `now` (offline, GitHub unreachable): it does not count as a check;
+    /// the next automatic one follows [`RETRY_BACKOFF`].
+    pub fn failed(&mut self, now: Duration) {
+        let wait = RETRY_BACKOFF.get(self.failures as usize).copied().unwrap_or(INTERVAL);
+        self.failures = self.failures.saturating_add(1);
+        self.last_failure = Some(now);
+        self.next_due = now + wait;
+    }
+
+    /// A check succeeded at `now`: the next automatic one is [`INTERVAL`] later, moved by up
+    /// to [`INTERVAL_JITTER`] either way (`jitter` 0.0 is the earliest, 1.0 the latest).
     pub fn checked(&mut self, now: Duration, jitter: f64) {
         self.last_check = Some(now);
+        self.failures = 0;
+        self.last_failure = None;
         let spread = INTERVAL_JITTER.mul_f64(2.0 * clamp(jitter));
         self.next_due = now + INTERVAL - INTERVAL_JITTER + spread;
     }
@@ -141,6 +173,40 @@ mod tests {
             now += secs(60);
         }
         assert!((4..=5).contains(&checks), "{checks}");
+    }
+
+    #[test]
+    fn a_failed_check_retries_soon_with_a_capped_backoff_and_is_not_the_last_check() {
+        const MIN: u64 = 60;
+        let mut s = Schedule::starting_at(secs(0), 0.5);
+        let mut now = secs(25);
+        let mut gaps = Vec::new();
+        for _ in 0..6 {
+            s.failed(now);
+            assert_eq!(s.last_check(), None, "a failure is not a check");
+            gaps.push((s.next_due() - now).as_secs() / MIN);
+            now = s.next_due();
+        }
+        assert_eq!(gaps, [2, 5, 15, 60, 6 * 60, 6 * 60]);
+        // A success resets the backoff and is the last check.
+        s.checked(now, 0.5);
+        assert_eq!(s.last_check(), Some(now));
+        s.failed(now + secs(6 * HOUR));
+        assert_eq!(s.next_due(), now + secs(6 * HOUR + 2 * MIN));
+        // The earlier success stays the last check.
+        assert_eq!(s.last_check(), Some(now));
+    }
+
+    #[test]
+    fn after_a_failure_showing_the_window_checks_again() {
+        let mut s = Schedule::starting_at(secs(0), 0.5);
+        s.failed(secs(25));
+        // Not within a minute of the failed attempt (repeated show events).
+        assert!(!s.due_on_show(secs(25 + 30)));
+        assert!(s.due_on_show(secs(25 + 60)));
+        // Once a check succeeds, only the 6-hour rule applies.
+        s.checked(secs(200), 0.5);
+        assert!(!s.due_on_show(secs(200 + 60)));
     }
 
     #[test]

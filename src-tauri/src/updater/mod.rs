@@ -27,7 +27,7 @@ pub mod whats_new;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager};
@@ -36,7 +36,7 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 use crate::app;
 use crate::applog;
 use crate::error::{AppError, Result};
-use flow::{Flow, InstallOutcome, Port};
+use flow::{CheckRun, Flow, InstallOutcome, Port};
 use machine::{is_newer, Busy, CheckResult, UpdateInfo, UpdateState};
 use schedule::{random_unit, Schedule};
 use whats_new::Notes;
@@ -96,8 +96,8 @@ pub struct Updates {
     wake: tokio::sync::Notify,
     waiting: AtomicBool,
     whats_new_file: PathBuf,
-    /// Serialises read-modify-write of the "What's new" record.
-    record: Mutex<()>,
+    /// Serialises read-modify-write of the "What's new" record (shared with the install).
+    record: Arc<Mutex<()>>,
     api_base: String,
 }
 
@@ -136,14 +136,18 @@ pub fn init(app: &AppHandle, data_dir: &Path) {
         applog::info(&format!("{PRETEND_ENV} is set: update checks compare against version {v}"));
     }
     let whats_new_file = data_dir.join(whats_new::FILE_NAME);
+    let record = Arc::new(Mutex::new(()));
     let port = PluginPort {
         app: app.clone(),
         endpoint,
         dry_run,
         pretend,
+        found: Mutex::new(None),
         update: Mutex::new(None),
         bytes: Mutex::new(None),
+        exit_started: Arc::new(AtomicBool::new(false)),
         whats_new_file: whats_new_file.clone(),
+        record: record.clone(),
     };
     let updates = Updates {
         flow: Flow::new(port),
@@ -152,7 +156,7 @@ pub fn init(app: &AppHandle, data_dir: &Path) {
         wake: tokio::sync::Notify::new(),
         waiting: AtomicBool::new(false),
         whats_new_file,
-        record: Mutex::new(()),
+        record,
         api_base: debug_switch(RELEASES_API_ENV).unwrap_or_else(|| GITHUB_API.to_string()),
     };
     let enabled = updates.flow.port().endpoint.is_some();
@@ -168,7 +172,8 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// The automatic checks: when the timer is due, or when the window is shown and the last
-/// check is old. A failed automatic check is only logged.
+/// check is old (or the last one failed). A failed automatic check is only logged, and the
+/// next one comes soon (see `Schedule::failed`).
 async fn run_schedule(app: AppHandle) {
     let Some(updates) = app.try_state::<Updates>() else { return };
     loop {
@@ -179,11 +184,23 @@ async fn run_schedule(app: AppHandle) {
                 if !lock(&updates.schedule).due_on_show(updates.now()) {
                     continue;
                 }
-                applog::info("the window was shown and the last update check is old: checking");
+                applog::info("the window was shown and the last update check is old or failed: checking");
             }
         }
-        updates.flow.check(false).await;
-        lock(&updates.schedule).checked(updates.now(), random_unit());
+        let run = updates.flow.check(false).await;
+        let mut schedule = lock(&updates.schedule);
+        match run {
+            CheckRun::Failed => {
+                schedule.failed(updates.now());
+                applog::info(&format!(
+                    "next update check in {} min",
+                    schedule.next_due().saturating_sub(updates.now()).as_secs() / 60
+                ));
+            }
+            // Skipped (an update is downloading, waiting or installing) counts as checked, so
+            // the timer does not spin.
+            _ => schedule.checked(updates.now(), random_unit()),
+        }
     }
 }
 
@@ -208,10 +225,28 @@ fn managed(app: &AppHandle) -> Result<tauri::State<'_, Updates>> {
 /// error). Returns the state afterwards.
 pub async fn check_now(app: &AppHandle) -> Result<UpdateState> {
     let updates = managed(app)?;
-    if updates.flow.check(true).await {
+    // A failed press changes nothing in the schedule; a press that joined the automatic
+    // check leaves the schedule to it.
+    if updates.flow.check(true).await == CheckRun::Succeeded {
         lock(&updates.schedule).checked(updates.now(), random_unit());
     }
     Ok(updates.state())
+}
+
+/// "Later" while the install waits: it no longer installs by itself; the button offers the
+/// update again. Returns the state afterwards.
+pub fn later(app: &AppHandle) -> Result<UpdateState> {
+    let updates = managed(app)?;
+    updates.flow.later();
+    Ok(updates.state())
+}
+
+/// First-run setup finished: this version's notes are not "new" to a fresh install.
+pub fn setup_completed(app: &AppHandle) {
+    if let Ok(updates) = managed(app) {
+        let current = current_version(app);
+        change_record(&updates, |r| r.setup_completed(&current));
+    }
 }
 
 /// "Update now" (also Retry, and a press while the install waits): runs in the background;
@@ -338,17 +373,36 @@ struct PluginPort {
     endpoint: Option<tauri::Url>,
     dry_run: bool,
     pretend: Option<String>,
-    /// The update the last check found.
+    /// What the last check found, until the flow applies it ([`Port::adopt`]).
+    found: Mutex<Option<Option<Update>>>,
+    /// The update to download and install.
     update: Mutex<Option<Update>>,
     /// Its verified installer, once downloaded.
     bytes: Mutex<Option<Vec<u8>>>,
+    /// The plugin ran the before-exit hook: recording and the watcher are stopped.
+    exit_started: Arc<AtomicBool>,
     whats_new_file: PathBuf,
+    record: Arc<Mutex<()>>,
+}
+
+/// What the user reads when the installer did not start. `recording_stopped`: the app had
+/// already stopped recording for the installer, so only a restart brings it back.
+pub fn install_failure_message(error: &str, recording_stopped: bool) -> String {
+    if recording_stopped {
+        format!("The update could not be installed ({error}). Please restart Overworld: recording is off until you do.")
+    } else {
+        format!("The update could not be installed ({error}). Try again, or download it from the release page.")
+    }
 }
 
 /// The plugin's error in plain words for the user (the details go to the log).
 pub fn plain_error(e: &tauri_plugin_updater::Error) -> String {
     use tauri_plugin_updater::Error as E;
     match e {
+        // The manifest arrived but is not valid JSON.
+        E::Reqwest(r) if r.is_decode() => {
+            "The update information on GitHub could not be read. Try again later.".into()
+        }
         E::Reqwest(_) | E::Network(_) => {
             "Could not reach GitHub. Check your internet connection and try again.".into()
         }
@@ -408,13 +462,17 @@ impl Port for PluginPort {
             return CheckResult::Failed("Update checks are off in this build.".into());
         };
         let exit_handle = self.app.clone();
+        let exit_started = self.exit_started.clone();
         let mut builder = self
             .app
             .updater_builder()
             .timeout(CHECK_TIMEOUT)
             .configure_client(|client| client.read_timeout(READ_TIMEOUT))
             // The installer closes the app: stop the watcher and any recording first.
-            .on_before_exit(move || app::before_update_exit(&exit_handle));
+            .on_before_exit(move || {
+                exit_started.store(true, Ordering::SeqCst);
+                app::before_update_exit(&exit_handle);
+            });
         if let Some(pretend) = self.pretend.clone() {
             builder = builder.version_comparator(move |_, release| is_newer(&release.version.to_string(), &pretend));
         }
@@ -433,18 +491,24 @@ impl Port for PluginPort {
                     update.body.as_deref(),
                     &update.raw_json,
                 );
-                *lock(&self.update) = Some(update);
-                *lock(&self.bytes) = None;
+                *lock(&self.found) = Some(Some(update));
                 CheckResult::Found(info)
             }
             Ok(None) => {
-                *lock(&self.update) = None;
+                *lock(&self.found) = Some(None);
                 CheckResult::NoUpdate { current: self.current_version() }
             }
             Err(e) => {
                 applog::warn(&format!("update check: {e}"));
                 CheckResult::Failed(plain_error(&e))
             }
+        }
+    }
+
+    fn adopt(&self) {
+        if let Some(found) = lock(&self.found).take() {
+            *lock(&self.update) = found;
+            *lock(&self.bytes) = None;
         }
     }
 
@@ -482,6 +546,7 @@ impl Port for PluginPort {
             return Err("The update is no longer there. Check for updates again.".into());
         };
         // Stored first: after the restart the new version shows them, even offline.
+        let record_guard = lock(&self.record);
         let previous = whats_new::load(&self.whats_new_file);
         if let Some(notes) = &info.notes {
             let mut record = previous.clone();
@@ -490,17 +555,19 @@ impl Port for PluginPort {
                 applog::warn(&format!("release notes not stored: {e}"));
             }
         }
+        drop(record_guard);
+        self.exit_started.store(false, Ordering::SeqCst);
         // On Windows this starts the installer and exits; it returns only on failure.
         match update.install(bytes) {
             Ok(()) => Ok(()),
             Err(e) => {
                 // Not installed: no notes to show at the next start.
-                let _ = whats_new::save(&self.whats_new_file, &previous);
+                {
+                    let _guard = lock(&self.record);
+                    let _ = whats_new::save(&self.whats_new_file, &previous);
+                }
                 applog::error(&format!("update install: {e}"));
-                Err(format!(
-                    "The update could not be installed ({e}). Please restart Overworld: recording \
-                     is off until you do."
-                ))
+                Err(install_failure_message(&e.to_string(), self.exit_started.load(Ordering::SeqCst)))
             }
         }
     }
@@ -513,6 +580,30 @@ impl Port for PluginPort {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_install_failure_says_recording_is_off_only_when_it_was_stopped() {
+        let before = install_failure_message("signature", false);
+        assert!(before.contains("signature"), "{before}");
+        assert!(!before.contains("recording is off"), "{before}");
+        let after = install_failure_message("access denied", true);
+        assert!(after.contains("recording is off until you do"), "{after}");
+    }
+
+    #[test]
+    fn an_unreadable_manifest_is_not_called_a_network_problem() {
+        use crate::ffmpeg::fetch::test_server::{start, Reply};
+        let server = start(|_| Reply::Full(200, vec![("Content-Type".into(), "application/json".into())], b"{ not json".to_vec()));
+        let url = format!("{}/latest.json", server.base);
+        let err = tauri::async_runtime::block_on(async {
+            reqwest::get(url).await.unwrap().json::<serde_json::Value>().await.unwrap_err()
+        });
+        assert!(err.is_decode());
+        let message = plain_error(&tauri_plugin_updater::Error::Reqwest(err));
+        assert_eq!(message, "The update information on GitHub could not be read. Try again later.");
+        let offline = tauri::async_runtime::block_on(async { reqwest::get("http://127.0.0.1:9/x").await.unwrap_err() });
+        assert!(plain_error(&tauri_plugin_updater::Error::Reqwest(offline)).starts_with("Could not reach GitHub"));
+    }
 
     #[test]
     fn endpoint_is_the_first_configured_one() {
@@ -587,7 +678,10 @@ mod tests {
         let conf: serde_json::Value =
             serde_json::from_str(include_str!("../../tauri.conf.json")).unwrap();
         let version = conf["version"].as_str().unwrap();
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../release/v{version}"));
+        // scripts/make-release.ps1 names its output folder; else the default one.
+        let dir = std::env::var_os("OVERWORLD_RELEASE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../release/v{version}")));
         let manifest: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("latest.json")).unwrap()).unwrap();
         assert_eq!(manifest["version"], version);
@@ -621,6 +715,18 @@ mod tests {
     /// shaped like the build's) and returns its exit success and the output folder.
     #[cfg(windows)]
     fn run_make_release(version: &str, signed_version: &str, notes: &str) -> (bool, tempfile::TempDir) {
+        run_make_release_with(version, signed_version, notes, true).0
+    }
+
+    /// The same; `skip_signature`: with `-NoSignatureCheck` (the fake signature cannot
+    /// verify). Also returns the script's output.
+    #[cfg(windows)]
+    fn run_make_release_with(
+        version: &str,
+        signed_version: &str,
+        notes: &str,
+        skip_signature: bool,
+    ) -> ((bool, tempfile::TempDir), String) {
         use base64::Engine as _;
         let dir = tempfile::tempdir().unwrap();
         let bundle = dir.path().join("bundle");
@@ -635,7 +741,8 @@ mod tests {
         let notes_file = dir.path().join("notes.md");
         std::fs::write(&notes_file, notes).unwrap();
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/make-release.ps1");
-        let status = std::process::Command::new("powershell")
+        let mut command = std::process::Command::new("powershell");
+        command
             .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(&script)
             .args(["-Version", version, "-NoSourceChecks", "-BundleDir"])
@@ -643,12 +750,17 @@ mod tests {
             .arg("-OutDir")
             .arg(dir.path().join("out"))
             .arg("-NotesFile")
-            .arg(&notes_file)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap();
-        (status.success(), dir)
+            .arg(&notes_file);
+        if skip_signature {
+            command.arg("-NoSignatureCheck");
+        }
+        let output = command.output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        ((output.status.success(), dir), text)
     }
 
     /// latest.json generation: the version, the notes file's text (line ends normalised,
@@ -685,6 +797,17 @@ mod tests {
         assert!(release.pub_date.is_some(), "pub_date is RFC 3339");
         let info = update_info("9.8.7", "1.0.0", release.notes.as_deref(), &raw);
         assert_eq!(info.size, Some(17));
+    }
+
+    /// Without `-NoSignatureCheck` the script verifies the signature cryptographically (with
+    /// the public key in tauri.conf.json) and refuses one that does not verify, even when its
+    /// trusted comment names the right file and version.
+    #[cfg(windows)]
+    #[test]
+    fn make_release_refuses_a_signature_that_does_not_verify() {
+        let ((ok, _dir), output) = run_make_release_with("9.8.7", "9.8.7", "notes", false);
+        assert!(!ok, "{output}");
+        assert!(output.contains("signature does not verify"), "{output}");
     }
 
     #[cfg(windows)]

@@ -1,7 +1,9 @@
 // A small, safe Markdown subset for release notes: headings, bullet and numbered lists,
 // paragraphs, fenced code, **bold**, *italic*, `code` and [links](https://…). The text becomes
 // React elements and strings, never HTML: anything else (raw HTML included) shows as plain
-// text. Links go to http(s) only and open in the default browser.
+// text. Links go to https only (the only scheme the app may open) and open in the default
+// browser. Hostile input stays cheap: the notes are cut at MAX_NOTES_LENGTH, and a paragraph
+// longer than MAX_INLINE_LENGTH is shown as plain text.
 
 import type { MouseEvent, ReactNode } from "react";
 import { open as openExternal } from "@tauri-apps/plugin-shell";
@@ -20,13 +22,18 @@ export type Block =
   | { t: "ol"; items: Inline[][] }
   | { t: "pre"; v: string };
 
-/** The address if it is an absolute http(s) URL, else null. */
+/** The notes are cut here (characters). */
+export const MAX_NOTES_LENGTH = 64 * 1024;
+/** A paragraph, heading or list item longer than this is not parsed for marks. */
+export const MAX_INLINE_LENGTH = 2000;
+
+/** The address if it is an absolute https URL, else null. */
 export function safeHref(raw: string): string | null {
   const text = raw.trim();
-  if (!/^https?:\/\//i.test(text)) return null;
+  if (!/^https:\/\//i.test(text)) return null;
   try {
     const url = new URL(text);
-    if ((url.protocol !== "https:" && url.protocol !== "http:") || !url.hostname) return null;
+    if (url.protocol !== "https:" || !url.hostname) return null;
     return text;
   } catch {
     return null;
@@ -37,6 +44,9 @@ const ESCAPABLE = /[\\`*_[\]()#+\-.!<>]/;
 const isWordChar = (ch: string | undefined) => !!ch && /[\p{L}\p{N}]/u.test(ch);
 
 export function parseInline(s: string): Inline[] {
+  // Each mark looks ahead for its closer, so a long run of marks would cost the square of
+  // its length.
+  if (s.length > MAX_INLINE_LENGTH) return s ? [{ t: "text", v: s }] : [];
   const out: Inline[] = [];
   let buf = "";
   const flush = () => {
@@ -114,7 +124,7 @@ const NUMBERED = /^\s*\d{1,9}[.)]\s+(.*)$/;
 const FENCE = /^\s*```/;
 
 export function parseBlocks(text: string): Block[] {
-  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  const lines = text.slice(0, MAX_NOTES_LENGTH).replace(/\r\n?/g, "\n").split("\n");
   const blocks: Block[] = [];
   let para: string[] = [];
   const endPara = () => {
@@ -183,7 +193,14 @@ function renderInline(nodes: Inline[]): ReactNode[] {
         return <em key={i}>{renderInline(n.c)}</em>;
       case "link":
         return (
-          <a key={i} href={n.href} target="_blank" rel="noreferrer" onClick={(e) => openLink(e, n.href)}>
+          <a
+            key={i}
+            href={n.href}
+            rel="noreferrer"
+            onClick={(e) => openLink(e, n.href)}
+            // A middle click would ask the webview for a new window.
+            onAuxClick={(e) => e.preventDefault()}
+          >
             {renderInline(n.c)}
           </a>
         );

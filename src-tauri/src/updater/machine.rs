@@ -22,8 +22,8 @@ pub struct UpdateInfo {
 }
 
 /// What keeps an install from starting now: the installer closes the app, so it never runs
-/// while a game is being recorded, a clip is being saved, an editor export is running or the
-/// clips folder is being moved.
+/// while a game is being recorded, a clip is being saved, an editor export is running, the
+/// clips folder is being moved, or the library is being changed (a mix change or a rescan).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Busy {
@@ -31,6 +31,7 @@ pub enum Busy {
     Saving,
     Exporting,
     Moving,
+    Library,
 }
 
 impl Busy {
@@ -41,12 +42,13 @@ impl Busy {
             Busy::Saving => "Will install when the clip is saved",
             Busy::Exporting => "Will install when the export finishes",
             Busy::Moving => "Will install when the clips folder move finishes",
+            Busy::Library => "Will install when the library finishes updating",
         }
     }
 }
 
-/// The first reason found, in this order: recording, saving, exporting, moving.
-pub fn busy_reason(recording: bool, saving: bool, exporting: bool, moving: bool) -> Option<Busy> {
+/// The first reason found, in this order: recording, saving, exporting, moving, library.
+pub fn busy_reason(recording: bool, saving: bool, exporting: bool, moving: bool, library: bool) -> Option<Busy> {
     if recording {
         Some(Busy::Recording)
     } else if saving {
@@ -55,6 +57,8 @@ pub fn busy_reason(recording: bool, saving: bool, exporting: bool, moving: bool)
         Some(Busy::Exporting)
     } else if moving {
         Some(Busy::Moving)
+    } else if library {
+        Some(Busy::Library)
     } else {
         None
     }
@@ -309,11 +313,14 @@ mod tests {
 
     #[test]
     fn the_gate_names_the_first_reason() {
-        assert_eq!(busy_reason(false, false, false, false), None);
-        assert_eq!(busy_reason(true, true, true, true), Some(Busy::Recording));
-        assert_eq!(busy_reason(false, true, true, false), Some(Busy::Saving));
-        assert_eq!(busy_reason(false, false, true, true), Some(Busy::Exporting));
-        assert_eq!(busy_reason(false, false, false, true), Some(Busy::Moving));
+        assert_eq!(busy_reason(false, false, false, false, false), None);
+        assert_eq!(busy_reason(true, true, true, true, true), Some(Busy::Recording));
+        assert_eq!(busy_reason(false, true, true, false, true), Some(Busy::Saving));
+        assert_eq!(busy_reason(false, false, true, true, true), Some(Busy::Exporting));
+        assert_eq!(busy_reason(false, false, false, true, true), Some(Busy::Moving));
+        // A mix change or a library rescan.
+        assert_eq!(busy_reason(false, false, false, false, true), Some(Busy::Library));
+        assert_eq!(Busy::Library.waiting_text(), "Will install when the library finishes updating");
         assert_eq!(Busy::Recording.waiting_text(), "Will install when recording stops");
     }
 

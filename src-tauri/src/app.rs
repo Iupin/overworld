@@ -756,11 +756,14 @@ pub fn update_busy(app: &AppHandle) -> Option<updater::machine::Busy> {
         RecorderStatus::Buffering { .. } | RecorderStatus::Paused { .. }
     );
     let exporting = app.try_state::<Editor>().is_some_and(|e| e.is_busy());
+    // A mix change or a rescan holds the library lock (a move also sets `moving`).
+    let library = matches!(state.scan_or_move.try_lock(), Err(std::sync::TryLockError::WouldBlock));
     updater::machine::busy_reason(
         recording,
         state.saving.load(Ordering::SeqCst),
         exporting,
         state.moving.load(Ordering::SeqCst),
+        library,
     )
 }
 
@@ -1265,6 +1268,8 @@ pub fn complete_setup(
         settings::validate(&next)?;
         commit_settings(app, &state, &previous, next)?
     };
+    // A fresh install has no "What's new" to show (only after an update, and from About).
+    crate::updater::setup_completed(app);
     rescan_in_background(app);
     Ok(saved)
 }

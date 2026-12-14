@@ -15,7 +15,7 @@ export interface UpdateInfo {
   size: number | null;
 }
 
-export type BusyReason = "recording" | "saving" | "exporting" | "moving";
+export type BusyReason = "recording" | "saving" | "exporting" | "moving" | "library";
 
 export type UpdateState =
   | { state: "idle" }
@@ -42,6 +42,9 @@ export const checkForUpdate = () => invoke<UpdateState>("update_check");
 
 /** "Update now" (also Retry, and "Install now" while waiting). Progress arrives as events. */
 export const installUpdate = () => invoke<void>("update_install");
+
+/** "Later" while the install waits: it no longer installs by itself. Resolves with the state. */
+export const postponeUpdate = () => invoke<UpdateState>("update_later");
 
 /** The notes to show once at this start, or null. */
 export const whatsNewAtStartup = () => invoke<ReleaseNotes | null>("whats_new_startup");

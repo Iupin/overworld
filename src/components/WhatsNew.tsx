@@ -1,6 +1,7 @@
 // "What's new in X": a version's release notes in a small modal dialog. Shown once after an
 // update (App) and on demand from About. Focus moves in and stays in (Tab cycles), Escape and
-// the button close it, and focus returns where it was.
+// the button close it (not a press on the backdrop: the first click on a window that just
+// opened would dismiss the notes for good), and focus returns where it was.
 
 import { useEffect, useId, useRef, type KeyboardEvent } from "react";
 import { Markdown } from "../lib/markdown";
@@ -38,7 +39,7 @@ export default function WhatsNew({ notes, onClose }: { notes: ReleaseNotes; onCl
   }
 
   return (
-    <div className="ow-whats-new-scrim" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
+    <div className="ow-whats-new-scrim">
       <div
         ref={box}
         className="ow-whats-new"

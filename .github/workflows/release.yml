@@ -6,7 +6,8 @@
 # creates the tag; a tag trigger would start a second, duplicate build for that release. Run
 # it from the Actions tab only when you want CI to build a release instead of building it
 # locally, and only once the TAURI_SIGNING_PRIVATE_KEY secret exists (without it the build
-# step fails).
+# step fails). Use it INSTEAD of the web UI for a version, not after it: if a release for the
+# tag already exists (created in the web UI), its `gh release create` step fails.
 #
 # Unsigned build: there is no code-signing certificate, so Windows SmartScreen shows an
 # "unknown publisher" warning on install. The updater artifacts are signed with the

@@ -93,6 +93,7 @@ pub fn run() {
             commands::update_state,
             commands::update_check,
             commands::update_install,
+            commands::update_later,
             commands::whats_new_startup,
             commands::whats_new_seen,
             commands::whats_new_current,

@@ -9,9 +9,10 @@ vi.mock("../lib/updates", () => ({
   onUpdateState: vi.fn(),
   checkForUpdate: vi.fn(),
   installUpdate: vi.fn(),
+  postponeUpdate: vi.fn(),
 }));
 
-import { checkForUpdate, getUpdateState, installUpdate, onUpdateState } from "../lib/updates";
+import { checkForUpdate, getUpdateState, installUpdate, onUpdateState, postponeUpdate } from "../lib/updates";
 import UpdateButton, { UP_TO_DATE_MS } from "./UpdateButton";
 
 const info: UpdateInfo = {
@@ -89,7 +90,9 @@ describe("UpdateButton", () => {
     expect(within(panel).getByRole("heading", { name: "Fixed" })).toBeInTheDocument();
     expect(panel.querySelector("strong")).toHaveTextContent("big");
     expect(panel.querySelector("script")).toBeNull();
-    expect(within(panel).getByRole("button", { name: "Update now" })).toHaveFocus();
+    // Not on "Update now": a double Enter must not start the update.
+    expect(within(panel).getByRole("button", { name: "Update now" })).not.toHaveFocus();
+    expect(within(panel).getByRole("button", { name: "Later" })).toHaveFocus();
   });
 
   it("Update now starts the download; progress shows on the button and in the panel", async () => {
@@ -137,6 +140,22 @@ describe("UpdateButton", () => {
     expect(installUpdate).toHaveBeenCalledTimes(1);
     const panel = screen.getByRole("dialog", { name: "Overworld 1.0.1 is ready to install" });
     expect(within(panel).getByText("Will install when recording stops")).toBeInTheDocument();
+  });
+
+  it("Later while waiting really puts the install off: the button offers the update again", async () => {
+    const user = setup({ state: "waiting", info, reason: "recording", message: "Will install when recording stops" });
+    vi.mocked(postponeUpdate).mockReset().mockResolvedValue({ state: "available", info });
+    const button = await screen.findByRole("button", {
+      name: "Overworld 1.0.1 is ready. Will install when recording stops",
+    });
+    await user.click(button);
+    vi.mocked(installUpdate).mockClear();
+    await user.click(screen.getByRole("button", { name: "Later" }));
+    expect(postponeUpdate).toHaveBeenCalledTimes(1);
+    expect(installUpdate).not.toHaveBeenCalled();
+    expect(await screen.findByRole("button", { name: "Update available: Overworld 1.0.1" })).toBeInTheDocument();
+    // Put off: no attention animation.
+    expect(screen.getByRole("button", { name: "Update available: Overworld 1.0.1" })).not.toHaveAttribute("data-attention");
   });
 
   it("does nothing while checking or installing", async () => {

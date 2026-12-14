@@ -13,6 +13,7 @@ import {
   getUpdateState,
   installUpdate,
   onUpdateState,
+  postponeUpdate,
   type UpdateState,
 } from "../lib/updates";
 import { UpdateIcon } from "./Icons";
@@ -146,6 +147,14 @@ export default function UpdateButton() {
 
   const secondary = () => {
     if (state.state === "available") setSnoozed(state.info.version);
+    if (state.state === "waiting") {
+      // Really put off: it no longer installs when the game closes.
+      const version = state.info.version;
+      setSnoozed(version);
+      postponeUpdate().then(setState, (e) =>
+        setState({ state: "error", message: errorMessage(e), info: "info" in state ? state.info : null }),
+      );
+    }
     close(true);
   };
 
@@ -231,11 +240,12 @@ export default function UpdateButton() {
             Your settings and clips stay as they are.
           </p>
           <div className="ow-update-actions">
-            <button type="button" className="ow-button" onClick={secondary}>
+            {/* Focus starts here, not on the primary: a double Enter must not start an update. */}
+            <button type="button" className="ow-button" data-autofocus onClick={secondary}>
               {panel.secondary}
             </button>
             {panel.primary && (
-              <button type="button" className="ow-button ow-button-primary" data-autofocus onClick={install}>
+              <button type="button" className="ow-button ow-button-primary" onClick={install}>
                 {panel.primary}
               </button>
             )}
