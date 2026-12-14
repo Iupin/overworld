@@ -314,7 +314,10 @@ The **Library** shows your clips as a grid with a thumbnail, name, game, date, d
 tags. The game tiles in the sidebar choose one game's clips; **All clips** shows every clip.
 
 - **Play:** click a thumbnail to open the player. Back, Escape or a click on the empty
-  background around the video and panels returns to the library.
+  background around the video and panels returns to the library. Under the video, the
+  player's bar has play/pause (also Space or a click on the video), the time and length, the
+  volume with a mute button, full screen (also a double-click on the video; Escape leaves it)
+  and the timeline: click or drag it to move, or use its playhead with the arrow keys (5 s).
 - **Rename:** click the clip's name, type the new name and press Enter. The file on disk is
   renamed too. Escape or clicking elsewhere cancels.
 - **Tags:** type in a clip's **+ Tag** field. Tags are shared across clips and suggested as you
@@ -353,6 +356,28 @@ the video keeps its place and size and shows "Updating mix…"; playback continu
 point afterwards. Only the mix track is
 rebuilt. The video and the source tracks are not changed, so you can always change your mind.
 New clips mix every source.
+
+### Trimming a clip
+
+The player's timeline has a handle at each end. Drag them (or select one and use the arrow
+keys: 0.1 s, with Shift 1 s) to keep only the part between them; the video shows the frame
+under the handle. Play then starts at the left handle and stops at the right one. The handles
+stay at least 1 s apart. **Trim to 0:12** (the length you selected) then makes the clip that
+short, at once and without a question; **Reset** puts the handles back at the ends.
+
+Trimming keeps the clip's name, tags, game, date and place in the library; its length, size,
+thumbnail and hover preview are updated. It does not re-encode anything, so it takes a moment
+and keeps the full quality, every audio track and the mix. Because the video is cut without
+re-encoding, the trimmed clip starts at the last key frame at or before the left handle: it
+can begin up to about a second earlier than you chose (it ends where you chose). The player
+then shows the real length. For a frame-exact cut, use the editor. If the clip has unfinished
+edits in the editor, Trim asks first, since trimming discards them.
+
+The original file is replaced only once the trimmed file has been written and checked; if
+anything goes wrong the clip stays as it was. While a clip is trimmed, its audio switches,
+**Edit**, **Show in folder** and **Delete** wait. A trim is refused while the clip is
+exported, while clips are moved to a new folder, and while the library is rescanned or a
+mix is changed (try again a moment later).
 
 ### Editing a clip
 
@@ -506,7 +531,7 @@ with the defaults for that session. A file that can be read but is damaged is ke
   Characters Windows does not allow in file names are replaced. If a name is taken, " (2)",
   " (3)" and so on is added. While a clip is being written, a temporary file named
   `.overworld-clip-….tmp.mp4` exists in the game's folder (`.overworld-remix-….tmp.mp4` while
-  a mix is changed). Such files left behind by a crash are deleted when Overworld starts.
+  a mix is changed, `.overworld-trim-….tmp.mp4` while a clip is trimmed). Such files left behind by a crash are deleted when Overworld starts.
   Clips of the whole desktop saved while no game was detected go to `<clips folder>\Desktop\`.
 - **App data:** `%LOCALAPPDATA%\app.overworld.clipper`, which holds:
   - `settings.json`: your settings;
@@ -638,6 +663,9 @@ to.
 - **The yellow capture border.** No yellow border was seen around the game window in the
   first real-game test on Windows 11; other Windows versions have not been checked.
 - **Legacy capture** (`forceLegacyCapture`) takes effect only after the app restarts.
+- **Trimming starts at a key frame.** Quick trim does not re-encode, so a trimmed clip starts
+  at the key frame at or before the chosen start, up to about a second earlier (Overworld
+  records a key frame every second). The editor cuts frame-exactly.
 - **Whole desktop:** protected video (some streaming services and players) is recorded as
   black. Only the screens connected to the first graphics adapter Windows lists are offered,
   since FFmpeg's desktop capture opens that adapter; on a PC with screens on two graphics

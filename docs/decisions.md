@@ -2404,3 +2404,48 @@ Design: `docs/superpowers/specs/2026-12-14-desktop-trim-screenshot-design.md`, s
   includes them); the banner says so. A per-app track alongside the desktop sound is possible
   later (Windows 11 process loopback) but would record those apps twice in the mix.
 - Region or single-window capture, several screens at once: non-goals of the design.
+
+## Quick trim (2026-12-14)
+
+Design: `docs/superpowers/specs/2026-12-14-desktop-trim-screenshot-design.md`, section 2.
+
+### How it is built
+
+- **Cut from the key frame, not with an edit list.** `trim_clip` first finds the key frame at
+  or before the start (`-copyts -start_at_zero -ss <start> -i clip -map 0:v:0 -c copy
+  -frames:v 1 -f framecrc`, the first packet's absolute time), then cuts with
+  `-ss <key frame> -to <end> -i clip -map 0 -c copy -map_metadata 0 -movflags +faststart`.
+  A plain `-ss <start>` stream copy writes an MP4 edit list that hides the frames before the
+  start; players differ in honouring it (Chromium did; the length then looks exact but the
+  file still holds the hidden second). Starting at the key frame gives a file that plays the
+  same everywhere and whose real length the UI then shows. The start can be up to one key
+  frame interval (1 s for Overworld's recordings) early; the end is where chosen. Without
+  `-copyts` the probed time was rounded and the cut began one key frame too early (caught by
+  the FFmpeg test).
+- **Checked before it replaces anything.** The temporary file (`.overworld-trim-<pid>-<n>.tmp.mp4`
+  in the clip's folder, swept at startup and ignored by rescans) must probe, have video, be
+  longer than 0 and within 2 s of the selected span, and keep the audio track titles. Then
+  `rename` replaces the clip (atomic on the same volume), retried for up to 2 s while another
+  program holds the file. The original's creation time is copied to the new file, so the
+  date on disk does not jump; the modified time changes.
+- **The same busy rules as a mix change.** The trim takes the library's rescan/move lock
+  (waiting up to 2 s, then "The library is busy…"), so the update install waits for it too;
+  it is refused while the clip is exported or clips are moved.
+- **The library row is updated in place** (`replace_clip_file`: same id, name, path, game,
+  date, tags and tracks; new length, size, thumbnail). The Editor draft is discarded once the
+  file is replaced (the UI asks first when there is one).
+- **The player's own controls.** The browser's controls could not show trim handles or stop at
+  an end, so the bar is ours: timeline (playhead and handle sliders with keyboard steps and
+  labels), play, time, volume and mute, full screen of the video and bar together. Play stops
+  at the end handle using `requestVideoFrameCallback` when available (`timeupdate` only fires
+  about 4 times a second).
+
+### Deferred / known limits
+
+- **Frame-exact trim** needs a re-encode around the start; left to the editor.
+- **The volume** is not remembered between clips (as before).
+- **A rescan or a mix change that starts during a trim** waits for the lock; a trim that finds
+  them running waits 2 s and then is refused rather than queued.
+- **The export of the same clip** is refused by the backend (`refuse_if_exporting`) only when
+  the export started first; the Editor cannot be opened during a trim, so the reverse order
+  cannot happen through the UI.

@@ -193,6 +193,22 @@ was NOT run (the installed app was running).
 | D10 | Quit Overworld with Whole desktop on and start it again | Whole desktop is still on and recording starts by itself once the encoder is ready, with no game | NOT RUN — for the owner (setting round-trip unit-tested) |
 | D11 | With Whole desktop on, click **Update now** when an update is offered | The install waits for the recording like during a game (the busy message), as for any recording | NOT RUN — for the owner |
 
+## Quick trim (2026-12-14)
+
+Design: `docs/superpowers/specs/2026-12-14-desktop-trim-screenshot-design.md`, section 2.
+The agent could not run the app (the installed Overworld was running), so nothing below was
+seen in the app. Covered by unit tests, FFmpeg tests on synthetic clips (`trim::tests::ffmpeg`,
+ignored by default) and headless Chromium opening and seeking trimmed sample files.
+
+| # | Step | Expected | Result |
+|---|------|----------|--------|
+| T1 | Open a real game clip; play, pause (button, Space, click on the video), drag the timeline, change and mute the volume, go full screen (button and double-click) and leave it with Escape | Everything the old browser controls did still works; the bar looks right over the game's theme; in full screen the bar stays under the video | NOT RUN — for the owner |
+| T2 | Drag the start handle to about 0:05 and the end handle to about 0:15 on a 30 s clip; then use Tab and the arrow keys (and Shift) on each handle | The video shows the frame under a dragged handle; "Trim to 0:10" and Reset appear; play starts at the left handle and stops at the right one; the handles stay 1 s apart | NOT RUN — for the owner (component tests only) |
+| T3 | Press **Trim to …** | "Trimming…" briefly; the clip loads from its start, the handles are back at the ends; Length, size, thumbnail and the card's hover preview show the new clip; name, tags, game, date and place in the library are unchanged; it starts at most about 1 s before the chosen start and ends where chosen; every audio track and the mix are kept and in sync by ear and eye | NOT RUN — for the owner. On synthetic clips (CPU and NVENC): start at the key frame at or before the chosen start, end at the chosen end, A/V in sync (flash vs beep), all tracks and their titles kept |
+| T4 | Trim a clip that has an Editor draft (Edit, change something, Back) | Trim asks "This clip has unfinished edits in the Editor. Trimming discards them."; Cancel changes nothing; confirming trims and opening the editor shows no draft. A clip without a draft is trimmed with no question | NOT RUN — for the owner |
+| T5 | Open the clip's file in another player (so it is in use) and trim it in Overworld | A clear error that the clip could not be replaced; the clip plays as before; no `.overworld-trim-….tmp.mp4` left in the folder | NOT RUN — for the owner (unit-tested with a locked file) |
+| T6 | While a game is recorded, trim an older clip | The game and recording continue smoothly; the trim finishes | NOT RUN — for the owner |
+
 ## Platform and hardware
 
 | # | Step | Expected | Result |
