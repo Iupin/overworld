@@ -20,7 +20,7 @@ vi.mock("../api", () => ({
   onMicTestEnded: vi.fn(async () => () => {}),
 }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
-vi.mock("../lib/hotkeyStatus", () => ({ useHotkeyProblem: vi.fn(() => null) }));
+vi.mock("../lib/hotkeyStatus", () => ({ useHotkeyStatus: vi.fn(() => ({ problem: null, screenshotProblem: null })) }));
 
 import { open } from "@tauri-apps/plugin-dialog";
 import {
@@ -47,7 +47,7 @@ import Settings, { AUDIO_APPS_REFRESH_MS } from "./Settings";
 import { FfmpegProvider } from "../components/Ffmpeg";
 import { CUSTOM, MANAGED, ffmpegStatus } from "../components/Ffmpeg.fixtures";
 import { downloadFfmpeg, pickCustomFfmpeg, useManagedFfmpeg, type FfmpegStatus } from "../lib/ffmpeg";
-import { useHotkeyProblem } from "../lib/hotkeyStatus";
+import { useHotkeyStatus } from "../lib/hotkeyStatus";
 
 const base: AppSettings = {
   setupComplete: true,
@@ -232,14 +232,92 @@ describe("Settings", () => {
   });
 
   it("shows why a saved mouse hotkey does not work", async () => {
-    vi.mocked(useHotkeyProblem).mockReturnValue(
-      "The save hotkey Mouse4 does not work: Windows did not let Overworld watch the mouse.",
-    );
+    vi.mocked(useHotkeyStatus).mockReturnValue({
+      problem: "The save hotkey Mouse4 does not work: Windows did not let Overworld watch the mouse.",
+      screenshotProblem: null,
+    });
     renderSettings({ ...base, hotkey: "Mouse4" });
     openSection("Hotkey");
     expect(screen.getByLabelText("Save hotkey")).toHaveValue("Mouse 4 (back thumb button)");
     expect(screen.getByRole("alert")).toHaveTextContent("Mouse4 does not work");
-    vi.mocked(useHotkeyProblem).mockReturnValue(null);
+    vi.mocked(useHotkeyStatus).mockReturnValue({ problem: null, screenshotProblem: null });
+  });
+
+  describe("screenshot hotkey", () => {
+    it("is empty by default and saves a recorded hotkey", async () => {
+      renderSettings();
+      openSection("Hotkey");
+      const field = screen.getByLabelText("Screenshot hotkey");
+      expect(field).toHaveValue("");
+      expect(field).toHaveAttribute("placeholder", "Not set");
+      expect(screen.queryByRole("button", { name: "Clear the screenshot hotkey" })).toBeNull();
+      fireEvent.click(field);
+      fireEvent.keyDown(field, { key: "F8" });
+      await vi.waitFor(() => expect(lastUpdate()?.screenshotHotkey).toBe("F8"));
+      expect(lastUpdate().hotkey).toBe("Alt+F10");
+      await vi.waitFor(() => expect(field).toHaveValue("F8"));
+    });
+
+    it("clears with its button", async () => {
+      const onChange = vi.fn();
+      renderSettings({ ...base, screenshotHotkey: "Ctrl+Mouse4" }, onChange);
+      openSection("Hotkey");
+      expect(screen.getByLabelText("Screenshot hotkey")).toHaveValue("Ctrl+Mouse 4 (back thumb button)");
+      fireEvent.click(screen.getByRole("button", { name: "Clear the screenshot hotkey" }));
+      await vi.waitFor(() => expect(lastUpdate()?.screenshotHotkey).toBeNull());
+      await vi.waitFor(() => expect(onChange).toHaveBeenCalledWith({ ...base, screenshotHotkey: null }));
+    });
+
+    it("refuses the save hotkey's combination, keeping the old one", async () => {
+      renderSettings({ ...base, screenshotHotkey: "F8" });
+      openSection("Hotkey");
+      const field = screen.getByLabelText("Screenshot hotkey");
+      fireEvent.click(field);
+      fireEvent.keyDown(field, { key: "F10", altKey: true });
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Alt+F10 is already the save hotkey. Choose a different combination for the screenshot hotkey.",
+      );
+      expect(updateSettings).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(field).toHaveValue("F8"));
+    });
+
+    it("the save hotkey refuses the screenshot hotkey's combination", async () => {
+      renderSettings({ ...base, screenshotHotkey: "Mouse5" });
+      openSection("Hotkey");
+      const field = screen.getByLabelText("Save hotkey");
+      fireEvent.click(field);
+      fireEvent.mouseDown(field, { button: 4 });
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Mouse5 is already the screenshot hotkey. Choose a different combination for the save hotkey.",
+      );
+      expect(updateSettings).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(field).toHaveValue("Alt+F10"));
+    });
+
+    it("shows the backend's refusal under its own field", async () => {
+      vi.mocked(updateSettings).mockRejectedValue({
+        kind: "hotkeyUnavailable",
+        message: "The screenshot hotkey Mouse4 does not work: Windows did not let Overworld watch the mouse.",
+      });
+      renderSettings();
+      openSection("Hotkey");
+      const field = screen.getByLabelText("Screenshot hotkey");
+      fireEvent.click(field);
+      fireEvent.mouseDown(field, { button: 3 });
+      expect(await screen.findByRole("alert")).toHaveTextContent("The screenshot hotkey Mouse4 does not work");
+      await vi.waitFor(() => expect(field).toHaveValue(""));
+    });
+
+    it("shows why a saved screenshot hotkey does not work", () => {
+      vi.mocked(useHotkeyStatus).mockReturnValue({
+        problem: null,
+        screenshotProblem: "The screenshot hotkey Mouse4 does not work: Windows did not let Overworld watch the mouse.",
+      });
+      renderSettings({ ...base, screenshotHotkey: "Mouse4" });
+      openSection("Hotkey");
+      expect(screen.getByRole("alert")).toHaveTextContent("The screenshot hotkey Mouse4 does not work");
+      vi.mocked(useHotkeyStatus).mockReturnValue({ problem: null, screenshotProblem: null });
+    });
   });
 
   it("records a thumb button as the new hotkey", async () => {

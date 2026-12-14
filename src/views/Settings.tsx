@@ -22,9 +22,10 @@ import {
   updateSettings,
 } from "../api";
 import { HotkeyInput } from "../components/HotkeyInput";
-import { useHotkeyProblem } from "../lib/hotkeyStatus";
+import { useHotkeyStatus } from "../lib/hotkeyStatus";
 import MicTest from "../components/MicTest";
 import {
+  CloseIcon,
   DriveIcon,
   FolderIcon,
   GamepadIcon,
@@ -86,7 +87,11 @@ interface Props {
 }
 
 /** Where a failed change is shown: the top of the view, or inline next to its field. */
-type ErrorChannel = "general" | "hotkey" | "apps" | "ignored";
+type ErrorChannel = "general" | "hotkey" | "screenshotHotkey" | "apps" | "ignored";
+
+/** The message for a hotkey that is already the other hotkey (as the backend words it). */
+export const hotkeyClashMessage = (hotkey: string, otherName: string, name: string) =>
+  `${hotkey} is already the ${otherName}. Choose a different combination for the ${name}.`;
 
 /** Lists loaded when the view opens. Their errors stay until that list loads again. */
 type LoadSource = "mics" | "apps" | "about";
@@ -145,7 +150,8 @@ export default function Settings({ settings, onChange, initialSection = "recordi
     });
   }, []);
   const [hotkeyError, setHotkeyError] = useState<string | null>(null);
-  const hotkeyProblem = useHotkeyProblem();
+  const [screenshotHotkeyError, setScreenshotHotkeyError] = useState<string | null>(null);
+  const { problem: hotkeyProblem, screenshotProblem } = useHotkeyStatus();
   const [appsError, setAppsError] = useState<string | null>(null);
   const [ignoredError, setIgnoredError] = useState<string | null>(null);
   const [mics, setMics] = useState<AudioDevice[] | null>(null);
@@ -174,9 +180,13 @@ export default function Settings({ settings, onChange, initialSection = "recordi
   /** Queues a change; resolves true when it was saved (or there was nothing to save). */
   const run = useCallback(
     (op: (current: AppSettings) => Promise<AppSettings> | null, channel: ErrorChannel = "general") => {
-      const setChannelError = { general: setError, hotkey: setHotkeyError, apps: setAppsError, ignored: setIgnoredError }[
-        channel
-      ];
+      const setChannelError = {
+        general: setError,
+        hotkey: setHotkeyError,
+        screenshotHotkey: setScreenshotHotkeyError,
+        apps: setAppsError,
+        ignored: setIgnoredError,
+      }[channel];
       const next = queue.current.then(async () => {
         try {
           // Inside the try: an op that throws synchronously must not break the queue.
@@ -703,7 +713,13 @@ export default function Settings({ settings, onChange, initialSection = "recordi
                 <HotkeyInput
                   id="settings-hotkey"
                   value={settings.hotkey}
-                  onChange={(hotkey) => setField("hotkey", hotkey, "hotkey")}
+                  onChange={(hotkey) => {
+                    if (hotkey === confirmed.current.screenshotHotkey) {
+                      setHotkeyError(hotkeyClashMessage(hotkey, "screenshot hotkey", "save hotkey"));
+                      return Promise.resolve(false);
+                    }
+                    return setField("hotkey", hotkey, "hotkey");
+                  }}
                   suspendAppHotkey
                 />
               </div>
@@ -716,6 +732,53 @@ export default function Settings({ settings, onChange, initialSection = "recordi
             {hotkeyProblem && !hotkeyError && (
               <p className="ow-error" role="alert" style={{ marginBottom: 16 }}>
                 {hotkeyProblem}
+              </p>
+            )}
+            <div className="ow-setting">
+              <div className="ow-setting-text">
+                <label className="ow-setting-label" htmlFor="settings-screenshot-hotkey">
+                  Screenshot hotkey
+                </label>
+                <p className="ow-setting-desc">
+                  Saves a picture of what is being recorded (the game, or the screen in desktop capture) to a
+                  Screenshots folder next to the game's clips. Off when empty.
+                </p>
+              </div>
+              <div className="ow-setting-control is-wide">
+                <HotkeyInput
+                  id="settings-screenshot-hotkey"
+                  name="screenshot hotkey"
+                  value={settings.screenshotHotkey ?? ""}
+                  onChange={(hotkey) => {
+                    if (hotkey === confirmed.current.hotkey) {
+                      setScreenshotHotkeyError(hotkeyClashMessage(hotkey, "save hotkey", "screenshot hotkey"));
+                      return Promise.resolve(false);
+                    }
+                    return setField("screenshotHotkey", hotkey, "screenshotHotkey");
+                  }}
+                  suspendAppHotkey
+                />
+                {settings.screenshotHotkey && (
+                  <button
+                    type="button"
+                    className="ow-icon-button"
+                    aria-label="Clear the screenshot hotkey"
+                    data-tip="Clear"
+                    onClick={() => void setField("screenshotHotkey", null, "screenshotHotkey")}
+                  >
+                    <CloseIcon size={16} />
+                  </button>
+                )}
+              </div>
+            </div>
+            {screenshotHotkeyError && (
+              <p className="ow-error" role="alert" style={{ marginBottom: 16 }}>
+                {screenshotHotkeyError}
+              </p>
+            )}
+            {screenshotProblem && !screenshotHotkeyError && (
+              <p className="ow-error" role="alert" style={{ marginBottom: 16 }}>
+                {screenshotProblem}
               </p>
             )}
           </div>

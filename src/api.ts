@@ -14,6 +14,8 @@ import type {
   MicTestEnded,
   Monitor,
   RecorderStatus,
+  ScreenshotFailed,
+  ScreenshotSaved,
   Settings,
   Theme,
 } from "./types";
@@ -121,6 +123,9 @@ export const EVENTS = {
   mainWindowShown: "main-window-shown",
   micLevel: "mic-level",
   micTestEnded: "mic-test-ended",
+  screenshotSaved: "screenshot-saved",
+  screenshotFailed: "screenshot-failed",
+  screenshotNothing: "screenshot-nothing",
 } as const;
 
 function subscribe<T>(event: string, handler: (payload: T) => void): Promise<UnlistenFn> {
@@ -153,3 +158,18 @@ export const onMicLevel = (handler: (level: MicLevel) => void) => subscribe(EVEN
 
 export const onMicTestEnded = (handler: (ended: MicTestEnded) => void) =>
   subscribe(EVENTS.micTestEnded, handler);
+
+/** The screenshot hotkey saved a screenshot. */
+export const onScreenshotSaved = (handler: (saved: ScreenshotSaved) => void) =>
+  subscribe(EVENTS.screenshotSaved, handler);
+
+/** A screenshot could not be saved; the message starts "Screenshot not saved: ". */
+export const onScreenshotFailed = (handler: (failed: ScreenshotFailed) => void) =>
+  subscribe(EVENTS.screenshotFailed, handler);
+
+/** The screenshot hotkey was pressed while nothing is being recorded. */
+export const onScreenshotNothing = (handler: () => void) =>
+  subscribe<null>(EVENTS.screenshotNothing, () => handler());
+
+/** Shows a saved screenshot (its `ScreenshotSaved.path`) selected in Explorer. */
+export const revealScreenshot = (path: string) => invoke<void>("reveal_screenshot", { path });

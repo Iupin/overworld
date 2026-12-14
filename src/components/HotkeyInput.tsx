@@ -69,7 +69,10 @@ export const RECORDING_PROMPT = "Press a key combination or mouse button…";
 const RECORDING_ANNOUNCEMENT =
   "Recording: press a key combination, or a mouse thumb or middle button. Escape cancels.";
 const NEEDS_MODIFIER_HINT = "Add Ctrl, Alt, Shift or Win: only F1–F24 work on their own.";
-const LEFT_RIGHT_HINT = "The left and right mouse buttons can't be the save hotkey. Use a thumb or middle button, or a key.";
+const leftRightHint = (name: string) =>
+  `The left and right mouse buttons can't be the ${name}. Use a thumb or middle button, or a key.`;
+/** Shown in the field when no hotkey is set (only the screenshot hotkey can be empty). */
+export const NOT_SET = "Not set";
 /** Mouse software can turn a button into a key press; Windows then sees only the key. */
 const MOUSE_SOFTWARE_NOTE =
   "If your mouse software maps a thumb button to a key, the field records that key instead.";
@@ -100,14 +103,18 @@ interface Props {
    * no hotkey is registered yet (first-run setup).
    */
   suspendAppHotkey?: boolean;
+  /** What the hotkey is called in messages: "save hotkey" (default) or "screenshot hotkey". */
+  name?: string;
 }
+
+const capitalise = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 
 /**
  * A read-only field. Click it (or press Enter or Space on it) to record: the next valid
  * combination is reported through `onChange`; Escape, leaving the field or hiding the page
  * cancels and keeps the old value.
  */
-export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: Props) {
+export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false, name = "save hotkey" }: Props) {
   const [phase, setPhaseState] = useState<Phase>("idle");
   const [heldModifiers, setHeldModifiers] = useState<string[]>([]);
   const [recorded, setRecorded] = useState<string | null>(null);
@@ -117,6 +124,10 @@ export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: P
   const [announcement, setAnnouncement] = useState("");
   const valueRef = useRef(value);
   valueRef.current = value;
+  const nameRef = useRef(name);
+  nameRef.current = name;
+  /** "stays Alt+F10", or "stays off" when none is set. */
+  const stays = () => `The ${nameRef.current} stays ${valueRef.current ? hotkeyLabel(valueRef.current) : "off"}`;
 
   const phaseRef = useRef<Phase>("idle");
   const mounted = useRef(true);
@@ -156,7 +167,7 @@ export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: P
       setError(
         kind === "hotkeyUnavailable"
           ? errorMessage(e)
-          : `The save hotkey is off: ${errorMessage(e)}. Pick another combination to turn it on again.`,
+          : `The ${nameRef.current} is off: ${errorMessage(e)}. Pick another combination to turn it on again.`,
       );
     });
   }
@@ -175,7 +186,7 @@ export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: P
     if (phaseRef.current !== "recording") return;
     setHint(null);
     setHeldModifiers([]);
-    announce(`Cancelled. The save hotkey stays ${hotkeyLabel(valueRef.current)}`);
+    announce(`Cancelled. ${stays()}`);
     setPhase("idle");
     void restoreAppHotkey();
   }
@@ -199,9 +210,7 @@ export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: P
       setHeldModifiers([]);
     }
     announce(
-      saved
-        ? `Save hotkey set to ${hotkeyLabel(hotkey)}`
-        : `Not saved. The save hotkey stays ${hotkeyLabel(valueRef.current)}`,
+      saved ? `${capitalise(nameRef.current)} set to ${hotkeyLabel(hotkey)}` : `Not saved. ${stays()}`,
     );
     setPhase("idle");
   }
@@ -260,7 +269,7 @@ export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: P
     if (phaseRef.current !== "recording") return;
     e.preventDefault(); // keeps the focus (and the recording) on the field
     e.stopPropagation();
-    if (e.button === 0 || e.button === 2) showHint(LEFT_RIGHT_HINT);
+    if (e.button === 0 || e.button === 2) showHint(leftRightHint(nameRef.current));
   }
 
   // While recording, a thumb or middle button anywhere in the window is recorded with the
@@ -327,7 +336,7 @@ export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: P
         type="text"
         readOnly
         value={shownLabel}
-        placeholder={recording ? RECORDING_PROMPT : undefined}
+        placeholder={recording ? RECORDING_PROMPT : shownLabel ? undefined : NOT_SET}
         aria-describedby={describedBy || undefined}
         onClick={start}
         onKeyDown={onKeyDown}

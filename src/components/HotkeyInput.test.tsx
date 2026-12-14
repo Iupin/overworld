@@ -90,11 +90,22 @@ const live = () => document.querySelector('[aria-live="polite"]');
 const settle = () => act(async () => {});
 
 function setup(
-  props: Partial<{ value: string; onChange: (h: string) => void | Promise<boolean>; suspendAppHotkey: boolean }> = {},
+  props: Partial<{
+    value: string;
+    onChange: (h: string) => void | Promise<boolean>;
+    suspendAppHotkey: boolean;
+    name: string;
+  }> = {},
 ) {
   const onChange = props.onChange ?? vi.fn(async () => true);
   const utils = render(
-    <HotkeyInput id="hk" value={props.value ?? "Alt+F10"} onChange={onChange} suspendAppHotkey={props.suspendAppHotkey ?? true} />,
+    <HotkeyInput
+      id="hk"
+      value={props.value ?? "Alt+F10"}
+      onChange={onChange}
+      suspendAppHotkey={props.suspendAppHotkey ?? true}
+      name={props.name}
+    />,
   );
   const input = screen.getByRole("textbox");
   return { ...utils, input, onChange };
@@ -487,6 +498,44 @@ describe("HotkeyInput", () => {
       fireEvent.mouseDown(input, { button: 4 });
       await settle();
       expect(live()).toHaveTextContent("Save hotkey set to Mouse 5 (forward thumb button)");
+    });
+
+    it("names its own hotkey in what it says (the screenshot hotkey)", async () => {
+      const { input } = setup({ value: "Alt+F9", name: "screenshot hotkey" });
+      await startRecording(input);
+      fireEvent.mouseDown(input, { button: 2 });
+      expect(noteText()).toMatch(/left and right mouse buttons can.t be the screenshot hotkey/i);
+      fireEvent.keyDown(input, { key: "Escape" });
+      await settle();
+      expect(live()).toHaveTextContent("Cancelled. The screenshot hotkey stays Alt+F9");
+      await startRecording(input);
+      fireEvent.keyDown(input, { key: "F8" });
+      await settle();
+      expect(live()).toHaveTextContent("Screenshot hotkey set to F8");
+    });
+
+    it("an empty hotkey shows that none is set", async () => {
+      const { input } = setup({ value: "", name: "screenshot hotkey" });
+      expect(input).toHaveValue("");
+      expect(input).toHaveAttribute("placeholder", "Not set");
+      await startRecording(input);
+      expect(input).toHaveAttribute("placeholder", "Press a key combination or mouse button…");
+      fireEvent.keyDown(input, { key: "Escape" });
+      await settle();
+      expect(live()).toHaveTextContent("Cancelled. The screenshot hotkey stays off");
+    });
+
+    it("shows a clash with the other hotkey as the backend words it", async () => {
+      const message = "Alt+F10 is already the save hotkey. Choose a different combination for the screenshot hotkey.";
+      const onChange = vi.fn(async () => {
+        throw { kind: "hotkeyClash", message };
+      });
+      const { input } = setup({ value: "", name: "screenshot hotkey", onChange });
+      await startRecording(input);
+      fireEvent.keyDown(input, { key: "F10", altKey: true });
+      await settle();
+      expect(screen.getByRole("alert").textContent).toBe(message);
+      expect(input).toHaveValue("");
     });
 
     it("while recording, tells that mouse software may send a key instead", async () => {

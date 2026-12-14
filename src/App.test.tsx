@@ -40,6 +40,10 @@ vi.mock("./api", () => ({
   updateSettings: vi.fn(),
   moveClipsDir: vi.fn(),
   saveClipNow: vi.fn(),
+  onScreenshotSaved: vi.fn(async () => () => {}),
+  onScreenshotFailed: vi.fn(async () => () => {}),
+  onScreenshotNothing: vi.fn(async () => () => {}),
+  revealScreenshot: vi.fn(async () => {}),
 }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({
@@ -85,9 +89,13 @@ import {
   onLibraryChanged,
   onMainWindowShown,
   onRecordingRestarted,
+  onScreenshotFailed,
+  onScreenshotNothing,
+  onScreenshotSaved,
   onStatusChanged,
   onThemeChanged,
   rescanLibrary,
+  revealScreenshot,
   saveClipNow,
 } from "./api";
 import { applyTheme } from "./theme";
@@ -744,6 +752,31 @@ describe("App", () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+
+    it("shows screenshot toasts: saved with Show in folder, nothing recorded, failed", async () => {
+      let saved: ((s: { path: string; gameName: string }) => void) | null = null;
+      let failed: ((f: { message: string }) => void) | null = null;
+      let nothing: (() => void) | null = null;
+      vi.mocked(onScreenshotSaved).mockImplementation(async (h) => ((saved = h), () => {}));
+      vi.mocked(onScreenshotFailed).mockImplementation(async (h) => ((failed = h), () => {}));
+      vi.mocked(onScreenshotNothing).mockImplementation(async (h) => ((nothing = h), () => {}));
+      render(<App />);
+      await screen.findByRole("heading", { name: "Library" });
+      await vi.waitFor(() => expect(saved && failed && nothing).toBeTruthy());
+      const path = "D:\\Clips\\Hades\\Screenshots\\Hades 2026-12-14 20-01-02.png";
+      act(() => saved?.({ path, gameName: "Hades" }));
+      const savedToast = screen.getByText("Screenshot saved").closest(".ow-toast") as HTMLElement;
+      await userEvent.click(within(savedToast).getByRole("button", { name: "Show in folder" }));
+      expect(revealScreenshot).toHaveBeenCalledWith(path);
+      act(() => nothing?.());
+      // (The hero says the same while idle; the toast is the one in the toast stack.)
+      expect(within(document.querySelector(".ow-toasts") as HTMLElement).getByText("Nothing is being recorded")).toBeInTheDocument();
+      expect(screen.queryByText("Screenshot saved")).not.toBeInTheDocument();
+      act(() => failed?.({ message: "Screenshot not saved: no clips folder is set" }));
+      const toast = await screen.findByRole("alert");
+      expect(toast).toHaveTextContent("Screenshot not saved");
+      expect(toast).toHaveTextContent("no clips folder is set");
     });
 
     it("shows a failed save as a toast that stays", async () => {

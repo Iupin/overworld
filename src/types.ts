@@ -66,6 +66,8 @@ export interface Settings {
   /** The screen desktop capture records (a `Monitor.id`); null/absent = the primary screen.
    *  Kept while that screen is unplugged. */
   desktopMonitor?: string | null;
+  /** The screenshot hotkey (same form as `hotkey`); null/absent = none. Cannot equal `hotkey`. */
+  screenshotHotkey?: string | null;
 }
 
 /** A screen desktop capture can record (`listMonitors`). */
@@ -228,6 +230,18 @@ export interface ClipSaveFailed {
   message: string;
 }
 
+/** Payload of the `screenshot-saved` event. */
+export interface ScreenshotSaved {
+  /** The PNG file, in `<clips folder>\<game>\Screenshots`. */
+  path: string;
+  gameName: string;
+}
+
+/** Payload of the `screenshot-failed` event: "Screenshot not saved: ...". */
+export interface ScreenshotFailed {
+  message: string;
+}
+
 export type AppErrorKind =
   | "io"
   | "db"
@@ -239,6 +253,8 @@ export type AppErrorKind =
   | "hotkeyTaken"
   /** A mouse-button hotkey Windows would not let Overworld watch; the previous one stays. */
   | "hotkeyUnavailable"
+  /** The hotkey is already the other hotkey (save or screenshot); the previous one stays. */
+  | "hotkeyClash"
   | "notImplemented"
   /** Recording is off; the message says why (e.g. "Finish setup first"). */
   | "recordingOff"

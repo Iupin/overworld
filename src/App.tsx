@@ -11,7 +11,11 @@ import {
   onStatusChanged,
   onMainWindowShown,
   onRecordingRestarted,
+  onScreenshotFailed,
+  onScreenshotNothing,
+  onScreenshotSaved,
   onThemeChanged,
+  revealScreenshot,
 } from "./api";
 import Backdrop from "./components/Backdrop";
 import { FfmpegBanner, FfmpegDialog, FfmpegProvider, useFfmpegStatus } from "./components/Ffmpeg";
@@ -19,7 +23,7 @@ import GameRail from "./components/GameRail";
 import Hero from "./components/Hero";
 import { InfoIcon, LibraryIcon, SettingsIcon } from "./components/Icons";
 import TitleBar from "./components/TitleBar";
-import Toasts, { type SavedToast } from "./components/Toasts";
+import Toasts, { type SavedToast, type ScreenshotToast } from "./components/Toasts";
 import TooltipLayer from "./components/TooltipLayer";
 import UpdateButton from "./components/UpdateButton";
 import WhatsNew from "./components/WhatsNew";
@@ -61,6 +65,7 @@ export default function App() {
   const [savedToast, setSavedToast] = useState<SavedToast | null>(null);
   // Id of the "recording restarted with the new settings" notice while it shows.
   const [restartedToast, setRestartedToast] = useState<number | null>(null);
+  const [screenshotToast, setScreenshotToast] = useState<ScreenshotToast | null>(null);
   const [view, setView] = useState<View>("library");
   const [theme, setTheme] = useState<Theme | null>(null);
   // Once an event has arrived, the initial fetch is stale and must not overwrite it.
@@ -139,6 +144,15 @@ export default function App() {
     (id: number) => setSavedToast((t) => (t?.id === id ? null : t)),
     [],
   );
+  const expireScreenshotToast = useCallback(
+    (id: number) => setScreenshotToast((t) => (t?.id === id ? null : t)),
+    [],
+  );
+  const showScreenshot = useCallback((path: string) => {
+    revealScreenshot(path).catch((e) =>
+      setScreenshotToast((t) => ({ id: (t?.id ?? 0) + 1, kind: "failed", message: errorMessage(e) })),
+    );
+  }, []);
   const expireRestartedToast = useCallback(
     (id: number) => setRestartedToast((t) => (t === id ? null : t)),
     [],
@@ -195,6 +209,9 @@ export default function App() {
       }),
       onMainWindowShown(setWindowShown),
       onRecordingRestarted(() => setRestartedToast(++toastId)),
+      onScreenshotSaved((s) => setScreenshotToast({ id: ++toastId, kind: "saved", path: s.path, gameName: s.gameName })),
+      onScreenshotFailed((f) => setScreenshotToast({ id: ++toastId, kind: "failed", message: f.message })),
+      onScreenshotNothing(() => setScreenshotToast({ id: ++toastId, kind: "nothing" })),
       onThemeChanged((t) => {
         themeEventSeen.current = true;
         rememberThemeArt(t);
@@ -335,6 +352,9 @@ export default function App() {
         onRestartedExpired={expireRestartedToast}
         saveError={saveError}
         onDismissSaveError={() => setSaveError(null)}
+        screenshot={screenshotToast}
+        onScreenshotExpired={expireScreenshotToast}
+        onShowScreenshot={showScreenshot}
       />
       {whatsNew && <WhatsNew notes={whatsNew} onClose={closeWhatsNew} />}
       {ffmpegDialog && ffmpeg && <FfmpegDialog status={ffmpeg} onClose={() => setFfmpegDialog(false)} />}
