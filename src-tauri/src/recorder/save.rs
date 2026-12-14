@@ -354,7 +354,7 @@ pub fn remix_clip(
         let probed = loudness::Tools::probe(&tools, clip)?;
         let source = loudness::MixSource::Tracks { count: labels.len(), mix: mix.to_vec() };
         let never = std::sync::atomic::AtomicBool::new(false);
-        let done = loudness::transform(&tools, clip, &probed, &temp_path, &source, true, &never)?;
+        let done = loudness::transform(&tools, clip, &probed, &temp_path, &source, true, &never, &mut |_| {})?;
         Some(done.loudness())
     } else {
         let out = child::run(ffmpeg, &remix_args(clip, &temp_path, labels, mix), None, RUN_TIMEOUT)?;

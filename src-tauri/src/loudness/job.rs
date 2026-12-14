@@ -5,14 +5,22 @@
 //! left (one left by a crash is removed at the next start: its kind is one of
 //! `RECORDER_TEMP_KINDS`).
 //!
+//! Before any measuring or writing the job checks cheaply that the work can be used now: the
+//! clip can be replaced (no other program has it open without letting it be replaced) and its
+//! drive has room for the copy ([`SPACE_MARGIN`] beyond the clip's size). Otherwise it waits
+//! ([`Outcome::Deferred`]) without doing the work. A verified result whose replace was refused
+//! is kept ([`Kept`]) and only the replace is tried again; it is removed when the job is
+//! dropped (or by the start-up sweep after a crash).
+//!
 //! No lock is held while FFmpeg runs. The library gate is taken only to put the result in
-//! place, and only after checking that the clip is still the one that was measured (same
-//! file, same size and modified time, same mix); otherwise the job is deferred and done again.
+//! place (the result is already flushed to the disk), and only after checking that the clip is
+//! still the one that was measured (same file, same size and modified time, same mix);
+//! otherwise the job is deferred and done again.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::MutexGuard;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use super::{is_cancelled, transform, MixSource, Tools};
 use crate::error::{AppError, Result};
@@ -22,6 +30,19 @@ use crate::types::{Clip, ClipLoudness};
 
 /// The temporary file's kind in its name (see `library::names::recorder_temp_name`).
 pub const TEMP_KIND: &str = "loudness";
+
+/// Free space the clip's drive must keep beyond the copy the job writes (the clip's size):
+/// room for the recorder's buffer and for saves while the job runs, when the clips and the
+/// buffer share a drive. Fixed and generous: 2 GiB is several minutes of the buffer at the
+/// highest bitrate.
+pub const SPACE_MARGIN: u64 = 2 * 1024 * 1024 * 1024;
+
+/// How long the check that the clip can be replaced waits for another program (or the
+/// player's video element) to let go of it before the job waits for a later try.
+pub const REPLACEABLE_WAIT: Duration = Duration::from_secs(2);
+
+/// What the user is told while a clip waits because another program has it open.
+pub const IN_USE_MESSAGE: &str = "This clip is in use; it will be normalised later.";
 
 /// A clip to normalise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,24 +54,68 @@ pub struct Request {
     pub released: bool,
 }
 
+/// Why a job waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitKind {
+    /// Something in the app has the clip (a folder move, its export, the player). It ends by
+    /// itself and the queue is told; such waits are not counted as attempts.
+    Busy,
+    /// Another program has the clip open.
+    InUse,
+    /// The clip's drive has too little free space for the copy.
+    NoSpace,
+    /// Anything else: the clip changed meanwhile, the library stayed busy, FFmpeg is missing.
+    Other,
+}
+
+/// A job that cannot finish now (see [`Outcome::Deferred`]).
+#[derive(Debug)]
+pub struct Deferral {
+    pub kind: WaitKind,
+    /// Why, for the log (for the user too where [`Deferral::user_message`] says so).
+    pub why: String,
+    /// A verified result whose replace was refused, for a retry of only the replace.
+    pub kept: Option<Kept>,
+}
+
+impl Deferral {
+    pub fn new(kind: WaitKind, why: impl Into<String>) -> Deferral {
+        Deferral { kind, why: why.into(), kept: None }
+    }
+
+    /// What the user is told (the Player, the clip menu's toast).
+    pub fn user_message(&self) -> String {
+        match self.kind {
+            WaitKind::InUse => IN_USE_MESSAGE.into(),
+            WaitKind::NoSpace => self.why.clone(),
+            WaitKind::Busy | WaitKind::Other => format!("It will be normalised later ({}).", self.why),
+        }
+    }
+}
+
 /// How a job ended.
 #[derive(Debug)]
 pub enum Outcome {
     /// The library has the clip's new state.
     Done(Clip),
-    /// Not now (the clip is busy, open, changed meanwhile or held by another program, or
-    /// FFmpeg is missing): tried again later. The reason is for the log.
-    Deferred(String),
+    /// Not now: tried again later (see [`WaitKind`]).
+    Deferred(Deferral),
     /// Stopped by a cancel (a change to the clip, a folder move, quitting).
     Cancelled,
     /// The clip is no longer in the library.
     Gone,
+    /// Not wanted any more: queued by a save, and the setting was turned off meanwhile.
+    Skipped,
     Failed(AppError),
 }
 
 /// FFmpeg and the replace, for one job ([`super::FfmpegTools`] and `trim::replace_file` in
 /// the app; fakes in the tests).
 pub trait JobTools: Tools {
+    /// Whether `clip` can be replaced now (see [`replaceable`]); the error is the refusal.
+    fn replaceable(&self, clip: &Path) -> std::io::Result<()>;
+    /// Writes `temp` to the disk (so the replace under the library gate is quick).
+    fn flush(&self, temp: &Path) -> std::io::Result<()>;
     /// Puts `temp` in the place of `clip` (see `trim::replace_with`).
     fn replace(&self, temp: &Path, clip: &Path) -> std::io::Result<()>;
 }
@@ -61,6 +126,10 @@ pub trait Host {
     /// Why `clip` cannot be worked on now (a clips-folder move, its export, open in the
     /// player unless `released`), if so.
     fn busy(&self, clip: &Clip, released: bool) -> Option<String>;
+    /// Whether "Normalise clip loudness" is on (a save's job is skipped once it is off).
+    fn setting_on(&self) -> bool;
+    /// Free bytes on the drive of `dir`; `None` when unknown.
+    fn free_space(&self, dir: &Path) -> Option<u64>;
     /// The tools (holding FFmpeg for the job); an error while FFmpeg is missing.
     fn tools(&self) -> Result<Box<dyn JobTools + '_>>;
     /// The library gate (rescans, moves and changes to clip files), waited for a moment;
@@ -71,6 +140,7 @@ pub trait Host {
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Removes the temporary file unless it was put in place.
+#[derive(Debug)]
 struct TempFile(Option<PathBuf>);
 
 impl TempFile {
@@ -87,23 +157,112 @@ impl Drop for TempFile {
     }
 }
 
+/// A verified, flushed result whose replace was refused (another program had the clip open):
+/// the next try only replaces, if the clip is still the one it was made from. Dropping it
+/// removes the file.
+#[derive(Debug)]
+pub struct Kept {
+    temp: TempFile,
+    /// The clip as it was measured.
+    clip: Clip,
+    stamp: (u64, SystemTime),
+    loudness: ClipLoudness,
+}
+
+impl Kept {
+    /// The kept file (for the tests and the log).
+    pub fn path(&self) -> &Path {
+        self.temp.path()
+    }
+
+    /// A kept result for `path` of no clip in particular (the queue's tests).
+    #[cfg(test)]
+    pub(crate) fn for_tests(path: PathBuf) -> Kept {
+        Kept {
+            temp: TempFile(Some(path.clone())),
+            clip: Clip {
+                id: 0,
+                path,
+                game_id: String::new(),
+                game_name: String::new(),
+                name: String::new(),
+                created_at: 0,
+                duration_ms: 0,
+                size_bytes: 0,
+                thumbnail_path: None,
+                tags: vec![],
+                tracks: vec![],
+                origin: None,
+                loudness: None,
+            },
+            stamp: (0, SystemTime::UNIX_EPOCH),
+            loudness: ClipLoudness { before_lufs: None, after_lufs: None },
+        }
+    }
+}
+
 /// A file's size and modified time: changed by anything that rewrote it.
 fn stamp(path: &Path) -> Option<(u64, SystemTime)> {
     let meta = std::fs::metadata(path).ok()?;
     Some((meta.len(), meta.modified().ok()?))
 }
 
-/// Normalises clip `req.clip_id` (see the module notes). `cancel` stops it while FFmpeg runs.
-pub fn run(host: &dyn Host, req: &Request, cancel: &AtomicBool) -> Outcome {
+/// Whether `clip` can be replaced now: opens it for deletion, sharing everything (so the check
+/// itself is in no one's way). Windows refuses it (sharing violation) exactly when another
+/// program has the file open without allowing it to be deleted or renamed, which is what
+/// would make the replace fail.
+pub fn replaceable(clip: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE: u32 = 0x0001_0000;
+    const SHARE_READ_WRITE_DELETE: u32 = 0x1 | 0x2 | 0x4;
+    std::fs::OpenOptions::new().access_mode(DELETE).share_mode(SHARE_READ_WRITE_DELETE).open(clip).map(drop)
+}
+
+/// [`replaceable`], waiting up to `limit` while the refusal is a sharing one (a player that
+/// was just told to let go of the file may still have it for a moment).
+pub fn wait_replaceable(clip: &Path, limit: Duration) -> std::io::Result<()> {
+    let deadline = Instant::now() + limit;
+    loop {
+        match replaceable(clip) {
+            Err(e) if crate::trim::briefly_locked(&e) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100))
+            }
+            other => return other,
+        }
+    }
+}
+
+/// The deferral for a refused replace check, or the failure when it was not a sharing refusal.
+fn refused(e: std::io::Error, kept: Option<Kept>) -> Outcome {
+    if crate::trim::briefly_locked(&e) {
+        Outcome::Deferred(Deferral { kept, ..Deferral::new(WaitKind::InUse, format!("the clip is open in another program ({e})")) })
+    } else {
+        Outcome::Failed(AppError::Io(std::io::Error::new(
+            e.kind(),
+            format!("could not replace the clip with the normalised file; the clip was not changed ({e})"),
+        )))
+    }
+}
+
+fn gib(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
+}
+
+/// Normalises clip `req.clip_id` (see the module notes), or only puts `kept` in its place when
+/// the clip is still the one it was made from. `cancel` stops it while FFmpeg runs.
+pub fn run(host: &dyn Host, req: &Request, kept: Option<Kept>, cancel: &AtomicBool) -> Outcome {
     let Ok(clip) = host.library().get(req.clip_id) else {
         return Outcome::Gone;
     };
+    if !req.asked && !host.setting_on() {
+        return Outcome::Skipped;
+    }
     if let Some(why) = host.busy(&clip, req.released) {
-        return Outcome::Deferred(why);
+        return Outcome::Deferred(Deferral { kept, ..Deferral::new(WaitKind::Busy, why) });
     }
     let tools = match host.tools() {
         Ok(tools) => tools,
-        Err(e) => return Outcome::Deferred(e.message()),
+        Err(e) => return Outcome::Deferred(Deferral { kept, ..Deferral::new(WaitKind::Other, e.message()) }),
     };
     let Some(before) = stamp(&clip.path) else {
         return Outcome::Failed(AppError::Io(std::io::Error::new(
@@ -111,6 +270,31 @@ pub fn run(host: &dyn Host, req: &Request, cancel: &AtomicBool) -> Outcome {
             format!("{} no longer exists", clip.path.display()),
         )));
     };
+    if let Some(k) = kept {
+        if k.clip.path == clip.path && k.clip.tracks == clip.tracks && k.stamp == before {
+            return put_in_place(host, &*tools, &clip, before, Some(k.temp), k.loudness, req.released);
+        }
+        // The clip changed since: the kept result is stale (removed here) and the job is done
+        // again.
+    }
+    // Cheap checks first: nothing is measured or written that could not be put in place now.
+    if let Err(e) = tools.replaceable(&clip.path) {
+        return refused(e, None);
+    }
+    let folder = clip.path.parent().unwrap_or(Path::new("."));
+    if let Some(free) = host.free_space(folder) {
+        let needed = before.0.saturating_add(SPACE_MARGIN);
+        if free < needed {
+            return Outcome::Deferred(Deferral::new(
+                WaitKind::NoSpace,
+                format!(
+                    "There is not enough free space on the clip's drive to normalise it: it needs {} free, {} is.",
+                    gib(needed),
+                    gib(free)
+                ),
+            ));
+        }
+    }
     let probed = match tools.probe(&clip.path) {
         Ok(p) => p,
         Err(e) => return Outcome::Failed(e),
@@ -120,10 +304,9 @@ pub fn run(host: &dyn Host, req: &Request, cancel: &AtomicBool) -> Outcome {
         let silent = ClipLoudness { before_lufs: None, after_lufs: None };
         return put_in_place(host, &*tools, &clip, before, None, silent, req.released);
     };
-    let folder = clip.path.parent().unwrap_or(Path::new("."));
     let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
     let temp = TempFile(Some(folder.join(recorder_temp_name(TEMP_KIND, std::process::id(), n))));
-    let done = match transform(&*tools, &clip.path, &probed, temp.path(), &source, false, cancel) {
+    let done = match transform(&*tools, &clip.path, &probed, temp.path(), &source, false, cancel, &mut |_| {}) {
         Ok(done) => done,
         Err(e) if is_cancelled(&e) => return Outcome::Cancelled,
         Err(e) => return Outcome::Failed(e),
@@ -135,8 +318,9 @@ pub fn run(host: &dyn Host, req: &Request, cancel: &AtomicBool) -> Outcome {
     put_in_place(host, &*tools, &clip, before, written, done.loudness(), req.released)
 }
 
-/// Under the library gate: checks the clip is unchanged and free, puts `written` (if any) in
-/// its place and records `loudness`.
+/// Checks the clip is unchanged and free and, under the library gate, puts `written` (if any)
+/// in its place and records `loudness`. A result that could not be put in place only because
+/// the clip is busy or open elsewhere is kept for the next try.
 fn put_in_place(
     host: &dyn Host,
     tools: &dyn JobTools,
@@ -146,30 +330,38 @@ fn put_in_place(
     loudness: ClipLoudness,
     released: bool,
 ) -> Outcome {
+    let keep = |temp: Option<TempFile>| {
+        temp.map(|temp| Kept { temp, clip: clip.clone(), stamp: before, loudness })
+    };
+    if let Some(temp) = &written {
+        // Outside the gate: the flush of a large file takes a moment.
+        if let Err(e) = tools.flush(temp.path()) {
+            return Outcome::Failed(AppError::Io(std::io::Error::new(
+                e.kind(),
+                format!("could not write the normalised file to the disk; the clip was not changed ({e})"),
+            )));
+        }
+        if let Err(e) = tools.replaceable(&clip.path) {
+            return refused(e, keep(written));
+        }
+    }
     let Some(_gate) = host.gate() else {
-        return Outcome::Deferred("the library is busy".into());
+        return Outcome::Deferred(Deferral { kept: keep(written), ..Deferral::new(WaitKind::Other, "the library is busy") });
     };
     let Ok(current) = host.library().get(clip.id) else {
         return Outcome::Gone;
     };
     if current.path != clip.path || current.tracks != clip.tracks || stamp(&clip.path) != Some(before) {
-        return Outcome::Deferred("the clip changed meanwhile".into());
+        return Outcome::Deferred(Deferral::new(WaitKind::Other, "the clip changed meanwhile"));
     }
     if let Some(why) = host.busy(&current, released) {
-        return Outcome::Deferred(why);
+        return Outcome::Deferred(Deferral { kept: keep(written), ..Deferral::new(WaitKind::Busy, why) });
     }
     let size = match written {
         None => None,
         Some(mut temp) => {
             if let Err(e) = tools.replace(temp.path(), &clip.path) {
-                return if crate::trim::briefly_locked(&e) {
-                    Outcome::Deferred(format!("the clip is open in another program ({e})"))
-                } else {
-                    Outcome::Failed(AppError::Io(std::io::Error::new(
-                        e.kind(),
-                        format!("could not replace the clip with the normalised file; the clip was not changed ({e})"),
-                    )))
-                };
+                return refused(e, keep(Some(temp)));
             }
             temp.0 = None;
             std::fs::metadata(&clip.path).ok().map(|m| i64::try_from(m.len()).unwrap_or(i64::MAX))
@@ -187,7 +379,7 @@ fn put_in_place(
     }
 }
 
-/// The real tools: the given FFmpeg at low priority, the crash-safe replace.
+/// The real tools: the given FFmpeg, the crash-safe replace.
 pub struct FfmpegJobTools<'a> {
     pub tools: super::FfmpegTools<'a>,
 }
@@ -203,9 +395,22 @@ impl Tools for FfmpegJobTools<'_> {
 }
 
 impl JobTools for FfmpegJobTools<'_> {
+    fn replaceable(&self, clip: &Path) -> std::io::Result<()> {
+        wait_replaceable(clip, REPLACEABLE_WAIT)
+    }
+
+    fn flush(&self, temp: &Path) -> std::io::Result<()> {
+        flush_file(temp)
+    }
+
     fn replace(&self, temp: &Path, clip: &Path) -> std::io::Result<()> {
         crate::trim::replace_file(temp, clip)
     }
+}
+
+/// Writes `file`'s contents to the disk (FlushFileBuffers).
+pub fn flush_file(file: &Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new().write(true).open(file)?.sync_all()
 }
 
 #[cfg(test)]

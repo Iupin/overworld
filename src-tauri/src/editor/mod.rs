@@ -59,6 +59,9 @@ pub struct ExportProgress {
     /// 0..=1; 1 once the result is verified.
     pub fraction: f64,
     pub eta_s: Option<f64>,
+    /// The export's last phase runs: the render's mix is being brought to the clip loudness
+    /// target (see `app::editor_export`).
+    pub normalising: bool,
 }
 
 pub struct Editor {
@@ -221,7 +224,7 @@ impl Editor {
         let mut throttle = progress::Throttle::new(PROGRESS_PERIOD);
         let mut on_progress = |fraction: f64, eta_s: Option<f64>| {
             if throttle.ready(Instant::now(), fraction >= 1.0) {
-                emit(ExportProgress { clip_id: clip.id, fraction, eta_s });
+                emit(ExportProgress { clip_id: clip.id, fraction, eta_s, normalising: false });
             }
         };
         let rendered = export::render(
@@ -294,10 +297,10 @@ mod tests {
 
     #[test]
     fn progress_serialises_as_the_contract_says() {
-        let p = ExportProgress { clip_id: 4, fraction: 0.5, eta_s: None };
+        let p = ExportProgress { clip_id: 4, fraction: 0.5, eta_s: None, normalising: true };
         assert_eq!(
             serde_json::to_value(&p).unwrap(),
-            serde_json::json!({ "clipId": 4, "fraction": 0.5, "etaS": null })
+            serde_json::json!({ "clipId": 4, "fraction": 0.5, "etaS": null, "normalising": true })
         );
     }
 

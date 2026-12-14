@@ -1815,6 +1815,10 @@ fn export_encoder(state: &AppState) -> EncoderChoice {
     EncoderChoice { encoder, rate_control, bitrate: state.settings().bitrate }
 }
 
+/// The part of the export's progress bar the render takes when its mix is normalised
+/// afterwards (normalising, a measure and a copy of the render, is the rest).
+const EXPORT_RENDER_SHARE: f64 = 0.85;
+
 /// Exports an edit: renders it (progress as `editor-export-progress` events), then puts it
 /// in the library as a new clip or in place of the original (see `editor::export::finish`)
 /// under the same guard as deletes and renames (waiting for a clips-folder move to end;
@@ -1837,12 +1841,23 @@ pub fn editor_export(app: &AppHandle, project: &EditProject, name: &str, replace
     let emit = |progress: editor::ExportProgress| {
         let _ = app.emit(editor::EXPORT_PROGRESS_EVENT, progress);
     };
-    clip_editor.export(ticket, &ffmpeg, &clip, project, export_encoder(&state), &emit, |mut rendered| {
+    // With normalisation the render is the first part of the bar and normalising the last
+    // (labelled) part, so the dialog never sits at "done" while it runs.
+    let render_share = if normalise { EXPORT_RENDER_SHARE } else { 1.0 };
+    let emit_render = |progress: editor::ExportProgress| {
+        emit(editor::ExportProgress { fraction: progress.fraction * render_share, ..progress })
+    };
+    clip_editor.export(ticket, &ffmpeg, &clip, project, export_encoder(&state), &emit_render, |mut rendered| {
         // Before the guard: ffmpeg may take a while. The mix is normalised as part of the
         // export, so the result arrives in the library normalised (a failure here keeps the
         // edit as rendered: the user can still normalise it later).
         if normalise {
-            if let Err(e) = rendered.normalise_mix(&ffmpeg, clip_editor.cancel_flag()) {
+            let mut normalising = |done: f64| {
+                let fraction = render_share + (1.0 - render_share) * done.clamp(0.0, 1.0);
+                emit(editor::ExportProgress { clip_id: clip.id, fraction: fraction.min(0.999), eta_s: None, normalising: true });
+            };
+            normalising(0.0);
+            if let Err(e) = rendered.normalise_mix(&ffmpeg, clip_editor.cancel_flag(), &mut normalising) {
                 if e.message().starts_with(editor::export::CANCELLED_PREFIX) {
                     return Err(e);
                 }
@@ -1853,7 +1868,7 @@ pub fn editor_export(app: &AppHandle, project: &EditProject, name: &str, replace
         // A move that was already running when the export started: wait for it (it can be
         // cancelled), telling the dialog it is still working, just short of done.
         let mut waiting = || {
-            emit(editor::ExportProgress { clip_id: clip.id, fraction: 0.999, eta_s: None });
+            emit(editor::ExportProgress { clip_id: clip.id, fraction: 0.999, eta_s: None, normalising: false });
         };
         let _no_scans_or_moves = scans_and_moves_done(
             &state.scan_or_move,

@@ -246,6 +246,66 @@ fn measure_chain_args(file: &Path, chain: &str) -> Vec<String> {
     args
 }
 
+/// The least extra room reserved for a rewrite's index beyond the original's own index.
+const INDEX_ROOM_MARGIN: u64 = 64 * 1024;
+/// FFmpeg's error when the reserved room was too small (the write is then done again with
+/// `+faststart`).
+const INDEX_ROOM_TOO_SMALL: &str = "reserved_moov_size is too small";
+
+/// The room to reserve at the front of a rewrite of `file` for its index (`moov`), so the
+/// index is written there in the same pass instead of by `+faststart`'s second rewrite of the
+/// whole file: the original's index plus a quarter (at least [`INDEX_ROOM_MARGIN`]). The
+/// rewrite has the same streams and packets (only the mix is re-encoded, frame for frame), so
+/// its index is about the same size. `None` when `file` has no readable index.
+pub fn index_room(file: &Path) -> Option<u64> {
+    let size = index_size(file)?;
+    Some(size + (size / 4).max(INDEX_ROOM_MARGIN))
+}
+
+/// The size of the top-level `moov` box of the MP4 `file` (reads only the box headers).
+fn index_size(file: &Path) -> Option<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(file).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut pos = 0u64;
+    while pos + 8 <= len {
+        f.seek(SeekFrom::Start(pos)).ok()?;
+        let mut head = [0u8; 16];
+        f.read_exact(&mut head[..8]).ok()?;
+        let mut size = u64::from(u32::from_be_bytes([head[0], head[1], head[2], head[3]]));
+        if size == 1 {
+            f.read_exact(&mut head[8..16]).ok()?;
+            size = u64::from_be_bytes(head[8..16].try_into().ok()?);
+        } else if size == 0 {
+            size = len - pos;
+        }
+        if size < 8 {
+            return None;
+        }
+        if &head[4..8] == b"moov" {
+            return Some(size);
+        }
+        pos = pos.checked_add(size)?;
+    }
+    None
+}
+
+/// `args` with `-movflags +faststart` replaced by `-moov_size <room>` (see [`index_room`]).
+pub fn with_index_room(args: Vec<String>, room: u64) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut it = args.into_iter().peekable();
+    while let Some(a) = it.next() {
+        if a == "-movflags" && it.peek().is_some_and(|v| v == "+faststart") {
+            it.next();
+            out.push("-moov_size".into());
+            out.push(room.to_string());
+        } else {
+            out.push(a);
+        }
+    }
+    out
+}
+
 fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
 }
@@ -313,11 +373,30 @@ fn round1(x: f64) -> f64 {
     (x * 10.0).round() / 10.0
 }
 
+/// How much of [`transform`]'s work is done once the mix is measured, and once it is written
+/// (for a progress bar; the check is the rest).
+pub const MEASURED: f64 = 0.3;
+pub const WRITTEN: f64 = 0.85;
+
+/// The written mix of a clip at least twice this long is checked over a window of this length
+/// in its middle, when its result is predictable (see [`transform`]).
+const CHECK_WINDOW_S: f64 = 6.0;
+/// How far the window's change in loudness may be from the gain applied (the AAC encoder moves
+/// it by a few tenths at most; a broken result, e.g. silence, is far off).
+const CHECK_TOLERANCE_LU: f64 = 1.0;
+
 /// Measures `source`'s mix in `file`, and writes `file` with the mix normalised to `out`
 /// (also when nothing needs to change if `always_write`, e.g. a remix that must write its new
 /// mix anyway). The written file is checked against `probed` (`file`'s own probe): it has
-/// video, the same audio tracks with the same titles, and about the same length; its mix is
-/// measured again. `out` may be left behind after an error: the caller owns it.
+/// video, the same audio tracks with the same titles, and about the same length.
+///
+/// The result's loudness: with one gain and no limiter it is predictable (the measured
+/// loudness plus the gain), so only a window of [`CHECK_WINDOW_S`] in the middle is measured,
+/// in the original and in the result, and the difference must be the gain; otherwise (the
+/// limiter, a short clip, a near-silent window) the whole written mix is measured again.
+/// `progress` gets the fraction done ([`MEASURED`], [`WRITTEN`]). `out` may be left behind after
+/// an error: the caller owns it.
+#[allow(clippy::too_many_arguments)]
 pub fn transform(
     tools: &dyn Tools,
     file: &Path,
@@ -326,23 +405,40 @@ pub fn transform(
     source: &MixSource,
     always_write: bool,
     cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f64),
 ) -> Result<Transformed> {
     let before = measure(tools, &source.measure_args(file), cancel)?;
+    progress(MEASURED);
     let plan = plan(before);
     if matches!(plan, Plan::Keep(_)) && !always_write {
         return Ok(Transformed { before, plan, after_lufs: before.integrated_lufs, written: false });
     }
-    let run = tools.run(&source.write_args(file, out, &plan.filter()), cancel)?;
-    if !run.status.success() {
-        return Err(AppError::Ffmpeg(format!(
-            "writing the normalised mix failed: {}",
-            crate::applog::last_lines(&run.stderr, 5)
-        )));
-    }
+    write(tools, file, out, source, &plan, cancel)?;
+    progress(WRITTEN);
     let written = tools.probe(out).map_err(|e| check_failed(&e.message()))?;
     check_written(&written, probed).map_err(|why| check_failed(&why))?;
-    let after = measure(tools, &output_measure_args(out), cancel)?;
     let expected = plan.expected_lufs(before.integrated_lufs);
+    let gain = match plan {
+        Plan::Apply { limiter: true, .. } => None,
+        Plan::Apply { gain_db, limiter: false } => Some(gain_db),
+        Plan::Keep(_) => Some(0.0),
+    };
+    let window = (probed.duration_s >= 2.0 * CHECK_WINDOW_S)
+        .then(|| probed.duration_s / 2.0 - CHECK_WINDOW_S / 2.0);
+    if let (Some(gain), Some(start)) = (gain, window) {
+        let was = measure(tools, &window_args(file, &source.chain(), start), cancel)?;
+        if was.integrated_lufs.is_finite() && was.integrated_lufs >= SILENCE_LUFS {
+            let now = measure(tools, &window_args(out, "[0:a:0]anull", start), cancel)?;
+            let change = now.integrated_lufs - was.integrated_lufs;
+            if !change.is_finite() || (change - gain).abs() > CHECK_TOLERANCE_LU {
+                return Err(check_failed(&format!(
+                    "its mix changed by {change:.1} LU where {gain:.1} dB was applied"
+                )));
+            }
+            return Ok(Transformed { before, plan, after_lufs: expected, written: true });
+        }
+    }
+    let after = measure(tools, &output_measure_args(out), cancel)?;
     let silent_before = before.integrated_lufs < SILENCE_LUFS;
     if !silent_before && (!after.integrated_lufs.is_finite() || (after.integrated_lufs - expected).abs() > MAX_RESULT_DRIFT_LU) {
         return Err(check_failed(&format!(
@@ -351,6 +447,37 @@ pub fn transform(
         )));
     }
     Ok(Transformed { before, plan, after_lufs: after.integrated_lufs, written: true })
+}
+
+/// Writes `out` (see [`MixSource::write_args`]) in one pass, with the index in room reserved at
+/// the front ([`index_room`]); only if that room turns out too small, again with `+faststart`.
+fn write(tools: &dyn Tools, file: &Path, out: &Path, source: &MixSource, plan: &Plan, cancel: &AtomicBool) -> Result<()> {
+    let args = source.write_args(file, out, &plan.filter());
+    let mut run = match index_room(file) {
+        Some(room) => tools.run(&with_index_room(args.clone(), room), cancel)?,
+        None => tools.run(&args, cancel)?,
+    };
+    if !run.status.success() && run.stderr.contains(INDEX_ROOM_TOO_SMALL) {
+        crate::applog::warn("normalising: the room reserved for the file's index was too small; writing it again with +faststart");
+        run = tools.run(&args, cancel)?;
+    }
+    if !run.status.success() {
+        return Err(AppError::Ffmpeg(format!(
+            "writing the normalised mix failed: {}",
+            crate::applog::last_lines(&run.stderr, 5)
+        )));
+    }
+    Ok(())
+}
+
+/// Measures `chain` over [`CHECK_WINDOW_S`] of `file` from `start` s.
+fn window_args(file: &Path, chain: &str, start: f64) -> Vec<String> {
+    let mut args = strings(&["-hide_banner", "-nostdin", "-nostats", "-ss"]);
+    args.push(format!("{start:.3}"));
+    args.push("-t".into());
+    args.push(format!("{CHECK_WINDOW_S:.3}"));
+    args.extend(measure_chain_args(file, chain).into_iter().skip(3));
+    args
 }
 
 fn measure(tools: &dyn Tools, args: &[String], cancel: &AtomicBool) -> Result<Measured> {

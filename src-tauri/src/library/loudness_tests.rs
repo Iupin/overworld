@@ -115,8 +115,8 @@ fn a_rescan_keeps_the_state_of_the_clips_it_finds_again() {
     let lib = Library::open_in_memory().unwrap();
     let a = lib.add_clip(new_clip(dir.path(), "a", 1)).unwrap();
     lib.set_loudness(a.id, normalised(-31.0, -23.0), None).unwrap();
-    // A file the rescan adds, and one it drops.
-    fs::write(dir.path().join("Hades").join("found.mp4"), b"video").unwrap();
+    // A file the rescan adds (beside the first), and one it drops.
+    fs::write(a.path.with_file_name("found.mp4"), b"video").unwrap();
     let gone = lib.add_clip(new_clip(dir.path(), "gone", 2)).unwrap();
     fs::remove_file(&gone.path).unwrap();
     assert!(lib.rescan(dir.path(), |_| Some(1000)).unwrap());
@@ -135,7 +135,7 @@ fn moving_and_renaming_keep_the_state() {
     lib.set_loudness(a.id, normalised(-31.0, -23.0), None).unwrap();
     let renamed = lib.rename_clip(a.id, "b").unwrap();
     assert_eq!(renamed.loudness, normalised(-31.0, -23.0));
-    let moved = dir.path().join("Hades").join("c.mp4");
+    let moved = renamed.path.with_file_name("c.mp4");
     fs::rename(&renamed.path, &moved).unwrap();
     lib.repoint_file(&renamed.path, &moved).unwrap();
     assert_eq!(lib.get(a.id).unwrap().loudness, normalised(-31.0, -23.0));

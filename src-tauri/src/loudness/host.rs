@@ -7,7 +7,7 @@ use std::sync::MutexGuard;
 
 use tauri::{AppHandle, Emitter, Manager};
 
-use super::job::{self, JobTools, Outcome, Request};
+use super::job::{self, Deferral, JobTools, Kept, Outcome, Request, WaitKind};
 use super::queue::{Queue, Runner};
 use super::{FfmpegTools, Tools};
 use crate::app::{self, AppState};
@@ -17,7 +17,7 @@ use crate::error::Result;
 use crate::ffmpeg::Lease;
 use crate::library::Library;
 use crate::recorder::child::RunOutput;
-use crate::types::{events, Clip, ClipLoudnessEvent, LoudnessPhase};
+use crate::types::{events, Clip, ClipLoudnessEvent, LoudnessPhase, RecorderStatus};
 
 /// Why a clip waits, for the log.
 pub const MOVING: &str = "the clips folder is being moved";
@@ -39,11 +39,11 @@ struct AppRunner {
 }
 
 impl Runner for AppRunner {
-    fn run(&self, req: &Request, cancel: &AtomicBool) -> Outcome {
+    fn run(&self, req: &Request, kept: Option<Kept>, cancel: &AtomicBool) -> Outcome {
         let Ok(state) = app::state(&self.app) else {
-            return Outcome::Deferred("the app is still starting".into());
+            return Outcome::Deferred(Deferral { kept, ..Deferral::new(WaitKind::Busy, "the app is still starting") });
         };
-        job::run(&AppHost { app: &self.app, state: &state }, req, cancel)
+        job::run(&AppHost { app: &self.app, state: &state }, req, kept, cancel)
     }
 
     fn event(&self, event: ClipLoudnessEvent) {
@@ -77,8 +77,19 @@ impl job::Host for AppHost<'_> {
         None
     }
 
+    fn setting_on(&self) -> bool {
+        self.state.settings().normalise_loudness
+    }
+
+    fn free_space(&self, dir: &Path) -> Option<u64> {
+        crate::ffmpeg::store::free_space(dir)
+    }
+
     fn tools(&self) -> Result<Box<dyn JobTools + '_>> {
-        Ok(Box::new(LeasedTools(crate::ffmpeg::acquire(self.app)?)))
+        // Low CPU and I/O priority only while the recorder runs (its buffer and the game come
+        // first); otherwise normal, so the job is done in seconds.
+        let recording = matches!(self.state.engine.status(), RecorderStatus::Buffering { .. });
+        Ok(Box::new(LeasedTools { lease: crate::ffmpeg::acquire(self.app)?, background: recording }))
     }
 
     fn gate(&self) -> Option<MutexGuard<'_, ()>> {
@@ -86,12 +97,16 @@ impl job::Host for AppHost<'_> {
     }
 }
 
-/// The job's tools on FFmpeg held for the job (it is not replaced meanwhile).
-struct LeasedTools(Lease);
+/// The job's tools on FFmpeg held for the job (it is not replaced meanwhile), at low priority
+/// when `background`.
+struct LeasedTools {
+    lease: Lease,
+    background: bool,
+}
 
 impl LeasedTools {
     fn tools(&self) -> FfmpegTools<'_> {
-        FfmpegTools { ffmpeg: &self.0.path, background: true }
+        FfmpegTools { ffmpeg: &self.lease.path, background: self.background }
     }
 }
 
@@ -106,6 +121,14 @@ impl Tools for LeasedTools {
 }
 
 impl JobTools for LeasedTools {
+    fn replaceable(&self, clip: &Path) -> std::io::Result<()> {
+        job::wait_replaceable(clip, job::REPLACEABLE_WAIT)
+    }
+
+    fn flush(&self, temp: &Path) -> std::io::Result<()> {
+        job::flush_file(temp)
+    }
+
     fn replace(&self, temp: &Path, clip: &Path) -> std::io::Result<()> {
         crate::trim::replace_file(temp, clip)
     }

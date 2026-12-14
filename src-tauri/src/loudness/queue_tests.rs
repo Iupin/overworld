@@ -3,10 +3,11 @@
 use std::sync::atomic::AtomicU32;
 use std::time::{Duration, Instant};
 
+use super::super::job::Deferral;
 use super::*;
 use crate::types::Clip;
 
-type Behaviour = dyn Fn(&Request, &AtomicBool, u32) -> Outcome + Send + Sync;
+type Behaviour = dyn Fn(&Request, Option<Kept>, &AtomicBool, u32) -> Outcome + Send + Sync;
 
 struct FakeRunner {
     behaviour: Box<Behaviour>,
@@ -17,10 +18,10 @@ struct FakeRunner {
 }
 
 impl Runner for FakeRunner {
-    fn run(&self, req: &Request, cancel: &AtomicBool) -> Outcome {
+    fn run(&self, req: &Request, kept: Option<Kept>, cancel: &AtomicBool) -> Outcome {
         let n = self.calls.fetch_add(1, Ordering::SeqCst);
         let started = Instant::now();
-        let outcome = (self.behaviour)(req, cancel, n);
+        let outcome = (self.behaviour)(req, kept, cancel, n);
         self.runs.lock().unwrap().push((req.clip_id, started, Instant::now()));
         outcome
     }
@@ -29,7 +30,7 @@ impl Runner for FakeRunner {
     }
 }
 
-fn runner(behaviour: impl Fn(&Request, &AtomicBool, u32) -> Outcome + Send + Sync + 'static) -> Arc<FakeRunner> {
+fn runner(behaviour: impl Fn(&Request, Option<Kept>, &AtomicBool, u32) -> Outcome + Send + Sync + 'static) -> Arc<FakeRunner> {
     Arc::new(FakeRunner {
         behaviour: Box::new(behaviour),
         calls: AtomicU32::new(0),
@@ -95,7 +96,7 @@ const LONG: Duration = Duration::from_secs(10);
 
 #[test]
 fn jobs_run_one_at_a_time_in_the_order_they_came() {
-    let r = runner(|_, cancel, _| work_for(Duration::from_millis(60), cancel));
+    let r = runner(|_, _, cancel, _| work_for(Duration::from_millis(60), cancel));
     let q = Queue::start(r.clone());
     for id in [1, 2, 3] {
         q.enqueue(req(id));
@@ -113,7 +114,7 @@ fn jobs_run_one_at_a_time_in_the_order_they_came() {
 
 #[test]
 fn a_clip_asked_for_twice_runs_once_and_counts_as_asked() {
-    let r = runner(|_, cancel, n| work_for(Duration::from_millis(if n == 0 { 200 } else { 1 }), cancel));
+    let r = runner(|_, _, cancel, n| work_for(Duration::from_millis(if n == 0 { 200 } else { 1 }), cancel));
     let q = Queue::start(r.clone());
     q.enqueue(req(1));
     q.enqueue(req(2));
@@ -126,24 +127,87 @@ fn a_clip_asked_for_twice_runs_once_and_counts_as_asked() {
     q.shutdown();
 }
 
+fn in_use() -> Outcome {
+    Outcome::Deferred(Deferral::new(WaitKind::InUse, "the clip is open in another program"))
+}
+
+const QUICK: [Duration; MAX_ATTEMPTS as usize - 1] = [Duration::from_millis(10); MAX_ATTEMPTS as usize - 1];
+
+fn messages(r: &FakeRunner, clip_id: i64) -> Vec<(LoudnessPhase, Option<String>)> {
+    r.events.lock().unwrap().iter().filter(|e| e.clip_id == clip_id).map(|e| (e.phase, e.message.clone())).collect()
+}
+
 #[test]
-fn a_deferred_job_is_retried_not_failed() {
-    let r = runner(|_, _, n| if n == 0 { Outcome::Deferred("the clip is open in another program".into()) } else { done() });
-    let q = Queue::start(r.clone());
+fn a_deferred_job_is_retried_and_its_wait_says_why() {
+    let r = runner(|_, _, _, n| if n == 0 { in_use() } else { done() });
+    let q = Queue::start_with_pauses(r.clone(), QUICK);
     q.enqueue(req(5));
-    assert!(wait_for(LONG, || phases(&r, 5).len() >= 3));
-    // Waiting for its retry (2 s); a nudge (e.g. the player closed) retries at once.
-    q.nudge();
     assert!(wait_for(LONG, || finished(&r, 5)));
     assert_eq!(
-        phases(&r, 5),
-        [LoudnessPhase::Queued, LoudnessPhase::Running, LoudnessPhase::Queued, LoudnessPhase::Running, LoudnessPhase::Done]
+        messages(&r, 5),
+        [
+            (LoudnessPhase::Queued, None),
+            (LoudnessPhase::Running, None),
+            (LoudnessPhase::Queued, Some(super::super::job::IN_USE_MESSAGE.to_string())),
+            (LoudnessPhase::Running, None),
+            (LoudnessPhase::Done, None),
+        ]
     );
     q.shutdown();
 }
 
 #[test]
-fn retries_slow_down_but_never_stop() {
+fn a_job_that_keeps_waiting_is_dropped_after_six_tries_in_about_an_hour() {
+    assert_eq!(MAX_ATTEMPTS, 6);
+    let total: Duration = RETRY_PAUSES.iter().sum();
+    assert!(total >= Duration::from_secs(55 * 60) && total <= Duration::from_secs(65 * 60), "{total:?}");
+    assert!(RETRY_PAUSES.windows(2).all(|w| w[0] < w[1]), "the pauses grow");
+    let r = runner(|_, _, _, _| in_use());
+    let q = Queue::start_with_pauses(r.clone(), QUICK);
+    q.enqueue(Request { clip_id: 8, asked: true, released: false });
+    assert!(wait_for(LONG, || finished(&r, 8)));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(r.calls.load(Ordering::SeqCst), 6, "tried more or less than six times");
+    let last = r.events.lock().unwrap().last().cloned().unwrap();
+    assert_eq!((last.phase, last.message.as_deref()), (LoudnessPhase::Dropped, Some(super::super::job::IN_USE_MESSAGE)));
+    assert!(q.pending().is_empty());
+    q.shutdown();
+}
+
+#[test]
+fn a_nudge_does_not_hurry_a_counted_wait() {
+    let r = runner(|_, _, _, n| if n == 0 { in_use() } else { done() });
+    let q = Queue::start_with_pauses(r.clone(), [Duration::from_secs(60); MAX_ATTEMPTS as usize - 1]);
+    q.enqueue(req(5));
+    assert!(wait_for(LONG, || phases(&r, 5).len() >= 3));
+    q.nudge();
+    q.set_open(Some(99));
+    q.set_open(None);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(r.calls.load(Ordering::SeqCst), 1, "a nudge retried a job waiting for another program");
+    // Asking for it again does.
+    q.enqueue(Request { clip_id: 5, asked: true, released: false });
+    assert!(wait_for(LONG, || finished(&r, 5)));
+    q.shutdown();
+}
+
+#[test]
+fn waiting_for_the_app_is_not_counted_and_ends_with_a_nudge() {
+    let busy = || Outcome::Deferred(Deferral::new(WaitKind::Busy, "the clip is being exported"));
+    let r = runner(move |_, _, _, n| if n < 9 { busy() } else { done() });
+    let q = Queue::start_with_pauses(r.clone(), QUICK);
+    q.enqueue(req(2));
+    assert!(wait_for(LONG, || {
+        q.nudge();
+        finished(&r, 2)
+    }));
+    assert_eq!(phases(&r, 2).last(), Some(&LoudnessPhase::Done));
+    assert_eq!(r.calls.load(Ordering::SeqCst), 10);
+    q.shutdown();
+}
+
+#[test]
+fn waits_for_the_app_slow_down() {
     assert_eq!(retry_after(1), Duration::from_secs(2));
     assert_eq!(retry_after(2), Duration::from_secs(4));
     assert_eq!(retry_after(5), Duration::from_secs(32));
@@ -152,8 +216,69 @@ fn retries_slow_down_but_never_stop() {
 }
 
 #[test]
+fn a_kept_result_goes_to_the_next_try_and_is_removed_when_the_job_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(".overworld-loudness-1-0.tmp.mp4");
+    let handed_back = Arc::new(AtomicU32::new(0));
+    let seen = handed_back.clone();
+    let path = file.clone();
+    let r = runner(move |_, kept, _, _| {
+        let kept = match kept {
+            Some(k) => {
+                assert_eq!(k.path(), path);
+                seen.fetch_add(1, Ordering::SeqCst);
+                k
+            }
+            None => {
+                std::fs::write(&path, b"verified").unwrap();
+                Kept::for_tests(path.clone())
+            }
+        };
+        Outcome::Deferred(Deferral { kept: Some(kept), ..Deferral::new(WaitKind::InUse, "open elsewhere") })
+    });
+    let q = Queue::start_with_pauses(r.clone(), QUICK);
+    q.enqueue(req(3));
+    assert!(wait_for(LONG, || finished(&r, 3)));
+    assert_eq!(handed_back.load(Ordering::SeqCst), 5, "every retry gets the kept result");
+    assert!(!file.exists(), "the kept result of a dropped job is left behind");
+    // Shutting down removes a kept result too.
+    let q2 = Queue::start_with_pauses(r.clone(), [Duration::from_secs(60); MAX_ATTEMPTS as usize - 1]);
+    let before = r.calls.load(Ordering::SeqCst);
+    q2.enqueue(req(4));
+    assert!(wait_for(LONG, || r.calls.load(Ordering::SeqCst) > before && phases(&r, 4).len() >= 3));
+    assert!(file.exists());
+    q2.shutdown();
+    assert!(!file.exists(), "a shutdown leaves the kept result behind");
+    q.shutdown();
+}
+
+#[test]
+fn a_deferral_takes_back_the_players_release_and_waits_for_it_to_close() {
+    let r = runner(|_, _, _, n| if n == 0 { in_use() } else { done() });
+    let q = Queue::start_with_pauses(r.clone(), QUICK);
+    q.set_open(Some(3));
+    q.enqueue(Request { clip_id: 3, asked: true, released: true });
+    assert!(wait_for(LONG, || phases(&r, 3).len() >= 3));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(r.calls.load(Ordering::SeqCst), 1, "retried while the player has the file again");
+    q.set_open(None);
+    assert!(wait_for(LONG, || finished(&r, 3)));
+    q.shutdown();
+}
+
+#[test]
+fn a_skipped_job_is_dropped() {
+    let r = runner(|_, _, _, _| Outcome::Skipped);
+    let q = Queue::start(r.clone());
+    q.enqueue(req(1));
+    assert!(wait_for(LONG, || finished(&r, 1)));
+    assert_eq!(phases(&r, 1).last(), Some(&LoudnessPhase::Dropped));
+    q.shutdown();
+}
+
+#[test]
 fn a_failure_is_reported_with_its_message() {
-    let r = runner(|_, _, _| Outcome::Failed(crate::error::AppError::Ffmpeg("[normalise-check] no".into())));
+    let r = runner(|_, _, _, _| Outcome::Failed(crate::error::AppError::Ffmpeg("[normalise-check] no".into())));
     let q = Queue::start(r.clone());
     q.enqueue(Request { clip_id: 4, asked: true, released: false });
     assert!(wait_for(LONG, || finished(&r, 4)));
@@ -166,7 +291,7 @@ fn a_failure_is_reported_with_its_message() {
 
 #[test]
 fn holding_a_clip_stops_its_job_and_it_runs_again_once_released() {
-    let r = runner(|_, cancel, n| work_for(Duration::from_millis(if n == 0 { 5_000 } else { 1 }), cancel));
+    let r = runner(|_, _, cancel, n| work_for(Duration::from_millis(if n == 0 { 5_000 } else { 1 }), cancel));
     let q = Queue::start(r.clone());
     q.enqueue(req(7));
     assert!(wait_for(LONG, || q.is_running()));
@@ -186,7 +311,7 @@ fn holding_a_clip_stops_its_job_and_it_runs_again_once_released() {
 
 #[test]
 fn a_hold_on_another_clip_lets_the_running_job_finish() {
-    let r = runner(|_, cancel, _| work_for(Duration::from_millis(150), cancel));
+    let r = runner(|_, _, cancel, _| work_for(Duration::from_millis(150), cancel));
     let q = Queue::start(r.clone());
     q.enqueue(req(1));
     q.enqueue(req(2));
@@ -203,7 +328,7 @@ fn a_hold_on_another_clip_lets_the_running_job_finish() {
 
 #[test]
 fn a_folder_move_pauses_everything() {
-    let r = runner(|_, cancel, n| work_for(Duration::from_millis(if n == 0 { 5_000 } else { 1 }), cancel));
+    let r = runner(|_, _, cancel, n| work_for(Duration::from_millis(if n == 0 { 5_000 } else { 1 }), cancel));
     let q = Queue::start(r.clone());
     q.enqueue(req(1));
     assert!(wait_for(LONG, || q.is_running()));
@@ -219,7 +344,7 @@ fn a_folder_move_pauses_everything() {
 
 #[test]
 fn the_clip_open_in_the_player_waits_unless_the_player_let_go() {
-    let r = runner(|_, _, _| done());
+    let r = runner(|_, _, _, _| done());
     let q = Queue::start(r.clone());
     q.set_open(Some(3));
     q.enqueue(req(3));
@@ -242,7 +367,7 @@ fn the_clip_open_in_the_player_waits_unless_the_player_let_go() {
 
 #[test]
 fn shutting_down_abandons_the_running_job_at_once() {
-    let r = runner(|_, cancel, _| work_for(Duration::from_secs(30), cancel));
+    let r = runner(|_, _, cancel, _| work_for(Duration::from_secs(30), cancel));
     let q = Queue::start(r.clone());
     q.enqueue(req(1));
     q.enqueue(req(2));
@@ -259,7 +384,7 @@ fn shutting_down_abandons_the_running_job_at_once() {
 
 #[test]
 fn a_crashing_job_fails_and_the_queue_goes_on() {
-    let r = runner(|req, _, _| if req.clip_id == 1 { panic!("boom") } else { done() });
+    let r = runner(|req, _, _, _| if req.clip_id == 1 { panic!("boom") } else { done() });
     let q = Queue::start(r.clone());
     q.enqueue(req(1));
     q.enqueue(req(2));
@@ -283,7 +408,7 @@ fn a_save_during_a_running_job_is_as_fast_as_without_one() {
     let first = library.add_clip(first).unwrap();
 
     let host_library = library.clone();
-    let r = runner(move |req, cancel, _| super::super::job::run(&slow::Host { library: &host_library }, req, cancel));
+    let r = runner(move |req, kept, cancel, _| super::super::job::run(&slow::Host { library: &host_library }, req, kept, cancel));
     let save = |q: &Queue, stem: &str| {
         let begun = Instant::now();
         let clip = library.add_clip(new_clip(dir.path(), stem, 2)).unwrap();
@@ -292,7 +417,7 @@ fn a_save_during_a_running_job_is_as_fast_as_without_one() {
     };
 
     // Without a job: a queue whose jobs finish at once (the first save warms up the database).
-    let idle = Queue::start(runner(|_, _, _| done()));
+    let idle = Queue::start(runner(|_, _, _, _| done()));
     let _ = save(&idle, "warm-up");
     let quiet: Vec<Duration> = (0..5).map(|i| save(&idle, &format!("quiet {i}"))).collect();
     idle.shutdown();
@@ -354,6 +479,12 @@ mod slow {
     }
 
     impl JobTools for Slow {
+        fn replaceable(&self, _clip: &Path) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn flush(&self, _temp: &Path) -> std::io::Result<()> {
+            Ok(())
+        }
         fn replace(&self, _temp: &Path, _clip: &Path) -> std::io::Result<()> {
             Ok(())
         }
@@ -369,6 +500,12 @@ mod slow {
             self.library
         }
         fn busy(&self, _clip: &Clip, _released: bool) -> Option<String> {
+            None
+        }
+        fn setting_on(&self) -> bool {
+            true
+        }
+        fn free_space(&self, _dir: &Path) -> Option<u64> {
             None
         }
         fn tools(&self) -> Result<Box<dyn JobTools + '_>> {

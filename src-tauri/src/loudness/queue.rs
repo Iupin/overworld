@@ -8,9 +8,17 @@
 //!   ([`Queue::pause`]), and the clip open in the player or Editor ([`Queue::set_open`]) unless
 //!   the player let go of it for this job. Holding a clip (or pausing) stops its running job at
 //!   once; the job is done again later.
-//! - A job that cannot finish now ([`Outcome::Deferred`]: the clip is open in another program,
-//!   changed meanwhile, FFmpeg is missing) is retried with a growing pause, never failed;
-//!   [`Queue::nudge`] retries at once (the player closed, an export ended).
+//! - A job that cannot finish now ([`Outcome::Deferred`]) waits:
+//!   - for something in the app ([`WaitKind::Busy`]: a move, its export, the player), with a
+//!     growing pause; [`Queue::nudge`] retries at once (the player closed, an export ended).
+//!     These checks cost nothing and are not counted.
+//!   - for anything else (another program has the clip open, too little free space, the clip
+//!     changed meanwhile, FFmpeg missing): at most [`MAX_ATTEMPTS`] tries over about an hour
+//!     ([`RETRY_PAUSES`]), then the job is dropped and logged once; the clip stays "not
+//!     normalised" and the action stays offered. A verified result kept for a refused replace
+//!     goes with the entry and is removed when it is dropped.
+//!   - The `queued` event after a wait carries what the user is told, and a player that let go
+//!     of the file takes it back (the job then waits until the player closes).
 //! - [`Queue::shutdown`] (quitting, an update install) stops the running job and waits briefly
 //!   for it: the clip stays as it was saved, its temporary file is removed (a crash leaves it
 //!   to the start-up sweep).
@@ -20,19 +28,31 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use super::job::{Outcome, Request};
+use super::job::{Kept, Outcome, Request, WaitKind};
 use crate::types::{ClipLoudnessEvent, LoudnessPhase};
 
-/// The first retry pause of a deferred job; doubled per attempt up to [`MAX_RETRY`].
+/// The first retry pause of a job waiting for something in the app; doubled per try up to
+/// [`MAX_RETRY`].
 const FIRST_RETRY: Duration = Duration::from_secs(2);
 const MAX_RETRY: Duration = Duration::from_secs(300);
+/// The most tries of a job that waits for anything else ([`WaitKind`] other than `Busy`).
+pub const MAX_ATTEMPTS: u32 = 6;
+/// The pauses between those tries: about an hour from the first to the last.
+pub const RETRY_PAUSES: [Duration; MAX_ATTEMPTS as usize - 1] = [
+    Duration::from_secs(30),
+    Duration::from_secs(2 * 60),
+    Duration::from_secs(5 * 60),
+    Duration::from_secs(15 * 60),
+    Duration::from_secs(40 * 60),
+];
 /// How long a hold, a pause or a shutdown waits for the running job to stop.
 const STOP_WAIT: Duration = Duration::from_secs(30);
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
 
 /// Runs one job and receives the queue's events (the app; fakes in the tests).
 pub trait Runner: Send + Sync + 'static {
-    fn run(&self, req: &Request, cancel: &AtomicBool) -> Outcome;
+    /// Runs `req`; `kept` is the result a previous try kept for a retry of only the replace.
+    fn run(&self, req: &Request, kept: Option<Kept>, cancel: &AtomicBool) -> Outcome;
     fn event(&self, event: ClipLoudnessEvent);
 }
 
@@ -40,7 +60,17 @@ pub trait Runner: Send + Sync + 'static {
 struct Waiting {
     req: Request,
     not_before: Instant,
+    /// Tries that ended waiting for something other than the app (see [`MAX_ATTEMPTS`]).
     attempts: u32,
+    /// Tries that ended waiting for the app.
+    busy_tries: u32,
+    kept: Option<Kept>,
+}
+
+impl Waiting {
+    fn new(req: Request) -> Waiting {
+        Waiting { req, not_before: Instant::now(), attempts: 0, busy_tries: 0, kept: None }
+    }
 }
 
 #[derive(Debug)]
@@ -84,6 +114,7 @@ struct Shared {
     state: Mutex<State>,
     changed: Condvar,
     runner: Arc<dyn Runner>,
+    pauses: [Duration; MAX_ATTEMPTS as usize - 1],
 }
 
 impl Shared {
@@ -142,9 +173,11 @@ impl Drop for Pause {
     }
 }
 
+/// Something in the app that kept jobs waiting has ended: they are tried now. Jobs waiting
+/// for anything else keep their pauses (that is what bounds their tries in time).
 fn retry_now(state: &mut State) {
     let now = Instant::now();
-    for w in &mut state.waiting {
+    for w in state.waiting.iter_mut().filter(|w| w.attempts == 0) {
         w.not_before = w.not_before.min(now);
     }
 }
@@ -164,7 +197,12 @@ pub(crate) fn retry_after(attempts: u32) -> Duration {
 impl Queue {
     /// Starts the queue's thread.
     pub fn start(runner: Arc<dyn Runner>) -> Queue {
-        let shared = Arc::new(Shared { state: Mutex::new(State::default()), changed: Condvar::new(), runner });
+        Queue::start_with_pauses(runner, RETRY_PAUSES)
+    }
+
+    /// [`Queue::start`] with other pauses between counted tries (the tests).
+    pub(crate) fn start_with_pauses(runner: Arc<dyn Runner>, pauses: [Duration; MAX_ATTEMPTS as usize - 1]) -> Queue {
+        let shared = Arc::new(Shared { state: Mutex::new(State::default()), changed: Condvar::new(), runner, pauses });
         let worker = shared.clone();
         let started = std::thread::Builder::new()
             .name("overworld-loudness".into())
@@ -200,7 +238,7 @@ impl Queue {
                     events.push(event(&w.req, LoudnessPhase::Queued, None));
                 }
                 None => {
-                    state.waiting.push(Waiting { req, not_before: now, attempts: 0 });
+                    state.waiting.push(Waiting::new(req));
                     events.push(event(&req, LoudnessPhase::Queued, None));
                 }
             }
@@ -285,6 +323,10 @@ impl Queue {
         {
             let mut state = self.shared.lock();
             state.closed = true;
+            // Kept results are removed now (a crash leaves them to the start-up sweep).
+            for w in &mut state.waiting {
+                w.kept = None;
+            }
             if let Some(running) = &state.running {
                 running.cancel.store(true, Ordering::SeqCst);
             }
@@ -298,7 +340,7 @@ impl Queue {
 /// then records how it ended.
 fn work(shared: &Shared) {
     loop {
-        let (req, cancel) = {
+        let (entry, kept, cancel) = {
             let mut state = shared.lock();
             loop {
                 if state.closed {
@@ -306,10 +348,11 @@ fn work(shared: &Shared) {
                 }
                 let now = Instant::now();
                 if let Some(i) = state.next(now) {
-                    let w = state.waiting.remove(i);
+                    let mut w = state.waiting.remove(i);
+                    let kept = w.kept.take();
                     let cancel = Arc::new(AtomicBool::new(false));
                     state.running = Some(Running { req: w.req, cancel: cancel.clone() });
-                    break (Waiting { not_before: now, ..w }, cancel);
+                    break (w, kept, cancel);
                 }
                 let wait = state
                     .waiting
@@ -321,20 +364,16 @@ fn work(shared: &Shared) {
                 state = shared.changed.wait_timeout(state, wait).unwrap_or_else(|p| p.into_inner()).0;
             }
         };
-        shared.runner.event(event(&req.req, LoudnessPhase::Running, None));
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shared.runner.run(&req.req, &cancel)))
+        shared.runner.event(event(&entry.req, LoudnessPhase::Running, None));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shared.runner.run(&entry.req, kept, &cancel)))
             .unwrap_or_else(|_| Outcome::Failed(crate::error::AppError::Io(std::io::Error::other("the normalisation crashed"))));
         let ended = {
             let mut state = shared.lock();
             // The request as it is now (asking again while it ran may have added to it).
-            let current = state.running.take().map_or(req.req, |r| r.req);
-            let again = |state: &mut State, attempts: u32| {
-                let not_before = Instant::now() + retry_after(attempts.max(1));
-                state.waiting.push(Waiting { req: current, not_before, attempts });
-            };
-            let ended = match outcome {
+            let mut current = state.running.take().map_or(entry.req, |r| r.req);
+            match outcome {
                 Outcome::Done(_) => event(&current, LoudnessPhase::Done, None),
-                Outcome::Gone => event(&current, LoudnessPhase::Dropped, None),
+                Outcome::Gone | Outcome::Skipped => event(&current, LoudnessPhase::Dropped, None),
                 Outcome::Failed(e) => {
                     crate::applog::warn(&format!("clip {}: normalising its loudness failed: {e}", current.clip_id));
                     event(&current, LoudnessPhase::Failed, Some(e.message()))
@@ -342,26 +381,44 @@ fn work(shared: &Shared) {
                 Outcome::Cancelled if state.closed => event(&current, LoudnessPhase::Dropped, None),
                 Outcome::Cancelled => {
                     // Stopped for a change to the clip or a move: again once that is over.
-                    again(&mut state, 0);
+                    state.waiting.push(Waiting { req: current, ..entry });
                     event(&current, LoudnessPhase::Queued, None)
                 }
-                Outcome::Deferred(why) => {
-                    let attempts = req.attempts + 1;
-                    if attempts == 1 || attempts % 5 == 0 {
-                        crate::applog::info(&format!(
-                            "clip {}: loudness normalisation waits ({why}); attempt {attempts}",
-                            current.clip_id
-                        ));
-                    }
+                Outcome::Deferred(deferral) => {
+                    let message = deferral.user_message();
+                    // A player that let go of the file for this takes it back now; the job waits
+                    // until it closes.
+                    current.released = false;
+                    let counted = deferral.kind != WaitKind::Busy;
+                    let attempts = entry.attempts + u32::from(counted);
+                    let busy_tries = entry.busy_tries + u32::from(!counted);
                     if state.closed {
                         event(&current, LoudnessPhase::Dropped, None)
+                    } else if attempts >= MAX_ATTEMPTS {
+                        crate::applog::warn(&format!(
+                            "clip {}: loudness normalisation given up after {attempts} tries ({}); the clip stays as saved",
+                            current.clip_id, deferral.why
+                        ));
+                        event(&current, LoudnessPhase::Dropped, Some(message))
                     } else {
-                        again(&mut state, attempts);
-                        event(&current, LoudnessPhase::Queued, None)
+                        if (counted && attempts == 1) || (!counted && busy_tries == 1) {
+                            crate::applog::info(&format!(
+                                "clip {}: loudness normalisation waits ({})",
+                                current.clip_id, deferral.why
+                            ));
+                        }
+                        let pause = if counted { shared.pauses[attempts as usize - 1] } else { retry_after(busy_tries) };
+                        state.waiting.push(Waiting {
+                            req: current,
+                            not_before: Instant::now() + pause,
+                            attempts,
+                            busy_tries,
+                            kept: deferral.kept,
+                        });
+                        event(&current, LoudnessPhase::Queued, Some(message))
                     }
                 }
-            };
-            ended
+            }
         };
         shared.changed.notify_all();
         shared.runner.event(ended);

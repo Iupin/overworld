@@ -337,7 +337,8 @@ pub enum LoudnessPhase {
 pub struct ClipLoudnessEvent {
     pub clip_id: i64,
     pub phase: LoudnessPhase,
-    /// Why it failed (`Failed` only).
+    /// For the user: why it failed (`Failed`), or why it has to wait (`Queued` after a try)
+    /// or was given up (`Dropped`); `None` otherwise.
     pub message: Option<String>,
     /// Whether the user asked for it (the "Normalise" action) rather than a save.
     pub asked: bool,

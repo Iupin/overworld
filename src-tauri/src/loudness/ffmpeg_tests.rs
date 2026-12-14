@@ -147,6 +147,8 @@ fn single_track_clip(out: &Path, seconds: f64, amplitude: f64) {
 struct TestHost {
     library: Library,
     gate: Mutex<()>,
+    /// FFmpeg at low priority (as while a game is recorded).
+    background: bool,
 }
 
 impl job::Host for TestHost {
@@ -156,8 +158,14 @@ impl job::Host for TestHost {
     fn busy(&self, _clip: &Clip, _released: bool) -> Option<String> {
         None
     }
+    fn setting_on(&self) -> bool {
+        true
+    }
+    fn free_space(&self, dir: &Path) -> Option<u64> {
+        crate::ffmpeg::store::free_space(dir)
+    }
     fn tools(&self) -> Result<Box<dyn job::JobTools + '_>> {
-        Ok(Box::new(FfmpegJobTools { tools: tools() }))
+        Ok(Box::new(Timed(FfmpegJobTools { tools: FfmpegTools { background: self.background, ..tools() } })))
     }
     fn gate(&self) -> Option<MutexGuard<'_, ()>> {
         self.gate.lock().ok()
@@ -184,7 +192,7 @@ fn host_with(path: &Path, tracks: &[(&str, bool)]) -> (TestHost, Clip) {
                 .collect(),
         })
         .unwrap();
-    (TestHost { library, gate: Mutex::new(()) }, clip)
+    (TestHost { library, gate: Mutex::new(()), background: true }, clip)
 }
 
 /// Runs the job and checks the result against the input (kept as `<clip>.orig.mp4`).
@@ -192,7 +200,7 @@ fn normalise(host: &TestHost, clip: &Clip) -> (Clip, PathBuf, f64) {
     let orig = clip.path.with_extension("orig.mp4");
     std::fs::copy(&clip.path, &orig).unwrap();
     let begun = Instant::now();
-    let outcome = job::run(host, &Request { clip_id: clip.id, asked: false, released: false }, &AtomicBool::new(false));
+    let outcome = job::run(host, &Request { clip_id: clip.id, asked: false, released: false }, None, &AtomicBool::new(false));
     let took = begun.elapsed().as_secs_f64();
     let Outcome::Done(done) = outcome else { panic!("{outcome:?}") };
     (done, orig, took)
@@ -370,26 +378,150 @@ fn a_remix_with_normalisation_writes_the_new_mix_at_the_target() {
     assert!(loudness_of(&path, 0).integrated_lufs < -30.0);
 }
 
-/// The cost measured for the report: a 120 s 1080p60 clip with three tracks.
+/// The 120 s 1080p60 three-track clip of the cost tests, fresh in `dir`. Made once in
+/// `OVERWORLD_LONG_CLIP` (a file path, kept between runs) and copied when that is set.
+fn long_clip(dir: &Path) -> PathBuf {
+    let make = |path: &Path| {
+        let spec = samples::spec(
+            1920,
+            1080,
+            60,
+            120.0,
+            vec![tone("Game", 220.0, 0.03), beep("Microphone", 1000.0, 0.1), tone("discord.exe", 660.0, 0.02)],
+            0,
+        );
+        samples::make_clip(path, &spec);
+    };
+    let path = dir.join("Ember Run").join("long.mp4");
+    match std::env::var_os("OVERWORLD_LONG_CLIP").map(PathBuf::from) {
+        Some(kept) => {
+            if !kept.exists() {
+                make(&kept);
+            }
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::copy(&kept, &path).unwrap();
+        }
+        None => make(&path),
+    }
+    path
+}
+
+/// Where a job's time goes on the 120 s clip, one FFmpeg run at a time (each output written
+/// fresh beside the clip), at background and at normal priority.
 #[test]
-#[ignore = "runs the bundled ffmpeg (slow; ~1 min to make the clip)"]
-fn a_two_minute_clip_takes_about_this_long() {
+#[ignore = "runs the bundled ffmpeg (slow; ~1 min to make the clip unless OVERWORLD_LONG_CLIP is kept)"]
+fn where_a_two_minute_job_spends_its_time() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("Ember Run").join("long.mp4");
-    let spec = samples::spec(
-        1920,
-        1080,
-        60,
-        120.0,
-        vec![tone("Game", 220.0, 0.03), beep("Microphone", 1000.0, 0.1), tone("discord.exe", 660.0, 0.02)],
-        0,
-    );
-    samples::make_clip(&path, &spec);
-    let (host, clip) = host_with(&path, &[("Game", true), ("Microphone", true), ("discord.exe", true)]);
-    let size = std::fs::metadata(&path).unwrap().len();
-    let (done, orig, took) = normalise(&host, &clip);
-    let after = loudness_of(&path, 0);
-    println!("120 s 1080p60, 3 tracks, {} MB: {:?} in {took:.2} s (measure, write, verify, measure the result, replace)", size / 1_000_000, done.loudness);
-    assert_on_target(after);
-    assert_only_the_mix_changed(&orig, &path, 3);
+    let path = long_clip(dir.path());
+    let out = path.with_extension("phase.mp4");
+    let source = MixSource::Tracks { count: 3, mix: vec![1, 2, 3] };
+    let post = Plan::Apply { gain_db: 5.0, limiter: false }.filter();
+    let cancel = AtomicBool::new(false);
+    let time = |background: bool, args: &[String]| {
+        let begun = Instant::now();
+        let run = child::run_cancellable(&ffmpeg(), args, background, RUN_TIMEOUT, &cancel).unwrap().unwrap();
+        assert!(run.status.success(), "{}", run.stderr);
+        begun.elapsed().as_secs_f64()
+    };
+    let begun = Instant::now();
+    let _ = probe(&path);
+    println!("{:<44} {:>6.2} s", "probe", begun.elapsed().as_secs_f64());
+    let with_faststart = source.write_args(&path, &out, &post);
+    let at_end: Vec<String> = with_faststart.iter().filter(|a| *a != "-movflags" && *a != "+faststart").cloned().collect();
+    let room = index_room(&path).expect("the clip's index");
+    let reserved = with_index_room(with_faststart.clone(), room);
+    // Each step three times, interleaved (the disk's other work varies); the best and the worst.
+    for background in [true, false] {
+        let p = if background { "low priority" } else { "normal priority" };
+        let steps: [(&str, &[String]); 5] = [
+            ("measure the mix", &source.measure_args(&path)),
+            ("write, +faststart", &with_faststart),
+            ("write, index at the end", &at_end),
+            ("write, index in reserved room", &reserved),
+            ("measure the written mix", &output_measure_args(&out)),
+        ];
+        let mut times = vec![Vec::new(); steps.len()];
+        for _ in 0..3 {
+            for (i, (_, args)) in steps.iter().enumerate() {
+                times[i].push(time(background, args));
+            }
+        }
+        for ((label, _), t) in steps.iter().zip(&times) {
+            let best = t.iter().cloned().fold(f64::MAX, f64::min);
+            let worst = t.iter().cloned().fold(0.0, f64::max);
+            println!("{:<44} {best:>6.2} .. {worst:>6.2} s", format!("{label} ({p})"));
+        }
+    }
+    let begun = Instant::now();
+    let _ = probe(&out);
+    println!("{:<44} {:>6.2} s", "probe the written file", begun.elapsed().as_secs_f64());
+    let begun = Instant::now();
+    crate::trim::replace_file(&out, &path.with_extension("swap.mp4")).unwrap();
+    println!("{:<44} {:>6.2} s", "flush and rename", begun.elapsed().as_secs_f64());
+    let _ = std::fs::remove_file(path.with_extension("swap.mp4"));
+}
+
+/// The cost measured for the report: a 120 s 1080p60 clip with three tracks, just written (as
+/// after a save), at low priority (while a game is recorded) and at normal priority.
+#[test]
+#[ignore = "runs the bundled ffmpeg (slow; ~1 min to make the clip unless OVERWORLD_LONG_CLIP is kept)"]
+fn a_two_minute_clip_takes_about_this_long() {
+    for background in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = long_clip(dir.path());
+        let (mut host, clip) = host_with(&path, &[("Game", true), ("Microphone", true), ("discord.exe", true)]);
+        host.background = background;
+        let size = std::fs::metadata(&path).unwrap().len();
+        println!("{} priority:", if background { "low" } else { "normal" });
+        let (done, orig, took) = normalise(&host, &clip);
+        let after = loudness_of(&path, 0);
+        println!("120 s 1080p60, 3 tracks, {} MB: {:?} in {took:.2} s", size / 1_000_000, done.loudness);
+        assert_on_target(after);
+        assert!((done.loudness.unwrap().after_lufs.unwrap() - after.integrated_lufs).abs() <= 0.2, "stored {:?}, measured {after:?}", done.loudness);
+        assert_only_the_mix_changed(&orig, &path, 3);
+    }
+}
+
+/// Prints how long each of the job's steps takes.
+struct Timed<T>(T);
+
+impl<T: Tools> Tools for Timed<T> {
+    fn probe(&self, file: &Path) -> Result<crate::editor::probe::Probed> {
+        let begun = Instant::now();
+        let probed = self.0.probe(file);
+        println!("  probe {:.2} s", begun.elapsed().as_secs_f64());
+        probed
+    }
+    fn run(&self, args: &[String], cancel: &AtomicBool) -> Result<crate::recorder::child::RunOutput> {
+        let begun = Instant::now();
+        let run = self.0.run(args, cancel);
+        let what = match (args.iter().any(|a| a.contains("ebur128")), args.iter().any(|a| a == "-ss")) {
+            (true, true) => "measure a window",
+            (true, false) => "measure",
+            _ => "write",
+        };
+        println!("  {what} {:.2} s", begun.elapsed().as_secs_f64());
+        run
+    }
+}
+
+impl<T: job::JobTools> job::JobTools for Timed<T> {
+    fn replaceable(&self, clip: &Path) -> std::io::Result<()> {
+        let begun = Instant::now();
+        let r = self.0.replaceable(clip);
+        println!("  replace check {:.3} s", begun.elapsed().as_secs_f64());
+        r
+    }
+    fn flush(&self, temp: &Path) -> std::io::Result<()> {
+        let begun = Instant::now();
+        let r = self.0.flush(temp);
+        println!("  flush {:.2} s", begun.elapsed().as_secs_f64());
+        r
+    }
+    fn replace(&self, temp: &Path, clip: &Path) -> std::io::Result<()> {
+        let begun = Instant::now();
+        let r = self.0.replace(temp, clip);
+        println!("  replace {:.2} s", begun.elapsed().as_secs_f64());
+        r
+    }
 }

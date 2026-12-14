@@ -316,7 +316,7 @@ fn the_export_mix_is_normalised_and_still_the_sum_of_its_tracks() {
     let hashes = |f: &Path| run(&["-v", "error", "-i", &f.to_string_lossy(), "-map", "0:v:0", "-map", "0:a:1", "-map", "0:a:2", "-c", "copy", "-f", "streamhash", "-hash", "md5", "-"]);
     let before = hashes(&first);
     let begun = Instant::now();
-    r.normalise_mix(&ffmpeg(), &AtomicBool::new(false)).unwrap();
+    r.normalise_mix(&ffmpeg(), &AtomicBool::new(false), &mut |_| {}).unwrap();
     let took = begun.elapsed();
     let l = r.loudness.expect("normalised");
     assert!(!first.exists(), "the first render was left behind");

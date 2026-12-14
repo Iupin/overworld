@@ -198,11 +198,15 @@ use std::cell::RefCell;
 use std::os::windows::process::ExitStatusExt;
 use std::process::ExitStatus;
 
-/// Answers the measuring runs with `before` then `after`, and records every run.
+/// Answers measuring runs over the input (`in.mp4`) with `before` (a window of it with
+/// `window_before` when set) and over the result with `after`, and records every run.
 struct FakeTools {
     before: Measured,
+    window_before: Option<Measured>,
     after: Measured,
     write_ok: bool,
+    /// Fails a write into reserved index room as FFmpeg does when the room is too small.
+    room_too_small: bool,
     written: Probed,
     runs: RefCell<Vec<String>>,
 }
@@ -219,25 +223,51 @@ impl Tools for FakeTools {
         let joined = args.join(" ");
         self.runs.borrow_mut().push(joined.clone());
         let measuring = joined.contains("ebur128");
-        let stderr = if !measuring {
-            String::new()
-        } else if self.runs.borrow().iter().filter(|r| r.contains("ebur128")).count() == 1 {
-            summary(self.before)
+        let input = args.iter().position(|a| a == "-i").map(|i| args[i + 1].clone()).unwrap_or_default();
+        let (code, stderr) = if measuring {
+            let m = if !input.ends_with("in.mp4") {
+                self.after
+            } else if joined.contains("-ss ") {
+                self.window_before.unwrap_or(self.before)
+            } else {
+                self.before
+            };
+            (0, summary(m))
+        } else if joined.contains("-moov_size") && self.room_too_small {
+            (1, "[mp4 @ 1] reserved_moov_size is too small, needed 120 additional\n".to_string())
+        } else if self.write_ok {
+            (0, String::new())
         } else {
-            summary(self.after)
+            (1, String::new())
         };
-        let code = if measuring || self.write_ok { 0 } else { 1 };
         Ok(child::RunOutput { status: ExitStatus::from_raw(code), stderr })
     }
 }
 
 fn fake(before: Measured, after: Measured) -> FakeTools {
-    FakeTools { before, after, write_ok: true, written: probed(&["Mix", "Game"]), runs: RefCell::new(Vec::new()) }
+    FakeTools {
+        before,
+        window_before: None,
+        after,
+        write_ok: true,
+        room_too_small: false,
+        written: probed(&["Mix", "Game"]),
+        runs: RefCell::new(Vec::new()),
+    }
+}
+
+fn transform_file(tools: &FakeTools, file: &Path, always_write: bool) -> Result<Transformed> {
+    let source = MixSource::Tracks { count: 1, mix: vec![1] };
+    let mut steps = Vec::new();
+    let done = transform(tools, file, &probed(&["Mix", "Game"]), Path::new("out.mp4"), &source, always_write, &AtomicBool::new(false), &mut |f| steps.push(f));
+    if done.as_ref().is_ok_and(|t| t.written) {
+        assert_eq!(steps, [MEASURED, WRITTEN], "the progress of a written result");
+    }
+    done
 }
 
 fn run_transform(tools: &FakeTools, always_write: bool) -> Result<Transformed> {
-    let source = MixSource::Tracks { count: 1, mix: vec![1] };
-    transform(tools, Path::new("in.mp4"), &probed(&["Mix", "Game"]), Path::new("out.mp4"), &source, always_write, &AtomicBool::new(false))
+    transform_file(tools, Path::new("in.mp4"), always_write)
 }
 
 #[test]
@@ -255,17 +285,46 @@ fn a_remix_is_written_even_when_its_level_is_right() {
     let t = run_transform(&tools, true).unwrap();
     assert!(t.written);
     let runs = tools.runs.borrow();
-    assert_eq!(runs.len(), 3, "measure, write, measure the result");
+    assert_eq!(runs.len(), 4, "measure, write, check a window of each: {runs:#?}");
     assert!(!runs[1].contains("volume="), "no gain: {}", runs[1]);
 }
 
 #[test]
-fn a_quiet_clip_is_written_with_its_gain_and_measured_again() {
+fn a_quiet_clip_is_written_with_its_gain_and_checked_over_a_window() {
     let tools = fake(m(-31.0, -12.0), m(-23.1, -4.0));
     let t = run_transform(&tools, false).unwrap();
     assert!(t.written);
-    assert_eq!(t.after_lufs, -23.1);
-    assert!(tools.runs.borrow()[1].contains("volume=8.00dB[mix]"));
+    // The gain is exact: the result is the measured loudness plus the gain.
+    assert_eq!(t.after_lufs, -23.0);
+    let runs = tools.runs.borrow();
+    assert!(runs[1].contains("volume=8.00dB[mix]"));
+    // 6 s in the middle of the 30 s clip, of the original's rebuilt mix and of the result's.
+    assert_eq!(runs.len(), 4, "{runs:#?}");
+    assert!(runs[2].starts_with("-hide_banner -nostdin -nostats -ss 12.000 -t 6.000 -i in.mp4 -filter_complex [0:a:1]anull,ebur128"), "{}", runs[2]);
+    assert!(runs[3].starts_with("-hide_banner -nostdin -nostats -ss 12.000 -t 6.000 -i out.mp4 -filter_complex [0:a:0]anull,ebur128"), "{}", runs[3]);
+}
+
+#[test]
+fn a_limited_short_or_near_silent_result_is_measured_again_in_full() {
+    // The limiter: the result is not exactly predictable.
+    let tools = fake(m(-30.0, -5.0), m(-23.6, -1.2));
+    let t = run_transform(&tools, false).unwrap();
+    assert_eq!(t.after_lufs, -23.6);
+    assert_eq!(tools.runs.borrow().len(), 3);
+    assert!(!tools.runs.borrow()[2].contains("-ss "));
+    // A short clip.
+    let mut tools = fake(m(-31.0, -12.0), m(-23.1, -4.0));
+    tools.written.duration_s = 10.0;
+    let source = MixSource::Tracks { count: 1, mix: vec![1] };
+    let mut short = probed(&["Mix", "Game"]);
+    short.duration_s = 10.0;
+    let t = transform(&tools, Path::new("in.mp4"), &short, Path::new("out.mp4"), &source, false, &AtomicBool::new(false), &mut |_| {}).unwrap();
+    assert_eq!((t.after_lufs, tools.runs.borrow().len()), (-23.1, 3));
+    // A quiet stretch in the middle.
+    let mut tools = fake(m(-31.0, -12.0), m(-23.1, -4.0));
+    tools.window_before = Some(m(-60.0, -40.0));
+    let t = run_transform(&tools, false).unwrap();
+    assert_eq!((t.after_lufs, tools.runs.borrow().len()), (-23.1, 4));
 }
 
 #[test]
@@ -275,8 +334,15 @@ fn a_result_that_does_not_check_out_is_refused() {
     tools.written = probed(&["Mix"]);
     let e = run_transform(&tools, false).unwrap_err();
     assert!(e.message().contains("[normalise-check]"), "{e}");
-    // Silent where it should be at the target.
+    // Silent where it should be at the target (the window check).
     let tools = fake(m(-31.0, -12.0), m(-70.0, f64::NEG_INFINITY));
+    let e = run_transform(&tools, false).unwrap_err();
+    assert!(e.message().contains("[normalise-check]") && e.message().contains("changed by"), "{e}");
+    // Off by more than a decibel or so in the window.
+    let tools = fake(m(-31.0, -12.0), m(-25.0, -4.0));
+    assert!(run_transform(&tools, false).unwrap_err().message().contains("[normalise-check]"));
+    // Silent, measured in full (the limiter).
+    let tools = fake(m(-30.0, -5.0), m(-70.0, f64::NEG_INFINITY));
     assert!(run_transform(&tools, false).unwrap_err().message().contains("[normalise-check]"));
     // Much shorter.
     let mut tools = fake(m(-31.0, -12.0), m(-23.0, -4.0));
@@ -286,4 +352,72 @@ fn a_result_that_does_not_check_out_is_refused() {
     let mut tools = fake(m(-31.0, -12.0), m(-23.0, -4.0));
     tools.write_ok = false;
     assert!(run_transform(&tools, false).unwrap_err().message().contains("writing the normalised mix failed"));
+}
+
+/// An MP4-like file: `ftyp` (16 bytes), `moov` of `index` bytes, then `mdat` with a 64-bit size.
+fn boxes(path: &Path, index: u32) {
+    let mut b = Vec::new();
+    b.extend(16u32.to_be_bytes());
+    b.extend(b"ftypisom\0\0\0\0");
+    b.extend(index.to_be_bytes());
+    b.extend(b"moov");
+    b.extend(vec![0u8; index as usize - 8]);
+    b.extend(1u32.to_be_bytes());
+    b.extend(b"mdat");
+    b.extend(116u64.to_be_bytes());
+    b.extend(vec![0u8; 100]);
+    std::fs::write(path, b).unwrap();
+}
+
+#[test]
+fn the_index_room_is_the_originals_index_and_a_quarter_at_least_64_kib() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("in.mp4");
+    boxes(&file, 1000);
+    assert_eq!(index_size(&file), Some(1000));
+    assert_eq!(index_room(&file), Some(1000 + 64 * 1024));
+    boxes(&file, 400_008);
+    assert_eq!(index_room(&file), Some(400_008 + 100_002));
+    // Index at the end (after a 64-bit mdat) is found too; no index, or garbage: none.
+    let mut b = Vec::new();
+    b.extend(1u32.to_be_bytes());
+    b.extend(b"mdat");
+    b.extend(24u64.to_be_bytes());
+    b.extend([0u8; 8]);
+    b.extend(16u32.to_be_bytes());
+    b.extend(b"moov");
+    b.extend([0u8; 8]);
+    std::fs::write(&file, &b).unwrap();
+    assert_eq!(index_size(&file), Some(16));
+    std::fs::write(&file, b"video").unwrap();
+    assert_eq!(index_size(&file), None);
+    assert_eq!(index_size(&dir.path().join("missing.mp4")), None);
+}
+
+#[test]
+fn with_index_room_replaces_faststart_only() {
+    let args: Vec<String> = ["-c", "copy", "-movflags", "+faststart", "out.mp4"].map(String::from).to_vec();
+    assert_eq!(with_index_room(args, 70_000).join(" "), "-c copy -moov_size 70000 out.mp4");
+    let other: Vec<String> = ["-movflags", "+frag_keyframe", "o.mp4"].map(String::from).to_vec();
+    assert_eq!(with_index_room(other.clone(), 1), other);
+}
+
+#[test]
+fn the_result_is_written_in_one_pass_with_its_index_in_reserved_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("in.mp4");
+    boxes(&file, 1000);
+    let tools = fake(m(-31.0, -12.0), m(-23.0, -4.0));
+    transform_file(&tools, &file, false).unwrap();
+    let runs = tools.runs.borrow();
+    assert!(runs[1].contains(&format!("-moov_size {}", 1000 + 64 * 1024)) && !runs[1].contains("faststart"), "{}", runs[1]);
+    assert_eq!(runs.len(), 4);
+    drop(runs);
+    // Too small after all: written again with +faststart.
+    let mut tools = fake(m(-31.0, -12.0), m(-23.0, -4.0));
+    tools.room_too_small = true;
+    transform_file(&tools, &file, false).unwrap();
+    let runs = tools.runs.borrow();
+    assert!(runs[1].contains("-moov_size") && runs[2].contains("-movflags +faststart"), "{runs:#?}");
+    assert_eq!(runs.len(), 5);
 }
