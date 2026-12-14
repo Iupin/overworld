@@ -1,0 +1,266 @@
+/* ---- Editor: a full view over the stage, like the Player (player.css), which it replaces.
+   Header, then preview + inspector, then the timeline across the bottom. Shared pieces
+   (.ow-player-back, .ow-player-heading, .ow-panel, .ow-facts-compact, .ow-spinner) come from
+   player.css. ---- */
+
+.ow-editor {
+  position: fixed;
+  top: var(--ow-titlebar-h);
+  left: var(--ow-sidebar-w);
+  right: 0;
+  bottom: 0;
+  z-index: 20;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: var(--ow-space-3);
+  padding: var(--ow-space-2) var(--ow-space-5) var(--ow-space-4) var(--ow-space-2);
+  background: transparent;
+  outline: none;
+  animation: ow-player-in var(--ow-dur-slow) var(--ow-ease);
+}
+.ow-stage:has(.ow-editor) > .ow-hero,
+.ow-library:has(> .ow-editor) > :not(.ow-editor) {
+  visibility: hidden;
+}
+
+/* ---- Header ---- */
+.ow-editor-head {
+  display: flex;
+  align-items: center;
+  gap: var(--ow-space-3);
+  min-width: 0;
+}
+.ow-editor-head .ow-player-heading {
+  flex: 1;
+}
+.ow-editor-length {
+  font-size: var(--ow-fs-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--ow-text-muted);
+  white-space: nowrap;
+}
+.ow-editor-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--ow-space-2);
+}
+.ow-editor-actions .ow-icon-button {
+  width: 34px;
+  height: 34px;
+}
+
+/* ---- Loading / error ---- */
+.ow-editor-state {
+  grid-row: 2 / 4;
+  display: grid;
+  place-items: center;
+}
+.ow-editor-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ow-space-3);
+  padding: var(--ow-space-3) var(--ow-space-4);
+  border-radius: var(--ow-radius-pill);
+  background: var(--ow-glass-strong);
+  border: 1px solid var(--ow-hairline);
+  font-size: var(--ow-fs-sm);
+  color: var(--ow-text-muted);
+}
+.ow-editor-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--ow-space-3);
+  max-width: 560px;
+  text-align: center;
+}
+.ow-editor-save-error {
+  position: absolute;
+  left: var(--ow-space-2);
+  bottom: var(--ow-space-2);
+  margin: 0;
+  z-index: 3;
+}
+
+/* ---- Body: preview (left) and inspector (right) ---- */
+.ow-editor-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 300px;
+  gap: var(--ow-space-4);
+  min-height: 0;
+}
+.ow-editor-stage {
+  container-type: size;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-rows: minmax(0, auto) auto;
+  align-content: start;
+  justify-items: center;
+  gap: var(--ow-space-2);
+}
+
+/* The clipping box: the clip's aspect ratio, sized by the room left above the transport.
+   The video fills it and is zoomed by a transform (set per frame by the preview engine), so
+   zooming never changes layout. */
+.ow-editor-frame {
+  position: relative;
+  width: min(100cqw, calc((100cqh - 48px) * var(--ratio, 1.7778)));
+  aspect-ratio: var(--ratio, 16 / 9);
+  border-radius: var(--ow-radius-lg);
+  overflow: hidden;
+  background: #000;
+  box-shadow: var(--ow-shadow-3);
+  contain: strict;
+}
+.ow-editor-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+.ow-editor-video[hidden] {
+  display: none;
+}
+
+/* ---- Transport ---- */
+.ow-editor-transport {
+  display: flex;
+  align-items: center;
+  gap: var(--ow-space-1);
+  height: 40px;
+  padding: 0 var(--ow-space-3) 0 var(--ow-space-1);
+  border-radius: var(--ow-radius-pill);
+  border: 1px solid var(--ow-hairline);
+  background: var(--ow-glass-strong);
+  box-shadow: var(--ow-glass-sheen);
+}
+.ow-editor-transport .ow-icon-button {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--ow-radius-pill);
+}
+.ow-editor-play {
+  color: var(--ow-text);
+}
+.ow-editor-time {
+  margin-left: var(--ow-space-2);
+  font-size: var(--ow-fs-sm);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ow-editor-time-total {
+  font-weight: 400;
+  color: var(--ow-text-muted);
+}
+
+/* ---- Inspector ---- */
+.ow-editor-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ow-space-3);
+  min-height: 0;
+  overflow-y: auto;
+  padding: 2px;
+}
+.ow-editor-speeds {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ow-space-1);
+}
+.ow-editor-speeds .ow-button {
+  flex: 1;
+  min-width: 0;
+  padding: 0 var(--ow-space-2);
+  font-variant-numeric: tabular-nums;
+}
+.ow-editor-speeds .ow-button[aria-pressed="true"] {
+  border-color: transparent;
+  background: var(--ow-accent);
+  color: var(--ow-on-accent);
+}
+.ow-editor-was {
+  color: var(--ow-text-faint);
+}
+
+/* ---- Timeline region (placeholder: a scrub bar with the segments) ---- */
+.ow-editor-timeline {
+  min-height: 120px;
+  padding: var(--ow-space-4);
+  border-radius: var(--ow-radius-lg);
+  border: 1px solid var(--ow-hairline);
+  background: var(--ow-glass-strong);
+  box-shadow: var(--ow-glass-sheen);
+}
+.ow-scrub {
+  position: relative;
+  display: flex;
+  gap: 2px;
+  height: 56px;
+  cursor: pointer;
+  touch-action: none;
+  border-radius: var(--ow-radius-sm);
+}
+.ow-scrub:focus-visible {
+  outline: none;
+  box-shadow: var(--ow-focus-ring);
+}
+.ow-scrub-segment {
+  position: relative;
+  flex-basis: 0;
+  min-width: 2px;
+  border-radius: var(--ow-radius-sm);
+  border: 1px solid var(--ow-accent-line);
+  background: var(--ow-accent-soft);
+  transition:
+    background-color var(--ow-dur-fast) linear,
+    border-color var(--ow-dur-fast) linear;
+}
+.ow-scrub-segment:hover {
+  background: color-mix(in srgb, var(--ow-accent) 26%, transparent);
+}
+.ow-scrub-segment.is-selected {
+  border-color: var(--ow-accent);
+  box-shadow: inset 0 0 0 1px var(--ow-accent);
+}
+.ow-scrub-speed {
+  position: absolute;
+  top: 4px;
+  left: 6px;
+  padding: 0 6px;
+  border-radius: var(--ow-radius-pill);
+  background: var(--ow-accent);
+  color: var(--ow-on-accent);
+  font-size: var(--ow-fs-2xs);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.ow-scrub-playhead {
+  position: absolute;
+  top: -6px;
+  bottom: -6px;
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: var(--ow-text);
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 0.35);
+  pointer-events: none;
+}
+
+@media (max-width: 1100px) {
+  .ow-editor-body {
+    grid-template-columns: minmax(0, 1fr) 260px;
+  }
+}
+@media (max-width: 900px) {
+  .ow-editor-length {
+    display: none;
+  }
+  .ow-editor-body {
+    grid-template-columns: minmax(0, 1fr) 220px;
+  }
+}
