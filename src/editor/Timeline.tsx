@@ -94,6 +94,8 @@ export default function Timeline() {
   const rootRef = useRef<HTMLElement>(null);
   const viewRef = useRef<HTMLDivElement>(null);
   const mainRef = useRef<HTMLDivElement>(null);
+  /** What the last press on the lanes was on (the double-click arrives at the view). */
+  const pressedOn = useRef<HTMLElement | null>(null);
   const [width, setWidth] = useState(0);
   const [snapping, setSnapping] = useState(true);
   const snappingRef = useRef(snapping);
@@ -316,6 +318,7 @@ export default function Timeline() {
   }
 
   function onLanesDown(e: ReactPointerEvent<HTMLElement>) {
+    pressedOn.current = e.target as HTMLElement;
     const s = store.getState();
     const p = s.history.present;
     const target = e.target as HTMLElement;
@@ -375,8 +378,11 @@ export default function Timeline() {
     begin(e, { kind: "press", x0: e.clientX, scroll0: s.view.scrollS, moved: false, onSegment: !!seg });
   }
 
-  function onZoomLaneDoubleClick(e: ReactMouseEvent<HTMLElement>) {
-    if ((e.target as HTMLElement).closest("[data-tl-kf]")) return;
+  // On the view: a press captures the pointer there, so the browser sends the double-click to
+  // the view; what was pressed tells whether it was on the Zoom lane (and not on a keyframe).
+  function onLanesDoubleClick(e: ReactMouseEvent<HTMLElement>) {
+    const at = pressedOn.current ?? (e.target as HTMLElement);
+    if (!at.closest(".ow-tl-lane-zoom") || at.closest("[data-tl-kf]")) return;
     const s = store.getState();
     if (s.playing) return;
     const p = s.history.present;
@@ -503,13 +509,14 @@ export default function Timeline() {
               ref={viewRef}
               className="ow-tl-view"
               onPointerDown={onLanesDown}
+              onDoubleClick={onLanesDoubleClick}
               onFocus={onLanesFocus}
               onScroll={(e) => {
                 e.currentTarget.scrollLeft = 0;
                 e.currentTarget.scrollTop = 0;
               }}
             >
-              <div className="ow-tl-lane ow-tl-lane-zoom" onDoubleClick={onZoomLaneDoubleClick} title="Double-click to add a zoom keyframe">
+              <div className="ow-tl-lane ow-tl-lane-zoom" title="Double-click to add a zoom keyframe">
                 <canvas ref={canvas("zoom", { kind: "zoom" })} className="ow-tl-canvas" aria-hidden="true" />
                 <div role="group" aria-label="Zoom keyframes" className="ow-tl-items">
                   <KeyframeItems />

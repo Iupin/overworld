@@ -303,6 +303,27 @@ describe("Timeline", () => {
     expect(inspector()).toHaveTextContent("Zoom keyframe 1 of 1");
   });
 
+  it("adds a zoom keyframe by double-clicking the Zoom lane with a real pointer (its presses are captured by the lanes)", async () => {
+    await open();
+    const zoomLane = document.querySelector(".ow-tl-lane-zoom") as HTMLElement;
+    // Each press seeks and captures the pointer on the lanes' view, so the browser sends the
+    // clicks and the double-click to the view, not to the Zoom lane under the pointer.
+    for (let i = 0; i < 2; i++) {
+      fireEvent.pointerDown(zoomLane, { button: 0, clientX: 6 * PPS, pointerId: 1 });
+      fireEvent.pointerUp(lanes(), { clientX: 6 * PPS, pointerId: 1 });
+    }
+    fireEvent.doubleClick(lanes(), { clientX: 6 * PPS });
+    expect(screen.getByRole("slider", { name: /Zoom keyframe 1/ })).toHaveAttribute("aria-valuenow", "6");
+    // a double-click pressed on a video segment adds nothing
+    const seg = screen.getByRole("button", { name: /^Segment 1:/ });
+    for (let i = 0; i < 2; i++) {
+      fireEvent.pointerDown(seg, { button: 0, clientX: 12 * PPS, pointerId: 1 });
+      fireEvent.pointerUp(lanes(), { clientX: 12 * PPS, pointerId: 1 });
+    }
+    fireEvent.doubleClick(lanes(), { clientX: 12 * PPS });
+    expect(screen.getAllByRole("slider", { name: /Zoom keyframe/ })).toHaveLength(1);
+  });
+
   it("splits and deletes from the toolbar; the last segment can't be deleted", async () => {
     await open();
     expect(screen.getByRole("button", { name: "Delete segment" })).toBeDisabled();
