@@ -339,6 +339,8 @@ pub struct ImportPreview {
     pub already_imported: u32,
     /// Clips in Medal's list whose file is only in Medal's cloud (not on this PC).
     pub cloud_only: u32,
+    /// Clips Medal lists as on this PC (never uploaded) whose file is gone.
+    pub missing: u32,
     /// Clips that will be skipped, with the reason.
     pub skipped: Vec<ImportIssue>,
 }
@@ -376,6 +378,8 @@ pub struct ImportSummary {
     pub failed: Vec<ImportIssue>,
     /// Clips only in Medal's cloud, not imported.
     pub cloud_only: u32,
+    /// Clips Medal lists as on this PC whose file is gone (not imported, not in `total`).
+    pub missing: u32,
     /// The user cancelled; `not_started` clips were not tried (a new import continues).
     pub cancelled: bool,
     pub not_started: u32,

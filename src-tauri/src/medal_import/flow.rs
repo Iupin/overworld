@@ -95,9 +95,9 @@ pub fn preview(app: &AppHandle, folder: &Path) -> Result<ImportPreview> {
 
 /// FFmpeg in the app: the rescan's probe (a duration and a video stream) and the saver's
 /// thumbnail.
-struct FfmpegMedia<'a> {
-    ffmpeg: &'a Path,
-    thumbs_dir: &'a Path,
+pub(crate) struct FfmpegMedia<'a> {
+    pub(crate) ffmpeg: &'a Path,
+    pub(crate) thumbs_dir: &'a Path,
 }
 
 impl Media for FfmpegMedia<'_> {

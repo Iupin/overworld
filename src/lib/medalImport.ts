@@ -25,6 +25,14 @@ export function cloudOnlyLine(n: number): string | null {
     : `${n} clips are only in Medal's cloud and were not imported — download them in Medal, then run the import again.`;
 }
 
+/** Clips Medal lists as on this PC (never uploaded) whose file is gone; null when none. */
+export function missingLine(n: number): string | null {
+  if (n <= 0) return null;
+  return n === 1
+    ? "1 clip Medal lists as saved on this PC has no file any more and is not in Medal's cloud, so it cannot be imported."
+    : `${n} clips Medal lists as saved on this PC have no file any more and are not in Medal's cloud, so they cannot be imported.`;
+}
+
 export interface PreviewView {
   headline: string;
   lines: string[];
@@ -42,6 +50,8 @@ export function previewView(p: ImportPreview): PreviewView {
   if (!p.indexFound) lines.push("Medal's clip list was not found, so titles and games come from the folders.");
   if (p.alreadyImported > 0)
     lines.push(`${clips(p.alreadyImported)} ${p.alreadyImported === 1 ? "was" : "were"} imported before and ${p.alreadyImported === 1 ? "is" : "are"} left out.`);
+  const missing = missingLine(p.missing);
+  if (missing) lines.push(missing);
   if (p.skipped.length > 0) lines.push(`${clips(p.skipped.length)} will be skipped:`);
   const cloud =
     p.cloudOnly <= 0
@@ -76,6 +86,8 @@ export function summaryView(s: ImportSummary): SummaryView {
   if (s.alreadyImported > 0) lines.push(`${s.alreadyImported} already imported.`);
   if (s.skipped.length > 0) lines.push(`${s.skipped.length} skipped:`);
   if (s.failed.length > 0) lines.push(`${s.failed.length} failed:`);
+  const missing = missingLine(s.missing);
+  if (missing) lines.push(missing);
   const cloud = cloudOnlyLine(s.cloudOnly);
   if (cloud) lines.push(cloud);
   return { headline: `Imported ${s.imported} of ${clips(s.total)}`, lines };

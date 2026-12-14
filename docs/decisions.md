@@ -2507,3 +2507,83 @@ Design: `docs/superpowers/specs/2026-12-14-desktop-trim-screenshot-design.md`, s
 - **Dropped presses** give no feedback besides the log (a burst of presses during a slow
   write); each press that is served gets its own sound and card.
 - **Screenshots are not shown in the app** (no gallery); Show in folder opens Explorer.
+
+## Import from Medal (2026-12-14)
+
+Design: `docs/superpowers/specs/2026-12-14-desktop-trim-screenshot-design.md`, section 4
+(the simple version). Research: `.superpowers/sdd/2026-12-12-overworld-clipper/medal-import-research.md`
+(local); where it proposed more, the design won.
+
+### How it is built
+
+- **Where it is.** The design says "Settings → Library"; Settings has no Library section, so the
+  entry is in **Storage**, under the clips folder (the import writes there).
+- **Read-only on Medal's side, by construction.** Medal's files are opened only through
+  `medal_import::copy::open_read_only` (read access, sharing read/write/delete, sequential
+  scan; no create or truncate flags), so Medal can keep writing, renaming or deleting its own
+  files during an import. Only `store\settings.json`, `clips.json` and `game.json` are read
+  under `%APPDATA%\Medal` (never `user.json`, cookies, Local Storage or the databases). A test
+  snapshots a synthetic Medal tree (names, sizes, created and modified times, read-only
+  attributes, SHA-256 of every file) before and after a full, a cancelled and a failed import.
+- **Copy, check, rename.** Each clip is copied to `.overworld-import-<pid>-<n>.tmp.mp4` in its
+  game folder (a name the start-up sweep removes and rescans skip), refused if the source's
+  size or time changes during the copy, synced, given the source's modified time, then
+  probed with FFmpeg (a video stream and a duration; the copy, not Medal's file, is read).
+  Under the library lock and the saver's name lock it is renamed into place with
+  `MoveFileExW` without replace (collisions get " (2)" as for any clip) and added to the
+  library with its import record in one transaction. A cancel or failure deletes the
+  temporary file; nothing is left in the library.
+- **The library records origin and imports** (schema v2): `clips.origin` (`medal` or null)
+  and an `imports` table (source kind, source key = Medal's clip uuid or name/size/time,
+  name, size, time, destination path, clip id `ON DELETE SET NULL`). A trigger keeps the
+  destination path with the clip's path through renames and folder moves; a rescan that
+  finds an imported file again (after the library was rebuilt) gives it back its origin. A
+  re-run skips any source with a record, also when the clip was deleted in Overworld.
+- **Which clips.** From Medal's list (tolerant parsing: unknown fields ignored, any field may
+  be missing, deleted entries, projects, renders and screenshots left out), joined to the
+  `.mp4` files directly in `<folder>\Clips\<Game>\` by full path, else by a unique file
+  name. Without a readable list (three tries), the folders alone: folder name = game, time
+  from Medal's file name (`MedalTV<Game><yyyyMMddHHmmssfff>`, local time), else the file's.
+  A file modified in the last minute, or larger than the list says, is "still being written"
+  and skipped; an empty file and one FFmpeg cannot read are skipped with reasons.
+- **Cloud-only and gone.** A listed clip without a file counts as cloud-only unless Medal
+  marks it as only on this PC (`Status: local`): those were deleted from disk and are counted
+  separately ("… have no file any more and are not in Medal's cloud"), not listed one by one
+  as skipped. Entries whose path is in another folder are not counted for this folder;
+  entries without any path count for the folder Medal's settings name.
+- **Names and dates.** Medal's title unless empty or "Untitled" (the default), else the
+  library's usual `<game> <date> <time>`; the date is Medal's `TimeCreated`.
+- **Games without a confirmation screen.** Installed games (Steam/Epic catalogue) by
+  normalised name (also Medal's alternative name), then games in the library, then the Steam
+  store search: at least 1 s between requests, 2/5/10 s back-off on HTTP 429 then no match,
+  other failures no match, exact normalised name only; a match keeps the library's name for
+  a known app id. Else `folder:<name>` under Medal's name, no artwork. Medal's desktop
+  category goes to the Desktop entry. Each game is chosen once per run; artwork is fetched
+  once per matched game through the theme pipeline (also for games not installed).
+- **Gates.** One import at a time; refused while the clips folder moves (and a move is
+  refused during an import); waits up to 5 s for a running rescan; counts as busy for the
+  update install and FFmpeg changes. FFmpeg is required (every clip is probed). While the
+  recorder is buffering, the copying thread runs in Windows' background mode (low I/O and
+  CPU priority) and returns to normal afterwards.
+- **Hidden features are refused in the backend too.** `editor_open`, `editor_export` and
+  `set_clip_mix` refuse an imported clip ("[import-unsupported] …"); the UI does not offer
+  them (no Edit button or menu item, no track switches).
+- **Thumbnails for clips a rescan adds.** A rescan that changed the library now starts the
+  thumbnail/duration fill in the background when FFmpeg is present (before, only start-up
+  and FFmpeg's arrival did). Each clip is tried once per run of the app, so a file FFmpeg
+  cannot read is not read again on every window focus.
+
+### Deferred / known limits
+
+- **Cloud-only clips** are counted, not downloaded (no Medal account or API is used).
+- **Medal's screenshots, edits/projects, renders, audio conversion, other recorders, a
+  match-confirmation screen and checksums** are out of scope (design non-goals).
+- **No per-clip retry list**: a skipped or failed clip is retried by running the import again.
+- **The store search runs during the import**, not in the preview, so the preview's game
+  count is Medal's games, not Overworld's matches.
+- **Free space** is checked before the start (new clips + 2 GiB) and before each file
+  (file + 512 MiB); a drive filled by something else between those checks fails that copy
+  cleanly.
+- **The FFmpeg test's HEVC clip** needs a working HEVC encoder in the bundled build; the
+  software one (`libkvazaar`) crashed on the agent's PC and `hevc_mf` failed, so the test
+  falls back to the hardware encoders, else a second H.264 clip.

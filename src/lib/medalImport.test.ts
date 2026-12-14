@@ -13,6 +13,7 @@ const preview = (p: Partial<ImportPreview> = {}): ImportPreview => ({
   neededBytes: 5 * 1024 * 1024 * 1024,
   alreadyImported: 2,
   cloudOnly: 0,
+  missing: 0,
   skipped: [],
   ...p,
 });
@@ -24,6 +25,7 @@ const summary = (s: Partial<ImportSummary> = {}): ImportSummary => ({
   skipped: [],
   failed: [],
   cloudOnly: 0,
+  missing: 0,
   cancelled: false,
   notStarted: 0,
   ...s,
@@ -100,5 +102,17 @@ describe("summary", () => {
 
   it("uses the singular for one", () => {
     expect(summaryView(summary({ imported: 1, total: 1, alreadyImported: 0 })).headline).toBe("Imported 1 of 1 clip");
+  });
+});
+
+describe("clips whose file is gone", () => {
+  const line = "4 clips Medal lists as saved on this PC have no file any more and are not in Medal's cloud, so they cannot be imported.";
+  it("are one line in the preview and in the summary, not a list", () => {
+    expect(previewView(preview({ missing: 4 })).lines).toContain(line);
+    expect(summaryView(summary({ missing: 4 })).lines).toContain(line);
+    expect(summaryView(summary({ missing: 1 })).lines).toContain(
+      "1 clip Medal lists as saved on this PC has no file any more and is not in Medal's cloud, so it cannot be imported.",
+    );
+    expect(summaryView(summary()).lines.some((l) => l.includes("no file any more"))).toBe(false);
   });
 });

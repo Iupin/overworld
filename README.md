@@ -439,6 +439,43 @@ are removed when you leave the editor.
   be exported. While a clip is exported it cannot be renamed, deleted or have its mix
   changed.
 
+### Importing clips from Medal
+
+If you used Medal before, **Settings → Storage → Import from Medal…** copies the clips Medal
+saved on this PC into your library. Overworld finds Medal's clips folder from Medal's own
+settings; you can browse to or paste another folder instead (an old Medal folder on another
+drive, for example). FFmpeg must be set up, since every clip is checked before it goes in.
+
+Before anything is copied you see how many new clips there are, from how many games, their
+size, the free space on your clips folder's drive, how many were imported before, and which
+files will be skipped and why (a file Medal is still writing, an empty file). **Import** then
+copies them with a progress bar; **Cancel** stops after throwing away the clip being copied.
+At the end a summary says "Imported N of M clips" and lists, separately, the clips imported
+before, the ones skipped and the ones that failed (with the reason for each), and the clips
+that are only in Medal's cloud. It stays until you close it.
+
+- **Nothing in Medal's folder is changed.** Files are only read (with sharing, so Medal can keep
+  running and recording); nothing there is written, moved, renamed or deleted. No Medal
+  account or Medal online service is used.
+- **Clips only in Medal's cloud are not imported.** Overworld copies only clip files that are on
+  this PC. The preview and the summary say how many clips Medal has only in its cloud; to
+  import them, download them in Medal, then run the import again.
+- Each clip goes in under its game, with Medal's title (or Overworld's usual name when it has
+  none or is "Untitled") and Medal's original date. Games are recognised among your installed
+  games and the games already in the library, then by an exact name match in the Steam store
+  (about one request a second); a game found there gets its artwork. A game that is not
+  found keeps Medal's name and has no artwork. Desktop recordings go under **Desktop**.
+- Running the import again copies only what is new. Clips you imported and then deleted in
+  Overworld are not brought back. A cancelled import continues where it stopped.
+- Imported clips carry an **Imported from Medal** mark on their card and in the player. They
+  play, quick-trim, rename, tag, show in folder and delete like any clip, but have no audio
+  switches and cannot be opened in the editor (Medal saves one audio track, not Overworld's
+  separate tracks).
+- The import is not started while the clips folder is being moved, and the update install
+  waits for it. While a game is being recorded, the copy runs at low priority. A clip in a
+  format the player cannot show is still imported; the player then says it cannot be played.
+- Medal's screenshots and edited clips are not imported.
+
 ### Updates
 
 The round button with a down arrow at the bottom left of the window is the update button.
@@ -697,6 +734,9 @@ to.
   the picker. A game in exclusive full screen can interrupt the desktop capture; Overworld
   restarts it as it does after any capture failure. HDR screens are recorded as 8-bit
   standard dynamic range; how they look has not been checked.
+- **Import from Medal** copies only clips whose file is on this PC, not clips Medal keeps only
+  in its cloud (download them in Medal first), and not Medal's screenshots. Imported clips
+  have no audio switches and cannot be edited in the editor.
 - Multiple monitors and display scaling have not been tested.
 
 ## Privacy
@@ -709,7 +749,9 @@ The app makes network requests for these things only:
 
 - **Game artwork, from Steam's servers.** For a Steam game, the artwork is requested by its
   Steam app id. For other games, the game's name is sent to Steam's public store search.
-  For a game you added by hand, that name is the exe's file name.
+  For a game you added by hand, that name is the exe's file name. During an import from
+  Medal, the names of the games of the imported clips are looked up the same way (once per
+  game, about one request a second); nothing is sent to Medal.
 - **Update checks and updates, from GitHub.** A plain download of
   `https://github.com/Iupin/overworld/releases/latest/download/latest.json` (about half a minute
   after start-up, every 6 hours while the app runs, when the window is shown after a long

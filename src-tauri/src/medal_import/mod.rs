@@ -15,6 +15,8 @@ pub mod games;
 #[cfg(test)]
 pub(crate) mod fixture;
 #[cfg(test)]
+mod real_check;
+#[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
@@ -43,7 +45,6 @@ const MAX_DEST_PATH: usize = 250;
 pub const IN_USE_REASON: &str = "Medal may still be writing it; try again later.";
 pub const EMPTY_REASON: &str = "The file is empty.";
 pub const UNREADABLE_REASON: &str = "It is not a video Overworld can read.";
-pub const MISSING_REASON: &str = "Medal lists it, but its file is not in the folder.";
 pub const LONG_PATH_REASON: &str = "Its path in the clips folder would be too long.";
 pub const NO_SPACE_REASON: &str = "Not enough free space on the clips folder's drive.";
 
@@ -142,9 +143,6 @@ fn issue(c: &Candidate, reason: &str) -> ImportIssue {
     ImportIssue { file: c.file_name.clone(), reason: reason.to_string() }
 }
 
-fn missing_issues(d: &Discovery) -> Vec<ImportIssue> {
-    d.missing.iter().map(|file| ImportIssue { file: file.clone(), reason: MISSING_REASON.into() }).collect()
-}
 
 /// When the clip was recorded: Medal's list, else the time in its file name, else its file time.
 pub fn created_at(c: &Candidate) -> i64 {
@@ -176,7 +174,7 @@ pub fn preview(d: &Discovery, env: &Environment) -> Result<ImportPreview> {
         index_found: d.index_found,
         clips: d.candidates.len() as u32,
         cloud_only: d.cloud_only,
-        skipped: missing_issues(d),
+        missing: d.missing.len() as u32,
         free_bytes: (env.free_space)(env.clips_dir),
         ..Default::default()
     };
@@ -240,7 +238,7 @@ pub fn run(d: &Discovery, env: &Environment, r: Run) -> Result<ImportSummary> {
     let mut summary = ImportSummary {
         total: d.candidates.len() as u32,
         cloud_only: d.cloud_only,
-        skipped: missing_issues(d),
+        missing: d.missing.len() as u32,
         ..Default::default()
     };
     let mut progress = ImportProgress { total: before.new_clips, bytes_total: before.total_bytes, ..Default::default() };

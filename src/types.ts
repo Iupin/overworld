@@ -201,6 +201,8 @@ export interface ImportPreview {
   alreadyImported: number;
   /** Clips Medal lists that are only in Medal's cloud (not on this PC). */
   cloudOnly: number;
+  /** Clips Medal lists as on this PC (never uploaded) whose file is gone. */
+  missing: number;
   skipped: ImportIssue[];
 }
 
@@ -222,6 +224,8 @@ export interface ImportSummary {
   skipped: ImportIssue[];
   failed: ImportIssue[];
   cloudOnly: number;
+  /** Clips Medal lists as on this PC whose file is gone (not in `total`). */
+  missing: number;
   cancelled: boolean;
   /** Clips not reached because of the cancel. */
   notStarted: number;

@@ -230,6 +230,28 @@ SDR screen.
 | S8 | Press the screenshot hotkey with nothing recorded; then press it fast five times during a game | First: no sound, only "Nothing is being recorded" in the window. Then: some screenshots (each a separate file), no crash; any dropped press is in the log | NOT RUN — for the owner |
 | S9 | Move the clips folder (Settings, Storage, answer yes) after taking screenshots, also for a game without clips | The `Screenshots` folders move with the games; Rescan does not list the pictures as clips | NOT RUN — for the owner (unit tests) |
 
+## Import from Medal (2026-12-14)
+
+Design: `docs/superpowers/specs/2026-12-14-desktop-trim-screenshot-design.md`, section 4.
+The agent could not run the app (the installed Overworld was running), so nothing below was
+seen in the app. Covered by unit tests on synthetic Medal folders, an FFmpeg test on synthetic
+H.264 and HEVC clips (`medal_import::flow::tests`, ignored by default), component tests of the
+dialog, and one read-only run of the import code against the Medal install on this PC into a
+temporary library (`medal_import::real_check`, see the report; Medal's folder and list files
+were unchanged before and after).
+
+| # | Step | Expected | Result |
+|---|------|----------|--------|
+| M1 | Settings → Storage → **Import from Medal…** with Medal installed | The dialog shows Medal's clips folder "Found from Medal's settings"; Next shows the preview: new clips, games, size, space needed and free, imported before, skipped files with reasons, and (if any) "N clips are only in Medal's cloud and will not be imported — download them in Medal first…" | NOT RUN — for the owner |
+| M2 | Import; watch the progress; keep using the library meanwhile | Progress bar and "Copying clip X of N"; clips appear under their games with Medal's titles and dates, artwork for matched games, thumbnails and hover previews; the summary ("Imported N of M clips", then already imported / skipped / failed / cloud-only lines) stays until **Close** | NOT RUN — for the owner |
+| M3 | Open an imported clip; then its card's menu | "Imported from Medal" in the player's heading and on the card; no audio switches; no **Edit** (button or menu); play, quick trim, rename, tags, Show in folder and Delete work | NOT RUN — for the owner (component tests only) |
+| M4 | Run the import again; then delete one imported clip in Overworld and run it again | "No new clips to import" with "N clips were imported before…"; the deleted clip is not brought back | NOT RUN — for the owner (unit tests) |
+| M5 | Start an import and press **Cancel import** in the middle of a large clip; then import again | The summary says Cancelled with the clips not imported; no `.overworld-import-….tmp.mp4` left in the game folder; the second import brings in the rest | NOT RUN — for the owner (unit tests) |
+| M6 | Compare Medal's clips folder (file count, sizes, dates) before and after an import, with Medal running and recording | Nothing in Medal's folder changed; Medal keeps recording and its library still plays its clips | NOT RUN in the app — read-only check of the backend done by the agent |
+| M7 | While a game is recorded, import a few large clips | The game and recording continue smoothly (the copy runs at low priority) | NOT RUN — for the owner |
+| M8 | Try **Browse** to a folder inside the Overworld clips folder; and import with too little free space (a nearly full drive) | Clear refusals ("Medal's folder and Overworld's clips folder must not be inside each other." / "Not enough free space on the clips folder's drive…" with Import unavailable); nothing copied | NOT RUN — for the owner (unit tests) |
+| M9 | Clips folder with clips added outside Overworld (copy an mp4 into a game folder), then focus the window | The rescan adds it and it gets a thumbnail shortly after, also when FFmpeg was already set up at start-up | NOT RUN — for the owner (unit test of the fill; the app path not run) |
+
 ## Platform and hardware
 
 | # | Step | Expected | Result |

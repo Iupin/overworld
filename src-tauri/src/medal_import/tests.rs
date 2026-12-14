@@ -587,3 +587,19 @@ fn a_rescan_while_clips_are_imported_never_sees_a_half_copied_file() {
     assert!(seen.borrow().iter().all(|n| *n == 0));
     assert_eq!(dest.library.list_clips().unwrap().len(), 1);
 }
+
+#[test]
+fn clips_medal_lists_on_this_pc_whose_file_is_gone_are_counted_not_listed() {
+    let medal = FakeMedal::new();
+    ember(&medal);
+    medal.add_clip(ListedClip::local("Ember Run", "MedalTVEmberRun20261201120000000.mp4"));
+    // Listed as on this PC (not uploaded), file deleted.
+    medal.add_clip(ListedClip { file: false, ..ListedClip::local("Ember Run", "MedalTVEmberRun20261201130000000.mp4") });
+    medal.add_clip(ListedClip { file: false, ..ListedClip::local("Ember Run", "MedalTVEmberRun20261201140000000.mp4") });
+    medal.write_index();
+    let dest = Dest::new();
+    let p = dest.preview(&medal);
+    assert_eq!((p.missing, p.skipped.len(), p.clips), (2, 0, 1));
+    let s = dest.import(&medal);
+    assert_eq!((s.missing, s.skipped.len(), s.imported, s.total), (2, 0, 1, 1));
+}

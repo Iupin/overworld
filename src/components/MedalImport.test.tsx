@@ -31,6 +31,7 @@ const preview: ImportPreview = {
   neededBytes: 4 * 1024 ** 3,
   alreadyImported: 1,
   cloudOnly: 3,
+  missing: 0,
   skipped: [{ file: "late.mp4", reason: "still being written by Medal" }],
 };
 
@@ -41,6 +42,7 @@ const summary: ImportSummary = {
   skipped: [{ file: "late.mp4", reason: "still being written by Medal" }],
   failed: [{ file: "big.mp4", reason: "could not be copied" }],
   cloudOnly: 3,
+  missing: 0,
   cancelled: false,
   notStarted: 0,
 };
