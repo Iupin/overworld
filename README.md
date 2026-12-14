@@ -16,7 +16,7 @@ is not included in its installer.
 
 ## Status
 
-**Version 1.0.0**, the first public release. See `CHANGELOG.md` and `docs/releases/`.
+**Version 1.0.1**: mouse buttons as the save hotkey. 1.0.0 was the first public release. See `CHANGELOG.md` and `docs/releases/`.
 
 What has been verified, all on one development machine (an NVIDIA RTX 3080 system on
 Windows 11):

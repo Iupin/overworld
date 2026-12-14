@@ -3,6 +3,19 @@
 All notable changes to Overworld. The release notes shown in the app and on GitHub for each
 version are in `docs/releases/v<version>.md`.
 
+## 1.0.1 — 2026-12-14
+
+### Added
+
+- **Mouse buttons as the save hotkey:** the two thumb buttons (Mouse 4 and Mouse 5) and the
+  middle button, alone or with Ctrl, Alt, Shift or Win. Watched by a low-level mouse hook in
+  Overworld's own process, so it works over borderless and exclusive fullscreen games; the
+  button still does its normal job. Settings shows a clear message if Windows refuses the hook.
+
+### Fixed
+
+- The mouse's thumb buttons no longer act as Back/Forward inside the Overworld window.
+
 ## 1.0.0 — 2026-12-14
 
 The first public release.

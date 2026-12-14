@@ -1,6 +1,6 @@
 [package]
 name = "overworld"
-version = "1.0.0"
+version = "1.0.1"
 description = "Overworld - a game clipping tool for Windows"
 license = "MIT"
 edition = "2021"
