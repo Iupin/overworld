@@ -19,6 +19,7 @@ import {
 } from "react";
 import { deleteClip, revealClip, setClipMix } from "../api";
 import { errorMessage } from "../lib/errors";
+import { thumbnailUrl } from "../lib/thumbnail";
 import { formatDuration } from "../lib/filter";
 import type { Clip } from "../types";
 import { ScissorsIcon } from "../editor/icons";
@@ -273,7 +274,7 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
               ref={videoRef}
               className="ow-player-video"
               src={released ? undefined : `${convertFileSrc(clip.path)}?v=${version}`}
-              poster={clip.thumbnailPath ? convertFileSrc(clip.thumbnailPath) : undefined}
+              poster={thumbnailUrl(clip) ?? undefined}
               controls
               autoPlay
               hidden={unplayable}

@@ -3,7 +3,7 @@
 // Right-click, the Menu key, Shift+F10 or the "More" button open a menu with the same
 // actions; Delete on the focused card asks to delete it.
 
-import { convertFileSrc } from "@tauri-apps/api/core";
+import { thumbnailUrl } from "../lib/thumbnail";
 import {
   useCallback,
   useRef,
@@ -216,7 +216,7 @@ export default function ClipCard({ clip, allTags, onOpen, onEdit, onChanged, onD
       >
         {showThumb ? (
           <img
-            src={convertFileSrc(clip.thumbnailPath as string)}
+            src={thumbnailUrl(clip) ?? undefined}
             alt=""
             loading="lazy"
             onError={() => setThumbFailed(true)}
