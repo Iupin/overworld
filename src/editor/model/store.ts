@@ -1,0 +1,246 @@
+// The editor's state: the project with its undo history, the selection, the playhead and
+// transport, and the timeline's view. A plain reducer plus a tiny external store (no state
+// library); React reads it through useEditorState (see useEditor.tsx).
+//
+// The playhead is TIMELINE seconds. Two ways it moves:
+//   - "seek" / "step" / "stepSeconds": the user moved it; `seekSeq` goes up and the preview
+//     follows (seeks the media).
+//   - "tick": the preview reports playback; `seekSeq` stays.
+// `playing` is the wanted transport state; the preview plays or pauses to match and reports
+// the end of the timeline (or a pause it had to make) with "setPlaying".
+
+import type { EditorMedia, EditProject } from "../types";
+import { clamp, TIME_EPS } from "./constants";
+import { canRedo, canUndo, commit, createHistory, endGesture, redo, undo, type History } from "./history";
+import {
+  addKeyframe,
+  deleteKeyframe,
+  deleteSegment,
+  keyframeNear,
+  moveKeyframe,
+  resetProject,
+  setSegmentSpeed,
+  setTrackGain,
+  setTrackIncluded,
+  splitAt,
+  trimEnd,
+  trimStart,
+  updateKeyframe,
+} from "./operations";
+import { isUnchanged, newId } from "./project";
+import { timelineLength, timelineToSource } from "./timeMap";
+import { stepFrames, stepSeconds } from "./transport";
+import type { ZoomView } from "./zoom";
+
+export type Selection = { kind: "none" } | { kind: "segment"; id: string } | { kind: "keyframe"; id: string };
+
+export interface TimelineView {
+  /** Horizontal zoom of the timeline. */
+  pxPerSecond: number;
+  /** Timeline time at the left edge of the visible lanes. */
+  scrollS: number;
+}
+
+export const VIEW_MIN_PX_PER_S = 2;
+export const VIEW_MAX_PX_PER_S = 1000;
+
+/** What the editor knows of the clip, fixed while it is open. */
+export type EditorClipInfo = Omit<EditorMedia, "project">;
+
+export interface EditorState {
+  media: EditorClipInfo;
+  history: History<EditProject>;
+  selection: Selection;
+  /** Timeline seconds. */
+  playhead: number;
+  playing: boolean;
+  /** Goes up on every user seek; the preview seeks the media when it changes. */
+  seekSeq: number;
+  view: TimelineView;
+}
+
+type Gesture = { gesture?: string };
+
+export type EditorAction =
+  // ---- edits (undoable) ----
+  | { type: "split" } // at the playhead
+  | { type: "splitAt"; t: number } // timeline seconds
+  | { type: "deleteSegment"; id: string }
+  | { type: "deleteSelection" }
+  | ({ type: "trimStart"; id: string; start: number } & Gesture) // source seconds
+  | ({ type: "trimEnd"; id: string; end: number } & Gesture) // source seconds
+  | ({ type: "setSpeed"; id: string; speed: number } & Gesture)
+  /** Source time `t` (default: the playhead's); selects the new (or existing) keyframe. */
+  | { type: "addKeyframe"; t?: number; values?: Partial<ZoomView> }
+  | ({ type: "moveKeyframe"; id: string; t: number } & Gesture) // source seconds
+  | ({ type: "updateKeyframe"; id: string; values: Partial<ZoomView> } & Gesture)
+  | { type: "deleteKeyframe"; id: string }
+  | { type: "setTrackIncluded"; index: number; included: boolean }
+  | ({ type: "setTrackGain"; index: number; gainDb: number } & Gesture)
+  | { type: "reset" }
+  /** Ends a coalesced drag (pointer up). */
+  | { type: "endGesture" }
+  | { type: "undo" }
+  | { type: "redo" }
+  // ---- selection, transport, view ----
+  | { type: "select"; selection: Selection }
+  | { type: "seek"; t: number } // timeline seconds
+  | { type: "step"; frames: number } // source frames; pauses
+  | { type: "stepSeconds"; seconds: number }
+  | { type: "tick"; t: number } // the preview's report
+  | { type: "setPlaying"; playing: boolean }
+  | { type: "togglePlay" }
+  | { type: "setView"; view: Partial<TimelineView> };
+
+export const selectProject = (s: EditorState) => s.history.present;
+export const selectTotal = (s: EditorState) => timelineLength(s.history.present.segments);
+export const selectUnchanged = (s: EditorState) => isUnchanged(s.history.present, s.media.durationS);
+export const selectCanUndo = (s: EditorState) => canUndo(s.history);
+export const selectCanRedo = (s: EditorState) => canRedo(s.history);
+export const selectSelection = (s: EditorState) => s.selection;
+export const selectPlayhead = (s: EditorState) => s.playhead;
+export const selectPlaying = (s: EditorState) => s.playing;
+export const selectView = (s: EditorState) => s.view;
+
+export function createEditorState(media: EditorMedia | EditorClipInfo, project: EditProject): EditorState {
+  const { project: _draft, ...info } = media as EditorMedia;
+  return {
+    media: info,
+    history: createHistory(project),
+    selection: { kind: "none" },
+    playhead: 0,
+    playing: false,
+    seekSeq: 0,
+    view: { pxPerSecond: 40, scrollS: 0 },
+  };
+}
+
+function selectionExists(p: EditProject, sel: Selection): boolean {
+  if (sel.kind === "segment") return p.segments.some((s) => s.id === sel.id);
+  if (sel.kind === "keyframe") return p.zoom.some((k) => k.id === sel.id);
+  return true;
+}
+
+/** Applies a new history: the playhead stays within the timeline, a vanished selection clears. */
+function withHistory(state: EditorState, history: History<EditProject>): EditorState {
+  if (history === state.history) return state;
+  const p = history.present;
+  const total = timelineLength(p.segments);
+  const playhead = Math.min(state.playhead, total);
+  const selection = selectionExists(p, state.selection) ? state.selection : ({ kind: "none" } as const);
+  return { ...state, history, playhead, selection };
+}
+
+function edit(state: EditorState, next: EditProject, gesture?: string): EditorState {
+  return withHistory(state, commit(state.history, next, gesture));
+}
+
+function seekTo(state: EditorState, t: number, pause = false): EditorState {
+  const total = selectTotal(state);
+  const playhead = clamp(Number.isFinite(t) ? t : 0, 0, total);
+  return { ...state, playhead, seekSeq: state.seekSeq + 1, playing: pause ? false : state.playing };
+}
+
+export function editorReducer(state: EditorState, action: EditorAction): EditorState {
+  const p = state.history.present;
+  const duration = state.media.durationS;
+  switch (action.type) {
+    case "split":
+      return edit(state, splitAt(p, state.playhead));
+    case "splitAt":
+      return edit(state, splitAt(p, action.t));
+    case "deleteSegment":
+      return edit(state, deleteSegment(p, action.id));
+    case "deleteSelection": {
+      const sel = state.selection;
+      if (sel.kind === "segment") return edit(state, deleteSegment(p, sel.id));
+      if (sel.kind === "keyframe") return edit(state, deleteKeyframe(p, sel.id));
+      return state;
+    }
+    case "trimStart":
+      return edit(state, trimStart(p, action.id, action.start), action.gesture);
+    case "trimEnd":
+      return edit(state, trimEnd(p, action.id, action.end, duration), action.gesture);
+    case "setSpeed":
+      return edit(state, setSegmentSpeed(p, action.id, action.speed), action.gesture);
+    case "addKeyframe": {
+      const t = action.t ?? timelineToSource(p.segments, state.playhead);
+      const existing = keyframeNear(p, t);
+      if (existing) return { ...state, selection: { kind: "keyframe", id: existing.id } };
+      const id = newId("k");
+      const next = edit(state, addKeyframe(p, t, action.values, id));
+      return next === state ? state : { ...next, selection: { kind: "keyframe", id } };
+    }
+    case "moveKeyframe":
+      return edit(state, moveKeyframe(p, action.id, action.t, duration), action.gesture);
+    case "updateKeyframe":
+      return edit(state, updateKeyframe(p, action.id, action.values), action.gesture);
+    case "deleteKeyframe":
+      return edit(state, deleteKeyframe(p, action.id));
+    case "setTrackIncluded":
+      return edit(state, setTrackIncluded(p, action.index, action.included));
+    case "setTrackGain":
+      return edit(state, setTrackGain(p, action.index, action.gainDb), action.gesture);
+    case "reset":
+      return edit(state, resetProject(p, duration));
+    case "endGesture":
+      return withHistory(state, endGesture(state.history));
+    case "undo":
+      return withHistory(state, undo(state.history));
+    case "redo":
+      return withHistory(state, redo(state.history));
+    case "select":
+      if (!selectionExists(p, action.selection)) return state;
+      if (JSON.stringify(action.selection) === JSON.stringify(state.selection)) return state;
+      return { ...state, selection: action.selection };
+    case "seek":
+      return seekTo(state, action.t);
+    case "step":
+      return seekTo(state, stepFrames(p.segments, state.playhead, action.frames, state.media.fps), true);
+    case "stepSeconds":
+      return seekTo(state, stepSeconds(p.segments, state.playhead, action.seconds));
+    case "tick": {
+      const playhead = clamp(action.t, 0, selectTotal(state));
+      return playhead === state.playhead ? state : { ...state, playhead };
+    }
+    case "setPlaying":
+      return action.playing === state.playing ? state : { ...state, playing: action.playing };
+    case "togglePlay": {
+      if (state.playing) return { ...state, playing: false };
+      // At the end, play starts over.
+      if (state.playhead >= selectTotal(state) - TIME_EPS) return { ...seekTo(state, 0), playing: true };
+      return { ...state, playing: true };
+    }
+    case "setView": {
+      const pxPerSecond = clamp(action.view.pxPerSecond ?? state.view.pxPerSecond, VIEW_MIN_PX_PER_S, VIEW_MAX_PX_PER_S);
+      const scrollS = Math.max(0, action.view.scrollS ?? state.view.scrollS);
+      if (pxPerSecond === state.view.pxPerSecond && scrollS === state.view.scrollS) return state;
+      return { ...state, view: { pxPerSecond, scrollS } };
+    }
+  }
+}
+
+export interface EditorStore {
+  getState(): EditorState;
+  dispatch(action: EditorAction): void;
+  /** Called after every change; returns the unsubscribe. */
+  subscribe(listener: () => void): () => void;
+}
+
+export function createEditorStore(media: EditorMedia | EditorClipInfo, project: EditProject): EditorStore {
+  let state = createEditorState(media, project);
+  const listeners = new Set<() => void>();
+  return {
+    getState: () => state,
+    dispatch(action) {
+      const next = editorReducer(state, action);
+      if (next === state) return;
+      state = next;
+      for (const l of [...listeners]) l();
+    },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+}
