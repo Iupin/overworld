@@ -35,7 +35,7 @@ use crate::library::{ImportSource, Library, NewClip};
 use crate::types::{Clip, ClipOrigin, Game, ImportIssue, ImportPreview, ImportProgress, ImportSummary};
 use copy::CopyError;
 use discover::{time_from_file_name, Candidate, Discovery};
-use edits::KnownGame;
+use edits::{Known, KnownGame, Source};
 use games::{GameChoice, MatchedBy};
 
 /// A file modified more recently than this (seconds) may still be being written by Medal.
@@ -183,7 +183,7 @@ enum GameQuery {
     Edits,
 }
 
-fn game_query(c: &Candidate, known: &[KnownGame]) -> GameQuery {
+fn game_query(c: &Candidate, known: &Known) -> GameQuery {
     if !c.edit {
         return GameQuery::Medal(c.game.clone(), c.game_alt.clone());
     }
@@ -195,11 +195,21 @@ fn game_query(c: &Candidate, known: &[KnownGame]) -> GameQuery {
     }
 }
 
-fn choose_game(q: &GameQuery, installed: &[Game], library: &[(String, String)], search: &mut dyn FnMut(&str) -> Option<u32>) -> GameChoice {
+/// `games::choose` once per looked-up name pair: a split name and the same Medal name are one
+/// lookup (the store is asked once).
+type Choices = HashMap<(String, Option<String>), GameChoice>;
+
+fn choose_game(q: &GameQuery, chosen: &mut Choices, installed: &[Game], library: &[(String, String)], search: &mut dyn FnMut(&str) -> Option<u32>) -> GameChoice {
     let fallback = || GameChoice { game: edits::edits_game(), by: MatchedBy::Unmatched };
+    let mut lookup = |name: &str, alt: Option<&str>| {
+        chosen
+            .entry((name.to_string(), alt.map(str::to_string)))
+            .or_insert_with(|| games::choose(name, alt, installed, library, &mut *search))
+            .clone()
+    };
     match q {
-        GameQuery::Medal(name, alt) => games::choose(name, alt.as_deref(), installed, library, search),
-        GameQuery::Split(words) => match games::choose(words, None, installed, library, search) {
+        GameQuery::Medal(name, alt) => lookup(name, alt.as_deref()),
+        GameQuery::Split(words) => match lookup(words, None) {
             c if c.by == MatchedBy::Unmatched => fallback(),
             c => c,
         },
@@ -209,11 +219,11 @@ fn choose_game(q: &GameQuery, installed: &[Game], library: &[(String, String)], 
 
 /// The games known before any edit is looked at: Medal's game list, the `Clips` folders, the
 /// library's games and (during an import) the installed games.
-fn known_games(d: &Discovery, library: &[(String, String)], installed: &[Game]) -> Vec<KnownGame> {
+fn known_games(d: &Discovery, library: &[(String, String)], installed: &[Game]) -> Known {
     let mut known = d.known_games.clone();
-    known.extend(library.iter().map(|(_, name)| KnownGame::named(name)));
-    known.extend(installed.iter().map(|g| KnownGame::named(&g.name)));
-    known
+    known.extend(library.iter().map(|(_, name)| KnownGame::named(name, Source::Library)));
+    known.extend(installed.iter().map(|g| KnownGame::named(&g.name, Source::Installed)));
+    Known::new(known)
 }
 
 /// The preview: counts, sizes and what would be skipped. Reads nothing but the listings.
@@ -238,7 +248,12 @@ pub fn preview(d: &Discovery, env: &Environment) -> Result<ImportPreview> {
                 p.new_clips += 1;
                 p.new_edits += u32::from(c.edit);
                 p.total_bytes += c.size;
-                games.insert(game_query(c, &known));
+                // An edit whose split name only the store (or an installed game) could match is
+                // counted with "Medal edits": the preview looks at neither.
+                games.insert(match game_query(c, &known) {
+                    GameQuery::Split(_) => GameQuery::Edits,
+                    q => q,
+                });
             }
             Standing::AlreadyImported => p.already_imported += 1,
             Standing::Skip(reason) => p.skipped.push(issue(c, reason)),
@@ -336,7 +351,7 @@ pub fn run(d: &Discovery, env: &Environment, r: Run) -> Result<ImportSummary> {
 
     let library_games = env.library.game_names()?;
     let known = known_games(d, &library_games, installed);
-    let mut chosen: HashMap<GameQuery, GameChoice> = HashMap::new();
+    let mut chosen: Choices = HashMap::new();
     let mut artwork: Vec<Game> = Vec::new();
     let background = Background { on: Cell::new(false), set: set_background };
     let mut stop: Option<(usize, Stop)> = None;
@@ -363,15 +378,7 @@ pub fn run(d: &Discovery, env: &Environment, r: Run) -> Result<ImportSummary> {
         background.want(recording());
         let start_bytes = progress.bytes_done;
         let attempt = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let query = game_query(c, &known);
-            let choice = match chosen.get(&query) {
-                Some(choice) => choice.clone(),
-                None => {
-                    let choice = choose_game(&query, installed, &library_games, &mut *search);
-                    chosen.insert(query, choice.clone());
-                    choice
-                }
-            };
+            let choice = choose_game(&game_query(c, &known), &mut chosen, installed, &library_games, &mut *search);
             let outcome = import_one(c, &choice.game, env, media, cancelled, library_gate, &mut |copied| {
                 // A recording that starts during a long copy lowers it from the next chunk on.
                 background.want(recording());

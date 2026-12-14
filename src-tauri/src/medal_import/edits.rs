@@ -7,7 +7,8 @@
 //! 1. Medal's own list, when it has an entry for the file with a game;
 //! 2. the squashed name compared (ignoring case, spaces and punctuation) with every game
 //!    already known (Medal's game list, the `Clips\<Game>` folders, the library, installed
-//!    games): the longest match wins, a tie between different games is no match;
+//!    games): exactly one game is taken; two different entries of Medal's list are a tie, which
+//!    is no match (see [`match_known`]);
 //! 3. the squashed name split into words ([`split_words`]), then matched like any Medal game
 //!    name (installed, library, store search);
 //! 4. else the "Medal edits" entry, without artwork.
@@ -15,6 +16,7 @@
 //! Everything here works on characters, never byte offsets inside a name, and accepts any
 //! input without panicking.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::types::{Game, GameSource};
@@ -40,16 +42,64 @@ pub fn edits_game() -> Game {
     }
 }
 
+/// Where a known game was seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Source {
+    /// An entry of Medal's game list (its own identity: two entries are two games).
+    Listed,
+    /// A `Clips\<Game>` folder.
+    Folder,
+    /// A game in Overworld's library.
+    Library,
+    /// An installed game.
+    Installed,
+}
+
 /// A game known before the edits are looked at, under its name and other name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnownGame {
     pub name: String,
     pub alt: Option<String>,
+    pub source: Source,
 }
 
 impl KnownGame {
-    pub fn named(name: &str) -> Self {
-        KnownGame { name: name.to_string(), alt: None }
+    pub fn named(name: &str, source: Source) -> Self {
+        KnownGame { name: name.to_string(), alt: None, source }
+    }
+
+    /// An entry of Medal's game list.
+    pub fn listed(name: &str, alt: Option<&str>) -> Self {
+        KnownGame { name: name.to_string(), alt: alt.map(str::to_string), source: Source::Listed }
+    }
+}
+
+/// The known games with their squashed names (and other names) worked out once.
+#[derive(Debug, Default)]
+pub struct Known {
+    games: Vec<KnownGame>,
+    by_key: HashMap<String, Vec<usize>>,
+}
+
+impl Known {
+    pub fn new(games: Vec<KnownGame>) -> Self {
+        let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, game) in games.iter().enumerate() {
+            let mut keys: Vec<String> = std::iter::once(&game.name).chain(game.alt.as_ref()).map(|n| squash(n)).filter(|k| !k.is_empty()).collect();
+            keys.dedup();
+            for key in keys {
+                by_key.entry(key).or_default().push(i);
+            }
+        }
+        Known { games, by_key }
+    }
+
+    pub fn len(&self) -> usize {
+        self.games.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.games.is_empty()
     }
 }
 
@@ -58,18 +108,35 @@ impl KnownGame {
 pub struct FileGame {
     /// The squashed name as written (original case), prefix and timestamp removed.
     pub name: String,
-    /// Trailing digits removed with the timestamp that may belong to the name: set only when
-    /// fewer digits than a timestamp were present (then all were removed). Empty otherwise.
-    pub digits: String,
 }
 
-/// The game part of `file_name` (`MedalTV<Game><digits>[-<digits>-…].<ext>`), or `None` when
-/// the name does not start with `MedalTV` (any case) or nothing is left of a game name.
+/// The end of a trim edit's name: `<yyyyMMddHHmmss>-<unix seconds>-tr-edit`.
+const TRIM_SUFFIX: &str = "-tr-edit";
+
+/// For a trim edit's name (after the prefix), the part before `-<unix seconds>-tr-edit`, which
+/// must end in a digit; `None` for any other name.
+fn trim_core(rest: &str) -> Option<&str> {
+    let cut = rest.len().checked_sub(TRIM_SUFFIX.len())?;
+    if !rest.get(cut..)?.eq_ignore_ascii_case(TRIM_SUFFIX) {
+        return None;
+    }
+    let before = rest.get(..cut)?;
+    let unix = before.trim_end_matches(|c: char| c.is_ascii_digit());
+    if unix.len() == before.len() {
+        return None;
+    }
+    let core = unix.strip_suffix('-')?;
+    core.ends_with(|c: char| c.is_ascii_digit()).then_some(core)
+}
+
+/// The game part of `file_name` (`MedalTV<Game><digits>.<ext>`, or a trim edit's
+/// `MedalTV<Game><14 digits>-<unix>-tr-edit.<ext>`), or `None` when the name does not start
+/// with `MedalTV` (any case) or nothing is left of a game name.
 ///
-/// Trailing digits: a game name may end in digits itself, so when a whole timestamp is there
-/// ([`STAMP_DIGITS`], or [`TRIM_STAMP_DIGITS`] before a trim edit's suffix) exactly that many
-/// are removed; only when fewer are present are all trailing digits removed (and kept in
-/// [`FileGame::digits`], so matching can give them back to the name).
+/// Trailing digits: the timestamp's length is known per pattern ([`STAMP_DIGITS`] for plain
+/// names, [`TRIM_STAMP_DIGITS`] for trim edits). A run at least that long loses exactly that
+/// many from its end (the rest belongs to the name, which may end in digits); a shorter run is
+/// removed whole. Removed digits are never given back.
 pub fn file_game(file_name: &str) -> Option<FileGame> {
     let stem = Path::new(file_name).file_stem()?.to_str()?;
     // `get` refuses an offset inside a character, so a name of other letters is simply not
@@ -78,23 +145,16 @@ pub fn file_game(file_name: &str) -> Option<FileGame> {
         return None;
     }
     let rest = stem.get(PREFIX.len()..)?;
-    // A trim edit: the name and its 14-digit time end at the first '-' between two digits.
-    let chars: Vec<(usize, char)> = rest.char_indices().collect();
-    let suffix = chars.windows(3).find(|w| w[1].1 == '-' && w[0].1.is_ascii_digit() && w[2].1.is_ascii_digit()).map(|w| w[1].0);
-    let (core, stamp) = match suffix {
-        Some(at) => (rest.get(..at)?, TRIM_STAMP_DIGITS),
+    let (core, stamp) = match trim_core(rest) {
+        Some(core) => (core, TRIM_STAMP_DIGITS),
         None => (rest, STAMP_DIGITS),
     };
     // ASCII digits only: each is one byte, so these lengths count characters too.
     let without_digits = core.trim_end_matches(|c: char| c.is_ascii_digit());
     let run = core.len() - without_digits.len();
-    let game = if run >= stamp {
-        FileGame { name: core.get(..core.len() - stamp)?.to_string(), digits: String::new() }
-    } else {
-        FileGame { name: without_digits.to_string(), digits: core.get(without_digits.len()..)?.to_string() }
-    };
+    let name = if run >= stamp { core.get(..core.len() - stamp)? } else { without_digits };
     // Digits alone are a timestamp, not a game.
-    (!squash(&game.name).is_empty()).then_some(game)
+    (!squash(name).is_empty()).then(|| FileGame { name: name.to_string() })
 }
 
 /// Lower case, letters and digits only: how names are compared.
@@ -132,44 +192,19 @@ pub fn split_words(name: &str) -> String {
     words.join(" ")
 }
 
-/// Whether two known games are one: their squashed names are equal, or one's name is the
-/// other's other name (Medal lists a game under one name; its folder may carry the other).
-fn same_game(a: &KnownGame, b: &KnownGame) -> bool {
-    let (na, nb) = (squash(&a.name), squash(&b.name));
-    na == nb || a.alt.as_deref().is_some_and(|alt| squash(alt) == nb) || b.alt.as_deref().is_some_and(|alt| squash(alt) == na)
-}
-
-/// The known game whose squashed name (or other name) equals the file's squashed name (with,
-/// when the timestamp's length was not certain, any of the removed digits given back): the
-/// longest such name wins; when different games (see [`same_game`]) are tied for longest it is
-/// no match. Of several entries for one game the first in `known` is taken.
-pub fn match_known<'a>(file: &FileGame, known: &'a [KnownGame]) -> Option<&'a KnownGame> {
-    let base = squash(&file.name);
-    // The digits are ASCII, so every prefix of them ends on a character boundary.
-    let wanted: Vec<String> = (0..=file.digits.len()).filter_map(|k| file.digits.get(..k)).map(|d| format!("{base}{d}")).collect();
-    let mut longest = 0;
-    let mut found: Vec<&KnownGame> = Vec::new();
-    for game in known {
-        let len = std::iter::once(&game.name)
-            .chain(game.alt.as_ref())
-            .map(|name| squash(name))
-            .filter(|key| !key.is_empty() && wanted.contains(key))
-            .map(|key| key.chars().count())
-            .max();
-        match len {
-            Some(len) if len > longest => {
-                longest = len;
-                found = vec![game];
-            }
-            Some(len) if len == longest => found.push(game),
-            _ => {}
-        }
-    }
-    let tie = found.iter().enumerate().any(|(i, a)| found[i + 1..].iter().any(|b| !same_game(a, b)));
-    if tie {
-        None
-    } else {
-        found.first().copied()
+/// The known game whose squashed name (or other name) equals the file's squashed name. Names
+/// are compared whole, so all matches have the same length. Entries of Medal's game list are
+/// games of their own: two of them matching is a tie, which is no match. Folders, library and
+/// installed games carry no identity beyond their name, so they are the game of the one list
+/// entry that matches too (it is taken, with both its names), or else the same game seen from
+/// several places (the first is taken).
+pub fn match_known<'a>(file: &FileGame, known: &'a Known) -> Option<&'a KnownGame> {
+    let found: Vec<&KnownGame> = known.by_key.get(&squash(&file.name)).into_iter().flatten().filter_map(|&i| known.games.get(i)).collect();
+    let mut listed = found.iter().filter(|g| g.source == Source::Listed);
+    match (listed.next(), listed.next()) {
+        (Some(_), Some(_)) => None,
+        (Some(game), None) => Some(game),
+        (None, _) => found.first().copied(),
     }
 }
 
@@ -188,7 +223,7 @@ pub enum Step {
 
 /// How the game of the edit `file_name` is found. `listed_game`: the game Medal's list gives
 /// it (empty when none).
-pub fn resolve(file_name: &str, listed_game: &str, known: &[KnownGame]) -> Step {
+pub fn resolve(file_name: &str, listed_game: &str, known: &Known) -> Step {
     if !listed_game.trim().is_empty() {
         return Step::Listed;
     }
@@ -221,58 +256,64 @@ pub fn is_other_video(path: &Path) -> bool {
 mod tests {
     use super::*;
 
-    fn fg(name: &str, digits: &str) -> Option<FileGame> {
-        Some(FileGame { name: name.into(), digits: digits.into() })
+    fn name_of(file: &str) -> Option<String> {
+        file_game(file).map(|g| g.name)
     }
 
     #[test]
     fn the_game_part_of_a_file_name() {
-        let table: &[(&str, Option<FileGame>)] = &[
+        let table: &[(&str, Option<&str>)] = &[
             // Two words, the full 17-digit timestamp.
-            ("MedalTVEmberRun20261201120000123.mp4", fg("EmberRun", "")),
+            ("MedalTVEmberRun20261201120000123.mp4", Some("EmberRun")),
             // A single word.
-            ("MedalTVEmber20261201120000123.mp4", fg("Ember", "")),
+            ("MedalTVEmber20261201120000123.mp4", Some("Ember")),
             // A name ending in digits before the 17-digit timestamp keeps them.
-            ("MedalTVEmberRun220261201120000123.mp4", fg("EmberRun2", "")),
-            ("MedalTVEmberRun202420261201120000123.mp4", fg("EmberRun2024", "")),
+            ("MedalTVEmberRun220261201120000123.mp4", Some("EmberRun2")),
+            ("MedalTVEmberRun202420261201120000123.mp4", Some("EmberRun2024")),
             // Digits inside the name.
-            ("MedalTVEmber2Run20261201120000123.mp4", fg("Ember2Run", "")),
-            // Fewer digits than a timestamp: all removed, kept aside.
-            ("MedalTVEmberRun12345.mp4", fg("EmberRun", "12345")),
-            ("MedalTVEmberRun2.mp4", fg("EmberRun", "2")),
+            ("MedalTVEmber2Run20261201120000123.mp4", Some("Ember2Run")),
+            // Fewer digits than a timestamp: all are removed.
+            ("MedalTVEmberRun12345.mp4", Some("EmberRun")),
+            ("MedalTVEmberRun2.mp4", Some("EmberRun")),
+            ("MedalTVEmberRun20261201120000.mp4", Some("EmberRun")),
             // No digits at all.
-            ("MedalTVEmberRun.mp4", fg("EmberRun", "")),
+            ("MedalTVEmberRun.mp4", Some("EmberRun")),
             // A leading acronym, all capitals.
-            ("MedalTVXYZQuest20261201120000123.mp4", fg("XYZQuest", "")),
-            ("MedalTVEMBERRUN20261201120000123.mp4", fg("EMBERRUN", "")),
-            // Trim edits: 14-digit timestamp, then the Unix time and a suffix.
-            ("MedalTVEmberRun20261201120000-1796126400-tr-edit.mp4", fg("EmberRun", "")),
-            ("MedalTVEmberRun220261201120000-1796126400-tr-edit.mp4", fg("EmberRun2", "")),
-            ("MedalTVEmberRun2-1796126400-tr-edit.mp4", fg("EmberRun", "2")),
-            // A hyphen not between digits is part of the name.
-            ("MedalTVEmber-Run20261201120000123.mp4", fg("Ember-Run", "")),
-            // Other alphabets.
-            ("MedalTV原神20261201120000123.mp4", fg("原神", "")),
-            ("MedalTVÉtéBrûlant20261201120000123.mp4", fg("ÉtéBrûlant", "")),
-            ("MedalTVクリップ", fg("クリップ", "")),
+            ("MedalTVXYZQuest20261201120000123.mp4", Some("XYZQuest")),
+            ("MedalTVEMBERRUN20261201120000123.mp4", Some("EMBERRUN")),
+            // Trim edits: `<14 digits>-<unix>-tr-edit` at the end; 14 digits are the timestamp.
+            ("MedalTVEmberRun20261201120000-1796126400-tr-edit.mp4", Some("EmberRun")),
+            ("MedalTVEmberRun220261201120000-1796126400-tr-edit.mp4", Some("EmberRun2")),
+            ("MedalTVEmberRun2-1796126400-tr-edit.mp4", Some("EmberRun")),
+            ("MedalTVEmberRun20261201120000-1796126400-TR-EDIT.mp4", Some("EmberRun")),
+            // Only that suffix, at the end: a hyphen between digits elsewhere is part of the name.
+            ("MedalTVA1-2B20261201120000123.mp4", Some("A1-2B")),
+            ("MedalTVEmberRun20261201120000123-2.mp4", Some("EmberRun20261201120000123-")),
+            ("MedalTVEmberRun20261201120000-1796126400-xx-edit.mp4", Some("EmberRun20261201120000-1796126400-xx-edit")),
+            ("MedalTVEmber-Run20261201120000123.mp4", Some("Ember-Run")),
+            // Other alphabets (invented names).
+            ("MedalTV影港20261201120000123.mp4", Some("影港")),
+            ("MedalTVÉtéBrûlant20261201120000123.mp4", Some("ÉtéBrûlant")),
+            ("MedalTVクリップ", Some("クリップ")),
             // Digits of other scripts are letters of the name here, never a timestamp.
-            ("MedalTVÉté١٢٣.mp4", fg("Été١٢٣", "")),
+            ("MedalTVÉté١٢٣.mp4", Some("Été١٢٣")),
             // The prefix in any case.
-            ("medaltvEmberRun20261201120000123.MP4", fg("EmberRun", "")),
+            ("medaltvEmberRun20261201120000123.MP4", Some("EmberRun")),
             // Nothing of a game left, or not Medal's name.
             ("MedalTV20261201120000123.mp4", None),
             ("MedalTV12345.mp4", None),
+            ("MedalTV20261201120000-1796126400-tr-edit.mp4", None),
             ("MedalTV.mp4", None),
             ("MedalTV", None),
             ("Medal", None),
             ("", None),
             ("EmberRun20261201120000123.mp4", None),
             ("My edit.mp4", None),
-            ("MedalT原神.mp4", None),
-            ("原神MedalTV.mp4", None),
+            ("MedalT影港.mp4", None),
+            ("影港MedalTV.mp4", None),
         ];
         for (file, want) in table {
-            assert_eq!(&file_game(file), want, "{file}");
+            assert_eq!(name_of(file).as_deref(), *want, "{file}");
         }
     }
 
@@ -297,8 +338,8 @@ mod tests {
             ("Ember_Run", "Ember Run"),
             ("ÉtéBrûlant", "Été Brûlant"),
             ("ÅngströmÖDE", "Ångström ÖDE"),
-            ("原神", "原神"),
-            ("原神Ember", "原神Ember"),
+            ("影港", "影港"),
+            ("影港Ember", "影港Ember"),
             ("ПесокБури", "Песок Бури"),
             ("A", "A"),
             ("", ""),
@@ -309,17 +350,19 @@ mod tests {
         }
     }
 
-    fn known(names: &[&str]) -> Vec<KnownGame> {
-        names.iter().map(|n| KnownGame::named(n)).collect()
+    /// Games known from Medal's game list (each its own game).
+    fn listed(names: &[&str]) -> Vec<KnownGame> {
+        names.iter().map(|n| KnownGame::listed(n, None)).collect()
     }
 
-    fn matched(file: &str, games: &[KnownGame]) -> Option<String> {
-        match_known(&file_game(file).unwrap(), games).map(|g| g.name.clone())
+    fn matched(file: &str, games: Vec<KnownGame>) -> Option<String> {
+        let known = Known::new(games);
+        match_known(&file_game(file).unwrap(), &known).map(|g| g.name.clone())
     }
 
     #[test]
     fn squashed_names_match_known_games_ignoring_case_spaces_and_punctuation() {
-        let games = known(&["Ember Run", "Moss: Lantern!", "XYZ Quest", "Été Brûlant", "原神", "Ember"]);
+        let games = listed(&["Ember Run", "Moss: Lantern!", "XYZ Quest", "Été Brûlant", "影港", "Ember"]);
         let table = [
             ("MedalTVEmberRun20261201120000123.mp4", Some("Ember Run")),
             ("MedalTVMossLantern20261201120000123.mp4", Some("Moss: Lantern!")),
@@ -327,67 +370,72 @@ mod tests {
             ("MedalTVxyzquest20261201120000123.mp4", Some("XYZ Quest")),
             ("MedalTVÉtéBrûlant20261201120000123.mp4", Some("Été Brûlant")),
             ("MedalTVÉTÉBRÛLANT20261201120000123.mp4", Some("Été Brûlant")),
-            ("MedalTV原神20261201120000123.mp4", Some("原神")),
+            ("MedalTV影港20261201120000123.mp4", Some("影港")),
             ("MedalTVEmber20261201120000123.mp4", Some("Ember")),
             // A known name is not taken for a longer file name ("Ember" is not "EmberRunner").
             ("MedalTVEmberRunner20261201120000123.mp4", None),
             ("MedalTVQuietValley20261201120000123.mp4", None),
         ];
         for (file, want) in table {
-            assert_eq!(matched(file, &games).as_deref(), want, "{file}");
+            assert_eq!(matched(file, games.clone()).as_deref(), want, "{file}");
         }
     }
 
     #[test]
-    fn names_ending_in_digits_take_the_longest_match() {
-        let games = known(&["Ember Run", "Ember Run 2", "Ember Run 20"]);
-        // The whole timestamp is there: exactly the name before it.
-        assert_eq!(matched("MedalTVEmberRun20261201120000123.mp4", &games).as_deref(), Some("Ember Run"));
-        assert_eq!(matched("MedalTVEmberRun220261201120000123.mp4", &games).as_deref(), Some("Ember Run 2"));
-        // Fewer digits: the removed ones may belong to the name; the longest known name wins.
-        assert_eq!(matched("MedalTVEmberRun2-1796126400-tr-edit.mp4", &games).as_deref(), Some("Ember Run 2"));
-        assert_eq!(matched("MedalTVEmberRun2012.mp4", &games).as_deref(), Some("Ember Run 20"));
-        assert_eq!(matched("MedalTVEmberRun.mp4", &games).as_deref(), Some("Ember Run"));
-        // Only the shorter name known: it is taken.
-        assert_eq!(matched("MedalTVEmberRun2012.mp4", &known(&["Ember Run"])).as_deref(), Some("Ember Run"));
-        // Known names that need more digits than were removed do not match.
-        assert_eq!(matched("MedalTVEmberRun2.mp4", &known(&["Ember Run 20"])), None);
+    fn digits_are_never_given_back_so_a_sequel_is_not_taken_for_its_original() {
+        let both = || listed(&["Ember 4 Run", "Ember 4 Run 2"]);
+        let sequel_only = || listed(&["Ember 4 Run 2"]);
+        // A whole 17-digit timestamp: the digits before it belong to the name.
+        assert_eq!(matched("MedalTVEmber4Run20261201120000123.mp4", both()).as_deref(), Some("Ember 4 Run"));
+        assert_eq!(matched("MedalTVEmber4Run220261201120000123.mp4", both()).as_deref(), Some("Ember 4 Run 2"));
+        // A whole 14-digit timestamp of a trim edit, the same.
+        assert_eq!(matched("MedalTVEmber4Run20261201120000-1796126400-tr-edit.mp4", both()).as_deref(), Some("Ember 4 Run"));
+        assert_eq!(matched("MedalTVEmber4Run220261201120000-1796126400-tr-edit.mp4", both()).as_deref(), Some("Ember 4 Run 2"));
+        // Fewer digits than a timestamp (a 14-digit stamp without the trim suffix): all removed,
+        // none given back, so never the sequel.
+        assert_eq!(matched("MedalTVEmber4Run20261201120000.mp4", both()).as_deref(), Some("Ember 4 Run"));
+        assert_eq!(matched("MedalTVEmber4Run20261201120000.mp4", sequel_only()), None);
+        assert_eq!(matched("MedalTVEmber4Run2.mp4", sequel_only()), None);
+        assert_eq!(matched("MedalTVEmber4Run2-1796126400-tr-edit.mp4", sequel_only()), None);
     }
 
     #[test]
-    fn a_tie_between_different_games_is_no_match_but_one_game_known_twice_is_one() {
-        // Two different games (names unrelated) share the other name: ambiguous, also when a
-        // game folder of that name is known too.
-        let tie = vec![
-            KnownGame { name: "Ember Run: Remastered".into(), alt: Some("Ember Run".into()) },
-            KnownGame { name: "Ember Run Classic".into(), alt: Some("Ember-Run".into()) },
-            KnownGame::named("Ember Run"),
+    fn two_entries_of_medals_list_are_a_tie_but_other_sources_join_a_list_entry() {
+        let file = "MedalTVEmberRun20261201120000123.mp4";
+        // Two list entries, related only by an other name: a tie, no match.
+        let two = vec![KnownGame::listed("Ember Run Remastered", Some("Ember Run")), KnownGame::listed("Ember Run", None)];
+        assert_eq!(matched(file, two), None);
+        // Two list entries of the same squashed name: a tie too.
+        assert_eq!(matched(file, vec![KnownGame::listed("Ember Run", None), KnownGame::listed("Ember-Run", None)]), None);
+        // ... also when a folder of that name is known as well.
+        let mut with_folder = vec![KnownGame::listed("Ember Run Remastered", Some("Ember Run")), KnownGame::listed("Ember Run", None)];
+        with_folder.push(KnownGame::named("Ember Run", Source::Folder));
+        assert_eq!(matched(file, with_folder), None);
+        // One list entry known by its other name as a folder, the library and an installed game:
+        // one game, the list entry (it has both names), wherever it stands.
+        let one = vec![
+            KnownGame::named("Ember Run", Source::Folder),
+            KnownGame::named("EMBER RUN", Source::Library),
+            KnownGame::named("Ember-Run", Source::Installed),
+            KnownGame::listed("Cinder Path", Some("Ember Run")),
         ];
-        assert_eq!(matched("MedalTVEmberRun20261201120000123.mp4", &tie), None);
-        // A game Medal lists under another name, known by its other name as a folder: one
-        // game; the first known (Medal's entry, with both names) is taken.
-        let one = vec![KnownGame { name: "Cinder Path".into(), alt: Some("Ember-Run".into()) }, KnownGame::named("Ember Run")];
-        assert_eq!(matched("MedalTVEmberRun20261201120000123.mp4", &one).as_deref(), Some("Cinder Path"));
-        // A longer match still wins over a tie of shorter ones.
-        let mut longer = tie.clone();
-        longer.push(KnownGame::named("Ember Run 2"));
-        assert_eq!(matched("MedalTVEmberRun212.mp4", &longer).as_deref(), Some("Ember Run 2"));
-        // The same game from several sources, spelled differently: one game.
-        let same = known(&["Ember Run", "EMBER RUN", "Ember-Run", "EmberRun"]);
-        assert_eq!(matched("MedalTVEmberRun20261201120000123.mp4", &same).as_deref(), Some("Ember Run"));
+        assert_eq!(matched(file, one).as_deref(), Some("Cinder Path"));
+        // No list entry: the same game from several sources, the first is taken.
+        let sources = vec![KnownGame::named("Ember Run", Source::Folder), KnownGame::named("Ember-Run", Source::Installed)];
+        assert_eq!(matched(file, sources).as_deref(), Some("Ember Run"));
         // A game's own other name.
-        let alt = vec![KnownGame { name: "ER".into(), alt: Some("Ember Run".into()) }];
-        assert_eq!(matched("MedalTVEmberRun20261201120000123.mp4", &alt).as_deref(), Some("ER"));
+        assert_eq!(matched(file, vec![KnownGame::listed("ER", Some("Ember Run"))]).as_deref(), Some("ER"));
         // Names with nothing to compare are never matched.
-        assert_eq!(match_known(&FileGame { name: "!!".into(), digits: String::new() }, &known(&["", "!!", "--"])), None);
+        let empty = Known::new(listed(&["", "!!", "--"]));
+        assert_eq!(match_known(&FileGame { name: "!!".into() }, &empty), None);
     }
 
     #[test]
     fn the_four_steps_in_order() {
-        let games = known(&["Ember Run"]);
+        let games = Known::new(listed(&["Ember Run"]));
         let file = "MedalTVEmberRun20261201120000123.mp4";
         assert_eq!(resolve(file, "Moss Lantern", &games), Step::Listed, "Medal's list first");
-        assert_eq!(resolve(file, "  ", &games), Step::Known(KnownGame::named("Ember Run")));
+        assert_eq!(resolve(file, "  ", &games), Step::Known(KnownGame::listed("Ember Run", None)));
         assert_eq!(resolve("MedalTVXYZQuest20261201120000123.mp4", "", &games), Step::Split("XYZ Quest".into()));
         assert_eq!(resolve("MedalTVEmberRunner2-1796126400-tr-edit.mp4", "", &games), Step::Split("Ember Runner".into()));
         assert_eq!(resolve("MedalTV20261201120000123.mp4", "", &games), Step::Fallback);
@@ -399,8 +447,14 @@ mod tests {
     fn no_input_makes_it_panic() {
         // Every short string over a mix of ASCII, digits, separators, multi-byte letters and
         // other-script digits, with and without the prefix and a suffix.
-        let pieces = ["", "A", "a", "1", "-", "_", " ", ".", "É", "é", "原", "١", "Ⅻ", "ß", "İ", "\u{301}", "MedalTV", "-1-", "mp4"];
-        let games = known(&["A", "a1", "É", "原", "ß", ""]);
+        let pieces = ["", "A", "a", "1", "-", "_", " ", ".", "É", "é", "影", "١", "Ⅻ", "ß", "İ", "\u{301}", "MedalTV", "-1-", "mp4", "-tr-edit"];
+        let games = Known::new(vec![
+            KnownGame::listed("A", Some("a1")),
+            KnownGame::listed("É", None),
+            KnownGame::named("影", Source::Folder),
+            KnownGame::named("ß", Source::Installed),
+            KnownGame::named("", Source::Library),
+        ]);
         let mut n = 0;
         for a in pieces {
             for b in pieces {

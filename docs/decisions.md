@@ -2718,36 +2718,50 @@ Design: `docs/superpowers/specs/2026-12-14-desktop-trim-screenshot-design.md`, s
 ## Medal import: the Edits folder (2026-12-14)
 
 Design: `docs/superpowers/specs/2026-12-14-desktop-trim-screenshot-design.md`, section 5.
+Review fixes (review of 50d8924) folded in below.
 
 ### How it is built
 
-- **Which files.** The video files directly in `<Medal folder>\Edits` (only when the chosen
-  folder has a `Clips` folder; a chosen `Clips` folder has no `Edits` beside it). MP4s are
+- **Which files.** The video files directly in `<Medal folder>\Edits`. When the chosen folder
+  is a `Clips` folder with `Edits` beside it, its parent is used as Medal's folder (so edits
+  are not left out); a `Clips` folder without `Edits` beside it is used as chosen. MP4s are
   imported like clips (same read-only copy, skip rules, idempotence, mark and hidden
   features); other video containers (`mkv`, `mov`, `webm`, `avi`, `m4v`, `wmv`, `flv`, `ts`,
   `mts`, `m2ts`) are listed as skipped ("Overworld imports MP4 video files only."); other
-  files, hidden files and subfolders are left out. Medal's list is joined to them as to clips
-  (an `Edits` entry in Medal's list is an ordinary clip entry, not a render).
+  files, subfolders and hidden files (leading dot, or Windows' hidden or system attribute)
+  are left out. Medal's own folders (`Edits`, `Screenshots`, `Temp`, `editor`,
+  `Video-Editor`, `.Thumbnails`, `projects`, `Imported`) are never game folders, also when the
+  chosen folder has no `Clips` folder.
+- **Joining Medal's list.** By full path, else by a unique file name **within the same kind**:
+  a file in `Edits` only to an entry whose path is in an `Edits` folder, a clip only to an
+  entry outside one. So an edit named like a cloud-only clip never takes that clip's entry
+  (which would make the clip, once downloaded, count as already imported). An `Edits` entry in
+  Medal's list is an ordinary clip entry, not a render.
 - **Counts.** `ImportPreview.edits` / `new_edits` and `ImportSummary.edits` /
   `imported_edits` count edits inside the clip totals, which still add up on every way an
   import ends (tests cover a full run, a re-run, cancels before, during and after the clips,
-  a filling drive and a crash).
+  a filling drive and a crash, each with edits).
 - **The game, in four steps** (`medal_import::edits`): (1) Medal's list when its entry names
-  a game; (2) the squashed name from the file name compared (lower case, letters and digits
-  only) with Medal's game list (names and other names), the `Clips` folder names, the
-  library's games and the installed games: equal names match; when the timestamp was not
-  whole, names with any of the removed digits given back match too; the longest match wins;
-  entries are one game when their squashed names are equal or one's name is the other's other
-  name (on the owner's PC Medal lists a game under one name and names its folder and files
-  after the other), and the first entry is taken (Medal's list comes first, so the edit gets
-  the same game as that game's clips); different games tied for longest are no match; (3) the
-  squashed name split into words and matched as a Medal game name (installed, library,
-  store search); (4) the "Medal edits" entry (`folder:medal edits`), without artwork.
-- **Trailing digits.** 17 (Medal's `yyyyMMddHHmmssfff`, as its clips are named) are removed
-  when at least 17 are there; with fewer, all are removed. **Addition:** Medal's trim edits
-  are named `MedalTV<Game><yyyyMMddHHmmss>-<unix seconds>-tr-edit.mp4` (seen in Medal's list
-  on the owner's PC; the design's description does not have the suffix): the name ends at
-  the first `-` between two digits and 14 digits are the timestamp there, with the same rule.
+  a game; (2) the squashed name from the file name (lower case, letters and digits only)
+  looked up among the squashed names and other names of Medal's game list, the `Clips`
+  folders, the library's games and the installed games (squashed once per run). Names are
+  compared whole, so every match has the same length. Each entry of Medal's game list is a
+  game of its own: two list entries matching is a tie, which is no match (step 3), also when
+  one's other name is the other's name. Folders, library and installed games carry no identity
+  beyond their name: when exactly one list entry matches they are that game (the list entry
+  is taken, with both names, so an edit gets the same game as that game's clips; on the
+  owner's PC Medal lists a game under one name and names its folder after the other); with no
+  list entry the first match is taken. (3) The squashed name split into words and matched as
+  a Medal game name (installed, library, store search); (4) the "Medal edits" entry
+  (`folder:medal edits`), without artwork. Lookups through `games::choose` are cached per
+  name pair, so a split name equal to a Medal game's name asks the store once.
+- **Trailing digits.** The timestamp's length is known per pattern: 17 for plain names
+  (Medal's `yyyyMMddHHmmssfff`, as its clips are named), 14 for trim edits. A run at least that
+  long loses exactly that many from its end, the rest belongs to the game name; a shorter run
+  is removed whole. Removed digits are never given back (so "X 4 Y" is never taken for
+  "X 4 Y 2"). **Addition:** trim edits are named `MedalTV<Game><yyyyMMddHHmmss>-<unix
+  seconds>-tr-edit.mp4` (seen in Medal's list on the owner's PC; the design's description
+  does not have the suffix); only that suffix at the end of the name is recognised.
 - **Dates and titles.** Medal's list when it has the edit, else the file's modified time (an
   edit's name holds the time of the clip it was cut from), and Overworld's usual name.
 - **No byte slicing.** Names are handled by characters (`str::get`, ASCII-only digit runs);
@@ -2757,11 +2771,13 @@ Design: `docs/superpowers/specs/2026-12-14-desktop-trim-screenshot-design.md`, s
 ### Deferred / known limits
 
 - **The preview's game count** for edits uses Medal's games, its folders and the library, not
-  installed games or the store (those are looked at during the import).
+  installed games or the store (those are looked at during the import); edits only those
+  could place are counted with "Medal edits" as one game.
 - **Splitting follows the stated rules only**, so a name like `Moss3DLantern` splits as
   "Moss3 D Lantern" and will usually not be found in the store; it then goes under
   "Medal edits" unless the game is already known (step 2 needs no splitting).
+- **A shorter digit run is removed whole**, so a plain edit name whose timestamp has fewer
+  than 17 digits loses a game name's own final digits ("X 2" is then looked up as "X").
 - **Not seen on real edits**: the owner's `Edits` folder was empty; the rules were checked
   on the real clip names (same naming) and on Medal's one list entry for an edit (counts in
   the implementer report).
-

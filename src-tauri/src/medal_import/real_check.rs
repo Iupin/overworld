@@ -81,7 +81,7 @@ fn codec(ffmpeg: &Path, file: &Path) -> String {
 }
 
 /// The four steps' share of a set of file names, as `(listed game, file name)`.
-fn steps(names: &[(String, String)], known: &[edits::KnownGame]) -> BTreeMap<&'static str, usize> {
+fn steps(names: &[(String, String)], known: &edits::Known) -> BTreeMap<&'static str, usize> {
     let mut out = BTreeMap::new();
     for (listed, file) in names {
         let step = match edits::resolve(file, listed, known) {
@@ -108,8 +108,9 @@ fn edit_counts(found: &discover::Discovery) {
         *runs.entry(stem.chars().rev().take_while(char::is_ascii_digit).count()).or_insert(0) += 1;
     }
     let installed = crate::detect::watcher::installed_games(&[]);
-    let mut known = found.known_games.clone();
-    known.extend(installed.iter().map(|g| edits::KnownGame::named(&g.name)));
+    let mut all = found.known_games.clone();
+    all.extend(installed.iter().map(|g| edits::KnownGame::named(&g.name, edits::Source::Installed)));
+    let known = edits::Known::new(all);
     let named: Vec<(String, String)> = edit_list.iter().map(|c| (c.game.clone(), c.file_name.clone())).collect();
     println!(
         "edits: {} ({} listed in Medal's list); extensions {exts:?}; trailing digit runs {runs:?}; steps {:?}; known games {}",
@@ -123,8 +124,8 @@ fn edit_counts(found: &discover::Discovery) {
     // the clip's own game.
     let clips: Vec<&Candidate> = found.candidates.iter().filter(|c| !c.edit).collect();
     let as_edits: Vec<(String, String)> = clips.iter().map(|c| (String::new(), c.file_name.clone())).collect();
-    let only_installed: Vec<edits::KnownGame> = installed.iter().map(|g| edits::KnownGame::named(&g.name)).collect();
-    let agree = |known: &[edits::KnownGame]| {
+    let only_installed = edits::Known::new(installed.iter().map(|g| edits::KnownGame::named(&g.name, edits::Source::Installed)).collect());
+    let agree = |known: &edits::Known| {
         clips
             .iter()
             .filter(|c| match edits::resolve(&c.file_name, "", known) {

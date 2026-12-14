@@ -486,7 +486,8 @@ that are only in Medal's cloud. It stays until you close it.
   compared with the games already known (Medal's games, its game folders, your library and
   installed games), then split into words ("EmberRun" → "Ember Run") and looked up like any
   Medal game. An edit whose game cannot be found goes under **Medal edits**, without
-  artwork. Edits in another format than MP4 are listed as skipped.
+  artwork. Edits in another format than MP4 are listed as skipped. If you choose Medal's
+  `Clips` folder itself, the folder around it is used, so its edits are included.
 - Medal's screenshots, editor projects and other Medal folders are not imported.
 
 ### Updates

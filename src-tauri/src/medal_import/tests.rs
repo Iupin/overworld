@@ -716,11 +716,13 @@ fn a_crash_inside_the_import_ends_it_with_a_summary_and_normal_priority() {
     medal.add_clip(ListedClip::local("Ember Run", "MedalTVEmberRun20261201120000000.mp4"));
     medal.add_clip(ListedClip { bytes: b"PANIC".to_vec(), ..ListedClip::local("Ember Run", "MedalTVEmberRun20261201130000000.mp4") });
     medal.add_clip(ListedClip::local("Ember Run", "MedalTVEmberRun20261201140000000.mp4"));
+    medal.write_edit("MedalTVEmberRun20261201150000000.mp4", b"edit");
     medal.write_index();
     dest.recording.set(true);
     let s = dest.import(&medal);
     assert_adds_up(&s);
-    assert_eq!((s.imported, s.failed.len(), s.not_started), (1, 1, 1), "{s:?}");
+    assert_edits_add_up(&s, &["MedalTVEmberRun20261201150000000.mp4"], 0, 1);
+    assert_eq!((s.imported, s.failed.len(), s.not_started, s.edits), (1, 1, 2, 1), "{s:?}");
     assert_eq!(s.failed[0].reason, INTERNAL_REASON);
     assert_eq!(dest.backgrounds.borrow().last(), Some(&false), "priority back to normal");
     assert!(dest.files().iter().all(|f| !f.contains(".tmp")), "{:?}", dest.files());
@@ -1018,4 +1020,32 @@ fn an_edit_of_a_game_medal_lists_under_another_name_joins_that_games_clips() {
     let clips = dest.library.list_clips().unwrap();
     assert!(clips.iter().all(|c| c.game_id == clips[0].game_id), "{clips:?}");
     assert_eq!(*dest.searched.borrow(), ["Cinder Path", "Ember Run"], "one game, looked up once");
+}
+
+#[test]
+fn edits_the_preview_cannot_place_count_as_one_game_like_the_import_makes_them() {
+    let (medal, dest) = (FakeMedal::new(), Dest::new());
+    for name in ["MedalTVAmberCove20261201120000000.mp4", "MedalTVBirchHollow20261201120000000.mp4", "MedalTV20261201120000000.mp4"] {
+        medal.write_edit(name, name.as_bytes());
+    }
+    assert_eq!(dest.preview(&medal).games, 1);
+    let s = dest.import(&medal);
+    assert_eq!(s.imported_edits, 3);
+    assert!(dest.library.list_clips().unwrap().iter().all(|c| c.game_id == "folder:medal edits"));
+}
+
+#[test]
+fn two_entries_of_medals_list_tie_and_a_split_name_is_looked_up_once_with_the_same_medal_name() {
+    // Medal's list has two games that squash alike: an edit of that name is a tie (step 3);
+    // its split name is the name of a listed clip's game: one store lookup serves both.
+    let (medal, dest) = (FakeMedal::new(), Dest::new());
+    medal.add_game("cat-1", "Pale Tide", None);
+    medal.add_game("cat-2", "Pale-Tide", None);
+    medal.add_clip(ListedClip::local("Pale Tide", "MedalTVPaleTide20261201120000000.mp4"));
+    medal.write_index();
+    medal.write_edit("MedalTVPaleTide20261201130000000.mp4", b"edit");
+    let s = dest.import_with(&medal, &[], &[("Pale Tide", 55)], None).unwrap();
+    assert_eq!((s.imported, s.imported_edits), (2, 1), "{s:?}");
+    assert_eq!(*dest.searched.borrow(), ["Pale Tide"]);
+    assert!(dest.library.list_clips().unwrap().iter().all(|c| c.game_id == "steam:55"));
 }
