@@ -61,10 +61,6 @@ $KnownNoLicenceFile = @{
             @{ Name = 'LICENSE-MIT'; Url = 'https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT' },
             @{ Name = 'LICENSE-APACHE'; Url = 'https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-APACHE' })
     }
-    'zune-inflate' = @{
-        Note = 'The crate declares MIT OR Apache-2.0 OR Zlib; Overworld uses it under Zlib, whose text is in its repository (etemesi254/zune-image, commit 69502ce).'
-        Files = @(@{ Name = 'LICENSE-ZLIB'; Url = 'https://raw.githubusercontent.com/etemesi254/zune-image/69502ce83fdfecdd0beefd677e2abb3781b29d98/LICENSE-ZLIB' })
-    }
     'selectors' = @{
         Note = 'The crate declares MPL-2.0 and states it in each source file''s header; it ships no licence file. The standard MPL-2.0 text is reproduced (the copy shipped by cssparser).'
         Files = @(@{ Name = 'LICENSE (MPL-2.0)'; FromCrate = 'cssparser'; File = 'LICENSE' })

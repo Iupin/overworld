@@ -29,7 +29,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 rusqlite = { version = "0.44", features = ["bundled"] }
 sysinfo = "0.40"
 wasapi = "0.28"
-image = "0.25"
+# Only the formats the theme code reads (Steam's JPEG artwork and PNG logos); the default
+# features would also compile in an AVIF/AV1 encoder (rav1e) and other unused codecs.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 chrono = "0.4"
 semver = "1"

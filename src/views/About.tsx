@@ -1,4 +1,5 @@
-// About view: app and ffmpeg versions, ffmpeg licence and source, privacy note. Also shown
+// About view: app and ffmpeg versions, Overworld's licence, third-party notices, ffmpeg
+// licence and source, privacy note. Also shown
 // as the last section of Settings (`embedded`: no page title of its own).
 
 import { useEffect, useState } from "react";
@@ -15,6 +16,7 @@ export default function About({ embedded = false }: { embedded?: boolean }) {
   const [error, setError] = useState<string | null>(null);
   const [notes, setNotes] = useState<ReleaseNotes | null>(null);
   const [notesState, setNotesState] = useState<"idle" | "loading" | string>("idle");
+  const [showNotices, setShowNotices] = useState(false);
 
   const showWhatsNew = () => {
     setNotesState("loading");
@@ -104,6 +106,30 @@ export default function About({ embedded = false }: { embedded?: boolean }) {
               its own licence, below.
             </p>
             <pre className="ow-license">{info.appLicense}</pre>
+          </section>
+          <section className="ow-section" aria-labelledby="about-notices">
+            <h2 className="ow-section-title" id="about-notices">
+              Third-party notices
+            </h2>
+            <p className="ow-muted">
+              The licences of the open-source Rust crates and npm packages compiled into Overworld. The installer
+              also puts them in THIRD-PARTY-NOTICES.txt in its resources folder.
+            </p>
+            <button
+              type="button"
+              className="ow-button"
+              aria-expanded={showNotices}
+              aria-controls="about-notices-text"
+              onClick={() => setShowNotices((s) => !s)}
+            >
+              {showNotices ? "Hide notices" : "Show notices"}
+            </button>
+            {/* Rendered only when asked for: the text is several hundred kilobytes. */}
+            {showNotices && (
+              <pre className="ow-license" id="about-notices-text">
+                {info.thirdPartyNotices}
+              </pre>
+            )}
           </section>
           <section className="ow-section" aria-labelledby="about-license">
             <h2 className="ow-section-title" id="about-license">

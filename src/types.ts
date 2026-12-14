@@ -176,6 +176,8 @@ export interface About {
   ffmpegSourceUrl: string;
   /** Overworld's own licence text (MIT). */
   appLicense: string;
+  /** Licence notices of the third-party crates and npm packages compiled into the app. */
+  thirdPartyNotices: string;
   /** True when the modes are Monitor / System. */
   legacyCapture: boolean;
 }

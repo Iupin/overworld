@@ -18,6 +18,7 @@ const info: AboutInfo = {
   ffmpegLicense: "GNU LESSER GENERAL PUBLIC LICENSE\nVersion 2.1, February 1999",
   ffmpegSourceUrl: "https://ffmpeg.org/releases/ffmpeg-9.0.1.tar.xz",
   appLicense: "MIT License\n\nCopyright (c) 2026 Iupin",
+  thirdPartyNotices: "Third-party notices for Overworld\n\nnnnoiseless 0.5.2 (Rust crate): BSD-3-Clause",
   legacyCapture: false,
 };
 
@@ -38,6 +39,19 @@ describe("About", () => {
     const section = await screen.findByRole("region", { name: "Overworld licence" });
     expect(section).toHaveTextContent("MIT License");
     expect(section).toHaveTextContent("Copyright (c) 2026 Iupin");
+  });
+
+  it("shows the third-party notices on demand", async () => {
+    const user = userEvent.setup();
+    render(<About />);
+    const section = await screen.findByRole("region", { name: "Third-party notices" });
+    expect(section).not.toHaveTextContent("nnnoiseless 0.5.2");
+    const toggle = screen.getByRole("button", { name: "Show notices" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await user.click(toggle);
+    expect(section).toHaveTextContent("nnnoiseless 0.5.2 (Rust crate): BSD-3-Clause");
+    await user.click(screen.getByRole("button", { name: "Hide notices" }));
+    expect(section).not.toHaveTextContent("nnnoiseless 0.5.2");
   });
 
   it("renders the ffmpeg licence and the source link", async () => {

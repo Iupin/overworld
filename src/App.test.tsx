@@ -174,6 +174,7 @@ describe("App", () => {
       ffmpegVersion: "9.0.1",
       ffmpegLicense: "LGPL v2.1",
       appLicense: "MIT License",
+      thirdPartyNotices: "Third-party notices for Overworld",
       ffmpegSourceUrl: "https://ffmpeg.org/",
       legacyCapture: false,
     });
