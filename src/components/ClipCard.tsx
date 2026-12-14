@@ -3,7 +3,7 @@
 // Right-click, the Menu key, Shift+F10 or the "More" button open a menu with the same
 // actions; Delete on the focused card asks to delete it.
 
-import { thumbnailUrl } from "../lib/thumbnail";
+import { thumbnailUrl } from "../lib/clipUrls";
 import {
   useCallback,
   useRef,
@@ -53,7 +53,7 @@ export default function ClipCard({ clip, allTags, onOpen, onEdit, onChanged, onD
   const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null);
   const [thumbFailed, setThumbFailed] = useState(false);
   const card = useRef<HTMLElement>(null);
-  const preview = useHoverPreview(clip.path, clip.durationMs);
+  const preview = useHoverPreview(clip);
 
   async function run<T>(action: () => Promise<T>): Promise<T | undefined> {
     setError(null);

@@ -293,7 +293,7 @@ function Workspace({
       </Header>
       <div className="ow-editor-body">
         <div ref={stageRef} className="ow-editor-stage">
-          <EditorPreview media={media} />
+          <EditorPreview media={media} clip={clip} />
           <Transport />
           <PreviewZoomEditor stage={stageRef} />
         </div>

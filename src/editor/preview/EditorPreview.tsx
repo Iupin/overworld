@@ -6,17 +6,27 @@
 
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { clipVideoUrl } from "../../lib/clipUrls";
 import { isDocumentHidden, onVisibilityChange } from "../../lib/visibility";
+import type { Clip } from "../../types";
 import { selectProject, selectSourceReleased, type EditorClipInfo } from "../model/store";
 import { useEditorState, useEditorStore } from "../model/useEditor";
 import { createAudioGraph } from "./audioGraph";
 import { animationFrameScheduler, PreviewEngine } from "./engine";
 
-export default function EditorPreview({ media }: { media: EditorClipInfo }) {
+export interface EditorPreviewProps {
+  media: EditorClipInfo;
+  /** The clip file's facts from the library: they version the video's URL (clipUrls.ts), so a
+   *  file replaced at the same path is never served from the webview's cache. */
+  clip: Pick<Clip, "sizeBytes" | "durationMs">;
+}
+
+export default function EditorPreview({ media, clip }: EditorPreviewProps) {
   const store = useEditorStore();
   const videoRef = useRef<HTMLVideoElement>(null);
   const [failed, setFailed] = useState(false);
   const released = useEditorState(selectSourceReleased);
+  const videoSrc = clipVideoUrl({ path: media.videoPath, sizeBytes: clip.sizeBytes, durationMs: clip.durationMs });
   const ratio = media.width > 0 && media.height > 0 ? media.width / media.height : 16 / 9;
 
   useEffect(() => {
@@ -25,8 +35,7 @@ export default function EditorPreview({ media }: { media: EditorClipInfo }) {
     video.muted = true;
     // The cleanup below drops the src, and React won't set an unchanged prop again: after
     // StrictMode's development unmount/remount (or any re-run of this effect) put it back here.
-    const src = convertFileSrc(media.videoPath);
-    if (!store.getState().sourceReleased && video.getAttribute("src") !== src) video.src = src;
+    if (!store.getState().sourceReleased && video.getAttribute("src") !== videoSrc) video.src = videoSrc;
 
     // Created here, not rendered: an element can feed only one Web Audio source ever, and a
     // remount (or React's development double run) needs fresh ones.
@@ -117,14 +126,14 @@ export default function EditorPreview({ media }: { media: EditorClipInfo }) {
       video.load();
       store.dispatch({ type: "setPlaying", playing: false });
     };
-  }, [store, media]);
+  }, [store, media, videoSrc]);
 
   return (
     <div className="ow-editor-frame" style={{ "--ratio": ratio } as CSSProperties} data-testid="editor-frame">
       <video
         ref={videoRef}
         className="ow-editor-video"
-        src={released ? undefined : convertFileSrc(media.videoPath)}
+        src={released ? undefined : videoSrc}
         preload="auto"
         playsInline
         muted

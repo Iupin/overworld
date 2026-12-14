@@ -5,9 +5,10 @@
 // at a time, and nothing starts when the window is hidden or reduced motion is asked for.
 // If the video fails, the thumbnail stays.
 
-import { convertFileSrc } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useRef, useState, type PointerEvent, type ReactNode } from "react";
+import { clipVideoUrl } from "../lib/clipUrls";
 import { claimPreview, PREVIEW_DELAY_MS } from "../lib/preview";
+import type { Clip } from "../types";
 import { isDocumentHidden, onVisibilityChange, prefersReducedMotion } from "../lib/visibility";
 
 type Mode = "scrub" | "play";
@@ -32,7 +33,8 @@ const fraction = (e: PointerEvent<HTMLElement>) => {
   return box.width > 0 ? Math.min(1, Math.max(0, (e.clientX - box.left) / box.width)) : 0;
 };
 
-export function useHoverPreview(path: string, durationMs: number): HoverPreview {
+export function useHoverPreview(clip: Pick<Clip, "path" | "sizeBytes" | "durationMs">): HoverPreview {
+  const { durationMs } = clip;
   const [active, setActive] = useState(false);
   const [mode, setMode] = useState<Mode>("scrub");
   const [ready, setReady] = useState(false);
@@ -126,7 +128,7 @@ export function useHoverPreview(path: string, durationMs: number): HoverPreview 
     <video
       ref={videoRef}
       className={ready ? "is-ready" : undefined}
-      src={convertFileSrc(path)}
+      src={clipVideoUrl(clip)}
       muted
       playsInline
       preload="auto"

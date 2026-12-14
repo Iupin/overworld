@@ -7,7 +7,6 @@
 // from the clip's aspect ratio, and the last frame is held over it until the new file has
 // loaded at the old position.
 
-import { convertFileSrc } from "@tauri-apps/api/core";
 import {
   useEffect,
   useRef,
@@ -19,7 +18,7 @@ import {
 } from "react";
 import { deleteClip, revealClip, setClipMix } from "../api";
 import { errorMessage } from "../lib/errors";
-import { thumbnailUrl } from "../lib/thumbnail";
+import { clipVideoUrl, thumbnailUrl } from "../lib/clipUrls";
 import { formatDuration } from "../lib/filter";
 import type { Clip } from "../types";
 import { ScissorsIcon } from "../editor/icons";
@@ -62,6 +61,8 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
   const videoRef = useRef<HTMLVideoElement>(null);
   const holdRef = useRef<HTMLCanvasElement>(null);
   // Bumped after each remix: the file on disk was rewritten, so the source must not be cached.
+  // It follows the clip file's own version in the URL (see clipUrls.ts), which tells a
+  // replaced or remixed file apart across Player openings too.
   const [version, setVersion] = useState(0);
   // While the mix is rebuilt the video lets go of the file. Where to pick up again once the
   // source is back.
@@ -273,7 +274,7 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
             <video
               ref={videoRef}
               className="ow-player-video"
-              src={released ? undefined : `${convertFileSrc(clip.path)}?v=${version}`}
+              src={released ? undefined : clipVideoUrl(clip, version)}
               poster={thumbnailUrl(clip) ?? undefined}
               controls
               autoPlay

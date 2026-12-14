@@ -293,9 +293,12 @@ impl Library {
 
         // The remix runs ffmpeg, so the lock is not held meanwhile.
         remix(&clip.path, &labels, tracks)?;
+        // The rewritten file's size (the UI versions the clip's media URLs with it).
+        let size = fs::metadata(&clip.path).map_or(clip.size_bytes, |m| i64::try_from(m.len()).unwrap_or(i64::MAX));
 
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        tx.execute("UPDATE clips SET size_bytes = ?1 WHERE id = ?2", params![size, id])?;
         for track in &clip.tracks {
             tx.execute(
                 "UPDATE clip_tracks SET in_mix = ?1 WHERE clip_id = ?2 AND idx = ?3",
@@ -909,6 +912,21 @@ pub(super) mod tests {
         let mut c = new_clip(dir, "a", 1);
         c.tracks = vec![track(1, "Game"), track(2, "Microphone")];
         lib.add_clip(c).unwrap()
+    }
+
+    #[test]
+    fn set_mix_records_the_rewritten_files_size() {
+        // The UI versions the clip's media URLs with its size and length: a remixed file
+        // must not keep the size of the bytes it replaced.
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let added = clip_with_two_tracks(&lib, dir.path());
+        assert_eq!(added.size_bytes, 5);
+        let clip = lib
+            .set_mix(added.id, &[1], |path, _, _| Ok(fs::write(path, b"remixed video")?))
+            .unwrap();
+        assert_eq!(clip.size_bytes, 13);
+        assert_eq!(lib.get(added.id).unwrap().size_bytes, 13);
     }
 
     #[test]

@@ -176,12 +176,12 @@ describe("Player", () => {
     const user = userEvent.setup();
     render(<Harness />);
     const before = video().getAttribute("src");
-    expect(before).toMatch(/\?v=0$/);
+    expect(before).toMatch(/\?v=1000-30000-0$/);
     video().currentTime = 12.5;
     setPaused(false);
 
     await user.click(screen.getByRole("checkbox", { name: "Microphone" }));
-    await vi.waitFor(() => expect(video().getAttribute("src")).toMatch(/\?v=1$/));
+    await vi.waitFor(() => expect(video().getAttribute("src")).toMatch(/\?v=1000-30000-1$/));
 
     video().currentTime = 0;
     fireEvent.loadedMetadata(video());
@@ -200,18 +200,29 @@ describe("Player", () => {
     const seen = [video().getAttribute("src")];
 
     await user.click(screen.getByRole("checkbox", { name: "Microphone" }));
-    await vi.waitFor(() => expect(video().getAttribute("src")).toMatch(/\?v=1$/));
+    await vi.waitFor(() => expect(video().getAttribute("src")).toMatch(/\?v=1000-30000-1$/));
     seen.push(video().getAttribute("src"));
     await vi.waitFor(() => expect(screen.getByRole("checkbox", { name: "Microphone" })).toBeEnabled());
 
     await user.click(screen.getByRole("checkbox", { name: "Microphone" }));
-    await vi.waitFor(() => expect(video().getAttribute("src")).toMatch(/\?v=2$/));
+    await vi.waitFor(() => expect(video().getAttribute("src")).toMatch(/\?v=1000-30000-2$/));
     seen.push(video().getAttribute("src"));
 
     expect(new Set(seen).size).toBe(3);
     for (const src of seen) expect(src?.split("?")[0]).toBe(videoSrc);
     expect(setClipMix).toHaveBeenNthCalledWith(1, 7, [1]);
     expect(setClipMix).toHaveBeenNthCalledWith(2, 7, [1, 2]);
+  });
+
+  it("never asks for an old file's URL once the clip's file was replaced", async () => {
+    // A replacing export (or a remix) leaves new bytes at the same path; a freshly opened
+    // Player starts its counter at 0 again, so the clip's own version must differ.
+    const first = render(<Player clip={clip} onClose={() => {}} onChanged={() => {}} />);
+    const old = video().getAttribute("src");
+    first.unmount();
+    render(<Player clip={{ ...clip, sizeBytes: 640, durationMs: 12_000 }} onClose={() => {}} onChanged={() => {}} />);
+    expect(video().getAttribute("src")).toBe(`${videoSrc}?v=640-12000-0`);
+    expect(video().getAttribute("src")).not.toBe(old);
   });
 
   it("restores the same source and position when the mix change fails", async () => {
@@ -243,7 +254,7 @@ describe("Player", () => {
     setPaused(true);
 
     await user.click(screen.getByRole("checkbox", { name: "Microphone" }));
-    await vi.waitFor(() => expect(video().getAttribute("src")).toMatch(/\?v=1$/));
+    await vi.waitFor(() => expect(video().getAttribute("src")).toMatch(/\?v=1000-30000-1$/));
     pause.mockClear();
     fireEvent.loadedMetadata(video());
     expect(pause).toHaveBeenCalled();

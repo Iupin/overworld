@@ -25,6 +25,9 @@ const media: EditorMedia = {
   project: null,
 };
 
+/** The clip's file facts (the library's), which version the video's URL. */
+const version = { sizeBytes: 1000, durationMs: 10_000 };
+
 const video = () => document.querySelector("video") as HTMLVideoElement;
 
 describe("EditorPreview", () => {
@@ -44,7 +47,7 @@ describe("EditorPreview", () => {
     const store = createEditorStore(media, createProject(media));
     const view = render(
       <EditorProvider store={store}>
-        <EditorPreview media={media} />
+        <EditorPreview media={media} clip={version} />
       </EditorProvider>,
     );
     return { store, view };
@@ -62,6 +65,25 @@ describe("EditorPreview", () => {
     expect(video().getAttribute("src")).toContain("asset.localhost");
   });
 
+  it("loads the video under a URL versioned by the clip file's size and length", () => {
+    // A replacing export puts the edit at the original's path; reopening the editor on it
+    // must not get the old video from the webview's cache.
+    const { view } = mount();
+    const base = `http://asset.localhost/${encodeURIComponent(media.videoPath)}`;
+    expect(video().getAttribute("src")).toBe(`${base}?v=1000-10000`);
+    view.unmount();
+    const store = createEditorStore(media, createProject(media));
+    render(
+      <EditorProvider store={store}>
+        <EditorPreview media={media} clip={{ sizeBytes: 640, durationMs: 4_000 }} />
+      </EditorProvider>,
+    );
+    expect(video().getAttribute("src")).toBe(`${base}?v=640-4000`);
+    act(() => releasePreviewSource(store));
+    act(() => restorePreviewSource(store));
+    expect(video().getAttribute("src")).toBe(`${base}?v=640-4000`);
+  });
+
   it("releases the video when it unmounts", () => {
     const { view } = mount();
     const v = video();
@@ -76,7 +98,7 @@ describe("EditorPreview", () => {
     const view = render(
       <StrictMode>
         <EditorProvider store={store}>
-          <EditorPreview media={media} />
+          <EditorPreview media={media} clip={version} />
         </EditorProvider>
       </StrictMode>,
     );
@@ -92,7 +114,7 @@ describe("EditorPreview", () => {
     render(
       <StrictMode>
         <EditorProvider store={store}>
-          <EditorPreview media={media} />
+          <EditorPreview media={media} clip={version} />
         </EditorProvider>
       </StrictMode>,
     );

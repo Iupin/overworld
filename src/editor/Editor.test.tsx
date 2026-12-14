@@ -79,7 +79,8 @@ describe("Editor", () => {
     expect(screen.getByText("/ 0:30.00")).toBeInTheDocument();
     const video = screen.getByTestId("editor-frame").querySelector("video") as HTMLVideoElement;
     expect(video.muted).toBe(true);
-    expect(video.getAttribute("src")).toBe(`http://asset.localhost/${encodeURIComponent(clip.path)}`);
+    // versioned by the clip file's size and length (a replaced file is never served from the cache)
+    expect(video.getAttribute("src")).toBe(`http://asset.localhost/${encodeURIComponent(clip.path)}?v=${clip.sizeBytes}-${clip.durationMs}`);
   });
 
   it("shows the error with a retry when the clip cannot be opened", async () => {

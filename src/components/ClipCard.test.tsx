@@ -76,13 +76,30 @@ describe("ClipCard hover preview", () => {
     const video = previewIn("Boss run");
     expect(video).not.toBeNull();
     expect(video?.muted).toBe(true);
-    expect(video?.getAttribute("src")).toBe(`http://asset.localhost/${encodeURIComponent("D:\\Clips\\Game\\Boss run.mp4")}`);
+    expect(video?.getAttribute("src")).toBe(`http://asset.localhost/${encodeURIComponent("D:\\Clips\\Game\\Boss run.mp4")}?v=1000-30000`);
     // The thumbnail stays underneath until the video has a frame.
     expect(within(thumb("Boss run")).getByRole("presentation", { hidden: true })).toBeInTheDocument();
 
     fireEvent.pointerLeave(thumb("Boss run"));
     expect(previewIn("Boss run")).toBeNull();
     expect(video?.hasAttribute("src")).toBe(false);
+  });
+
+  it("previews a replaced file under a new URL (the same path, new bytes)", () => {
+    // A replacing export puts the edit at the original's path: the webview must not reuse
+    // the media it cached for the old file.
+    const before = clip(1, "Boss run");
+    const view = renderCards(before);
+    hover("Boss run");
+    const old = previewIn("Boss run")?.getAttribute("src");
+    fireEvent.pointerLeave(thumb("Boss run"));
+    view.rerender(
+      <ClipCard clip={{ ...before, sizeBytes: 640, durationMs: 12_000 }} allTags={[]} onOpen={() => {}} onChanged={() => {}} onDeleted={() => {}} />,
+    );
+    hover("Boss run");
+    const now = previewIn("Boss run")?.getAttribute("src");
+    expect(now).toMatch(/\?v=640-12000$/);
+    expect(now).not.toBe(old);
   });
 
   it("does not start when the pointer leaves before the delay", () => {
