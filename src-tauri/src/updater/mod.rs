@@ -761,7 +761,7 @@ mod tests {
                 std::fs::write(dir.path().join("cargo-out.txt"), stdout).unwrap();
                 let fake = dir.path().join("fake-cargo.cmd");
                 std::fs::write(&fake, format!("@echo off\r\ntype \"%~dp0cargo-out.txt\"\r\nexit /b {code}\r\n")).unwrap();
-                command.arg("-Cargo").arg(&fake);
+                command.arg("-CargoExe").arg(&fake);
             }
         }
         let output = command.output().unwrap();

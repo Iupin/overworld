@@ -47,7 +47,7 @@
 .PARAMETER NoSignatureCheck
   Skip step 5 (for the script's own unit tests, whose signatures are fake). Never for a
   release: the release checklist requires the signature check.
-.PARAMETER Cargo
+.PARAMETER CargoExe
   The cargo executable step 5 runs. Default: cargo (a stand-in only for the script's own
   unit tests). Step 5 passes only if exactly the test release_files_verify_with_our_public_key
   ran and passed.
@@ -64,7 +64,8 @@ param(
     [string]$Repository = 'Iupin/overworld',
     [switch]$NoSourceChecks,
     [switch]$NoSignatureCheck,
-    [string]$Cargo = 'cargo'
+    # Not `$Cargo: PowerShell names ignore case, and step 1 reads Cargo.toml into `$cargo.
+    [string]$CargoExe = 'cargo'
 )
 $SignatureTest = 'updater::tests::release_files_verify_with_our_public_key'
 
@@ -178,7 +179,7 @@ try {
     # cargo prints its build progress on stderr (which must not stop the script); only the
     # test output (stdout) is parsed.
     $ErrorActionPreference = 'Continue'
-    $testOutput = & $Cargo test --manifest-path (Join-Path $repoRoot 'src-tauri\Cargo.toml') --lib `
+    $testOutput = & $CargoExe test --manifest-path (Join-Path $repoRoot 'src-tauri\Cargo.toml') --lib `
         $SignatureTest -- --ignored --exact $SignatureTest 2>$cargoLog
     $exitCode = $LASTEXITCODE
 } finally {
