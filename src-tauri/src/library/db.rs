@@ -64,6 +64,17 @@ pub struct NewClip {
     pub tracks: Vec<ClipTrack>,
 }
 
+/// The new file of a clip whose file was replaced (see [`Library::replace_clip_file`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplacedFile {
+    pub path: PathBuf,
+    pub name: String,
+    pub duration_ms: i64,
+    pub size_bytes: i64,
+    pub thumbnail_path: Option<PathBuf>,
+    pub tracks: Vec<ClipTrack>,
+}
+
 /// The saved clips, their tags and audio tracks.
 pub struct Library {
     conn: Mutex<Connection>,
@@ -101,6 +112,55 @@ impl Library {
         let tx = conn.transaction()?;
         let id = insert_clip(&tx, &c)?;
         tx.commit()?;
+        get_clip(&conn, id)
+    }
+
+    /// Adds a clip and gives it `tags` (normalised and de-duplicated, as [`Library::set_tags`]
+    /// does) in one transaction: nothing is added if either part fails. For an edited clip
+    /// that inherits its source's tags.
+    pub fn add_clip_with_tags(&self, c: NewClip, tags: &[String]) -> Result<Clip> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let id = insert_clip(&tx, &c)?;
+        insert_tags(&tx, id, tags)?;
+        tx.commit()?;
+        get_clip(&conn, id)
+    }
+
+    /// Points the clip at a new file that replaced its old one (an edit exported over it):
+    /// path, name, duration, size, thumbnail and tracks change; id, game, creation time and
+    /// tags stay. The old thumbnail is deleted once the change has committed, unless it is
+    /// the new one.
+    pub fn replace_clip_file(&self, id: i64, file: ReplacedFile) -> Result<Clip> {
+        let mut conn = self.conn();
+        let old = get_clip(&conn, id)?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE clips SET path = ?1, name = ?2, duration_ms = ?3, size_bytes = ?4, \
+             thumbnail_path = ?5 WHERE id = ?6",
+            params![
+                path_text(&file.path),
+                file.name,
+                file.duration_ms,
+                file.size_bytes,
+                file.thumbnail_path.as_deref().map(path_text),
+                id
+            ],
+        )?;
+        tx.execute("DELETE FROM clip_tracks WHERE clip_id = ?1", [id])?;
+        for track in &file.tracks {
+            tx.execute(
+                "INSERT INTO clip_tracks (clip_id, idx, label, in_mix) VALUES (?1, ?2, ?3, ?4)",
+                params![id, track.index, track.label, track.in_mix],
+            )?;
+        }
+        tx.commit()?;
+        if let Some(thumbnail) = old.thumbnail_path {
+            if Some(&thumbnail) != file.thumbnail_path.as_ref() {
+                // Only litter if it stays.
+                let _ = fs::remove_file(thumbnail);
+            }
+        }
         get_clip(&conn, id)
     }
 
@@ -200,24 +260,11 @@ impl Library {
 
     /// Replaces the clip's tags with the normalized, de-duplicated `tags`.
     pub fn set_tags(&self, id: i64, tags: &[String]) -> Result<Clip> {
-        let mut names: Vec<String> = tags.iter().filter_map(|t| normalize_tag(t)).collect();
-        names.sort();
-        names.dedup();
-
         let mut conn = self.conn();
         get_clip(&conn, id)?;
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM clip_tags WHERE clip_id = ?1", [id])?;
-        for name in &names {
-            tx.execute(
-                "INSERT INTO tags (name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
-                [name],
-            )?;
-            tx.execute(
-                "INSERT INTO clip_tags (clip_id, tag_id) SELECT ?1, id FROM tags WHERE name = ?2",
-                params![id, name],
-            )?;
-        }
+        insert_tags(&tx, id, tags)?;
         delete_unused_tags(&tx)?;
         tx.commit()?;
         get_clip(&conn, id)
@@ -432,6 +479,24 @@ pub(super) fn insert_clip(conn: &Connection, c: &NewClip) -> Result<i64> {
         )?;
     }
     Ok(id)
+}
+
+/// Gives clip `id` the normalized, de-duplicated `tags` (in addition to any it has).
+fn insert_tags(conn: &Connection, id: i64, tags: &[String]) -> Result<()> {
+    let mut names: Vec<String> = tags.iter().filter_map(|t| normalize_tag(t)).collect();
+    names.sort();
+    names.dedup();
+    for name in &names {
+        conn.execute(
+            "INSERT INTO tags (name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
+            [name],
+        )?;
+        conn.execute(
+            "INSERT INTO clip_tags (clip_id, tag_id) SELECT ?1, id FROM tags WHERE name = ?2",
+            params![id, name],
+        )?;
+    }
+    Ok(())
 }
 
 pub(super) fn delete_unused_tags(conn: &Connection) -> Result<()> {
@@ -869,6 +934,97 @@ pub(super) mod tests {
         let added = clip_with_two_tracks(&lib, dir.path());
         let clip = lib.set_mix(added.id, &[], |_, _, _| Ok(())).unwrap();
         assert!(clip.tracks.iter().all(|t| !t.in_mix));
+    }
+
+    #[test]
+    fn add_clip_with_tags_stores_both_in_one_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let mut c = new_clip(dir.path(), "edit", 5);
+        c.tracks = vec![track(1, "Game")];
+        let clip = lib
+            .add_clip_with_tags(c, &tags(&["Boss", "funny", "boss"]))
+            .unwrap();
+        assert_eq!(clip.tags, ["boss", "funny"]);
+        assert_eq!(clip.tracks, vec![track(1, "Game")]);
+        assert_eq!(lib.get(clip.id).unwrap(), clip);
+        assert_eq!(lib.list_tags().unwrap(), ["boss", "funny"]);
+    }
+
+    #[test]
+    fn add_clip_with_tags_adds_nothing_when_the_path_is_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let first = lib.add_clip(new_clip(dir.path(), "a", 1)).unwrap();
+        let again = new_clip(dir.path(), "a", 2);
+        assert!(lib.add_clip_with_tags(again, &tags(&["x"])).is_err());
+        assert_eq!(lib.list_clips().unwrap(), vec![first]);
+        assert!(lib.list_tags().unwrap().is_empty());
+    }
+
+    #[test]
+    fn replace_file_keeps_id_tags_and_created_at_and_swaps_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let old_thumb = dir.path().join("old.jpg");
+        fs::write(&old_thumb, b"jpg").unwrap();
+        let mut c = new_clip(dir.path(), "a", 7);
+        c.thumbnail_path = Some(old_thumb.clone());
+        c.tracks = vec![track(1, "Game"), track(2, "Microphone")];
+        let added = lib.add_clip(c).unwrap();
+        lib.set_tags(added.id, &tags(&["boss"])).unwrap();
+
+        let new_thumb = dir.path().join("new.jpg");
+        fs::write(&new_thumb, b"jpg").unwrap();
+        let new_path = dir.path().join("Hades").join("Edited.mp4");
+        let clip = lib
+            .replace_clip_file(
+                added.id,
+                ReplacedFile {
+                    path: new_path.clone(),
+                    name: "Edited".into(),
+                    duration_ms: 12_345,
+                    size_bytes: 99,
+                    thumbnail_path: Some(new_thumb.clone()),
+                    tracks: vec![ClipTrack {
+                        index: 1,
+                        label: "Microphone".into(),
+                        in_mix: true,
+                    }],
+                },
+            )
+            .unwrap();
+        assert_eq!(clip.id, added.id);
+        assert_eq!(clip.path, new_path);
+        assert_eq!(clip.name, "Edited");
+        assert_eq!(clip.created_at, 7);
+        assert_eq!(clip.game_id, added.game_id);
+        assert_eq!(clip.duration_ms, 12_345);
+        assert_eq!(clip.size_bytes, 99);
+        assert_eq!(clip.thumbnail_path, Some(new_thumb.clone()));
+        assert_eq!(clip.tags, ["boss"]);
+        assert_eq!(clip.tracks.len(), 1);
+        assert_eq!(clip.tracks[0].label, "Microphone");
+        assert_eq!(lib.get(added.id).unwrap(), clip);
+        assert!(!old_thumb.exists(), "the old thumbnail is removed");
+        assert!(new_thumb.exists());
+    }
+
+    #[test]
+    fn replace_file_of_an_unknown_clip_is_invalid_input() {
+        let lib = Library::open_in_memory().unwrap();
+        let result = lib.replace_clip_file(
+            9,
+            ReplacedFile {
+                path: PathBuf::from(r"C:\x.mp4"),
+                name: "x".into(),
+                duration_ms: 1,
+                size_bytes: 1,
+                thumbnail_path: None,
+                tracks: vec![],
+            },
+        );
+        assert!(matches!(result, Err(AppError::InvalidInput(_))));
     }
 
     #[test]

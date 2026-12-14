@@ -80,9 +80,10 @@ pub fn clip_file_stem(game_name: &str, local: chrono::NaiveDateTime) -> String {
     )
 }
 
-/// Kinds of temporary file the recorder writes (`recorder/save.rs`): a clip being joined in
-/// the game's folder, and a re-mixed clip beside the original.
-pub const RECORDER_TEMP_KINDS: [&str; 2] = ["clip", "remix"];
+/// Kinds of temporary file the app writes beside clips: a clip being joined in the game's
+/// folder and a re-mixed clip beside the original (`recorder/save.rs`), and an edited clip
+/// being exported beside its source (`editor/export.rs`).
+pub const RECORDER_TEMP_KINDS: [&str; 3] = ["clip", "remix", "edit"];
 
 /// The recorder's temporary file name: `.overworld-<kind>-<pid>-<n>.tmp.mp4`.
 pub fn recorder_temp_name(kind: &str, pid: u32, n: u64) -> String {
@@ -146,6 +147,7 @@ mod tests {
         for name in [
             ".overworld-clip-12-3.tmp.mp4",
             ".overworld-remix-4242-0.tmp.mp4",
+            ".overworld-edit-77-2.tmp.mp4",
             ".Overworld-Clip-1-1.TMP.MP4",
         ] {
             assert!(is_recorder_temp(&dir.join(name)), "{name}");
@@ -175,14 +177,15 @@ mod tests {
         };
         let stale_clip = write(game.join(recorder_temp_name("clip", 111, 0)));
         let stale_remix = write(game.join(recorder_temp_name("remix", 222, 5)));
+        let stale_edit = write(game.join(recorder_temp_name("edit", 333, 7)));
         let own = write(game.join(recorder_temp_name("clip", 999, 1)));
         let clip = write(game.join("Hades 2026-12-13 10-00-00.mp4"));
         let lookalike = write(game.join(".overworld-notes.tmp.mp4"));
         let top = write(dir.path().join(recorder_temp_name("clip", 111, 1)));
         let deep = write(game.join("deeper").join(recorder_temp_name("clip", 111, 2)));
 
-        assert_eq!(remove_stale_recorder_temps(dir.path(), 999), 2);
-        assert!(!stale_clip.exists() && !stale_remix.exists());
+        assert_eq!(remove_stale_recorder_temps(dir.path(), 999), 3);
+        assert!(!stale_clip.exists() && !stale_remix.exists() && !stale_edit.exists());
         for kept in [own, clip, lookalike, top, deep] {
             assert!(kept.exists(), "{}", kept.display());
         }

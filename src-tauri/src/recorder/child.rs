@@ -135,17 +135,36 @@ pub fn run(
     Ok(RunOutput { status, stderr })
 }
 
+/// Like the processes of [`run`] (no console window, in the app's kill-on-close job), but
+/// with stdout and stderr both piped, stdin closed, and `extra_flags` added to the creation
+/// flags (e.g. a below-normal priority class). The caller owns the child and must reap it.
+/// For the editor's long runs, which read `-progress` from stdout.
+pub(crate) fn spawn_piped(ffmpeg: &Path, args: &[String], extra_flags: u32) -> Result<Child> {
+    spawn_with(ffmpeg, args, None, Stdio::null(), Stdio::piped(), extra_flags)
+}
+
 /// Spawns with no console window, stdout discarded and stderr piped. The process is
 /// created suspended, put in the app's kill-on-close job and only then resumed, so ffmpeg
 /// never runs outside the job.
 fn spawn_hidden(ffmpeg: &Path, args: &[String], cwd: Option<&Path>, stdin: Stdio) -> Result<Child> {
+    spawn_with(ffmpeg, args, cwd, stdin, Stdio::null(), 0)
+}
+
+fn spawn_with(
+    ffmpeg: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+    stdin: Stdio,
+    stdout: Stdio,
+    extra_flags: u32,
+) -> Result<Child> {
     let mut command = Command::new(ffmpeg);
     command
         .args(args)
         .stdin(stdin)
-        .stdout(Stdio::null())
+        .stdout(stdout)
         .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW.0 | CREATE_SUSPENDED.0);
+        .creation_flags(CREATE_NO_WINDOW.0 | CREATE_SUSPENDED.0 | extra_flags);
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }

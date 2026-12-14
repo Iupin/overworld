@@ -455,8 +455,9 @@ pub fn clip_track_titles(ffmpeg_stderr: &str) -> Vec<String> {
     }
 }
 
-/// The `handler_name` titles of all audio streams, in order (`""` for one without).
-fn audio_titles(ffmpeg_stderr: &str) -> Vec<String> {
+/// The `handler_name` titles of all audio streams, in order (`""` for one without), from
+/// `ffmpeg -i` stderr. Also read by the editor, which needs the mix's title too.
+pub fn audio_titles(ffmpeg_stderr: &str) -> Vec<String> {
     let mut titles: Vec<Option<String>> = Vec::new();
     // Whether the latest `Stream` line was an audio stream.
     let mut in_audio = false;
