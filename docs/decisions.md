@@ -2240,68 +2240,105 @@ or a mouse hotkey; every keyboard string of an existing settings file parses as 
 and right buttons are needed for everything else. A mouse button needs no modifier (a thumb
 button alone is the common choice), unlike keys other than F1-F24.
 
-### Detection: a low-level mouse hook in our own process
+### Detection: Raw Input in our own process (not a low-level hook)
 
-`src-tauri/src/mouse_hotkey.rs` installs `WH_MOUSE_LL` on a dedicated thread with its own
-message loop, only while the hotkey is a mouse button and not suspended; it is removed when
-the hotkey becomes a key, while the hotkey field records (suspend), on app exit and right
-before an update install. A low-level hook is **not** injected into any other process: Windows
-calls it on the installing thread of Overworld itself, through that thread's message loop,
-before it delivers each mouse event. Nothing attaches to or reads another process; the game is
-not touched. That is also why it works over borderless and exclusive fullscreen games and
-games reading raw input: the hook sees the device's events before any window does.
+`src-tauri/src/mouse_hotkey.rs` watches the mouse through Raw Input. On a thread of its own
+it creates a message-only window (`HWND_MESSAGE`) and registers it for the mouse (usage page
+0x01, usage 0x02) with `RIDEV_INPUTSINK`. Windows then posts that window a copy of every
+mouse report (`WM_INPUT`), also while a game is in front. The window reads the report
+(`GetRawInputData`), checks the middle and thumb transitions in `usButtonFlags`
+(`RI_MOUSE_MIDDLE_BUTTON_*`, `RI_MOUSE_BUTTON_4_*`, `RI_MOUSE_BUTTON_5_*`), reads the
+modifier keys (`GetAsyncKeyState`), posts a hit to a channel, and always passes the message
+to `DefWindowProc` (Windows' cleanup for `WM_INPUT`). A separate thread receives the channel
+and calls `hotkey::fired`, the same function the keyboard shortcut handler calls, so from
+"hotkey fired" onward there is one path: `app::trigger_save`, with its save-in-progress
+guard. Nothing on the message path logs or waits (notes for the log go through the channel).
 
-The callback does the minimum: for a middle or thumb event whose button is the hotkey's it
-reads the modifier keys (`GetAsyncKeyState`), decides (`fires`), posts to a channel when it
-fires, and always returns `CallNextHookEx` without changing or swallowing the event, so the
-button still does whatever it does in the game or the browser. A separate thread receives the
-channel and calls `hotkey::fired`, the same function the keyboard shortcut handler calls, so
-from "hotkey fired" onward there is one path: `app::trigger_save`, with its save-in-progress
-guard.
+The watcher runs only while the hotkey is a mouse button and not suspended. It is stopped
+when the hotkey becomes a key, while the hotkey field records, on app exit and right before
+an update install. Stopping clears the target at once, posts a private message to the
+window, and waits at most 2 s for the thread; it unregisters (or restores the previous
+registration, below) and destroys the window.
 
-- **Once per press:** it fires on the button's press only; a press is remembered until its
-  release, so a repeated press event without a release does not fire again, and the release
-  fires nothing.
-- **Exact modifiers:** `Mouse4` does not fire while Ctrl is held, and `Ctrl+Mouse4` does not
-  fire with Ctrl+Shift. Chosen for predictability (a thumb button used with Ctrl in a game does
-  not save a clip) and because keyboard hotkeys behave the same way.
-- **Injected events are accepted** (`LLMHF_INJECTED` is not checked). Mouse vendors'
-  remapping tools inject the button events they produce (a button remapped to "Mouse 4" in the
-  vendor's software arrives injected), and the owner may use one. The cost: another program
-  injecting a thumb-button press saves a clip, which is harmless.
-- **The hook can vanish.** Windows silently removes a low-level hook whose callback is too slow
-  (`LowLevelHooksTimeout`) and does not tell the program. The callback is a few comparisons, but
-  the process can be starved (heavy load, a debugger). The hook thread therefore installs the
-  hook again every 15 s (a thread timer): the new hook first, then the old one is removed; both
-  calls run between two messages of the thread, so no event is missed or seen twice. This also
-  covers anything sleep/resume or a session lock might do to the hook (hooks normally survive
-  both; while the session is locked, input goes to the secure desktop and nothing fires, as for
-  keyboard hotkeys).
-- **If the hook cannot be installed** the setting is still saved (it is valid); the hotkey's
-  status (`hotkey_status` command, `hotkey-status` event) carries the reason, Settings shows it
-  under the field like a refused key, start-up and setup show it as a notification. Opening the
-  field and pressing Escape (a suspend and resume) tries again, as does a restart.
-- **Elevated games:** by User Interface Privilege Isolation, a low-level hook of a
-  non-elevated process does not see input while a window of an elevated (administrator)
-  process is in front. A mouse hotkey then does nothing; keyboard hotkeys (`RegisterHotKey`) do
-  still work there. Documented in README "Known limitations"; not tested here (it would need an
-  elevated game).
+**Why not a low-level mouse hook (the first implementation, replaced after review).** A
+`WH_MOUSE_LL` hook sits in the input path: every mouse event of every program, including
+every move of a 1,000-8,000 Hz gaming mouse, waits until the hook thread has run. Under a game
+that saturates the processor that could make the pointer and camera stutter everywhere, and it
+could not be checked without a game. Raw input is a copy delivered to our queue: nothing waits
+for us, so it cannot delay, drop or change anyone's input. It also needs no periodic
+re-install (Windows removes slow low-level hooks silently; raw input has no such timeout).
+
+**Our own process only.** The registration names our own window; the data arrives in our own
+message queue. Nothing is injected into, attached to or read from another process, and the game
+is not touched. Since raw input is read below the window level, it also sees the buttons over
+borderless and exclusive fullscreen games and games that read raw input themselves (intended;
+the owner's real-game rows H2-H4 check it).
+
+**What Microsoft's documentation says, and what it does not** (checked 2026-12-14 on
+learn.microsoft.com: `RAWINPUTDEVICE`, `RegisterRawInputDevices`, `WM_INPUT`, `RAWINPUTHEADER`,
+"Raw Input Overview"):
+- *Effect on other programs:* registration only adds delivery to the registering application
+  ("By default, no application receives raw input. To receive raw input from a device, an
+  application must register the device"). `RIDEV_INPUTSINK` "enables the caller to receive the
+  input even when the caller is not in the foreground". The only flags that change legacy
+  delivery are `RIDEV_NOLEGACY` (and `RIDEV_CAPTUREMOUSE`, which requires it), and they act "for
+  the application" that registers. Overworld registers with `RIDEV_INPUTSINK` only (the ignored
+  test asserts the registered flags are exactly that), so no program, Overworld's own windows
+  included, loses any mouse message.
+- *One registration per process:* "Only one window per raw input device class may be registered
+  to receive raw input within a process (the window passed in the last call to
+  RegisterRawInputDevices)." Tauri's windowing layer (tao) registers the mouse and keyboard for
+  its own hidden window when the app is built (foreground only, for device events Overworld does
+  not use), before our setup. Our registration therefore takes over the mouse class while the
+  watcher runs; the registration that was there is remembered and restored when it stops. The
+  registration can be lost only to another call in this process (nothing in Overworld makes one
+  after start-up); to detect it anyway, the watcher checks every 10 s with
+  `GetRegisteredRawInputDevices` that the mouse class still points at its window with
+  `RIDEV_INPUTSINK`, registers again if not, and notes it in the log.
+- *Injected input (`SendInput`):* the documentation does not say whether injected input produces
+  raw input. Tested here: the ignored test injects one XBUTTON1 press with `SendInput` while
+  another process is in front, and the watcher received it as `WM_INPUT` and reported exactly one
+  press. Mouse vendors' remapping tools that inject button events therefore work; injected and
+  real presses are not told apart (a stray injected press only saves a clip).
+- *Elevated foreground window:* the documentation says nothing about raw input and integrity
+  levels or User Interface Privilege Isolation. Not tested (it would need an elevated game).
+  README "Known limitations" says a mouse-button hotkey may not work while a game that runs as
+  administrator is in front, and that keyboard hotkeys (`RegisterHotKey`) are not affected.
+
+**Decision rules** (`fires`, unit-tested):
+- *Once per press:* it fires on the button's press; the press is remembered until its release,
+  so the release fires nothing. A release that never arrives (the secure desktop, a lost report)
+  is forgotten after 1 s, so it cannot swallow the next press.
+- *Modifiers:* the hotkey's modifiers must be held; more may be. `Mouse4` still saves while Shift
+  (sprint) or Ctrl (crouch) is held; `Ctrl+Mouse4` needs Ctrl. There is only one save hotkey,
+  so a superset creates no ambiguity. (The first implementation required an exact match; the
+  review showed that would look like the original bug in most shooters.)
+- *Sleep, resume, session lock:* the registration belongs to the window and survives them; while
+  the session is locked, input goes to the secure desktop and nothing fires, as for keyboard
+  hotkeys. The 10 s check also covers a registration that went missing for any reason.
+- *If the watcher cannot start* (no window, or Windows refuses the registration) while a hotkey
+  is working (or suspended for recording), the change is refused with that message
+  (`hotkeyUnavailable`) and the previous hotkey stays, like a key another program holds. Only
+  without a previous hotkey (start-up, first-run setup) is the setting kept with the reason in
+  the hotkey status (`hotkey_status` command, `hotkey-status` event): Settings shows it under
+  the field, start-up and setup show it as a notification. Opening the field and pressing Escape
+  (a suspend and resume) tries again, as does a restart.
 
 ### Switching mechanisms and suspension
 
 `hotkey::Held` keeps one hotkey and drives both mechanisms through one `System` (the plugin and
-the mouse hook; fakes in tests). The new hotkey becomes active first, then the previous one is
-released: key to mouse starts the hook, then unregisters the key; mouse to key registers the key,
-then removes the hook; mouse to mouse only changes what the running hook watches. They overlap
-for microseconds, never leave a gap. A key that another program holds is refused as before and
-leaves the mouse hotkey running. Suspending a mouse hotkey removes its hook (so the button
-reaches the field and saves nothing), with the same epoch protection against stale suspends;
-resuming installs it again.
+the mouse watcher; fakes in tests). The new hotkey becomes active first, then the previous one
+is released: key to mouse starts the watcher, then unregisters the key; mouse to key registers
+the key, then stops the watcher; mouse to mouse only changes what the running watcher watches.
+They overlap for microseconds, never leave a gap. A key that another program holds, or a mouse
+button the watcher cannot watch, is refused and leaves the previous hotkey running. Suspending a
+mouse hotkey stops its watcher (so the button reaches the field and saves nothing), with the
+same epoch protection against stale suspends; resuming starts it again.
 
 ### The hotkey field and the webview
 
-While recording, a thumb or middle button pressed on the field is recorded with the modifiers
-held; the left or right button shows "The left and right mouse buttons can't be the save
+While recording, a thumb or middle button pressed anywhere in the window is recorded with the
+modifiers held; the left or right button on the field shows "The left and right mouse buttons can't be the save
 hotkey" (and the right click opens no menu); a left click elsewhere still cancels. The field
 shows friendly labels ("Mouse 4 (back thumb button)"), and announces them like keys. The
 middle button on the field never starts autoscroll. Everywhere in the window, the thumb

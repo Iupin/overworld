@@ -307,6 +307,17 @@ describe("HotkeyInput", () => {
     expect(alert).toHaveTextContent(/pick another combination/i);
   });
 
+  it("shows a mouse hotkey that cannot be watched again with its own message, without prefixes", async () => {
+    const message =
+      "The save hotkey Mouse4 does not work: Windows did not let Overworld watch the mouse (refused). Restart Overworld or choose another hotkey.";
+    vi.mocked(resumeHotkey).mockRejectedValue({ kind: "hotkeyUnavailable", message });
+    const { input } = setup({ value: "Mouse4" });
+    await startRecording(input);
+    fireEvent.keyDown(input, { key: "Escape" });
+    await settle();
+    expect(screen.getByRole("alert").textContent).toBe(message);
+  });
+
   it("never marks the field aria-busy (that would hold announcements)", async () => {
     const { input } = setup();
     await startRecording(input);
@@ -415,6 +426,30 @@ describe("HotkeyInput", () => {
       const { input } = setup();
       await startRecording(input);
       expect(fireEvent.contextMenu(input)).toBe(false);
+    });
+
+    it("records a thumb button pressed anywhere in the window while recording", async () => {
+      const { input, onChange } = setup();
+      const elsewhere = document.createElement("div");
+      document.body.append(elsewhere);
+      await startRecording(input);
+      const notPrevented = fireEvent.mouseDown(elsewhere, { button: 4, altKey: true });
+      await settle();
+      expect(notPrevented).toBe(false);
+      expect(onChange).toHaveBeenCalledTimes(1);
+      expect(onChange).toHaveBeenCalledWith("Alt+Mouse5");
+      // Not recording any more: another press elsewhere records nothing.
+      fireEvent.mouseDown(elsewhere, { button: 3 });
+      await settle();
+      expect(onChange).toHaveBeenCalledTimes(1);
+      elsewhere.remove();
+    });
+
+    it("links the mouse-software note to the field while recording", async () => {
+      const { input } = setup();
+      await startRecording(input);
+      const note = screen.getByText(/mouse software/i);
+      expect(input.getAttribute("aria-describedby")?.split(" ")).toContain(note.id);
     });
 
     it("a thumb button does nothing before the field is clicked", async () => {

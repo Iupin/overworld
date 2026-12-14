@@ -70,7 +70,7 @@ pub async fn resume_hotkey(app: AppHandle) -> Result<()> {
     blocking(move || hotkey::resume(&app)).await
 }
 
-/// Whether the save hotkey works: a mouse hotkey whose hook could not be installed is saved
+/// Whether the save hotkey works: a mouse hotkey Windows would not let Overworld watch is saved
 /// but does not work, and this says why. Changes are also sent as `hotkey-status` events.
 #[tauri::command]
 pub async fn hotkey_status(app: AppHandle) -> Result<hotkey::HotkeyStatus> {

@@ -8,13 +8,13 @@ version are in `docs/releases/v<version>.md`.
 ### Added
 
 - **Mouse buttons as the save hotkey:** the two thumb buttons (Mouse 4 and Mouse 5) and the
-  middle button, alone or with Ctrl, Alt, Shift or Win. Watched by a low-level mouse hook in
-  Overworld's own process, so it works over borderless and exclusive fullscreen games; the
-  button still does its normal job. Settings shows a clear message if Windows refuses the hook.
-
-### Fixed
-
-- The mouse's thumb buttons no longer act as Back/Forward inside the Overworld window.
+  middle button, alone or with Ctrl, Alt, Shift or Win (other held keys, such as Shift to
+  sprint, do not stop it). Watched through Raw Input in Overworld's own process, which is not
+  in the input path, so no program's mouse input is delayed or changed; meant to work over
+  windowed, borderless and exclusive fullscreen games. The button still does its normal job. If
+  Windows refuses, the previous hotkey stays and Settings says why.
+- The mouse's thumb buttons are meant to do nothing (no Back/Forward) inside the Overworld
+  window.
 
 ## 1.0.0 — 2026-12-14
 

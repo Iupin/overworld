@@ -27,8 +27,10 @@ export function mouseButtonName(button: number): MouseButtonName | null {
   }
 }
 
-function isMouseButtonName(part: string): part is MouseButtonName {
-  return Object.hasOwn(MOUSE_BUTTONS, part);
+/** The stored name `part` stands for, in any case (Rust reads the setting that way too). */
+function asMouseButtonName(part: string): MouseButtonName | null {
+  const lower = part.toLowerCase();
+  return (Object.keys(MOUSE_BUTTONS) as MouseButtonName[]).find((name) => name.toLowerCase() === lower) ?? null;
 }
 
 /** The parts of a hotkey string: modifiers, then the key ("Ctrl+Shift++" ends in "+"). */
@@ -40,11 +42,17 @@ function splitHotkey(hotkey: string): string[] {
 /** The hotkey for people to read: `Ctrl+Mouse 4 (back thumb button)`, `Alt+F10`. */
 export function hotkeyLabel(hotkey: string): string {
   return splitHotkey(hotkey)
-    .map((part) => (isMouseButtonName(part) ? MOUSE_BUTTONS[part].label : part))
+    .map((part) => {
+      const name = asMouseButtonName(part);
+      return name ? MOUSE_BUTTONS[name].label : part;
+    })
     .join("+");
 }
 
 /** The hotkey's keys for key caps: `["Ctrl", "Mouse 4"]`, `["Alt", "F10"]`. */
 export function hotkeyKeys(hotkey: string): string[] {
-  return splitHotkey(hotkey).map((part) => (isMouseButtonName(part) ? MOUSE_BUTTONS[part].short : part));
+  return splitHotkey(hotkey).map((part) => {
+    const name = asMouseButtonName(part);
+    return name ? MOUSE_BUTTONS[name].short : part;
+  });
 }

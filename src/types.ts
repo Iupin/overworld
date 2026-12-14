@@ -211,6 +211,8 @@ export type AppErrorKind =
   | "notRecording"
   | "clipsDirUnavailable"
   | "hotkeyTaken"
+  /** A mouse-button hotkey Windows would not let Overworld watch; the previous one stays. */
+  | "hotkeyUnavailable"
   | "notImplemented"
   /** Recording is off; the message says why (e.g. "Finish setup first"). */
   | "recordingOff"

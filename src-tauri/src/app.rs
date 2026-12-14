@@ -375,7 +375,7 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
         match hotkey::register(&handle, &text) {
             Ok(()) => match hotkey::status(&handle).problem {
                 None => applog::info(&format!("save hotkey registered: {text}")),
-                // A mouse hotkey whose hook could not be installed (logged by `hotkey`).
+                // A mouse hotkey Windows would not let Overworld watch (logged by `hotkey`).
                 Some(problem) => notify(&handle, &problem),
             },
             Err(e) => {
@@ -684,8 +684,8 @@ pub fn apply_autostart(app: &AppHandle, enabled: bool) {
     }
 }
 
-/// The Tauri run-event hook: removes the mouse hotkey's hook and stops the microphone test,
-/// the watcher and the recording when the app exits.
+/// The Tauri run-event hook: stops the mouse hotkey's watcher, the microphone test, the
+/// game watcher and the recording when the app exits.
 pub fn on_run_event(app: &AppHandle, event: RunEvent) {
     if let RunEvent::Exit = event {
         applog::info("exiting");
@@ -790,8 +790,8 @@ pub fn update_busy(app: &AppHandle) -> Option<updater::machine::Busy> {
     )
 }
 
-/// Right before the update's installer starts and the app exits: removes the mouse hotkey's
-/// hook, stops the microphone test, the watcher and any recording.
+/// Right before the update's installer starts and the app exits: stops the mouse hotkey's
+/// watcher, the microphone test, the game watcher and any recording.
 pub fn before_update_exit(app: &AppHandle) {
     applog::info("closing for the update installer");
     hotkey::shutdown(app);
@@ -1292,8 +1292,9 @@ pub fn complete_setup(
         settings::validate(&next)?;
         commit_settings(app, &state, &previous, next)?
     };
-    // A mouse hotkey whose hook Windows refused is saved but does not work; Settings shows
-    // why, but setup moves on to the library, so say it here.
+    // Setup has no previous hotkey to keep, so a mouse hotkey Windows will not let Overworld
+    // watch is saved but does not work; Settings shows why, but setup moves on to the
+    // library, so say it here.
     if let Some(problem) = hotkey::status(app).problem {
         notify(app, &problem);
     }

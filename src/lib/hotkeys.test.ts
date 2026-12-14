@@ -26,6 +26,12 @@ describe("hotkeyLabel", () => {
     expect(hotkeyLabel("Ctrl+Mouse5")).toBe("Ctrl+Mouse 5 (forward thumb button)");
     expect(hotkeyLabel("Shift+MouseMiddle")).toBe("Shift+Middle mouse button");
   });
+
+  it("reads mouse names in any case, as the settings file allows", () => {
+    expect(hotkeyLabel("ctrl+mouse4")).toBe("ctrl+Mouse 4 (back thumb button)");
+    expect(hotkeyLabel("MOUSEMIDDLE")).toBe("Middle mouse button");
+    expect(hotkeyKeys("Alt+mouse5")).toEqual(["Alt", "Mouse 5"]);
+  });
 });
 
 describe("hotkeyKeys", () => {

@@ -1,5 +1,6 @@
-// Whether the save hotkey works. A mouse-button hotkey is watched by a mouse hook; if Windows
-// refuses the hook the setting is still saved, and this says why it does not work.
+// Whether the save hotkey works. A mouse-button hotkey is watched through Raw Input; if
+// Windows refuses that at start-up or setup the setting is still saved, and this says why it
+// does not work.
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";

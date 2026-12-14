@@ -14,7 +14,7 @@
 //! `Mouse5` (forward thumb button) or `MouseMiddle`, alone or with modifiers
 //! (`Ctrl+Mouse5`). No key has these names. The left and right buttons are refused. Keyboard
 //! hotkeys are registered with Windows through the global-shortcut plugin; mouse hotkeys are
-//! watched by a low-level mouse hook (see [`crate::mouse_hotkey`]).
+//! watched through Raw Input (see [`crate::mouse_hotkey`]).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -26,7 +26,7 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcut, GlobalShortcutExt, Modi
 use crate::app;
 use crate::applog;
 use crate::error::{AppError, Result};
-use crate::mouse_hotkey::{Mods, MouseButton, MouseCombo, MouseHook, SystemMouseHook};
+use crate::mouse_hotkey::{Mods, MouseButton, MouseCombo, MouseWatcher, SystemMouseWatcher};
 
 /// Emitted when [`HotkeyStatus`] changes. Payload: `HotkeyStatus`.
 pub const STATUS_EVENT: &str = "hotkey-status";
@@ -36,7 +36,7 @@ pub const STATUS_EVENT: &str = "hotkey-status";
 pub enum Hotkey {
     /// A key combination, registered with Windows.
     Key(Shortcut),
-    /// A mouse button with modifiers, watched by the mouse hook.
+    /// A mouse button with modifiers, watched through Raw Input.
     Mouse(MouseCombo),
 }
 
@@ -44,8 +44,8 @@ pub enum Hotkey {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HotkeyStatus {
-    /// Why the saved hotkey does not work (a mouse hotkey whose hook could not be
-    /// installed); None when it works or is only paused while a new one is recorded.
+    /// Why the saved hotkey does not work (a mouse hotkey Windows would not let Overworld
+    /// watch); None when it works or is only paused while a new one is recorded.
     pub problem: Option<String>,
 }
 
@@ -56,7 +56,7 @@ pub struct HotkeyStatus {
 pub struct CurrentHotkey {
     held: Mutex<Held>,
     epoch: AtomicU64,
-    mouse: SystemMouseHook,
+    mouse: SystemMouseWatcher,
 }
 
 impl CurrentHotkey {
@@ -66,7 +66,7 @@ impl CurrentHotkey {
         CurrentHotkey {
             held: Mutex::default(),
             epoch: AtomicU64::new(0),
-            mouse: SystemMouseHook::new(move || fired(&app, "mouse button")),
+            mouse: SystemMouseWatcher::new(move || fired(&app, "mouse button")),
         }
     }
 }
@@ -95,14 +95,14 @@ impl<R: Runtime> Registrar for GlobalShortcut<R> {
     }
 }
 
-/// Both mechanisms: keyboard shortcuts and the mouse hook.
-pub(crate) trait System: Registrar + MouseHook {}
-impl<T: Registrar + MouseHook> System for T {}
+/// Both mechanisms: keyboard shortcuts and the mouse watcher.
+pub(crate) trait System: Registrar + MouseWatcher {}
+impl<T: Registrar + MouseWatcher> System for T {}
 
 /// The app's two mechanisms side by side.
 struct AppSystem<'a, R: Runtime> {
     keys: &'a GlobalShortcut<R>,
-    mouse: &'a SystemMouseHook,
+    mouse: &'a SystemMouseWatcher,
 }
 
 impl<R: Runtime> Registrar for AppSystem<'_, R> {
@@ -119,7 +119,7 @@ impl<R: Runtime> Registrar for AppSystem<'_, R> {
     }
 }
 
-impl<R: Runtime> MouseHook for AppSystem<'_, R> {
+impl<R: Runtime> MouseWatcher for AppSystem<'_, R> {
     fn watch(&self, combo: MouseCombo) -> std::result::Result<(), String> {
         self.mouse.watch(combo)
     }
@@ -130,17 +130,17 @@ impl<R: Runtime> MouseHook for AppSystem<'_, R> {
 }
 
 /// The hotkey the app holds (as parsed and as the user wrote it) and whether it is
-/// suspended: kept but inactive (unregistered, or its mouse hook removed), so its keys or
+/// suspended: kept but inactive (unregistered, or its mouse watcher stopped), so its keys or
 /// button reach the window that records a new one.
 #[derive(Default)]
 pub(crate) struct Held {
     current: Option<(Hotkey, String)>,
     suspended: bool,
-    /// Why the held mouse hotkey is not active (its hook could not be installed).
+    /// Why the held mouse hotkey is not active (its watcher could not start).
     problem: Option<String>,
 }
 
-/// The message for a mouse hotkey whose hook could not be installed.
+/// The message for a held mouse hotkey whose watcher could not start.
 fn mouse_problem(text: &str, why: &str) -> String {
     format!(
         "The save hotkey {text} does not work: Windows did not let Overworld watch the mouse \
@@ -151,10 +151,11 @@ fn mouse_problem(text: &str, why: &str) -> String {
 impl Held {
     /// Makes `hotkey` the app's hotkey. The new one is made active first; only then is the
     /// previous one released (if it was active), so the two overlap for a moment instead of
-    /// leaving a gap. A key the system refuses leaves everything as it was: the previous
-    /// hotkey active, or still suspended if it was. A mouse hotkey whose hook cannot be
-    /// installed is still taken (the setting is valid), with [`Held::problem`] saying why
-    /// it does not work. Success ends a suspension.
+    /// leaving a gap. A key the system refuses, or a mouse button Windows will not let
+    /// Overworld watch, leaves everything as it was: the previous hotkey active, or still
+    /// suspended if it was. Only without a previous hotkey (start-up) is such a mouse hotkey
+    /// taken anyway, with [`Held::problem`] saying why it does not work. Success ends a
+    /// suspension.
     fn register(&mut self, sys: &dyn System, hotkey: Hotkey, text: &str) -> Result<()> {
         let text = text.trim();
         let previous = self.current.as_ref().map(|(h, _)| *h);
@@ -167,12 +168,22 @@ impl Held {
                 }
                 self.problem = None;
             }
-            Hotkey::Mouse(combo) => {
-                self.problem = sys.watch(combo).err().map(|why| mouse_problem(text, &why));
-                if let Some(problem) = &self.problem {
-                    applog::warn(problem);
+            Hotkey::Mouse(combo) => match sys.watch(combo) {
+                Ok(()) => self.problem = None,
+                Err(why) if previous.is_some() => {
+                    let refused = format!(
+                        "The save hotkey {text} cannot be used: Windows did not let Overworld \
+                         watch the mouse ({why}). The previous hotkey stays."
+                    );
+                    applog::warn(&refused);
+                    return Err(AppError::HotkeyUnavailable(refused));
                 }
-            }
+                Err(why) => {
+                    let problem = mouse_problem(text, &why);
+                    applog::warn(&problem);
+                    self.problem = Some(problem);
+                }
+            },
         }
         if previous_active {
             match previous {
@@ -191,7 +202,7 @@ impl Held {
         Ok(())
     }
 
-    /// Makes the hotkey inactive (unregisters it, or removes the mouse hook) and remembers
+    /// Makes the hotkey inactive (unregisters it, or stops the mouse watcher) and remembers
     /// it, so [`Held::resume`] can make it active again. Nothing to do without a hotkey,
     /// when already suspended, or when the request is stale (`since`, the epoch it was
     /// asked in, is older than `now`: a safety-net resume came in between, and the page that
@@ -219,7 +230,7 @@ impl Held {
 
     /// Makes the suspended hotkey active again. Nothing to do when not suspended. If another
     /// program took the key combination meanwhile the result is `HotkeyTaken`, and if the
-    /// mouse hook cannot be installed `InvalidInput`; the hotkey then stays suspended, so a
+    /// mouse watcher cannot start `HotkeyUnavailable`; the hotkey then stays suspended, so a
     /// later resume retries.
     fn resume(&mut self, sys: &dyn System) -> Result<()> {
         let (hotkey, text) = match (&self.current, self.suspended) {
@@ -236,7 +247,7 @@ impl Held {
                 if let Err(why) = sys.watch(combo) {
                     let problem = mouse_problem(&text, &why);
                     self.problem = Some(problem.clone());
-                    return Err(AppError::InvalidInput(problem));
+                    return Err(AppError::HotkeyUnavailable(problem));
                 }
             }
         }
@@ -329,7 +340,7 @@ fn mouse_mods(mods: Modifiers) -> Mods {
     out
 }
 
-/// Runs `f` on the app's hotkey state with the plugin and the mouse hook as the system,
+/// Runs `f` on the app's hotkey state with the plugin and the mouse watcher as the system,
 /// and tells the UI when the hotkey's status changed.
 fn with_held<T>(app: &AppHandle, f: impl FnOnce(&mut Held, &dyn System) -> T) -> Result<T> {
     let state = app
@@ -359,8 +370,10 @@ pub fn epoch(app: &AppHandle) -> u64 {
 
 /// Makes `s` the app's hotkey: the new one becomes active first, then the previous one is
 /// released. If the key `s` cannot be registered (another program holds it) the previous
-/// hotkey stays active (or suspended, if it was) and the result is `HotkeyTaken`. A mouse
-/// hotkey whose hook cannot be installed is taken anyway; [`status`] says it does not work.
+/// hotkey stays active (or suspended, if it was) and the result is `HotkeyTaken`; likewise
+/// `HotkeyUnavailable` for a mouse button Windows will not let Overworld watch. Without a
+/// previous hotkey (start-up) such a mouse hotkey is taken anyway; [`status`] says why it
+/// does not work.
 /// Registering the hotkey already held is a no-op. Ends a suspension when it succeeds.
 ///
 /// Blocks until the main thread has run the registration, so it must be called either on
@@ -425,7 +438,7 @@ pub fn fired(app: &AppHandle, source: &str) {
     app::trigger_save(app);
 }
 
-/// Removes the mouse hook (app exit, update install). Does not take the hotkey state's
+/// Stops the mouse watcher (app exit, update install). Does not take the hotkey state's
 /// lock, so it is safe on the main thread; a keyboard shortcut is released by the system
 /// when the process ends.
 pub fn shutdown(app: &AppHandle) {
@@ -824,9 +837,9 @@ mod tests {
         others: RefCell<Vec<Shortcut>>,
         /// Ours, but the system refuses to release them.
         stuck: RefCell<Vec<Shortcut>>,
-        /// What the mouse hook watches; None when it is not installed.
+        /// What the mouse watcher watches; None when it is not running.
         mouse: RefCell<Option<MouseCombo>>,
-        /// The mouse hook cannot be installed.
+        /// The mouse watcher cannot start.
         mouse_broken: Cell<bool>,
         /// Every change, in order: `register Alt+F9`, `unregister ...`, `watch Mouse4`, `stop`.
         log: RefCell<Vec<String>>,
@@ -857,10 +870,10 @@ mod tests {
         }
     }
 
-    impl MouseHook for FakeSystem {
+    impl MouseWatcher for FakeSystem {
         fn watch(&self, combo: MouseCombo) -> std::result::Result<(), String> {
             if self.mouse_broken.get() {
-                return Err("hook refused".into());
+                return Err("watch refused".into());
             }
             *self.mouse.borrow_mut() = Some(combo);
             self.log.borrow_mut().push(format!("watch {combo}"));
@@ -1045,13 +1058,13 @@ mod tests {
     }
 
     #[test]
-    fn mouse_to_key_registers_first_then_removes_the_hook() {
+    fn mouse_to_key_registers_first_then_stops_the_watcher() {
         let sys = FakeSystem::default();
         let mut held = held_with(&sys, "Mouse5");
         sys.take_log();
         held.register(&sys, ok("Alt+F9"), "Alt+F9").unwrap();
         assert_eq!(sys.take_log(), ["register alt+F9", "stop"]);
-        assert_eq!(sys.watching(), None, "hook removed");
+        assert_eq!(sys.watching(), None, "watcher stopped");
         assert_eq!(sys.ours(), vec![key("Alt+F9")]);
     }
 
@@ -1079,25 +1092,44 @@ mod tests {
     }
 
     #[test]
-    fn a_hook_that_cannot_be_installed_still_takes_the_setting_and_reports_it() {
+    fn a_mouse_button_windows_will_not_watch_keeps_the_previous_hotkey() {
         let sys = FakeSystem::default();
         let mut held = held_with(&sys, "Ctrl+Shift+F8");
         sys.mouse_broken.set(true);
+        let refused = held.register(&sys, ok("Mouse4"), "Mouse4");
+        assert!(
+            matches!(refused, Err(AppError::HotkeyUnavailable(ref m)) if m.contains("Mouse4") && m.contains("watch refused")),
+            "{refused:?}"
+        );
+        assert_eq!(sys.ours(), vec![key("Ctrl+Shift+F8")], "the working key stays");
+        assert_eq!(held.problem, None);
+        // Also while the key is suspended for recording: it comes back on resume.
+        held.suspend(&sys, 0, 0).unwrap();
+        assert!(held.register(&sys, ok("Mouse4"), "Mouse4").is_err());
+        held.resume(&sys).unwrap();
+        assert_eq!(sys.ours(), vec![key("Ctrl+Shift+F8")]);
+    }
+
+    #[test]
+    fn at_start_up_a_mouse_button_windows_will_not_watch_is_held_with_its_problem() {
+        let sys = FakeSystem::default();
+        sys.mouse_broken.set(true);
+        let mut held = Held::default();
         held.register(&sys, ok("Mouse4"), "Mouse4").unwrap();
-        assert!(sys.ours().is_empty(), "the old key is released: the setting is Mouse4 now");
         let problem = held.problem.clone().expect("a problem to show");
-        assert!(problem.contains("Mouse4") && problem.contains("hook refused"), "{problem}");
-        // Choosing a key again clears it.
+        assert!(problem.contains("Mouse4") && problem.contains("watch refused"), "{problem}");
+        assert!(!problem.starts_with("invalid input"), "{problem}");
+        // Choosing a key clears it.
         held.register(&sys, ok("Alt+F9"), "Alt+F9").unwrap();
         assert_eq!(held.problem, None);
     }
 
     #[test]
-    fn suspend_removes_the_hook_and_resume_installs_it_again() {
+    fn suspend_stops_the_watcher_and_resume_starts_it_again() {
         let sys = FakeSystem::default();
         let mut held = held_with(&sys, "Ctrl+Mouse5");
         held.suspend(&sys, 0, 0).unwrap();
-        assert_eq!(sys.watching(), None, "a suspended mouse hotkey has no hook");
+        assert_eq!(sys.watching(), None, "a suspended mouse hotkey is not watched");
         held.suspend(&sys, 0, 0).unwrap(); // idempotent
         held.resume(&sys).unwrap();
         assert_eq!(sys.watching(), Some(combo("Ctrl+Mouse5")));
@@ -1122,7 +1154,7 @@ mod tests {
         let mut held = held_with(&sys, "Mouse4");
         held.suspend(&sys, 0, 0).unwrap();
         sys.mouse_broken.set(true);
-        assert!(matches!(held.resume(&sys), Err(AppError::InvalidInput(ref m)) if m.contains("Mouse4")));
+        assert!(matches!(held.resume(&sys), Err(AppError::HotkeyUnavailable(ref m)) if m.contains("Mouse4")));
         assert!(held.problem.is_some());
         sys.mouse_broken.set(false);
         held.resume(&sys).unwrap();
@@ -1137,7 +1169,7 @@ mod tests {
         held.suspend(&sys, 0, 0).unwrap();
         sys.take_log();
         held.register(&sys, ok("Mouse4"), "Mouse4").unwrap();
-        // The suspended key is already released: only the hook is started.
+        // The suspended key is already released: only the watcher is started.
         assert_eq!(sys.take_log(), ["watch Mouse4"]);
         held.resume(&sys).unwrap(); // the capture's closing resume: nothing comes back
         assert!(sys.ours().is_empty());
@@ -1151,7 +1183,7 @@ mod tests {
         held.suspend(&sys, 0, 0).unwrap();
         sys.take_log();
         held.register(&sys, ok("Alt+F9"), "Alt+F9").unwrap();
-        assert_eq!(sys.take_log(), ["register alt+F9"], "the hook is already gone");
+        assert_eq!(sys.take_log(), ["register alt+F9"], "the watcher is already stopped");
         held.resume(&sys).unwrap();
         assert_eq!(sys.watching(), None, "the old mouse hotkey does not come back");
         assert_eq!(sys.ours(), vec![key("Alt+F9")]);

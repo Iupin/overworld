@@ -23,6 +23,10 @@ pub enum AppError {
     ClipsDirUnavailable(PathBuf),
     #[error("hotkey {0} is already in use")]
     HotkeyTaken(String),
+    /// A mouse-button hotkey Windows would not let Overworld watch; the message says so and is
+    /// shown as it is.
+    #[error("{0}")]
+    HotkeyUnavailable(String),
     #[error("not implemented")]
     NotImplemented,
     /// Nothing can be saved because recording is off; the message says why and is shown
@@ -56,6 +60,7 @@ impl AppError {
             AppError::NotRecording => "notRecording",
             AppError::ClipsDirUnavailable(_) => "clipsDirUnavailable",
             AppError::HotkeyTaken(_) => "hotkeyTaken",
+            AppError::HotkeyUnavailable(_) => "hotkeyUnavailable",
             AppError::NotImplemented => "notImplemented",
             AppError::RecordingOff(_) => "recordingOff",
             AppError::SaveInProgress => "saveInProgress",

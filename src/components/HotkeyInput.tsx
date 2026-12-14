@@ -150,9 +150,14 @@ export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: P
     if (!suspension.current) return Promise.resolve();
     suspension.current = null;
     return queueHotkeyOp(resumeHotkey).catch((e) => {
-      if (mounted.current) {
-        setError(`The save hotkey is off: ${errorMessage(e)}. Pick another combination to turn it on again.`);
-      }
+      if (!mounted.current) return;
+      // A mouse hotkey Windows will not let Overworld watch: its message says it all.
+      const kind = typeof e === "object" && e !== null && "kind" in e ? (e as { kind: unknown }).kind : null;
+      setError(
+        kind === "hotkeyUnavailable"
+          ? errorMessage(e)
+          : `The save hotkey is off: ${errorMessage(e)}. Pick another combination to turn it on again.`,
+      );
     });
   }
 
@@ -201,6 +206,10 @@ export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: P
     setPhase("idle");
   }
 
+  /** The latest `commit`, for the window listener set up when recording started. */
+  const commitRef = useRef(commit);
+  commitRef.current = commit;
+
   function onKeyDown(e: ReactKeyboardEvent<HTMLInputElement>) {
     pressed.current.add(e.code || e.key);
     const plainTab = e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey;
@@ -241,19 +250,33 @@ export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: P
 
   /**
    * Mouse buttons on the field. The middle button never starts autoscroll (thumb buttons
-   * never navigate anywhere, see lib/mouseNavigation). While recording, a thumb or middle
-   * button is recorded with the modifiers held, and the left or right button shows why it
-   * cannot be used; a left click elsewhere still cancels (the field loses focus).
+   * never navigate anywhere, see lib/mouseNavigation). While recording, the left or right
+   * button on the field shows why it cannot be used; a left click elsewhere still cancels
+   * (the field loses focus). Thumb and middle buttons are recorded by the window-wide
+   * listener below, wherever the pointer is.
    */
   function onMouseDown(e: ReactMouseEvent<HTMLInputElement>) {
-    const hotkey = formatMouseHotkey(e);
-    if (hotkey) e.preventDefault();
+    if (formatMouseHotkey(e)) e.preventDefault();
     if (phaseRef.current !== "recording") return;
     e.preventDefault(); // keeps the focus (and the recording) on the field
     e.stopPropagation();
-    if (hotkey) void commit(hotkey);
-    else if (e.button === 0 || e.button === 2) showHint(LEFT_RIGHT_HINT);
+    if (e.button === 0 || e.button === 2) showHint(LEFT_RIGHT_HINT);
   }
+
+  // While recording, a thumb or middle button anywhere in the window is recorded with the
+  // modifiers held (the pointer need not be over the field).
+  useEffect(() => {
+    if (phase !== "recording") return;
+    const onWindowMouseDown = (e: MouseEvent) => {
+      const hotkey = formatMouseHotkey(e);
+      if (!hotkey || phaseRef.current !== "recording") return;
+      e.preventDefault();
+      e.stopPropagation();
+      void commitRef.current(hotkey);
+    };
+    window.addEventListener("mousedown", onWindowMouseDown, { capture: true });
+    return () => window.removeEventListener("mousedown", onWindowMouseDown, { capture: true });
+  }, [phase]); // the latest commit (and onChange) through commitRef
 
   function onContextMenu(e: ReactMouseEvent<HTMLInputElement>) {
     if (phaseRef.current === "recording") e.preventDefault();
@@ -292,7 +315,9 @@ export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: P
         : value;
   const shownLabel = recording ? shown : hotkeyLabel(shown);
   const noteId = `${id}-note`;
+  const helpId = `${id}-help`;
   const note = error ?? hint;
+  const describedBy = [note ? noteId : null, recording ? helpId : null].filter(Boolean).join(" ");
 
   return (
     <div className="ow-hotkey-field">
@@ -303,7 +328,7 @@ export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: P
         readOnly
         value={shownLabel}
         placeholder={recording ? RECORDING_PROMPT : undefined}
-        aria-describedby={note ? noteId : undefined}
+        aria-describedby={describedBy || undefined}
         onClick={start}
         onKeyDown={onKeyDown}
         onKeyUp={onKeyUp}
@@ -322,7 +347,11 @@ export function HotkeyInput({ id, value, onChange, suspendAppHotkey = false }: P
           {hint}
         </p>
       ) : null}
-      {recording && <p className="ow-hotkey-help">{MOUSE_SOFTWARE_NOTE}</p>}
+      {recording && (
+        <p id={helpId} className="ow-hotkey-help">
+          {MOUSE_SOFTWARE_NOTE}
+        </p>
+      )}
       <span className="ow-sr-only" aria-live="polite">
         {announcement}
       </span>

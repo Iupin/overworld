@@ -450,7 +450,7 @@ name in that file.
 | Setting | Default | Allowed values | Notes |
 |---|---|---|---|
 | Clips folder (`clipsDir`) | none, chosen at setup | a writable folder | Changing it asks whether to move existing clips. |
-| Save hotkey (`hotkey`) | `Ctrl+Shift+F8` | a key with Ctrl, Alt, Shift or Win; F1–F24 may be used alone; or a mouse button `Mouse4` (back thumb button), `Mouse5` (forward thumb button) or `MouseMiddle`, alone or after modifiers (`Ctrl+Mouse5`) | If a key combination is already in use, Settings says so and keeps the old one. A mouse button fires only with exactly its modifiers (`Mouse4` does not fire while Ctrl is held) and still does its usual job in the game or browser. |
+| Save hotkey (`hotkey`) | `Ctrl+Shift+F8` | a key with Ctrl, Alt, Shift or Win; F1–F24 may be used alone; or a mouse button `Mouse4` (back thumb button), `Mouse5` (forward thumb button) or `MouseMiddle`, alone or after modifiers (`Ctrl+Mouse5`) | If a key combination is already in use, Settings says so and keeps the old one. A mouse button needs its modifiers held; others may be held too (`Mouse4` also saves while Shift is held to sprint). The button still does its usual job in the game or browser. |
 | Clip length (`clipSeconds`) | 30 | 15–300 seconds | Applies at once, also during a game. |
 | Maximum height (`maxHeight`) | 1440 | 720, 1080, 1440, 2160 | Window capture only. Applies at once: changing it while a game is recorded restarts the recording, and the buffer starts again from then. |
 | Frame rate (`fps`) | 60 | 30, 60 | Applies at once: changing it while a game is recorded restarts the recording, and the buffer starts again from then. |
@@ -529,9 +529,9 @@ limitations": some games swallow hotkeys. The tray menu's **Save clip** works as
 mice let their own software turn a thumb button into a key press or a macro; Windows then never
 sees a mouse button, so Overworld cannot either, and the hotkey field records the key the
 software sends. Set the button back to its default ("Back"/"Forward" or "Mouse 4"/"Mouse 5")
-in the mouse software, or use the key it sends as the hotkey. If Settings says the mouse
-hotkey does not work because Windows did not let Overworld watch the mouse, restart Overworld
-or pick another hotkey.
+in the mouse software, or use the key it sends as the hotkey. If Settings says Windows did not
+let Overworld watch the mouse, the previous hotkey stays; restart Overworld or pick another
+hotkey.
 
 **The header says "No working video encoder".** No encoder passed the test encode. The log
 lists each encoder with the reason it was rejected. Things to try: update your graphics
@@ -600,10 +600,11 @@ to.
   aggressive anti-cheat, may not be detected, may not be capturable, or may swallow the
   hotkey.
 - **Mouse-button hotkeys and games run as administrator.** A mouse-button hotkey is seen
-  through a low-level mouse hook in Overworld's own process (nothing is added to the game).
-  Windows does not show such a hook the input of a program that runs as administrator while
-  Overworld does not, so a mouse-button hotkey does nothing while such a game is in front.
-  Keyboard hotkeys are registered with Windows and are not affected.
+  through Windows' Raw Input, which sends Overworld's own (invisible) window a copy of the
+  mouse's button presses; nothing is added to the game and no program's mouse input is
+  delayed or changed. Whether Windows sends that copy while a game that runs as administrator
+  is in front is not documented and has not been tested, so a mouse-button hotkey may do
+  nothing then. Keyboard hotkeys are registered with Windows and are not affected.
 - **HDR games** are recorded as 8-bit standard dynamic range. How they look has not been
   checked; colours may look washed out.
 - **The yellow capture border.** No yellow border was seen around the game window in the
