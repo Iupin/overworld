@@ -191,7 +191,9 @@ was NOT run (the installed app was running).
 | D8 | Play a protected video (a streaming service in a browser) with Whole desktop on, save | The video area is black in the clip (known limit); the rest of the screen is recorded | NOT RUN — for the owner |
 | D9 | With an application ticked under Audio and Whole desktop on | The header shows "No separate app tracks"; the app's sound is in the single desktop sound track | NOT RUN — for the owner (UI test covers the chip) |
 | D10 | Quit Overworld with Whole desktop on and start it again | Whole desktop is still on and recording starts by itself once the encoder is ready, with no game | NOT RUN — for the owner (setting round-trip unit-tested) |
-| D11 | With Whole desktop on, click **Update now** when an update is offered | The install waits for the recording like during a game (the busy message), as for any recording | NOT RUN — for the owner |
+| D11 | With Whole desktop on and no game running, click **Update now** when an update is offered; then try again while a game is detected | Without a game the update installs at once (the desktop recording stops for it and comes back after the restart); with a game it waits like during any game ("Will install when recording stops") | NOT RUN — for the owner (unit test `a_desktop_recording_without_a_game_does_not_keep_an_update_or_ffmpeg_switch_waiting`) |
+| D12 | With Whole desktop on and no game running, switch FFmpeg in Settings (the standard download, or a file of your own) | The switch goes through without waiting; the desktop recording stops for it and starts again by itself afterwards (a "Recording restarted" notice at most once); a clip saved a few seconds later plays | NOT RUN — for the owner (engine unit tests) |
+| D13 | With Whole desktop on, end the `ffmpeg.exe` processes in Task Manager each time they appear, about 10 times over half a minute; then stop and wait | One "Recording stopped" notice, not one per try; the recording comes back by itself within a few minutes once nothing ends it any more; with the switch off nothing restarts | NOT RUN — for the owner (unit tests of `engine/revive.rs` and the engine) |
 
 ## Quick trim (2026-12-14)
 
@@ -227,7 +229,7 @@ SDR screen.
 | S5 | **HDR** on in Windows, a game in HDR and one in SDR: take screenshots | Neither looks washed out or too dark compared with the screen; HDR highlights may be white (documented) | NOT RUN — for the owner (no HDR screen here) |
 | S6 | **Two monitors**: the game on the second screen, then desktop recording of the second screen | The game's window / the second screen is captured, not the first | NOT RUN — for the owner (unit tests: target selection) |
 | S7 | A **mouse thumb button** as the screenshot hotkey (and another as the save hotkey) | Each button does its own job; with `Mouse4` and `Ctrl+Mouse4` both set, Ctrl+thumb takes only the one with Ctrl | NOT RUN — for the owner (unit tests: dispatch) |
-| S8 | Press the screenshot hotkey with nothing recorded; then press it fast five times during a game | First: no sound, only "Nothing is being recorded" in the window. Then: some screenshots (each a separate file), no crash; any dropped press is in the log | NOT RUN — for the owner |
+| S8 | Press the screenshot hotkey with nothing recorded; then press it fast five times during a game | First: no sound, only "Nothing is being recorded" in the window. Then: some screenshots (each a separate file), no crash; a dropped press shows "Screenshot not saved: the screenshots before it are still being saved…" in the window | NOT RUN — for the owner |
 | S9 | Move the clips folder (Settings, Storage, answer yes) after taking screenshots, also for a game without clips | The `Screenshots` folders move with the games; Rescan does not list the pictures as clips | NOT RUN — for the owner (unit tests) |
 
 ## Import from Medal (2026-12-14)

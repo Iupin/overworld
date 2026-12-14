@@ -3,6 +3,42 @@
 All notable changes to Overworld. The release notes shown in the app and on GitHub for each
 version are in `docs/releases/v<version>.md`.
 
+## 1.1.0 — 2026-12-14
+
+### Added
+
+- **Whole desktop capture:** a **Whole desktop** switch under Save clip records a whole screen,
+  game or no game, with the pointer and all system sound on one track (the microphone on its
+  own). A screen picker chooses the screen when there is more than one; an unplugged screen
+  falls back to the primary until it returns. Games starting and stopping do not interrupt the
+  recording; a clip is filed under the game detected at the save, else under **Desktop**. A
+  failed desktop recording starts again by itself with a backoff. An update or FFmpeg switch
+  does not wait for a desktop recording unless a game is detected.
+- **Quick trim in the clip player:** handles on the player's own timeline and **Trim to …**.
+  Lossless (stream copy, every track kept); the trimmed file replaces the original after it is
+  checked and written to disk; the start may land up to about a second early (the key frame
+  before it). Asks first when the clip has an Editor draft, which trimming discards.
+- **Screenshot hotkey:** a second hotkey (a key, or a mouse thumb or middle button) saves a
+  full-resolution PNG of what is recorded (the game's window, or the recorded screen) to
+  `<clips folder>\<game>\Screenshots\`, through Windows Graphics Capture with an FFmpeg
+  fallback. Same sound and in-game card as clips.
+- **Import from Medal:** Settings → Storage → Import from Medal… copies the clips Medal saved on
+  this PC into the library (copy only; Medal's folder is never changed), with Medal's titles,
+  dates and games, a preview, progress, cancel and a summary. Clips only in Medal's cloud are
+  counted, not imported (download them in Medal first). Imported clips carry an "Imported from
+  Medal" mark and have no Edit or audio switches.
+
+### Fixed
+
+- Clips found by a rescan (for example copied into the clips folder by hand) now get their
+  thumbnails, durations and track lists.
+
+### Known limits
+
+- On an HDR screen, screenshot highlights brighter than the SDR white level become white.
+- Whole desktop capture offers only the screens of the first graphics adapter.
+- A mouse-button hotkey may not fire while a game running as administrator is in front.
+
 ## 1.0.1 — 2026-12-14
 
 ### Added
