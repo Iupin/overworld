@@ -16,7 +16,7 @@ use std::process::Command;
 
 use crate::encoder::RateControl;
 use crate::recorder::command::codec_args;
-use crate::types::VideoEncoder;
+use crate::types::{Clip, ClipTrack, VideoEncoder};
 
 /// One source track: its label, a tone and its amplitude (0..1), and whether the tone is
 /// a 50 ms beep at every whole second instead of continuous.
@@ -142,6 +142,44 @@ pub(crate) fn tone(label: &'static str, freq: f64, amplitude: f64) -> SampleTrac
 pub(crate) fn beep(label: &'static str, freq: f64, amplitude: f64) -> SampleTrack {
     SampleTrack { label, freq, amplitude, beeps: true }
 }
+
+/// A synthetic clip in its own temp folder, as a library `Clip`.
+pub(crate) struct Source {
+    pub dir: tempfile::TempDir,
+    pub clip: Clip,
+}
+
+pub(crate) fn source(spec: &SampleClip) -> Source {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Ember Run").join("Ember Run 2026-12-14 10-00-00.mp4");
+    make_clip(&path, spec);
+    Source {
+        clip: Clip {
+            id: 1,
+            path,
+            game_id: "steam:1".into(),
+            game_name: "Ember Run".into(),
+            name: "Ember Run 2026-12-14 10-00-00".into(),
+            created_at: 0,
+            duration_ms: (spec.seconds * 1000.0) as i64,
+            size_bytes: 0,
+            thumbnail_path: None,
+            tags: vec![],
+            tracks: spec
+                .tracks
+                .iter()
+                .zip(1u32..)
+                .map(|(t, index)| ClipTrack { index, label: t.label.into(), in_mix: true })
+                .collect(),
+        },
+        dir,
+    }
+}
+
+pub(crate) fn spec(w: u32, h: u32, fps: u32, seconds: f64, tracks: Vec<SampleTrack>, flashes: u32) -> SampleClip {
+    SampleClip { width: w, height: h, fps, seconds, tracks, flashes }
+}
+
 
 /// The developer helper: writes three sample clips (two 1080p60, one 720p30, 25-60 s, two
 /// or three labelled tracks each) under `%OVERWORLD_SAMPLE_CLIPS%`, in game folders as the

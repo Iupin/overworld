@@ -12,9 +12,9 @@ use super::graph::EncoderChoice;
 use super::model::tests::{key, seg, track};
 use super::model::{EditProject, EditSegment, ZoomKeyframe};
 use super::probe;
-use super::samples::{beep, ffmpeg, make_clip, tone, SampleClip, SampleTrack};
+use super::samples::{beep, ffmpeg, source, spec, tone, SampleTrack, Source};
 use crate::encoder::RateControl;
-use crate::types::{BitratePreset, Clip, ClipTrack, VideoEncoder};
+use crate::types::{BitratePreset, Clip, VideoEncoder};
 
 fn cpu() -> EncoderChoice {
     EncoderChoice {
@@ -30,43 +30,6 @@ fn nvenc() -> EncoderChoice {
         rate_control: RateControl::Quality,
         bitrate: BitratePreset::Medium,
     }
-}
-
-/// A synthetic clip in its own temp folder, as a library `Clip`.
-struct Source {
-    dir: tempfile::TempDir,
-    clip: Clip,
-}
-
-fn source(spec: &SampleClip) -> Source {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("Ember Run").join("Ember Run 2026-12-14 10-00-00.mp4");
-    make_clip(&path, spec);
-    Source {
-        clip: Clip {
-            id: 1,
-            path,
-            game_id: "steam:1".into(),
-            game_name: "Ember Run".into(),
-            name: "Ember Run 2026-12-14 10-00-00".into(),
-            created_at: 0,
-            duration_ms: (spec.seconds * 1000.0) as i64,
-            size_bytes: 0,
-            thumbnail_path: None,
-            tags: vec![],
-            tracks: spec
-                .tracks
-                .iter()
-                .zip(1u32..)
-                .map(|(t, index)| ClipTrack { index, label: t.label.into(), in_mix: true })
-                .collect(),
-        },
-        dir,
-    }
-}
-
-fn spec(w: u32, h: u32, fps: u32, seconds: f64, tracks: Vec<SampleTrack>, flashes: u32) -> SampleClip {
-    SampleClip { width: w, height: h, fps, seconds, tracks, flashes }
 }
 
 fn project(src: &Source, segments: Vec<EditSegment>, zoom: Vec<ZoomKeyframe>) -> EditProject {
