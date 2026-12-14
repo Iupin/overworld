@@ -233,3 +233,97 @@ pub fn cancel(app: &AppHandle) {
         job.cancel.store(true, Ordering::SeqCst);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::Library;
+    use crate::medal_import::fixture::{FakeMedal, ListedClip};
+    use crate::medal_import::{ImportPreview, UNREADABLE_REASON};
+    use std::process::Command;
+
+    /// A 3 s Medal-like clip (one AAC track) with the bundled FFmpeg's `encoder`; false when
+    /// that encoder does not work on this PC.
+    fn make(out: &Path, encoder: &str) -> bool {
+        Command::new(crate::editor::samples::ffmpeg())
+            .args(["-hide_banner", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=3"])
+            .args(["-f", "lavfi", "-i", "sine=f=440:d=3", "-pix_fmt", "yuv420p", "-c:v", encoder, "-c:a", "aac", "-shortest"])
+            .arg(out)
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    /// The app's probe and thumbnail through real FFmpeg: H.264 and HEVC clips go in with
+    /// their length and a thumbnail; a file with only sound and one that is not a video are
+    /// skipped as unreadable, and nothing of them is left.
+    #[test]
+    #[ignore = "runs the bundled FFmpeg"]
+    fn real_ffmpeg_imports_h264_and_hevc_and_skips_what_is_not_a_video() {
+        let medal = FakeMedal::new();
+        medal.add_game("cat-1", "Ember Run", None);
+        let h264 = medal.add_clip(ListedClip::local("Ember Run", "MedalTVEmberRun20261201120000000.mp4"));
+        let hevc = medal.add_clip(ListedClip::local("Ember Run", "MedalTVEmberRun20261201130000000.mp4"));
+        let sound = medal.add_clip(ListedClip::local("Ember Run", "MedalTVEmberRun20261201140000000.mp4"));
+        medal.add_clip(ListedClip { bytes: vec![7u8; 4096], ..ListedClip::local("Ember Run", "MedalTVEmberRun20261201150000000.mp4") });
+        medal.write_index();
+        assert!(make(&medal.clip_path(&h264), "libopenh264"));
+        // HEVC needs a working encoder: the software one in the bundled build crashes on
+        // some CPUs, so a hardware one is tried too. Without any, a second H.264 clip.
+        let hevc_made = ["hevc_nvenc", "hevc_amf", "hevc_qsv", "hevc_mf"].iter().any(|e| make(&medal.clip_path(&hevc), e));
+        if !hevc_made {
+            eprintln!("no HEVC encoder works here; the second clip is H.264");
+            assert!(make(&medal.clip_path(&hevc), "libopenh264"));
+        }
+        let status = Command::new(crate::editor::samples::ffmpeg())
+            .args(["-hide_banner", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=f=440:d=3", "-c:a", "aac", "-f", "mp4"])
+            .arg(medal.clip_path(&sound))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // The list's sizes were for the placeholder bytes: list them again.
+        medal.write_index();
+
+        let dest = tempfile::tempdir().unwrap();
+        let clips_dir = dest.path().join("Clips");
+        let thumbs = dest.path().join("thumbs");
+        std::fs::create_dir_all(&clips_dir).unwrap();
+        let library = Library::open_in_memory().unwrap();
+        let found = discover::discover(medal.folder(), Some(medal.appdata()), Duration::ZERO).unwrap();
+        let ffmpeg = crate::editor::samples::ffmpeg();
+        let media = FfmpegMedia { ffmpeg: &ffmpeg, thumbs_dir: &thumbs };
+        let free = |_: &Path| Some(1u64 << 40);
+        let env = Environment { library: &library, clips_dir: &clips_dir, free_space: &free, now: now() + 3600 };
+        let p: ImportPreview = super::super::preview(&found, &env).unwrap();
+        assert_eq!(p.new_clips, 4);
+        let gate = std::sync::Mutex::new(());
+        let summary = super::super::run(
+            &found,
+            &env,
+            Run {
+                media: &media,
+                installed: &[],
+                search: &mut |_| None,
+                fetch_artwork: &|_| {},
+                cancelled: &|| false,
+                progress: &mut |_| {},
+                library_gate: &gate,
+                recording: &|| false,
+                background: &set_background,
+                changed: &|| {},
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.imported, 2, "{summary:?}");
+        assert_eq!(summary.skipped.len(), 2, "{summary:?}");
+        assert!(summary.skipped.iter().all(|i| i.reason == UNREADABLE_REASON));
+        for clip in library.list_clips().unwrap() {
+            assert!((2900..=3200).contains(&clip.duration_ms), "{}", clip.duration_ms);
+            let thumb = clip.thumbnail_path.expect("thumbnail");
+            assert!(std::fs::metadata(thumb).unwrap().len() > 0);
+        }
+        let mut left: Vec<_> = std::fs::read_dir(clips_dir.join("Ember Run")).unwrap().flatten().map(|e| e.file_name()).collect();
+        left.sort();
+        assert_eq!(left.len(), 2, "{left:?}");
+    }
+}

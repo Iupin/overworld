@@ -132,12 +132,14 @@ impl FakeMedal {
         object.insert("lastUpdated".into(), json!(1_796_000_000));
         for clip in self.clips.borrow().iter() {
             let path = self.clip_path(clip);
+            // Medal lists the file's size (a file replaced in a test keeps it right).
+            let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(clip.bytes.len() as u64);
             object.insert(
                 clip.uuid.clone(),
                 json!({
                     "uuid": clip.uuid,
                     "FilePath": path,
-                    "Size": clip.bytes.len(),
+                    "Size": size,
                     "TimeCreated": clip.created,
                     "duration": 30.0,
                     "GameCategory": clip.category,
