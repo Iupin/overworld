@@ -1,5 +1,8 @@
 // The editor's keyboard shortcuts (design doc, "Editing"), on the document while the editor is
-// open. None fires while typing in a field, or when another handler already took the key.
+// open. None fires while typing in a field, when another handler already took the key, when
+// the key is pressed on a control outside the editor (the sidebar, the title bar), or while a
+// dialog suspends them (useSuspendEditorShortcuts). Held keys repeat only the steps (arrows)
+// and undo/redo; toggles and one-shot edits ignore the repeat.
 //
 //   Space play/pause · ←/→ one source frame · Shift+←/→ one second · Home/End
 //   S split at the playhead · Delete/Backspace delete the selection · K zoom keyframe here
@@ -7,8 +10,10 @@
 
 import { useEffect } from "react";
 import { selectTotal, type EditorAction, type EditorStore } from "./model/store";
+import { useEditorStore } from "./model/useEditor";
 
-/** True when the key belongs to a text field, select or editable element (or a slider/switch). */
+/** True when the key belongs to a native field (text input, range slider, checkbox switch,
+ *  select, textarea), an ARIA textbox or combobox, or an editable element. */
 export function isTypingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   if (target.isContentEditable) return true;
@@ -53,13 +58,36 @@ export function shortcutAction(e: KeyboardEvent, store: EditorStore): EditorActi
   return null;
 }
 
+/** Actions a held key may repeat. */
+const REPEATABLE = new Set<EditorAction["type"]>(["step", "stepSeconds", "undo", "redo"]);
+
+/**
+ * Turns the editor's shortcuts off while `active` (a modal dialog such as the export dialog is
+ * open), and back on when it ends or unmounts. Nested dialogs count.
+ */
+export function useSuspendEditorShortcuts(active: boolean): void {
+  const store = useEditorStore();
+  useEffect(() => {
+    if (!active) return;
+    store.dispatch({ type: "suspendShortcuts" });
+    return () => store.dispatch({ type: "resumeShortcuts" });
+  }, [store, active]);
+}
+
 export function useEditorShortcuts(store: EditorStore | null): void {
   useEffect(() => {
     if (!store) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || isTypingTarget(e.target)) return;
+      if (store.getState().shortcutsSuspended > 0) return;
+      const t = e.target;
+      if (t instanceof Element && t !== document.body && !t.closest(".ow-editor")) return;
       const action = shortcutAction(e, store);
       if (!action) return;
+      if (e.repeat && !REPEATABLE.has(action.type)) {
+        e.preventDefault();
+        return;
+      }
       e.preventDefault();
       store.dispatch(action);
     };
