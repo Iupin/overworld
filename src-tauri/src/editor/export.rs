@@ -1,0 +1,625 @@
+//! Exporting an edit: render to a temporary file beside the clip ([`render`]), then, once
+//! the result is verified, add it to the library or put it in the original's place
+//! ([`finish`]). Nothing touches the original file or its library row before `finish`, and
+//! `finish` changes the original only once the new file is safely in place.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use super::graph::{self, EncoderChoice, ExportCommand, OutputTrack};
+use super::model::{self, ClipFacts, EditProject};
+use super::probe::{self, MediaFacts};
+use super::progress::{eta_s, fraction};
+use super::run::{self, RunEnd};
+use crate::error::{AppError, Result};
+use crate::library::names::{recorder_temp_name, sanitize_file_name, unique_path};
+use crate::library::{Library, NewClip, ReplacedFile};
+use crate::recorder::child;
+use crate::recorder::command::thumbnail_args;
+use crate::types::{Clip, ClipTrack, VideoEncoder};
+use crate::encoder::RateControl;
+
+/// Shortest result the export makes.
+pub const MIN_RESULT_S: f64 = 0.1;
+const THUMB_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The message of the error an export ends with when it was cancelled.
+pub const CANCELLED_MESSAGE: &str = "the export was cancelled";
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Deletes its file when dropped, unless taken.
+#[derive(Debug)]
+pub struct TempFile(Option<PathBuf>);
+
+impl TempFile {
+    fn path(&self) -> &Path {
+        self.0.as_deref().unwrap_or(Path::new(""))
+    }
+
+    fn keep(mut self) -> PathBuf {
+        self.0.take().unwrap_or_default()
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// A verified render waiting to be added to the library.
+#[derive(Debug)]
+pub struct Rendered {
+    temp: TempFile,
+    /// The clip as it was when the export started.
+    pub original: Clip,
+    pub duration_ms: i64,
+    pub tracks: Vec<OutputTrack>,
+}
+
+/// What a render needs.
+pub struct RenderJob<'a> {
+    pub ffmpeg: &'a Path,
+    pub clip: &'a Clip,
+    pub project: &'a EditProject,
+    pub encoder: EncoderChoice,
+    /// Where the filter-graph file goes (the editor's cache folder).
+    pub work_dir: &'a Path,
+    pub cancel: &'a AtomicBool,
+}
+
+/// Probes the clip, validates the edit, renders it and verifies the result. `on_progress`
+/// gets the fraction done (0..=1) and an ETA in seconds.
+pub fn render(job: RenderJob, on_progress: &mut dyn FnMut(f64, Option<f64>)) -> Result<Rendered> {
+    let probed = probe::probe(job.ffmpeg, &job.clip.path)?;
+    let facts = probe::media_facts(&probed, &job.clip.tracks)?;
+    let project = validated(job.project, job.clip.id, &facts)?;
+    let folder = job
+        .clip
+        .path
+        .parent()
+        .ok_or_else(|| AppError::InvalidInput("the clip has no folder".into()))?;
+    let temp = TempFile(Some(folder.join(recorder_temp_name(
+        "edit",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::SeqCst),
+    ))));
+    std::fs::File::create(temp.path())
+        .map_err(|_| AppError::ClipsDirUnavailable(folder.to_path_buf()))?;
+    std::fs::create_dir_all(job.work_dir)?;
+    let graph_file = TempFile(Some(job.work_dir.join(format!(
+        "export-{}-{}.txt",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::SeqCst)
+    ))));
+
+    let build = |encoder: &EncoderChoice| {
+        graph::build(&project, &facts, encoder, &job.clip.path, graph_file.path(), temp.path())
+    };
+    let mut encoder = job.encoder.clone();
+    let mut cmd = build(&encoder);
+    std::fs::write(graph_file.path(), &cmd.graph)?;
+    let started = Instant::now();
+    let expected = cmd.expected_s;
+    let mut report = |s: super::progress::Snapshot| {
+        let f = if s.end { 1.0 } else { fraction(s.out_time_s, expected) };
+        on_progress(f, eta_s(started.elapsed(), f));
+    };
+    let mut end = run::run(job.ffmpeg, &cmd.args, job.cancel, &mut report)?;
+    if let RunEnd::Failed { message, frames: 0 } = &end {
+        if encoder.encoder != VideoEncoder::Cpu {
+            // The hardware encoder did not open (e.g. its session limit while a game
+            // records): once more with the CPU encoder.
+            crate::applog::warn(&format!(
+                "export: {} failed before the first frame ({message}); retrying with the CPU encoder",
+                crate::encoder::ffmpeg_name(encoder.encoder.clone())
+            ));
+            encoder = EncoderChoice {
+                encoder: VideoEncoder::Cpu,
+                rate_control: RateControl::Constant,
+                bitrate: encoder.bitrate,
+            };
+            cmd = build(&encoder);
+            end = run::run(job.ffmpeg, &cmd.args, job.cancel, &mut report)?;
+        }
+    }
+    match end {
+        RunEnd::Done => {}
+        RunEnd::Cancelled => return Err(AppError::InvalidInput(CANCELLED_MESSAGE.into())),
+        RunEnd::Failed { message, .. } => {
+            return Err(AppError::Ffmpeg(format!("the export failed: {message}")))
+        }
+    }
+    let duration_ms = verify(job.ffmpeg, temp.path(), &cmd, facts.fps.as_f64())?;
+    Ok(Rendered {
+        temp,
+        original: job.clip.clone(),
+        duration_ms,
+        tracks: cmd.tracks,
+    })
+}
+
+/// The edit validated against the probed clip; refused when it changes nothing or would
+/// be shorter than [`MIN_RESULT_S`].
+pub fn validated(project: &EditProject, clip_id: i64, facts: &MediaFacts) -> Result<EditProject> {
+    let clip_facts = ClipFacts {
+        clip_id,
+        duration_s: facts.duration_s,
+        tracks: facts.tracks.iter().map(|t| t.index).collect(),
+    };
+    let project = model::validate(project, &clip_facts).map_err(AppError::InvalidInput)?;
+    if model::is_unchanged(&project, &clip_facts) {
+        return Err(AppError::InvalidInput(
+            "nothing to export: the edit does not change the clip".into(),
+        ));
+    }
+    if graph::snapped_length(&project.segments, facts.fps) < MIN_RESULT_S {
+        return Err(AppError::InvalidInput(format!(
+            "the edited clip would be shorter than {MIN_RESULT_S} s"
+        )));
+    }
+    Ok(project)
+}
+
+/// Checks the rendered file before the library is touched: it has video, the expected
+/// audio streams and about the expected length. Returns its duration in ms.
+fn verify(ffmpeg: &Path, file: &Path, cmd: &ExportCommand, fps: f64) -> Result<i64> {
+    let probed = probe::probe(ffmpeg, file)?;
+    let fail = |why: String| Err(AppError::Ffmpeg(format!("the exported file is not right: {why}")));
+    if probed.video.is_none() {
+        return fail("it has no video".into());
+    }
+    let audio = if cmd.tracks.is_empty() { 0 } else { cmd.tracks.len() + 1 };
+    if probed.audio_titles.len() != audio {
+        return fail(format!(
+            "{} audio tracks instead of {audio}",
+            probed.audio_titles.len()
+        ));
+    }
+    // The container's duration has 10 ms steps and includes the audio's last packet.
+    let tolerance = 0.1 + 2.0 / fps;
+    if (probed.duration_s - cmd.expected_s).abs() > tolerance {
+        return fail(format!(
+            "{:.3} s long instead of {:.3} s",
+            probed.duration_s, cmd.expected_s
+        ));
+    }
+    Ok((probed.duration_s * 1000.0).round() as i64)
+}
+
+/// What finishing needs besides the render.
+pub struct FinishContext<'a> {
+    pub library: &'a Library,
+    pub ffmpeg: &'a Path,
+    pub thumbs_dir: &'a Path,
+    /// Moves a file to the Recycle Bin.
+    pub recycle: &'a dyn Fn(&Path) -> Result<()>,
+}
+
+/// Puts the render in the library: a new clip beside the original (same game, creation
+/// time and tags), or, with `replace`, in the original's place (the original goes to the
+/// Recycle Bin; the clip keeps its id and tags). A clip deleted meanwhile is finished as a
+/// new clip. If the original cannot be recycled, the render is kept as a new clip and the
+/// error says so.
+pub fn finish(rendered: Rendered, name: &str, replace: bool, ctx: &FinishContext) -> Result<Clip> {
+    let current = ctx.library.get(rendered.original.id).ok();
+    let stem = sanitize_file_name(name);
+    match current {
+        Some(current) if replace => replace_original(rendered, current, &stem, ctx),
+        current => {
+            let base = current.unwrap_or_else(|| rendered.original.clone());
+            add_new(rendered, &base, &stem, ctx, &base.path)
+        }
+    }
+}
+
+fn folder_of(path: &Path) -> Result<&Path> {
+    path.parent()
+        .ok_or_else(|| AppError::InvalidInput(format!("{} has no folder", path.display())))
+}
+
+/// Adds the render as a new clip named `stem` (numbered if taken) beside `base`.
+/// `not_free` also counts as taken (the original being replaced).
+fn add_new(rendered: Rendered, base: &Clip, stem: &str, ctx: &FinishContext, not_free: &Path) -> Result<Clip> {
+    let folder = folder_of(&base.path)?.to_path_buf();
+    let path = move_to_free_name(rendered.temp.path(), &folder, stem, not_free)?;
+    let _temp = rendered.temp.keep();
+    let result = (|| {
+        let size_bytes = file_size(&path);
+        let thumbnail = thumbnail(ctx.ffmpeg, &path, ctx.thumbs_dir, rendered.duration_ms);
+        let clip = ctx.library.add_clip_with_tags(
+            NewClip {
+                name: file_stem(&path),
+                path: path.clone(),
+                game_id: base.game_id.clone(),
+                game_name: base.game_name.clone(),
+                created_at: base.created_at,
+                duration_ms: rendered.duration_ms,
+                size_bytes,
+                thumbnail_path: thumbnail.clone(),
+                tracks: tracks_of(&rendered.tracks),
+            },
+            &base.tags,
+        );
+        if clip.is_err() {
+            if let Some(t) = thumbnail {
+                let _ = std::fs::remove_file(t);
+            }
+        }
+        clip
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&path);
+    }
+    result
+}
+
+fn replace_original(rendered: Rendered, current: Clip, stem: &str, ctx: &FinishContext) -> Result<Clip> {
+    let original = current.path.clone();
+    let folder = folder_of(&original)?.to_path_buf();
+    // The original's own name is free for its replacement.
+    let target = unique_path(&folder, stem, "mp4", |p| {
+        !p.as_os_str().eq_ignore_ascii_case(original.as_os_str()) && p.exists()
+    });
+    let same_name = target.as_os_str().eq_ignore_ascii_case(original.as_os_str());
+    let new_path = if same_name {
+        target
+    } else {
+        // Under its new name first, so a failure below leaves the original as it is.
+        // (The temp guard now names a path that no longer exists, so it deletes nothing.)
+        move_to_free_name(rendered.temp.path(), &folder, stem, &original)?
+    };
+    let recycled = original
+        .try_exists()
+        .map_err(AppError::from)
+        .and_then(|exists| if exists { (ctx.recycle)(&original) } else { Ok(()) })
+        .and_then(|()| match original.try_exists() {
+            Ok(false) => Ok(()),
+            _ => Err(AppError::Io(std::io::Error::other("the file is still there"))),
+        });
+    if let Err(e) = recycled {
+        crate::applog::warn(&format!(
+            "export: could not move {} to the Recycle Bin ({e}); keeping the edit as a new clip",
+            original.display()
+        ));
+        let kept = if same_name {
+            add_new(rendered, &current, stem, ctx, &original)?
+        } else {
+            add_moved(rendered, &current, new_path, ctx)?
+        };
+        return Err(AppError::Io(std::io::Error::other(format!(
+            "The original clip could not be moved to the Recycle Bin ({e}), so it was kept; \
+             the edit was saved as a new clip, \"{}\".",
+            kept.name
+        ))));
+    }
+    let new_path = if same_name {
+        match move_no_replace(rendered.temp.path(), &new_path) {
+            Ok(()) => new_path,
+            // The original is already in the Recycle Bin: any free name will do.
+            Err(_) => move_to_free_name(rendered.temp.path(), &folder, stem, &original)?,
+        }
+    } else {
+        new_path
+    };
+    let _temp = rendered.temp.keep();
+    let size_bytes = file_size(&new_path);
+    let thumbnail = thumbnail(ctx.ffmpeg, &new_path, ctx.thumbs_dir, rendered.duration_ms);
+    ctx.library.replace_clip_file(
+        current.id,
+        ReplacedFile {
+            name: file_stem(&new_path),
+            path: new_path,
+            duration_ms: rendered.duration_ms,
+            size_bytes,
+            thumbnail_path: thumbnail,
+            tracks: tracks_of(&rendered.tracks),
+        },
+    )
+}
+
+/// `add_new` for a render already moved to its final `path`.
+fn add_moved(rendered: Rendered, base: &Clip, path: PathBuf, ctx: &FinishContext) -> Result<Clip> {
+    let _temp = rendered.temp.keep();
+    let thumbnail = thumbnail(ctx.ffmpeg, &path, ctx.thumbs_dir, rendered.duration_ms);
+    ctx.library.add_clip_with_tags(
+        NewClip {
+            name: file_stem(&path),
+            size_bytes: file_size(&path),
+            path,
+            game_id: base.game_id.clone(),
+            game_name: base.game_name.clone(),
+            created_at: base.created_at,
+            duration_ms: rendered.duration_ms,
+            thumbnail_path: thumbnail,
+            tracks: tracks_of(&rendered.tracks),
+        },
+        &base.tags,
+    )
+}
+
+fn tracks_of(tracks: &[OutputTrack]) -> Vec<ClipTrack> {
+    tracks
+        .iter()
+        .zip(1u32..)
+        .map(|(t, index)| ClipTrack {
+            index,
+            label: t.label.clone(),
+            in_mix: true,
+        })
+        .collect()
+}
+
+fn file_size(path: &Path) -> i64 {
+    std::fs::metadata(path).map_or(0, |m| i64::try_from(m.len()).unwrap_or(i64::MAX))
+}
+
+fn file_stem(path: &Path) -> String {
+    path.file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Moves `from` to the first free `folder\stem[ (n)].mp4` (never over an existing file;
+/// `not_free` counts as taken), retrying if a name is taken in the meantime.
+fn move_to_free_name(from: &Path, folder: &Path, stem: &str, not_free: &Path) -> Result<PathBuf> {
+    let mut last_error = None;
+    for _ in 0..20 {
+        let target = unique_path(folder, stem, "mp4", |p| {
+            p.as_os_str().eq_ignore_ascii_case(not_free.as_os_str()) || p.exists()
+        });
+        match move_no_replace(from, &target) {
+            Ok(()) => return Ok(target),
+            Err(e) => last_error = Some(e),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| AppError::Io(std::io::Error::other("no free name"))))
+}
+
+/// Moves a file without ever replacing one (copying across drives if needed).
+pub fn move_no_replace(from: &Path, to: &Path) -> Result<()> {
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_COPY_ALLOWED, MOVEFILE_WRITE_THROUGH,
+    };
+    // SAFETY: both strings are valid, NUL-terminated wide strings for the call's length.
+    unsafe {
+        MoveFileExW(
+            &HSTRING::from(from.as_os_str()),
+            &HSTRING::from(to.as_os_str()),
+            MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH,
+        )
+    }
+    .map_err(|e| AppError::Io(std::io::Error::other(format!("cannot move {} to {}: {e}", from.display(), to.display()))))
+}
+
+/// A thumbnail of `clip` in `thumbs_dir` (as the recorder makes one); `None` on failure.
+fn thumbnail(ffmpeg: &Path, clip: &Path, thumbs_dir: &Path, duration_ms: i64) -> Option<PathBuf> {
+    std::fs::create_dir_all(thumbs_dir).ok()?;
+    let stem = clip.file_stem()?.to_str()?;
+    let jpg = unique_path(thumbs_dir, stem, "jpg", |p| p.exists());
+    let out = child::run(ffmpeg, &thumbnail_args(clip, &jpg, duration_ms), None, THUMB_TIMEOUT).ok()?;
+    (out.status.success() && jpg.is_file()).then_some(jpg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::fs;
+
+    struct Setup {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        lib: Library,
+        clip: Clip,
+    }
+
+    fn setup() -> Setup {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let game = root.join("Clips").join("Ember Run");
+        fs::create_dir_all(&game).unwrap();
+        let path = game.join("Ember Run 2026-12-14 10-00-00.mp4");
+        fs::write(&path, b"original").unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let clip = lib
+            .add_clip_with_tags(
+                NewClip {
+                    path,
+                    game_id: "steam:1".into(),
+                    game_name: "Ember Run".into(),
+                    name: "Ember Run 2026-12-14 10-00-00".into(),
+                    created_at: 1_800_000_000,
+                    duration_ms: 30_000,
+                    size_bytes: 8,
+                    thumbnail_path: None,
+                    tracks: vec![
+                        ClipTrack { index: 1, label: "Game".into(), in_mix: true },
+                        ClipTrack { index: 2, label: "Microphone".into(), in_mix: false },
+                    ],
+                },
+                &["boss".into(), "funny".into()],
+            )
+            .unwrap();
+        Setup { _dir: dir, root, lib, clip }
+    }
+
+    fn rendered(s: &Setup) -> (Rendered, PathBuf) {
+        let temp = s.clip.path.parent().unwrap().join(recorder_temp_name("edit", 1, 99));
+        fs::write(&temp, b"edited").unwrap();
+        (
+            Rendered {
+                temp: TempFile(Some(temp.clone())),
+                original: s.clip.clone(),
+                duration_ms: 4_000,
+                tracks: vec![OutputTrack { source_index: 2, label: "Microphone".into() }],
+            },
+            temp,
+        )
+    }
+
+    fn ctx<'a>(s: &'a Setup, recycle: &'a dyn Fn(&Path) -> Result<()>) -> FinishContext<'a> {
+        FinishContext {
+            library: &s.lib,
+            ffmpeg: Path::new(r"C:\no\ffmpeg.exe"),
+            thumbs_dir: &s.root,
+            recycle,
+        }
+    }
+
+    fn never(_: &Path) -> Result<()> {
+        panic!("must not recycle")
+    }
+
+    #[test]
+    fn a_new_clip_sits_beside_the_original_with_its_game_time_and_tags() {
+        let s = setup();
+        let (r, temp) = rendered(&s);
+        let clip = finish(r, "Best: run?", false, &ctx(&s, &never)).unwrap();
+        assert_ne!(clip.id, s.clip.id);
+        assert_eq!(clip.path, s.clip.path.parent().unwrap().join("Best run.mp4"));
+        assert_eq!(clip.name, "Best run");
+        assert_eq!(fs::read(&clip.path).unwrap(), b"edited");
+        assert_eq!((clip.game_id.as_str(), clip.created_at), ("steam:1", 1_800_000_000));
+        assert_eq!(clip.tags, ["boss", "funny"]);
+        assert_eq!(clip.duration_ms, 4_000);
+        assert_eq!(clip.size_bytes, 6);
+        assert_eq!(clip.tracks, vec![ClipTrack { index: 1, label: "Microphone".into(), in_mix: true }]);
+        assert!(!temp.exists());
+        assert_eq!(fs::read(&s.clip.path).unwrap(), b"original");
+        assert_eq!(s.lib.get(s.clip.id).unwrap(), s.clip);
+    }
+
+    #[test]
+    fn a_taken_name_gets_a_number() {
+        let s = setup();
+        let (r, _) = rendered(&s);
+        let clip = finish(r, &s.clip.name, false, &ctx(&s, &never)).unwrap();
+        assert_eq!(clip.name, format!("{} (2)", s.clip.name));
+        assert_eq!(fs::read(&s.clip.path).unwrap(), b"original");
+    }
+
+    #[test]
+    fn replacing_under_the_same_name_recycles_then_takes_its_place() {
+        let s = setup();
+        let (r, temp) = rendered(&s);
+        let recycled = RefCell::new(vec![]);
+        let recycle = |p: &Path| {
+            recycled.borrow_mut().push(p.to_path_buf());
+            fs::remove_file(p)?;
+            Ok(())
+        };
+        let clip = finish(r, &s.clip.name, true, &ctx(&s, &recycle)).unwrap();
+        assert_eq!(recycled.into_inner(), vec![s.clip.path.clone()]);
+        assert_eq!(clip.id, s.clip.id);
+        assert_eq!(clip.path, s.clip.path);
+        assert_eq!(fs::read(&clip.path).unwrap(), b"edited");
+        assert_eq!(clip.tags, s.clip.tags);
+        assert_eq!(clip.created_at, s.clip.created_at);
+        assert_eq!(clip.duration_ms, 4_000);
+        assert_eq!(clip.tracks.len(), 1);
+        assert!(!temp.exists());
+    }
+
+    #[test]
+    fn replacing_under_a_new_name_renames_and_keeps_the_id() {
+        let s = setup();
+        let (r, _) = rendered(&s);
+        let recycle = |p: &Path| Ok(fs::remove_file(p)?);
+        let clip = finish(r, "Short version", true, &ctx(&s, &recycle)).unwrap();
+        assert_eq!(clip.id, s.clip.id);
+        assert_eq!(clip.name, "Short version");
+        assert!(clip.path.ends_with("Short version.mp4"));
+        assert!(!s.clip.path.exists());
+        assert_eq!(s.lib.list_clips().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_failed_recycle_keeps_the_original_and_saves_a_new_clip() {
+        for name in ["Ember Run 2026-12-14 10-00-00", "Other name"] {
+            let s = setup();
+            let (r, temp) = rendered(&s);
+            let recycle = |_: &Path| Err(AppError::Io(std::io::Error::other("in use")));
+            let err = finish(r, name, true, &ctx(&s, &recycle)).unwrap_err();
+            assert!(err.to_string().contains("saved as a new clip"), "{err}");
+            assert_eq!(fs::read(&s.clip.path).unwrap(), b"original");
+            assert_eq!(s.lib.get(s.clip.id).unwrap(), s.clip);
+            let clips = s.lib.list_clips().unwrap();
+            assert_eq!(clips.len(), 2, "{name}");
+            let new = clips.iter().find(|c| c.id != s.clip.id).unwrap();
+            assert_eq!(fs::read(&new.path).unwrap(), b"edited");
+            assert_eq!(new.tags, s.clip.tags);
+            assert!(!temp.exists());
+        }
+    }
+
+    #[test]
+    fn a_clip_deleted_meanwhile_is_finished_as_a_new_clip() {
+        let s = setup();
+        let (r, _) = rendered(&s);
+        fs::remove_file(&s.clip.path).unwrap();
+        s.lib.delete_clip(s.clip.id).unwrap();
+        let clip = finish(r, "Kept", true, &ctx(&s, &never)).unwrap();
+        assert_eq!(clip.tags, ["boss", "funny"]);
+        assert_eq!(clip.game_name, "Ember Run");
+    }
+
+    #[test]
+    fn a_clip_renamed_meanwhile_is_replaced_at_its_new_path() {
+        let s = setup();
+        let (r, _) = rendered(&s);
+        let renamed = s.lib.rename_clip(s.clip.id, "Renamed").unwrap();
+        let recycled = RefCell::new(vec![]);
+        let recycle = |p: &Path| {
+            recycled.borrow_mut().push(p.to_path_buf());
+            Ok(fs::remove_file(p)?)
+        };
+        let clip = finish(r, "Renamed", true, &ctx(&s, &recycle)).unwrap();
+        assert_eq!(recycled.into_inner(), vec![renamed.path.clone()]);
+        assert_eq!(clip.path, renamed.path);
+        assert_eq!(fs::read(&clip.path).unwrap(), b"edited");
+    }
+
+    #[test]
+    fn a_failed_library_add_removes_the_new_file() {
+        let s = setup();
+        let (r, _) = rendered(&s);
+        // A clip row at the target path makes the insert fail.
+        let target = s.clip.path.parent().unwrap().join("Taken.mp4");
+        s.lib
+            .add_clip(NewClip { path: target.clone(), ..NewClip {
+                path: PathBuf::new(),
+                game_id: "steam:1".into(),
+                game_name: "Ember Run".into(),
+                name: "Taken".into(),
+                created_at: 1,
+                duration_ms: 1,
+                size_bytes: 1,
+                thumbnail_path: None,
+                tracks: vec![],
+            } })
+            .unwrap();
+        // The file itself does not exist, so the name looks free.
+        assert!(finish(r, "Taken", false, &ctx(&s, &never)).is_err());
+        assert!(!target.exists());
+        assert_eq!(fs::read(&s.clip.path).unwrap(), b"original");
+    }
+
+    #[test]
+    fn moves_never_replace_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        fs::write(&a, b"a").unwrap();
+        fs::write(&b, b"b").unwrap();
+        assert!(move_no_replace(&a, &b).is_err());
+        assert_eq!(fs::read(&b).unwrap(), b"b");
+        let c = dir.path().join("c");
+        move_no_replace(&a, &c).unwrap();
+        assert!(!a.exists() && c.exists());
+    }
+}
