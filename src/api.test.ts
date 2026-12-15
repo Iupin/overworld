@@ -7,6 +7,7 @@ const listen = vi.fn();
 vi.mock("@tauri-apps/api/event", () => ({ listen: (...args: unknown[]) => listen(...args) }));
 
 import { completeSetup, EVENTS, getSettings, moveClipsDir, onMicLevel, onMicTestEnded, onRecordingRestarted, previewMicThreshold, setClipMix, startMicTest, stopMicTest } from "./api";
+import { onGameOrderChanged, setGameOrder } from "./api";
 
 describe("api command wrappers", () => {
   beforeEach(() => {
@@ -72,5 +73,21 @@ describe("api events", () => {
     const handler = listen.mock.calls[listen.mock.calls.length - 1][1] as (e: { payload: unknown }) => void;
     handler({ payload: null });
     expect(restarts).toBe(1);
+  });
+});
+
+describe("game order", () => {
+  it("stores the whole order and names its event as the backend emits it (types.rs GAME_ORDER_CHANGED)", async () => {
+    invoke.mockReset().mockResolvedValue(undefined);
+    listen.mockResolvedValue(() => {});
+    await setGameOrder(["steam:2", "desktop"]);
+    expect(invoke).toHaveBeenCalledWith("set_game_order", { ids: ["steam:2", "desktop"] });
+    expect(EVENTS.gameOrderChanged).toBe("game-order-changed");
+    let changes = 0;
+    await onGameOrderChanged(() => changes++);
+    expect(listen).toHaveBeenLastCalledWith("game-order-changed", expect.any(Function));
+    const handler = listen.mock.calls[listen.mock.calls.length - 1][1] as (e: { payload: unknown }) => void;
+    handler({ payload: null });
+    expect(changes).toBe(1);
   });
 });

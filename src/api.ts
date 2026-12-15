@@ -73,6 +73,9 @@ export const listClips = () => invoke<Clip[]>("list_clips");
 
 export const listGames = () => invoke<GameCount[]>("list_games");
 
+/** Stores the order of the games in the sidebar: `ids` are the games shown, top to bottom. */
+export const setGameOrder = (ids: string[]) => invoke<void>("set_game_order", { ids });
+
 export const listTags = () => invoke<string[]>("list_tags");
 
 export const renameClip = (id: number, name: string) => invoke<Clip>("rename_clip", { id, name });
@@ -167,6 +170,7 @@ export const EVENTS = {
   screenshotFailed: "screenshot-failed",
   screenshotNothing: "screenshot-nothing",
   clipLoudness: "clip-loudness",
+  gameOrderChanged: "game-order-changed",
 } as const;
 
 function subscribe<T>(event: string, handler: (payload: T) => void): Promise<UnlistenFn> {
@@ -190,6 +194,10 @@ export const onMainWindowShown = (handler: (shown: boolean) => void) =>
 
 export const onLibraryChanged = (handler: () => void) =>
   subscribe<null>(EVENTS.libraryChanged, () => handler());
+
+/** The user changed the order of the games in the sidebar (`listGames` has it). */
+export const onGameOrderChanged = (handler: () => void) =>
+  subscribe<null>(EVENTS.gameOrderChanged, () => handler());
 
 /** A running recording restarted because a video setting changed; its buffer starts again. */
 export const onRecordingRestarted = (handler: () => void) =>
