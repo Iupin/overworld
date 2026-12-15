@@ -181,6 +181,8 @@ export interface Clip {
   /** Set once the clip's mix (an imported clip's one track) is normalised; absent/null for
    *  clips not normalised (recorded before, the setting off, not finished yet). */
   loudness?: ClipLoudness | null;
+  /** The user starred the clip (see `setClipFavourite`). */
+  favourite: boolean;
 }
 
 export type ClipOrigin = "medal";

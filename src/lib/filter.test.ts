@@ -10,6 +10,7 @@ const clip = (over: Partial<Clip> & Pick<Clip, "id" | "name">): Clip => ({
   durationMs: 30_000,
   sizeBytes: 1_000,
   thumbnailPath: null,
+  favourite: false,
   tags: [],
   tracks: [],
   ...over,

@@ -40,6 +40,7 @@ const clip = (over: Partial<Clip> = {}): Clip => ({
   durationMs: 1000,
   sizeBytes: 1,
   thumbnailPath: null,
+  favourite: false,
   tags: [],
   tracks: [{ index: 1, label: "Game", inMix: true }],
   ...over,

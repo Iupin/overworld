@@ -200,6 +200,7 @@ impl Kept {
                 tracks: vec![],
                 origin: None,
                 loudness: None,
+                favourite: false,
             },
             stamp: (0, SystemTime::UNIX_EPOCH),
             result: Transformed {

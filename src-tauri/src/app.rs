@@ -2644,6 +2644,7 @@ mod tests {
             tracks: Vec::new(),
             origin: None,
             loudness: None,
+            favourite: false,
         }
     }
 

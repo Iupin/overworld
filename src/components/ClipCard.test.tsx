@@ -33,6 +33,7 @@ const clip = (id: number, name: string): Clip => ({
   durationMs: 30_000,
   sizeBytes: 1_000,
   thumbnailPath: `C:\\Data\\thumbs\\${id}.jpg`,
+  favourite: false,
   tags: [],
   tracks: [],
 });

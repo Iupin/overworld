@@ -60,6 +60,7 @@ fn done() -> Outcome {
         tracks: vec![],
         origin: None,
         loudness: None,
+        favourite: false,
     })
 }
 

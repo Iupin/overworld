@@ -95,6 +95,7 @@ const clip = (over: Partial<Clip> & Pick<Clip, "id" | "name">): Clip => ({
   durationMs: 30_000,
   sizeBytes: 1_000,
   thumbnailPath: `C:\\Data\\thumbs\\${over.id}.jpg`,
+  favourite: false,
   tags: [],
   tracks: [
     { index: 1, label: "Game", inMix: true },

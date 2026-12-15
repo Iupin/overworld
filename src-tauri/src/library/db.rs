@@ -15,13 +15,15 @@ use crate::types::{Clip, ClipLoudness, ClipOrigin, ClipTrack, GameCount};
 const MAX_TAG_CHARS: usize = 32;
 
 /// `PRAGMA user_version` once all migrations have run.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 #[cfg(test)]
 pub(super) const SCHEMA_V1_FOR_TESTS: &str = SCHEMA_V1;
 #[cfg(test)]
 pub(super) const SCHEMA_V2_FOR_TESTS: &str = SCHEMA_V2;
 
+#[cfg(test)]
+pub(super) const SCHEMA_V3_FOR_TESTS: &str = SCHEMA_V3;
 const SCHEMA_V1: &str = "
 CREATE TABLE games (id TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE clips (
@@ -89,8 +91,16 @@ ALTER TABLE clips ADD COLUMN loudness_after REAL;
 ";
 
 const SELECT_CLIP: &str = "SELECT c.id, c.path, c.game_id, g.name, c.name, c.created_at, \
+/// Version 4: favourite clips (`clips.favourite`), and the user's order of the games in the
+/// sidebar (`games.position`, NULL for a game never ordered: until the user orders them, and
+/// for a game seen for the first time). Every clip of an older library is no favourite.
+const SCHEMA_V4: &str = "
+ALTER TABLE clips ADD COLUMN favourite INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE games ADD COLUMN position INTEGER;
+";
+
      c.duration_ms, c.size_bytes, c.thumbnail_path, c.origin, \
-     c.loudness_normalised, c.loudness_before, c.loudness_after \
+     c.loudness_normalised, c.loudness_before, c.loudness_after, c.favourite \
      FROM clips c JOIN games g ON g.id = c.game_id";
 
 /// A clip to be added to the library, as saved by the recorder.
@@ -388,6 +398,16 @@ impl Library {
 
     /// Sets which source tracks are in the clip's mix. `remix` rebuilds the file's mix
     /// track from the clip's path, the labels of all its tracks in index order, and the
+    /// Makes clip `id` a favourite or no longer one; nothing else changes.
+    pub fn set_favourite(&self, id: i64, favourite: bool) -> Result<Clip> {
+        let conn = self.conn();
+        let changed = conn.execute("UPDATE clips SET favourite = ?1 WHERE id = ?2", params![favourite, id])?;
+        if changed == 0 {
+            return Err(AppError::InvalidInput(format!("no clip with id {id}")));
+        }
+        get_clip(&conn, id)
+    }
+
     /// requested indices, and says whether it normalised the new mix (its loudness, or
     /// `None`); the rows change only if it succeeds.
     pub fn set_mix(
@@ -568,7 +588,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     // Each step in its own transaction: a failed step leaves the database at the version
     // before it, still usable.
-    for (step, schema) in [(1, SCHEMA_V1), (2, SCHEMA_V2), (SCHEMA_VERSION, SCHEMA_V3)] {
+    for (step, schema) in [(1, SCHEMA_V1), (2, SCHEMA_V2), (3, SCHEMA_V3), (SCHEMA_VERSION, SCHEMA_V4)] {
         if version < step {
             let tx = conn.transaction()?;
             tx.execute_batch(schema)?;
@@ -706,6 +726,7 @@ fn clip_from_row(r: &Row) -> rusqlite::Result<Clip> {
         size_bytes: r.get(7)?,
         thumbnail_path: r.get::<_, Option<String>>(8)?.map(PathBuf::from),
         tags: Vec::new(),
+        favourite: r.get(13)?,
         tracks: Vec::new(),
         origin: r.get::<_, Option<String>>(9)?.as_deref().and_then(ClipOrigin::parse),
         loudness: r.get::<_, bool>(10)?.then_some(ClipLoudness {

@@ -173,6 +173,7 @@ pub(crate) fn source(spec: &SampleClip) -> Source {
                 .collect(),
             origin: None,
             loudness: None,
+            favourite: false,
         },
         dir,
     }

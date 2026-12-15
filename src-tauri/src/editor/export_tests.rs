@@ -445,6 +445,7 @@ fn source_stub() -> Clip {
         tracks: vec![],
         origin: None,
         loudness: None,
+        favourite: false,
     }
 }
 
@@ -600,6 +601,7 @@ fn a_slow_zoom_is_smooth() {
             tracks: vec![],
             origin: None,
             loudness: None,
+            favourite: false,
         },
         dir,
     };

@@ -307,6 +307,10 @@ pub struct Clip {
     /// finished, and clips saved with the setting off.
     #[serde(default)]
     pub loudness: Option<ClipLoudness>,
+    /// The user starred the clip (kept through renames, moves, trims, remixes and
+    /// normalisation; see `Library::set_favourite`).
+    #[serde(default)]
+    pub favourite: bool,
 }
 
 /// A normalised clip's mix: its measured integrated loudness before and after, in LUFS.

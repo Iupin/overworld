@@ -40,6 +40,7 @@ const clip: Clip = {
   durationMs: 30_000,
   sizeBytes: 1_000,
   thumbnailPath: null,
+  favourite: false,
   tags: ["boss", "clutch"],
   tracks: [
     { index: 1, label: "Game", inMix: true },

@@ -167,6 +167,7 @@ const clip = (id: number, name: string, game: { id: string; name: string }): Cli
   durationMs: 30_000,
   sizeBytes: 1_000,
   thumbnailPath: null,
+  favourite: false,
   tags: [],
   tracks: [],
 });
