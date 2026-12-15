@@ -208,7 +208,8 @@ as before; **Quit** in the tray menu ends the app.
   library only), and at the bottom **Library**, **Settings**, **About** and the **update
   button** (see "Updates" below). A game's tile
   shows its artwork (the same pictures the theme uses), or its initials when it has none.
-  Point at a tile for its name.
+  Point at a tile for its name. See "The library" below for ordering the games and deleting
+  a game's clips.
 - **The header** at the top shows the game being recorded, its artwork or logo, the
   recording status, and the **Save clip** button with your hotkey. **Save clip** saves exactly
   like the hotkey and the tray menu; it is greyed out while nothing is being recorded.
@@ -349,6 +350,20 @@ library (a rescan does not add them); moving the clips folder takes them along.
 
 The **Library** shows your clips as a grid with a thumbnail, name, game, date, duration and
 tags. The game tiles in the sidebar choose one game's clips; **All clips** shows every clip.
+
+- **Game order:** drag a game's tile up or down in the sidebar (a line shows where it goes;
+  Escape cancels; near the top or bottom edge the sidebar scrolls). Or right-click the tile
+  (or press the Menu key or Shift+F10 on it) and choose **Move up** or **Move down**; with
+  the tile focused, **Alt+Up** and **Alt+Down** move it too. The order is kept across
+  restarts. **All clips** stays on top, and a game seen for the first time goes to the
+  bottom. Until you move a game the games are in name order, as before.
+- **Delete all clips of a game:** right-click its tile → **Delete all clips…**. The question
+  names the game and how many clips go, e.g. "Delete 12 clips of Ember Run? 3 favourites are
+  kept." Favourites are never deleted this way (if every clip is a favourite it says so and
+  deletes nothing), and screenshots are not touched. The clips go to the Recycle Bin like a
+  single delete; a clip that is open, being exported or being normalised, or whose file
+  cannot be moved, is skipped, and a message says "Deleted 10 of 12 clips" with the reasons.
+  A game left with no clips leaves the sidebar, and the library goes back to **All clips**.
 
 - **Play:** click a thumbnail to open the player. Back, Escape or a click on the empty
   background around the video and panels returns to the library. Under the video, the

@@ -36,6 +36,7 @@ vi.mock("./api", () => ({
   onClipSaved: vi.fn(),
   onClipSaveFailed: vi.fn(),
   onLibraryChanged: vi.fn(),
+  onGameOrderChanged: vi.fn(),
   onMainWindowShown: vi.fn(),
   onRecordingRestarted: vi.fn(),
   listAudioApps: vi.fn(),
@@ -91,6 +92,7 @@ import {
   onClipSaved,
   onClipSaveFailed,
   onLibraryChanged,
+  onGameOrderChanged,
   onMainWindowShown,
   onRecordingRestarted,
   onScreenshotFailed,
@@ -240,6 +242,7 @@ describe("App", () => {
         return () => {};
       });
     vi.mocked(onLibraryChanged).mockReset().mockResolvedValue(() => {});
+    vi.mocked(onGameOrderChanged).mockReset().mockResolvedValue(() => {});
     vi.mocked(onMainWindowShown)
       .mockReset()
       .mockImplementation(async (h) => {

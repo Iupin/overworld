@@ -251,3 +251,16 @@ export const UpdateIcon = ({ size }: IconProps) => (
     <path d="M12 7.5v8M8.6 12.4 12 15.8l3.4-3.4" />
   </Svg>
 );
+
+/** Arrows for "Move up" / "Move down" (the sidebar's game order). */
+export const ArrowUpIcon = ({ size }: IconProps) => (
+  <Svg size={size}>
+    <path d="M12 19V5M6.5 10.5 12 5l5.5 5.5" />
+  </Svg>
+);
+
+export const ArrowDownIcon = ({ size }: IconProps) => (
+  <Svg size={size}>
+    <path d="M12 5v14M6.5 13.5 12 19l5.5-5.5" />
+  </Svg>
+);

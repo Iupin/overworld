@@ -213,6 +213,26 @@ html[data-hero-layer="b"] .ow-backdrop-art[data-layer="b"] {
   align-items: center;
   gap: var(--ow-space-2);
   padding: var(--ow-space-1) 0;
+  position: relative;
+}
+/* Dragging a game tile to reorder: the tile dims, a line shows where it drops. */
+.ow-games-dragging,
+.ow-games-dragging .ow-tile {
+  cursor: grabbing;
+}
+.ow-game-dragged {
+  opacity: 0.45;
+}
+.ow-games-drop {
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  height: 3px;
+  margin-top: -1.5px;
+  border-radius: 2px;
+  background: var(--ow-accent);
+  box-shadow: 0 0 6px var(--ow-accent);
+  pointer-events: none;
 }
 .ow-games-divider {
   width: 28px;

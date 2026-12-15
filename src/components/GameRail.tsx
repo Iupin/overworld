@@ -1,15 +1,28 @@
 // Per-game filter tiles with clip counts, shown in the sidebar while the Library is open:
 // "All clips" first, then a tile per game with its artwork (or its monogram). Each tile's accessible name is its
 // label and count ("Ember Run 12"); the tooltip spells it out.
+//
+// The games are in the user's order (stored by the backend; by name until the user orders
+// them). A game tile can be dragged up or down (a press that does not move is still a click;
+// Escape cancels; near the sidebar's edges it scrolls), and its context menu (right-click,
+// the Menu key or Shift+F10) has Move up, Move down and Delete all clips. On a focused game
+// tile Alt+Up / Alt+Down move it too. "All clips" stays on top and has no menu.
 
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { listGames, onClipSaved, onLibraryChanged } from "../api";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { listGames, onClipSaved, onGameOrderChanged, onLibraryChanged, setGameOrder } from "../api";
+import { trackDrag } from "../editor/drag";
+import EditorToast, { type EditorToastMessage } from "../editor/EditorToast";
 import { keepListening } from "../lib/listeners";
 import { isDesktopGame } from "../lib/desktop";
+import { errorMessage } from "../lib/errors";
 import { requestGameArt } from "../lib/gameArt";
+import { autoScrollDelta, inOrder, moveBy, movedText, moveTo, slotAt, startsDrag } from "../lib/gameOrder";
 import type { GameCount } from "../types";
+import ContextMenu, { type MenuItem } from "./ContextMenu";
+import DeleteGameClips from "./DeleteGameClips";
 import GameIcon from "./GameIcon";
-import { GridIcon } from "./Icons";
+import { ArrowDownIcon, ArrowUpIcon, GridIcon, TrashIcon } from "./Icons";
+import { announce } from "./LiveRegion";
 
 interface Props {
   /** The selected game id; null = All clips. */
@@ -21,9 +34,30 @@ interface Props {
 
 const clipsText = (n: number) => `${n} ${n === 1 ? "clip" : "clips"}`;
 
+/** A drag in progress: the game and the gap it would drop into (see `moveTo`). */
+interface Drag {
+  gameId: string;
+  slot: number;
+}
+
 export default function GameRail({ selected, onSelect, reloadKey }: Props) {
   const [games, setGames] = useState<GameCount[] | null>(null);
+  const gamesRef = useRef(games);
+  gamesRef.current = games;
   const loadSeq = useRef(0);
+  const root = useRef<HTMLDivElement>(null);
+  const tiles = useRef(new Map<string, HTMLButtonElement>());
+  const [menu, setMenu] = useState<{ gameId: string; x: number; y: number } | null>(null);
+  const [drag, setDrag] = useState<Drag | null>(null);
+  // The click that ends a drag does not select the game.
+  const swallowClick = useRef(false);
+  // A game moved from the keyboard keeps the focus (its tile is moved in the page).
+  const refocus = useRef<string | null>(null);
+  const [deleting, setDeleting] = useState<GameCount | null>(null);
+  const [toast, setToast] = useState<EditorToastMessage | null>(null);
+  const toastSeq = useRef(0);
+  const showToast = useCallback((t: Omit<EditorToastMessage, "id">) => setToast({ ...t, id: ++toastSeq.current }), []);
+  const expireToast = useCallback((id: number) => setToast((t) => (t?.id === id ? null : t)), []);
 
   const reload = useCallback(() => {
     const seq = ++loadSeq.current;
@@ -43,7 +77,7 @@ export default function GameRail({ selected, onSelect, reloadKey }: Props) {
   }, [reload, reloadKey]);
 
   useEffect(() => {
-    const stopListening = keepListening([onClipSaved(reload), onLibraryChanged(reload)]);
+    const stopListening = keepListening([onClipSaved(reload), onLibraryChanged(reload), onGameOrderChanged(reload)]);
     return () => {
       loadSeq.current++;
       stopListening();
@@ -55,10 +89,164 @@ export default function GameRail({ selected, onSelect, reloadKey }: Props) {
     if (games && selected !== null && !games.some((g) => g.gameId === selected)) onSelect(null);
   }, [games, selected, onSelect]);
 
+  useLayoutEffect(() => {
+    const id = refocus.current;
+    refocus.current = null;
+    if (id !== null) tiles.current.get(id)?.focus();
+  }, [games]);
+
+  /** Shows `next` (game ids, top to bottom) at once and stores it; a failure puts back the
+   *  stored order and says so. */
+  const reorder = useCallback(
+    (next: string[], movedId: string) => {
+      const current = gamesRef.current;
+      if (!current) return;
+      // A list on its way has the old order.
+      loadSeq.current++;
+      setGames(inOrder(current, next));
+      const name = current.find((g) => g.gameId === movedId)?.gameName ?? "Game";
+      announce(movedText(name, next, movedId));
+      setGameOrder(next).then(reload, (e) => {
+        reload();
+        showToast({ title: "Could not change the order", body: errorMessage(e), tone: "error" });
+      });
+    },
+    [reload, showToast],
+  );
+
+  const order = games?.map((g) => g.gameId) ?? [];
+
+  function move(gameId: string, delta: -1 | 1, keepFocus: boolean) {
+    const next = moveBy(order, gameId, delta);
+    if (!next) return;
+    if (keepFocus) refocus.current = gameId;
+    reorder(next, gameId);
+  }
+
+  function openMenu(gameId: string, at?: { x: number; y: number }) {
+    if (at) {
+      setMenu({ gameId, ...at });
+      return;
+    }
+    const box = tiles.current.get(gameId)?.getBoundingClientRect();
+    setMenu({ gameId, x: (box?.right ?? 0) + 4, y: box?.top ?? 0 });
+  }
+
+  // Focus goes back to the game's tile; a chosen item may then move it on.
+  const closeMenu = useCallback(() => {
+    setMenu((m) => {
+      if (m) tiles.current.get(m.gameId)?.focus();
+      return null;
+    });
+  }, []);
+
+  function onTileKey(e: KeyboardEvent<HTMLButtonElement>, gameId: string) {
+    if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) {
+      e.preventDefault();
+      openMenu(gameId);
+    } else if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+      e.preventDefault();
+      move(gameId, e.key === "ArrowUp" ? -1 : 1, true);
+    }
+  }
+
+  // ---- dragging ----
+
+  /** The game tiles' boxes, top to bottom (in the order shown). */
+  const tileBoxes = useCallback(
+    () =>
+      (gamesRef.current ?? []).map((g) => {
+        const box = tiles.current.get(g.gameId)?.getBoundingClientRect();
+        return { top: box?.top ?? 0, height: box?.height ?? 0, bottom: box?.bottom ?? 0 };
+      }),
+    [],
+  );
+
+  function onTilePointerDown(e: ReactPointerEvent<HTMLButtonElement>, gameId: string) {
+    swallowClick.current = false;
+    if (e.button !== 0 || !e.isPrimary) return;
+    const el = e.currentTarget;
+    const start = { x: e.clientX, y: e.clientY };
+    let pointerY = e.clientY;
+    let dragging = false;
+    let slot = -1;
+    let frame = 0;
+    const scroller = (root.current?.closest(".ow-sidebar-games") as HTMLElement | null) ?? root.current?.parentElement ?? null;
+
+    const place = () => {
+      const next = slotAt(pointerY, tileBoxes());
+      if (next !== slot) {
+        slot = next;
+        setDrag({ gameId, slot });
+      }
+    };
+    // Near the sidebar's top or bottom edge it scrolls, frame by frame, while the pointer stays.
+    const scroll = () => {
+      frame = 0;
+      if (!scroller) return;
+      const box = scroller.getBoundingClientRect();
+      const delta = autoScrollDelta(pointerY, box.top, box.bottom);
+      if (delta === 0) return;
+      const before = scroller.scrollTop;
+      scroller.scrollTop = before + delta;
+      if (scroller.scrollTop !== before) place();
+      frame = window.requestAnimationFrame(scroll);
+    };
+
+    trackDrag(el, e.pointerId, {
+      move: (ev) => {
+        pointerY = ev.clientY;
+        if (!dragging) {
+          if (!startsDrag(ev.clientX - start.x, ev.clientY - start.y)) return;
+          dragging = true;
+          // The release ends the drag; it is not a click on the game.
+          swallowClick.current = true;
+        }
+        place();
+        if (frame === 0) frame = window.requestAnimationFrame(scroll);
+      },
+      end: (how) => {
+        if (frame !== 0) window.cancelAnimationFrame(frame);
+        if (!dragging) return;
+        setDrag(null);
+        if (how !== "up") {
+          if (how === "cancel") announce("Move cancelled.");
+          return;
+        }
+        const next = moveTo(gamesRef.current?.map((g) => g.gameId) ?? [], gameId, slot);
+        if (next) reorder(next, gameId);
+      },
+    });
+  }
+
+  /** Where the drop line goes, relative to the rail: in the gap of the drag's slot. */
+  function dropLineTop(slot: number): number | null {
+    const rail = root.current?.getBoundingClientRect();
+    const boxes = tileBoxes();
+    if (!rail || boxes.length === 0) return null;
+    const above = boxes[slot - 1];
+    const below = boxes[slot];
+    const y = above && below ? (above.bottom + below.top) / 2 : below ? below.top - 3 : above.bottom + 3;
+    return y - rail.top;
+  }
+
   const total = games?.reduce((sum, g) => sum + g.clips, 0) ?? 0;
+  const menuGame = menu ? games?.find((g) => g.gameId === menu.gameId) : undefined;
+  const menuItems: MenuItem[] = menuGame
+    ? [
+        ...(order.indexOf(menuGame.gameId) > 0
+          ? [{ label: "Move up", onSelect: () => move(menuGame.gameId, -1, true), icon: <ArrowUpIcon size={16} /> }]
+          : []),
+        ...(order.indexOf(menuGame.gameId) < order.length - 1
+          ? [{ label: "Move down", onSelect: () => move(menuGame.gameId, 1, true), icon: <ArrowDownIcon size={16} /> }]
+          : []),
+        { label: "Delete all clips…", onSelect: () => setDeleting(menuGame), danger: true, icon: <TrashIcon size={16} /> },
+      ]
+    : [];
+  const lineTop = drag ? dropLineTop(drag.slot) : null;
 
   return (
-    <div className="ow-games" role="group" aria-label="Games">
+    <div className={drag ? "ow-games ow-games-dragging" : "ow-games"} role="group" aria-label="Games" ref={root}>
       <RailButton
         label="All clips"
         count={total}
@@ -74,14 +262,48 @@ export default function GameRail({ selected, onSelect, reloadKey }: Props) {
           key={g.gameId}
           label={g.gameName}
           count={g.clips}
-          tip={`${g.gameName} — ${clipsText(g.clips)}`}
+          // No tooltips while a tile is dragged over the others.
+          tip={drag ? undefined : `${g.gameName} — ${clipsText(g.clips)}`}
           pressed={selected === g.gameId}
-          onClick={() => onSelect(g.gameId)}
-          className="ow-game"
+          onClick={() => {
+            if (swallowClick.current) {
+              swallowClick.current = false;
+              return;
+            }
+            onSelect(g.gameId);
+          }}
+          className={drag?.gameId === g.gameId ? "ow-game ow-game-dragged" : "ow-game"}
+          gameId={g.gameId}
+          buttonRef={(el) => {
+            if (el) tiles.current.set(g.gameId, el);
+            else tiles.current.delete(g.gameId);
+          }}
+          onPointerDown={(e) => onTilePointerDown(e, g.gameId)}
+          onKeyDown={(e) => onTileKey(e, g.gameId)}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            openMenu(g.gameId, { x: e.clientX, y: e.clientY });
+          }}
         >
           <GameIcon id={g.gameId} name={g.gameName} />
         </RailButton>
       ))}
+      {lineTop !== null && <span className="ow-games-drop" style={{ top: lineTop }} aria-hidden="true" />}
+      {menu && menuGame && (
+        <ContextMenu label={menuGame.gameName} items={menuItems} x={menu.x} y={menu.y} onClose={closeMenu} />
+      )}
+      {deleting && (
+        <DeleteGameClips
+          game={deleting}
+          onClose={() => setDeleting(null)}
+          onDone={(result) => {
+            setDeleting(null);
+            reload();
+            showToast(result);
+          }}
+        />
+      )}
+      <EditorToast toast={toast} onDone={expireToast} />
     </div>
   );
 }
@@ -93,24 +315,40 @@ function RailButton({
   pressed,
   onClick,
   className = "",
+  gameId,
+  buttonRef,
+  onPointerDown,
+  onKeyDown,
+  onContextMenu,
   children,
 }: {
   label: string;
   count: number;
-  tip: string;
+  tip: string | undefined;
   pressed: boolean;
   onClick: () => void;
   className?: string;
+  gameId?: string;
+  buttonRef?: (el: HTMLButtonElement | null) => void;
+  onPointerDown?: (e: ReactPointerEvent<HTMLButtonElement>) => void;
+  onKeyDown?: (e: KeyboardEvent<HTMLButtonElement>) => void;
+  onContextMenu?: (e: ReactMouseEvent<HTMLButtonElement>) => void;
   children: ReactNode;
 }) {
   return (
     <button
+      ref={buttonRef}
       type="button"
       className={`ow-tile ${className}`}
       aria-pressed={pressed}
+      aria-keyshortcuts={gameId ? "Alt+ArrowUp Alt+ArrowDown" : undefined}
+      data-game-id={gameId}
       data-tip={tip}
       data-tip-side="right"
       onClick={onClick}
+      onPointerDown={onPointerDown}
+      onKeyDown={onKeyDown}
+      onContextMenu={onContextMenu}
     >
       {children}
       <span className="ow-sr-only">{label}</span> <span className="ow-count">{count}</span>
