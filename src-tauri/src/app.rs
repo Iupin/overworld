@@ -44,7 +44,7 @@ use crate::settings;
 use crate::theme;
 use crate::trim;
 use crate::types::{
-    events, About, CaptureMode, Clip, ClipDeleteOutcome, ClipSaveFailed, DeleteSkipReason, Game, InGameNotice, NoticeKind, RecorderStatus,
+    events, About, CaptureMode, Clip, ClipDeleteOutcome, ClipSaveFailed, Game, InGameNotice, NoticeKind, RecorderStatus,
     Settings, Theme, VideoEncoder,
 };
 use crate::updater;
@@ -1643,41 +1643,68 @@ pub fn delete_clip(app: &AppHandle, id: i64) -> Result<()> {
     Ok(())
 }
 
-/// Deletes the clips `ids` (the library's selection, a game's "Delete all clips"), each by
-/// the rules of [`delete_clip`], and says what happened to each (see
-/// [`Library::delete_clips_by`]). Skipped, and left whole: a clip open in the player or the
-/// Editor, one being exported, one being normalised right now, one whose file the Recycle
-/// Bin refuses. Like a single delete it waits for a rescan (and so for a quick trim, which
-/// holds the same gate) and is refused as busy, deleting nothing, while the clips folder is
-/// being moved. Emits `library-changed` once if anything was deleted.
+/// The loudness queue and the Editor, as the users of clips a batch delete must respect.
+struct AppClipUsers<'a> {
+    queue: State<'a, crate::loudness::queue::Queue>,
+    editor: Option<State<'a, Editor>>,
+}
+
+impl crate::batch_delete::ClipUsers for AppClipUsers<'_> {
+    type Hold = crate::loudness::queue::ClipHold;
+    fn is_exporting(&self, clip_id: i64) -> bool {
+        self.editor.as_ref().is_some_and(|e| e.is_exporting(clip_id))
+    }
+    fn is_open(&self, clip_id: i64) -> bool {
+        self.queue.is_open(clip_id)
+    }
+    fn running_clip(&self) -> Option<i64> {
+        self.queue.running_clip()
+    }
+    fn hold(&self, clip_id: i64) -> Self::Hold {
+        self.queue.hold_clip(clip_id)
+    }
+}
+
+/// Deletes the clips `ids` (the library's selection), each by the rules of [`delete_clip`],
+/// and says what happened to each (see [`crate::batch_delete::delete_batch`]). Skipped, and
+/// left whole: a clip open in the player or the Editor, one being exported, one being
+/// normalised right now, one whose file the Recycle Bin refuses. Like a single delete it
+/// waits for a rescan (and so for a quick trim, which holds the same gate) and is refused as
+/// busy, deleting nothing, while the clips folder is being moved, and while the app is still
+/// starting (the clip open in the player is not known yet). Emits `library-changed` once if
+/// anything was deleted.
 pub fn delete_clips(app: &AppHandle, ids: &[i64]) -> Result<Vec<ClipDeleteOutcome>> {
+    run_delete_batch(app, ids, crate::batch_delete::BatchRules::default())
+}
+
+/// A game's "Delete all clips": deletes the clips `ids` (the game's clips the confirmation
+/// counted; one saved since is not among them) like [`delete_clips`], but only those still of
+/// game `game_id`, and never a favourite: whether a clip is one is decided here, on the clip
+/// as it is when the batch reaches it (skipped as `Favourite`).
+pub fn delete_game_clips(app: &AppHandle, game_id: &str, ids: &[i64]) -> Result<Vec<ClipDeleteOutcome>> {
+    run_delete_batch(
+        app,
+        ids,
+        crate::batch_delete::BatchRules { keep_favourites: true, game_id: Some(game_id) },
+    )
+}
+
+fn run_delete_batch(
+    app: &AppHandle,
+    ids: &[i64],
+    rules: crate::batch_delete::BatchRules,
+) -> Result<Vec<ClipDeleteOutcome>> {
     let state = state(app)?;
-    let queue = crate::loudness::host::queue(app);
     let clip_editor = app.try_state::<Editor>();
-    // Read before the holds below, which would stop it.
-    let normalising = queue.as_ref().and_then(|q| q.running_clip());
-    let refuse = |clip: &Clip| {
-        if clip_editor.as_ref().is_some_and(|e| e.is_exporting(clip.id)) {
-            Some(DeleteSkipReason::Exporting)
-        } else if queue.as_ref().is_some_and(|q| q.is_open(clip.id)) {
-            Some(DeleteSkipReason::Open)
-        } else if normalising == Some(clip.id) {
-            Some(DeleteSkipReason::Normalising)
-        } else {
-            None
-        }
-    };
-    // Queued normalisations of the others do not start meanwhile (as for a single delete,
-    // the holds are taken before the gate; one that started since is stopped).
-    let _held: Vec<_> = ids
-        .iter()
-        .filter(|&&id| normalising != Some(id))
-        .filter_map(|&id| hold_normalisation(app, id))
-        .collect();
-    let _no_scans_or_moves = no_scans_or_moves(&state.scan_or_move, &state.moving)?;
-    let outcomes = state.library.delete_clips_by(ids, refuse, |id| {
-        clips_move::delete_clip(&state.library, &state.pending, id, recycle)
-    });
+    let users = crate::loudness::host::queue(app).map(|queue| AppClipUsers { queue, editor: app.try_state::<Editor>() });
+    let outcomes = crate::batch_delete::delete_batch(
+        &state.library,
+        users.as_ref(),
+        ids,
+        rules,
+        || no_scans_or_moves(&state.scan_or_move, &state.moving),
+        |id| clips_move::delete_clip(&state.library, &state.pending, id, recycle),
+    )?;
     let deleted: Vec<i64> = outcomes.iter().filter(|o| o.deleted).map(|o| o.clip_id).collect();
     if let Some(clip_editor) = &clip_editor {
         for &id in &deleted {
@@ -1745,7 +1772,7 @@ fn scans_and_moves_done<'a>(
 /// Takes `scan_or_move` for a change to a clip's file or row: waits for a rescan (they are
 /// short), but while a clips-folder move runs (`moving`) refuses with the move's busy error
 /// rather than waiting for the copy.
-fn no_scans_or_moves<'a>(
+pub(crate) fn no_scans_or_moves<'a>(
     scan_or_move: &'a Mutex<()>,
     moving: &AtomicBool,
 ) -> Result<MutexGuard<'a, ()>> {

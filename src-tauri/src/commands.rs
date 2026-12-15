@@ -204,6 +204,13 @@ pub async fn delete_clips(app: AppHandle, ids: Vec<i64>) -> Result<Vec<ClipDelet
     blocking(move || app::delete_clips(&app, &ids)).await
 }
 
+/// A game's "Delete all clips": deletes the clips `ids` the confirmation counted that are
+/// still of game `game_id`, keeping every favourite (decided here, not by the caller).
+#[tauri::command]
+pub async fn delete_game_clips(app: AppHandle, game_id: String, ids: Vec<i64>) -> Result<Vec<ClipDeleteOutcome>> {
+    blocking(move || app::delete_game_clips(&app, &game_id, &ids)).await
+}
+
 /// Makes the clip a favourite or no longer one; returns it as it is now.
 #[tauri::command]
 pub async fn set_clip_favourite(app: AppHandle, id: i64, favourite: bool) -> Result<Clip> {

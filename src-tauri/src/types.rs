@@ -316,12 +316,16 @@ pub struct Clip {
     pub favourite: bool,
 }
 
-/// Why a clip of a batch delete (`delete_clips`) was not deleted.
+/// Why a clip of a batch delete (`delete_clips`, `delete_game_clips`) was not deleted.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum DeleteSkipReason {
-    /// It is no longer in the library (deleted meanwhile).
+    /// It is no longer in the library (deleted meanwhile), or (a game's "Delete all clips")
+    /// no longer of that game.
     NotFound,
+    /// A favourite, and the batch keeps favourites (a game's "Delete all clips"): decided on
+    /// the clip as it is when the batch reaches it.
+    Favourite,
     /// It is open in the player or the Editor.
     Open,
     /// The Editor is exporting it.

@@ -3,6 +3,7 @@
 pub mod app;
 pub mod applog;
 pub mod audio;
+pub mod batch_delete;
 pub mod chime;
 pub mod clips_move;
 pub mod commands;
@@ -93,6 +94,7 @@ pub fn run() {
             commands::trim_clip,
             commands::delete_clip,
             commands::delete_clips,
+            commands::delete_game_clips,
             commands::set_clip_favourite,
             commands::reveal_clip,
             commands::reveal_screenshot,

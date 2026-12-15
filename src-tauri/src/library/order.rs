@@ -45,7 +45,8 @@ impl Library {
             let mut stmt =
                 tx.prepare("SELECT id FROM games g WHERE position IS NOT NULL ORDER BY position, id")?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            rows.filter_map(|r| r.ok().filter(|id| !seen.contains(id.as_str()))).collect()
+            let ordered: Vec<String> = rows.collect::<rusqlite::Result<_>>()?;
+            ordered.into_iter().filter(|id| !seen.contains(id.as_str())).collect()
         };
         let mut position = 0_i64;
         for id in ids.iter().chain(&rest) {

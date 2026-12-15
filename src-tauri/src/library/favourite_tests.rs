@@ -6,10 +6,33 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
-use super::db::tests::{new_clip, track};
+use super::db::tests::track;
 use super::db::{SCHEMA_V1_FOR_TESTS, SCHEMA_V2_FOR_TESTS, SCHEMA_V3_FOR_TESTS};
-use super::{Library, ReplacedFile};
+use super::{Library, NewClip, ReplacedFile};
 use crate::types::ClipLoudness;
+
+/// The folder (and game) of the clips these tests make: an invented game.
+const GAME: &str = "Ember Run";
+const GAME_ID: &str = "test:ember-run";
+
+/// Creates `<dir>\<GAME>\<stem>.mp4` and a `NewClip` of [`GAME`] pointing at it.
+fn new_clip(dir: &Path, stem: &str, created_at: i64) -> NewClip {
+    let game_dir = dir.join(GAME);
+    fs::create_dir_all(&game_dir).unwrap();
+    let path = game_dir.join(format!("{stem}.mp4"));
+    fs::write(&path, b"video").unwrap();
+    NewClip {
+        path,
+        game_id: GAME_ID.into(),
+        game_name: GAME.into(),
+        name: stem.into(),
+        created_at,
+        duration_ms: 30_000,
+        size_bytes: 5,
+        thumbnail_path: None,
+        tracks: vec![],
+    }
+}
 
 /// A database file at schema `version` (0: empty) holding one clip, as an older Overworld left it.
 fn old_library(db: &Path, version: i64) {
@@ -65,7 +88,7 @@ fn a_new_game_has_no_position() {
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open_in_memory().unwrap();
     lib.add_clip(new_clip(dir.path(), "a", 1)).unwrap();
-    assert_eq!(game_positions(&lib), vec![("steam:1145360".to_string(), None)]);
+    assert_eq!(game_positions(&lib), vec![(GAME_ID.to_string(), None)]);
 }
 
 #[test]
@@ -135,12 +158,12 @@ fn a_favourite_stays_one_through_every_change_to_its_clip() {
     lib.repoint_file(&clip.path, &moved).unwrap();
     assert!(favourite(&lib));
     let new_dir = dir.path().join("moved");
-    fs::create_dir_all(new_dir.join("Hades")).unwrap();
-    fs::rename(&moved, new_dir.join("Hades").join("c.mp4")).unwrap();
+    fs::create_dir_all(new_dir.join(GAME)).unwrap();
+    fs::rename(&moved, new_dir.join(GAME).join("c.mp4")).unwrap();
     lib.repoint(dir.path(), &new_dir).unwrap();
     assert!(favourite(&lib));
     // A rescan of the new folder finds it again (and adds another file beside it).
-    fs::write(new_dir.join("Hades").join("found.mp4"), b"video").unwrap();
+    fs::write(new_dir.join(GAME).join("found.mp4"), b"video").unwrap();
     assert!(lib.rescan(&new_dir, |_| Some(1000)).unwrap());
     assert!(favourite(&lib));
     let found = lib.list_clips().unwrap().into_iter().find(|c| c.name == "found").unwrap();
