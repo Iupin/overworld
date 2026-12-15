@@ -86,6 +86,10 @@
   width: min(100cqw, calc((100cqh - var(--ow-player-bar-h)) * var(--ratio, 1.7778)));
 }
 .ow-video-frame {
+  /* The overlays' inset from the frame's edges, and the size of the star and the busy label
+     at the top (the arrows keep clear of them). */
+  --ow-frame-inset: var(--ow-space-3);
+  --ow-frame-badge: 30px;
   position: relative;
   width: 100%;
   aspect-ratio: var(--ratio, 16 / 9);
@@ -119,13 +123,13 @@
 }
 .ow-video-busy {
   position: absolute;
-  top: var(--ow-space-3);
+  top: var(--ow-frame-inset);
   /* Top left: the favourite star has the top right corner. */
-  left: var(--ow-space-3);
+  left: var(--ow-frame-inset);
   display: inline-flex;
   align-items: center;
   gap: var(--ow-space-2);
-  height: 30px;
+  height: var(--ow-frame-badge);
   padding: 0 var(--ow-space-3);
   border-radius: var(--ow-radius-pill);
   background: rgb(0 0 0 / 0.66);
@@ -136,11 +140,16 @@
   animation: ow-fade-in var(--ow-dur) linear;
 }
 /* Over the video: the favourite star (top right), always shown (the thumbnail's shows only on
-   hover), and the previous / next arrows (middle of the left and right edges), shown while the
-   pointer moves there or they have focus. */
+   hover), and the previous / next arrows (at the left and right edges), shown while the
+   pointer moves there or they have focus, and only then clickable (a click at rest goes to
+   the video). In a large frame the arrows sit in the middle of the edges; in a small one
+   (the minimum window: 228x128) they are smaller and lower, below the star and the busy
+   label, never under them. The frame clips them, so they never reach the bar under it. */
 .ow-video-frame .ow-player-star {
-  top: var(--ow-space-3);
-  right: var(--ow-space-3);
+  top: var(--ow-frame-inset);
+  right: var(--ow-frame-inset);
+  width: var(--ow-frame-badge);
+  height: var(--ow-frame-badge);
   opacity: 1;
 }
 .ow-video-frame .ow-player-star.is-on {
@@ -150,13 +159,17 @@
   filter: none;
 }
 .ow-player-nav {
+  /* Percentages are the frame's: of its height for the height and the top, of its width for
+     the width. */
+  --ow-nav-h: clamp(36px, 40%, 64px);
   position: absolute;
-  top: 50%;
+  /* The middle, unless that would reach up to the star: then just below it. */
+  top: max(50%, calc(var(--ow-frame-inset) + var(--ow-frame-badge) + var(--ow-space-2) + var(--ow-nav-h) / 2));
   z-index: 4;
   display: grid;
   place-items: center;
-  width: 44px;
-  height: 64px;
+  width: clamp(30px, 12%, 44px);
+  height: var(--ow-nav-h);
   padding: 0;
   border: 1px solid rgb(255 255 255 / 0.18);
   border-radius: var(--ow-radius-md, 12px);
@@ -164,20 +177,22 @@
   background: rgb(0 0 0 / 0.45);
   cursor: pointer;
   opacity: 0;
+  pointer-events: none;
   transform: translateY(-50%);
   transition:
     opacity var(--ow-dur-fast) linear,
     background-color var(--ow-dur-fast) linear;
 }
 .ow-player-nav.is-previous {
-  left: var(--ow-space-3);
+  left: var(--ow-frame-inset);
 }
 .ow-player-nav.is-next {
-  right: var(--ow-space-3);
+  right: var(--ow-frame-inset);
 }
 .ow-video-frame.is-pointer-active .ow-player-nav,
 .ow-player-nav:focus-visible {
   opacity: 1;
+  pointer-events: auto;
 }
 .ow-player-nav:focus-visible {
   box-shadow: var(--ow-focus-ring);

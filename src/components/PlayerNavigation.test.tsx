@@ -277,3 +277,83 @@ describe("Player favourite star", () => {
     expect(css).not.toMatch(/is-pointer-active[^{,]*\.ow-player-star/);
   });
 });
+
+// ---- the overlays' geometry, from the style sheet (jsdom has no layout) ----
+
+const sheet = (name: string) => readFileSync(join(process.cwd(), "src/styles", name), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+
+/** The declarations of the rule for exactly `selector`. */
+function ruleBody(css: string, selector: string): string {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const body = new RegExp(`(?:^|\\})\\s*${escaped}\\s*\\{([^}]*)\\}`).exec(css)?.[1];
+  if (body === undefined) throw new Error(`no rule ${selector}`);
+  return body;
+}
+
+function declaration(body: string, property: string): string | undefined {
+  return new RegExp(`(?:^|;|\\s)${property}\\s*:\\s*([^;]+);`).exec(body)?.[1].trim();
+}
+
+/** Every custom property the expressions below may use: the tokens, then the frame's and the arrows' own. */
+function customProperties(): Map<string, string> {
+  const player = sheet("player.css");
+  const bodies = [ruleBody(sheet("tokens.css"), ":root"), ruleBody(player, ".ow-video-frame"), ruleBody(player, ".ow-player-nav")];
+  const vars = new Map<string, string>();
+  for (const body of bodies) for (const m of body.matchAll(/(--[\w-]+)\s*:\s*([^;]+);/g)) vars.set(m[1], m[2].trim());
+  return vars;
+}
+
+/** A length expression (px, %, calc, min, max, clamp, var) in px, `%` of `percentOf`. */
+function px(expression: string, percentOf: number, vars = customProperties()): number {
+  let text = expression;
+  for (let i = 0; i < 10 && text.includes("var("); i++) {
+    text = text.replace(/var\((--[\w-]+)\)/g, (_, name: string) => `(${vars.get(name) ?? "NaN"})`);
+  }
+  const js = text.replace(/(-?[\d.]+)%/g, `($1*${percentOf}/100)`).replace(/(-?[\d.]+)px/g, "$1");
+  const evaluate = new Function("clamp", "max", "min", "calc", `return ${js};`) as (...f: unknown[]) => number;
+  return evaluate(
+    (lo: number, v: number, hi: number) => Math.max(lo, Math.min(v, hi)),
+    Math.max,
+    Math.min,
+    (v: number) => v,
+  );
+}
+
+describe("Player overlays at every frame size", () => {
+  // Frame heights seen from the minimum window (900x600: 228x128) to a large one (1444x813).
+  const heights = [100, 128, 160, 220, 329, 385, 419, 813, 1040];
+
+  it("keeps the arrows clear of the star and the busy label, and inside the frame", () => {
+    const player = sheet("player.css");
+    const nav = ruleBody(player, ".ow-player-nav");
+    const star = ruleBody(player, ".ow-video-frame .ow-player-star");
+    const busy = ruleBody(player, ".ow-video-busy");
+    for (const h of heights) {
+      const height = px(declaration(nav, "height")!, h);
+      const centre = px(declaration(nav, "top")!, h);
+      const top = centre - height / 2;
+      const bottom = centre + height / 2;
+      const starBottom = px(declaration(star, "top")!, h) + px(declaration(star, "height")!, h);
+      const busyBottom = px(declaration(busy, "top")!, h) + px(declaration(busy, "height")!, h);
+      expect(top, `frame ${h} px: arrow top vs star bottom ${starBottom}`).toBeGreaterThanOrEqual(starBottom + 4);
+      expect(top, `frame ${h} px: arrow top vs busy label bottom`).toBeGreaterThanOrEqual(busyBottom + 4);
+      expect(bottom, `frame ${h} px: arrow bottom`).toBeLessThanOrEqual(h - 4);
+      expect(height, `frame ${h} px: arrow height`).toBeGreaterThanOrEqual(36);
+    }
+    // In a large frame they are in the middle of the edges, at full size.
+    expect(px(declaration(nav, "top")!, 813)).toBe(813 / 2);
+    expect(px(declaration(nav, "height")!, 813)).toBe(64);
+    expect(px(declaration(nav, "width")!, 1444)).toBe(44);
+  });
+
+  it("are not clickable while hidden; the pointer moving over the video or keyboard focus shows them", () => {
+    const player = sheet("player.css");
+    const nav = ruleBody(player, ".ow-player-nav");
+    expect(declaration(nav, "opacity")).toBe("0");
+    expect(declaration(nav, "pointer-events")).toBe("none");
+    const shown = ruleBody(player, ".ow-video-frame.is-pointer-active .ow-player-nav,\n.ow-player-nav:focus-visible");
+    expect(declaration(shown, "opacity")).toBe("1");
+    expect(declaration(shown, "pointer-events")).toBe("auto");
+  });
+});
+

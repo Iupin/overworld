@@ -55,6 +55,10 @@ export default function GameRail({ selected, onSelect, reloadKey }: Props) {
   // A game moved from the keyboard keeps the focus (its tile is moved in the page).
   const refocus = useRef<string | null>(null);
   const [deleting, setDeleting] = useState<GameCount | null>(null);
+  // The game whose clips were just deleted: if its tile goes (no clip left) while it had the
+  // focus, the focus goes to All clips, not to the page.
+  const deletedFrom = useRef<string | null>(null);
+  const allClips = useRef<HTMLButtonElement | null>(null);
   // Orders are stored one after another (two quick moves never land out of order); the
   // number of the latest asked for.
   const writes = useRef<Promise<unknown>>(Promise.resolve());
@@ -105,6 +109,12 @@ export default function GameRail({ selected, onSelect, reloadKey }: Props) {
     const id = refocus.current;
     refocus.current = null;
     if (id !== null) tiles.current.get(id)?.focus();
+    const emptied = deletedFrom.current;
+    if (emptied !== null && games) {
+      deletedFrom.current = null;
+      const focusLost = document.activeElement === null || document.activeElement === document.body;
+      if (!games.some((g) => g.gameId === emptied) && focusLost) allClips.current?.focus();
+    }
   }, [games]);
 
   /** Shows `next` (game ids, top to bottom) at once and stores it, after any order still on
@@ -290,6 +300,9 @@ export default function GameRail({ selected, onSelect, reloadKey }: Props) {
         tip={`All clips — ${clipsText(total)}`}
         pressed={selected === null}
         onClick={() => onSelect(null)}
+        buttonRef={(el) => {
+          allClips.current = el;
+        }}
       >
         <GridIcon size={20} />
       </RailButton>
@@ -334,6 +347,7 @@ export default function GameRail({ selected, onSelect, reloadKey }: Props) {
           game={deleting}
           onClose={() => setDeleting(null)}
           onDone={(outcomes) => {
+            deletedFrom.current = deleting.gameId;
             setDeleting(null);
             reload();
             showToast(deleteSummary(outcomes));

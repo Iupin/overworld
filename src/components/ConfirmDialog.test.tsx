@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import ConfirmDialog from "./ConfirmDialog";
 
 afterEach(cleanup);
@@ -31,6 +33,19 @@ function renderDialog(over: { busy?: boolean; onEscape?: () => void } = {}) {
 }
 
 describe("ConfirmDialog", () => {
+  it("shows the focus ring on the safe choice it focused, until the focus moves on", () => {
+    renderDialog();
+    const cancel = screen.getByRole("button", { name: "Cancel" });
+    // Focus given by a script is not :focus-visible after a click, so the dialog marks it.
+    expect(cancel).toHaveFocus();
+    expect(cancel).toHaveAttribute("data-focus-ring");
+    fireEvent.keyDown(cancel, { key: "Tab" });
+    expect(screen.getByRole("button", { name: "Delete 2 clips" })).toHaveFocus();
+    expect(cancel).not.toHaveAttribute("data-focus-ring");
+    const css = readFileSync(join(process.cwd(), "src/styles/updates.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    expect(/\[data-focus-ring\]:focus\s*\{[^}]*box-shadow:\s*var\(--ow-focus-ring\)/.test(css)).toBe(true);
+  });
+
   it("is a modal alertdialog named and described by its title and body, with the safe choice focused", () => {
     renderDialog();
     const dialog = screen.getByRole("alertdialog", { name: "Delete 2 clips?" });

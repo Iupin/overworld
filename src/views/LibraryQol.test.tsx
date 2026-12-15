@@ -4,6 +4,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { Clip, ClipDeleteOutcome, Settings } from "../types";
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -326,6 +328,52 @@ describe("multi-select", () => {
     // What was not deleted stays selected (to try again).
     expect(bar()).toHaveTextContent("1 selected");
     expect(card("Delta")).toHaveClass("is-selected");
+  });
+
+  it("does not move the grid when the bar comes or goes: its place is kept", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    const slot = document.querySelector(".ow-selection-slot");
+    expect(slot).not.toBeNull();
+    const after = slot!.nextElementSibling;
+    expect(slot).toBeEmptyDOMElement();
+    await user.click(within(card("Bravo")).getByRole("checkbox", { name: "Select Bravo" }));
+    // The bar is in the place kept for it, not a new block before the grid.
+    expect(bar()!.parentElement).toBe(slot);
+    expect(document.querySelector(".ow-selection-slot")).toBe(slot);
+    expect(slot!.nextElementSibling).toBe(after);
+    const css = readFileSync(join(process.cwd(), "src/styles/library.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    expect(/\.ow-selection-slot\s*\{[^}]*\bheight:\s*[^;]+;/.test(css)).toBe(true);
+    expect(/\.ow-selection-bar\s*\{[^}]*position:\s*absolute;/.test(css)).toBe(true);
+  });
+
+  it("puts the focus on the card that took the deleted clips' place after a delete", async () => {
+    vi.mocked(deleteClips).mockResolvedValue([
+      { clipId: 1, deleted: true, reason: null, detail: null },
+      { clipId: 2, deleted: true, reason: null, detail: null },
+    ]);
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.click(within(card("Alpha")).getByRole("checkbox", { name: "Select Alpha" }));
+    await user.click(within(card("Bravo")).getByRole("checkbox", { name: "Select Bravo" }));
+    // The bar's Delete goes with the selection: the focus must not fall to the page.
+    await user.click(within(bar()!).getByRole("button", { name: "Delete" }));
+    await user.click(screen.getByRole("button", { name: "Delete 2 clips" }));
+    await vi.waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(cardNames()).toEqual(["Charlie", "Delta"]);
+    expect(card("Charlie")).toHaveFocus();
+  });
+
+  it("puts the focus on the clip before when the last ones were deleted", async () => {
+    vi.mocked(deleteClips).mockResolvedValue([{ clipId: 4, deleted: true, reason: null, detail: null }]);
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.click(within(card("Delta")).getByRole("checkbox", { name: "Select Delta" }));
+    card("Delta").focus();
+    await user.keyboard("{Delete}");
+    await user.click(screen.getByRole("button", { name: "Delete 1 clip" }));
+    await vi.waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(card("Charlie")).toHaveFocus();
   });
 
   it("changes nothing on Cancel or Escape", async () => {

@@ -1,7 +1,8 @@
 // A modal confirmation (the batch deletes' "Delete 12 clips?", a game's "Delete all clips"):
 // on the body over a scrim, an alertdialog named by its title and described by its body. Focus
-// moves in (to the element marked `data-autofocus`, else the dialog) and stays in (Tab cycles),
-// Escape closes unless busy (the dialog itself holds the focus then), and focus returns where it was when it closes. Nothing typed in it
+// moves in (to the element marked `data-autofocus`, with the focus ring, else the dialog) and stays in (Tab cycles),
+// Escape closes unless busy (the dialog itself holds the focus then), and focus returns where it was when it closes (or, when
+// that is gone, e.g. a button that went with the deleted clips, to `returnFocus`). Nothing typed in it
 // reaches the page's own keys (the Library's Escape and Ctrl+A).
 
 import { useEffect, useId, useRef, type KeyboardEvent, type ReactNode } from "react";
@@ -28,17 +29,33 @@ interface Props {
   children: ReactNode;
   /** The buttons. */
   actions: ReactNode;
+  /** Where the focus goes when it closes if the element it came from is gone. */
+  returnFocus?: () => HTMLElement | null | undefined;
 }
 
-export default function ConfirmDialog({ title, className, busy = false, loading = false, onEscape, focusKey, children, actions }: Props) {
+export default function ConfirmDialog({
+  title,
+  className,
+  busy = false,
+  loading = false,
+  onEscape,
+  focusKey,
+  children,
+  actions,
+  returnFocus,
+}: Props) {
   const box = useRef<HTMLDivElement>(null);
   const titleId = useId();
   const bodyId = useId();
+  const returnFocusRef = useRef(returnFocus);
+  returnFocusRef.current = returnFocus;
 
   useEffect(() => {
     const before = document.activeElement as HTMLElement | null;
     return () => {
-      if (before && before.isConnected) before.focus();
+      // Run after the page shows what the action changed (a passive effect's cleanup).
+      if (before && before !== document.body && before.isConnected) before.focus();
+      else returnFocusRef.current?.()?.focus();
     };
   }, []);
 
@@ -46,8 +63,18 @@ export default function ConfirmDialog({ title, className, busy = false, loading 
   // the dialog itself holds it, so Escape and Tab still reach it. When busy ends (a refused or
   // failed action), the safe choice has it again.
   useEffect(() => {
-    if (busy) box.current?.focus();
-    else (box.current?.querySelector<HTMLElement>("[data-autofocus]") ?? box.current)?.focus();
+    const target = busy ? box.current : (box.current?.querySelector<HTMLElement>("[data-autofocus]") ?? box.current);
+    target?.focus();
+    if (!target || target === box.current) return;
+    // Focus given by a script after a click is not :focus-visible, so the browser shows no
+    // ring: the mark shows it (see updates.css) until the focus moves on.
+    target.setAttribute("data-focus-ring", "");
+    const clear = () => target.removeAttribute("data-focus-ring");
+    target.addEventListener("blur", clear, { once: true });
+    return () => {
+      target.removeEventListener("blur", clear);
+      clear();
+    };
   }, [focusKey, busy]);
 
   function onKeyDown(e: KeyboardEvent<HTMLDivElement>) {

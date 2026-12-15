@@ -285,10 +285,37 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
           setDraftNotice(null);
         };
 
+  // After a delete the focus goes to the card that took the place of the first deleted clip
+  // (else the one before it), when what opened the dialog went with the clips.
+  const focusAfterDelete = useRef<number | null>(null);
+  const libraryRef = useRef<HTMLElement>(null);
+  const returnFocusAfterDelete = useCallback(() => {
+    const root = libraryRef.current;
+    const id = focusAfterDelete.current;
+    focusAfterDelete.current = null;
+    if (!root) return null;
+    return (
+      (id !== null ? root.querySelector<HTMLElement>(`.ow-card[data-clip-id="${id}"]`) : null) ??
+      root.querySelector<HTMLElement>(".ow-card") ??
+      root.querySelector<HTMLElement>(".ow-library-title h2")
+    );
+  }, []);
+
   const onBatchDeleted = useCallback(
     (outcomes: ClipDeleteOutcome[]) => {
       setConfirmingDelete(null);
       const gone = new Set(outcomes.filter((o) => o.deleted).map((o) => o.clipId));
+      const order = shownIdsRef.current;
+      const first = order.findIndex((id) => gone.has(id));
+      focusAfterDelete.current =
+        first < 0
+          ? null
+          : (order.slice(first + 1).find((id) => !gone.has(id)) ??
+            order
+              .slice(0, first)
+              .reverse()
+              .find((id) => !gone.has(id)) ??
+            null);
       // What was not deleted stays selected, to try again.
       setSelection((sel) => ({ ids: new Set([...sel.ids].filter((id) => !gone.has(id))), anchor: null }));
       if (gone.size > 0) {
@@ -329,11 +356,12 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
   const count = shown.length;
 
   return (
-    <section className="ow-library">
+    <section className="ow-library" ref={libraryRef}>
       <h1 className="ow-sr-only">Library</h1>
       <div className="ow-library-head">
         <div className="ow-library-title">
-          <h2>{gameName ?? "All clips"}</h2>
+          {/* Takes the focus after a delete that left no clip shown. */}
+          <h2 tabIndex={-1}>{gameName ?? "All clips"}</h2>
           {clips !== null && clips.length > 0 && (
             <span className="ow-library-count">
               {count} {count === 1 ? "clip" : "clips"}
@@ -389,20 +417,26 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
         </div>
       </div>
 
-      {selecting && (
-        <div className="ow-selection-bar" role="group" aria-label="Selection">
-          <span className="ow-selection-count">{selected.size} selected</span>
-          <button type="button" className="ow-button ow-button-danger" onClick={askDeleteSelection}>
-            <TrashIcon size={16} />
-            Delete
-          </button>
-          <button type="button" className="ow-button" onClick={() => setSelection(selectAll(shownIds))}>
-            Select all
-          </button>
-          <button type="button" className="ow-button ow-button-quiet" onClick={clearSelection}>
-            <CloseIcon size={16} />
-            Clear
-          </button>
+      {/* The bar's place is kept while nothing is selected, so the cards never move under the
+          pointer when it comes or goes (see library.css). */}
+      {clips !== null && clips.length > 0 && (
+        <div className="ow-selection-slot">
+          {selecting && (
+            <div className="ow-selection-bar" role="group" aria-label="Selection">
+              <span className="ow-selection-count">{selected.size} selected</span>
+              <button type="button" className="ow-button ow-button-danger" onClick={askDeleteSelection}>
+                <TrashIcon size={16} />
+                Delete
+              </button>
+              <button type="button" className="ow-button" onClick={() => setSelection(selectAll(shownIds))}>
+                Select all
+              </button>
+              <button type="button" className="ow-button ow-button-quiet" onClick={clearSelection}>
+                <CloseIcon size={16} />
+                Clear
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -452,6 +486,7 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
           favourites={confirmingDelete.favourites}
           onCancel={() => setConfirmingDelete(null)}
           onDone={onBatchDeleted}
+          returnFocus={returnFocusAfterDelete}
         />
       )}
 

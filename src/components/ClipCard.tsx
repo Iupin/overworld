@@ -284,6 +284,7 @@ function ClipCard({
       ref={card}
       className={cardClass}
       aria-label={clip.name}
+      data-clip-id={clip.id}
       tabIndex={0}
       onContextMenu={onContextMenu}
       onKeyDown={onCardKey}

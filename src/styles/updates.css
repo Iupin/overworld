@@ -221,6 +221,12 @@
   justify-content: flex-end;
   gap: var(--ow-space-2);
 }
+/* The button a confirmation focused when it opened: the focus ring as for a key (see
+   ConfirmDialog). */
+.ow-whats-new [data-focus-ring]:focus {
+  outline: none;
+  box-shadow: var(--ow-focus-ring);
+}
 
 /* Release notes (Markdown subset). */
 .ow-markdown {

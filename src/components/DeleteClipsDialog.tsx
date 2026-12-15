@@ -19,9 +19,11 @@ interface Props {
   onCancel: () => void;
   /** The batch ran. */
   onDone: (outcomes: ClipDeleteOutcome[]) => void;
+  /** Where the focus goes when the dialog closes if what opened it is gone (see ConfirmDialog). */
+  returnFocus?: () => HTMLElement | null | undefined;
 }
 
-export default function DeleteClipsDialog({ ids, favourites, onCancel, onDone }: Props) {
+export default function DeleteClipsDialog({ ids, favourites, onCancel, onDone, returnFocus }: Props) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const prompt = deletePrompt(ids.length, favourites);
@@ -44,6 +46,7 @@ export default function DeleteClipsDialog({ ids, favourites, onCancel, onDone }:
       className="ow-delete-clips"
       busy={busy}
       onEscape={onCancel}
+      returnFocus={returnFocus}
       actions={
         <>
           <button type="button" className="ow-button" data-autofocus disabled={busy} onClick={onCancel}>

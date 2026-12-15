@@ -471,6 +471,7 @@ describe("GameRail", () => {
       { clipId: 4, deleted: false, reason: "open", detail: null },
     ]);
     renderRail();
+    (await screen.findByRole("button", { name: /^Ember Run/ })).focus();
     const dialog = await openDeleteAll(/^Ember Run/);
     expect(await within(dialog).findByRole("heading", { name: "Delete 2 clips of Ember Run?" })).toBeInTheDocument();
     expect(within(dialog).getByText(/^1 favourite is kept\./)).toBeInTheDocument();
@@ -483,6 +484,8 @@ describe("GameRail", () => {
     expect(await screen.findByText("Deleted 1 of 2 clips")).toBeInTheDocument();
     expect(screen.getByText("Not deleted: 1 clip open in the player or the Editor.")).toBeInTheDocument();
     expect(await screen.findByRole("button", { name: "Ember Run 2" })).toBeInTheDocument();
+    // The game is still there: the focus is back on it.
+    expect(screen.getByRole("button", { name: "Ember Run 2" })).toHaveFocus();
   });
 
   it("keeps the focus in the delete-all dialog while deleting, and after a refused batch Escape still closes it", async () => {
@@ -538,12 +541,15 @@ describe("GameRail", () => {
       { clipId: 2, deleted: true, reason: null, detail: null },
     ]);
     const { onSelect } = renderRail(vi.fn(), "desktop");
+    (await screen.findByRole("button", { name: /^Desktop/ })).focus();
     const dialog = await openDeleteAll(/^Desktop/);
     vi.mocked(listGames).mockResolvedValue([three[0], three[2]]);
     fireEvent.click(await within(dialog).findByRole("button", { name: "Delete 2 clips" }));
     expect(await screen.findByText("Deleted 2 clips")).toBeInTheDocument();
     await vi.waitFor(() => expect(onSelect).toHaveBeenCalledWith(null));
     expect(screen.queryByRole("button", { name: /^Desktop/ })).not.toBeInTheDocument();
+    // Its tile went with it: the focus goes to All clips, not to the page.
+    expect(screen.getByRole("button", { name: /^All clips/ })).toHaveFocus();
   });
 
   it("shows a deletion that failed as a whole in the dialog", async () => {
