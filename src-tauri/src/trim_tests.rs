@@ -283,6 +283,24 @@ fn a_result_that_does_not_check_out_is_thrown_away() {
 }
 
 #[test]
+fn the_length_is_checked_against_the_span_from_the_key_frame_the_cut_starts_at() {
+    let titles = ["Mix", "Game", "Microphone"];
+    // Asked 3.0..7.6 s; the key frame is 2 s earlier (as early as allowed), so the cut runs
+    // 1.0..7.6 s and lasts 6.6 s (here a frame more): it checks out.
+    let (_dir, clip) = clip_file();
+    let fake = Fake { keyframe_us: 1_000_000, result: RefCell::new(Some(probed(6.63, &titles))), ..Fake::new() };
+    let trimmed = trim_file(&fake, &clip, 3000, 7600).unwrap();
+    assert_eq!((trimmed.start_ms, trimmed.duration_ms), (1000, 6630));
+
+    // A result as long as the asked span would be missing the 2 s from the key frame: wrong.
+    let (_dir, clip) = clip_file();
+    let fake = Fake { keyframe_us: 1_000_000, result: RefCell::new(Some(probed(4.6, &titles))), ..Fake::new() };
+    let err = trim_file(&fake, &clip, 3000, 7600).unwrap_err();
+    assert!(err.message().contains("lasts 4.6 s instead of about 6.6 s"), "{err}");
+    assert_untouched(&clip);
+}
+
+#[test]
 fn a_failed_replace_leaves_the_original_and_no_temporary_file() {
     let (_dir, clip) = clip_file();
     let fake = Fake { replace_fails: true, ..Fake::new() };
@@ -909,6 +927,42 @@ mod ffmpeg {
         let names = folder_names(&broken);
         assert!(!names.iter().any(|n| n.starts_with(".overworld-trim-")), "{names:?}");
         assert_eq!(std::fs::read(&src.clip.path).unwrap(), original);
+    }
+
+    /// Key frames 8 s apart (OpenH264 with a fixed GOP, as some imported clips have): a start up
+    /// to 2 s after a key frame cuts from that key frame, and the length is checked from there.
+    #[test]
+    #[ignore = "runs the bundled ffmpeg (slow)"]
+    fn a_trim_from_a_key_frame_2_s_early_checks_out_with_far_apart_key_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("sparse.mp4");
+        let made = Command::new(ffmpeg())
+            .args(["-hide_banner", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=12"])
+            .args(["-f", "lavfi", "-i", "sine=f=440:d=12:sample_rate=48000"])
+            .args(["-map", "0:v", "-c:v", "libopenh264", "-b:v", "2M", "-g", "240"])
+            .args(["-map", "1:a", "-c:a", "aac", "-metadata:s:a:0", "handler_name=Mix", "-movflags", "+faststart"])
+            .arg(&clip)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let original = std::fs::read(&clip).unwrap();
+        let ffmpeg = ffmpeg();
+        let thumbs = dir.path().join("thumbs");
+        // Key frames at 0 and 8 s: 2.0..10.0 starts at 0 (exactly 2 s early), 9.5..11.0 at 8.
+        for (start, end, key) in [(2000, 10_000, 0), (1500, 6000, 0), (9500, 11_000, 8000)] {
+            std::fs::write(&clip, &original).unwrap();
+            let trimmed = trim_file(&ops(&ffmpeg, &thumbs), &clip, start, end).unwrap_or_else(|e| panic!("{start}..{end}: {e}"));
+            let real = duration_s(&clip);
+            let expected = (end - key) as f64 / 1000.0;
+            println!("sparse key frames: asked {start}..{end} ms: starts at {} ms, lasts {real:.3} s", trimmed.start_ms);
+            assert_eq!(trimmed.start_ms, key, "{start}..{end}");
+            assert!((real - expected).abs() < 0.05, "{start}..{end}: {real} s, expected {expected}");
+        }
+        // More than 2 s after the key frame: left to the Editor, the clip untouched.
+        std::fs::write(&clip, &original).unwrap();
+        let err = trim_file(&ops(&ffmpeg, &thumbs), &clip, 3000, 10_000).unwrap_err();
+        assert!(err.message().contains("Editor"), "{err}");
+        assert_eq!(std::fs::read(&clip).unwrap(), original);
     }
 
     /// NVENC writes B-frames: the video's first pts is after its first dts and the stream

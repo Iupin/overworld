@@ -8,8 +8,9 @@
 //! frame (see [`keyframe_probe_args`]); the cut then seeks to it exactly (see [`trim_args`]).
 //!
 //! The clip is never lost: the cut is written to a temporary file beside the clip, checked
-//! (it must probe, have video, last more than 0 s and within [`MAX_DRIFT_MS`] of the asked
-//! span, and keep every audio track with its title), written to the disk, and only then
+//! (it must probe, have video, last more than 0 s and within [`LENGTH_TOLERANCE_MS`] of the
+//! span from the key frame it starts at to the asked end, and keep every audio track with its
+//! title), written to the disk, and only then
 //! renamed over the original (one write-through rename on the same volume: a crash or power
 //! loss leaves either the old or the new file, never one whose contents were lost; see
 //! [`replace_with`]).
@@ -30,10 +31,13 @@ use crate::types::Clip;
 
 /// The shortest clip a trim may leave (the UI's handles keep at least this far apart).
 pub const MIN_SPAN_MS: i64 = 1000;
-/// How far the result's length may be from the asked span: the start may move back by up to
-/// one key-frame interval (1 s in recorded clips), and the ends round to a frame or an audio
-/// packet.
+/// How far before the asked start the cut may begin: it starts at the key frame at or before
+/// the start (one every second in recorded clips); a clip whose key frames are further apart
+/// is left to the Editor.
 pub const MAX_DRIFT_MS: i64 = 2000;
+/// How far the result's length may be from the span it covers (from the key frame it starts
+/// at to the asked end): the end rounds to a frame or an audio packet.
+pub const LENGTH_TOLERANCE_MS: i64 = 1000;
 /// The temporary file's kind in its name (see `library::names::recorder_temp_name`).
 pub const TEMP_KIND: &str = "trim";
 /// Upper bound for the stream copy of a long clip (it only reads and writes the file).
@@ -194,8 +198,9 @@ fn checked_end(start_ms: i64, end_ms: i64, duration_ms: i64) -> Result<i64> {
     Ok(end_ms)
 }
 
-/// Whether the cut checks out against the source and the asked span; why not if it does not.
-fn check_result(result: &Probed, source: &Probed, asked_ms: i64) -> std::result::Result<(), String> {
+/// Whether the cut checks out against the source and the span it covers (`expected_ms`, from
+/// the key frame the cut starts at to the asked end); why not if it does not.
+fn check_result(result: &Probed, source: &Probed, expected_ms: i64) -> std::result::Result<(), String> {
     if result.video.is_none() {
         return Err("it has no video".into());
     }
@@ -203,11 +208,11 @@ fn check_result(result: &Probed, source: &Probed, asked_ms: i64) -> std::result:
     if length_ms <= 0 {
         return Err("it is empty".into());
     }
-    if (length_ms - asked_ms).abs() > MAX_DRIFT_MS {
+    if (length_ms - expected_ms).abs() > LENGTH_TOLERANCE_MS {
         return Err(format!(
             "it lasts {:.1} s instead of about {:.1} s",
             length_ms as f64 / 1000.0,
-            asked_ms as f64 / 1000.0
+            expected_ms as f64 / 1000.0
         ));
     }
     if result.audio_titles != source.audio_titles {
@@ -252,7 +257,8 @@ pub fn trim_file(ops: &dyn TrimOps, clip: &Path, start_ms: i64, end_ms: i64) -> 
     ops.cut(clip, &temp_path, seek_us, end_ms)?;
 
     let result = ops.probe(&temp_path).map_err(|e| check_failed(&e.message()))?;
-    check_result(&result, &source, end_ms - start_ms).map_err(|why| check_failed(&why))?;
+    // The cut starts at the key frame, up to MAX_DRIFT_MS before the asked start.
+    check_result(&result, &source, end_ms - seek_us / 1000).map_err(|why| check_failed(&why))?;
 
     ops.replace(&temp_path, clip).map_err(|e| {
         AppError::Io(std::io::Error::new(

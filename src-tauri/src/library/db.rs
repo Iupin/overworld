@@ -1,7 +1,6 @@
 //! The SQLite clip database.
 
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -598,7 +597,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
 }
 
 fn move_to_recycle_bin(path: &Path) -> Result<()> {
-    trash::delete(path).map_err(|e| AppError::Io(io::Error::other(e.to_string())))
+    crate::recycle_bin::move_to_recycle_bin(path)
 }
 
 /// How paths are stored in the database.

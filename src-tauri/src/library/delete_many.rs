@@ -32,7 +32,7 @@ impl Library {
                 }
                 match delete(id) {
                     Ok(()) => ClipDeleteOutcome { clip_id: id, deleted: true, reason: None, detail: None },
-                    Err(e) => skipped(DeleteSkipReason::NotRemoved, Some(e.message())),
+                    Err(e) => skipped(DeleteSkipReason::NotRemoved, Some(skip_detail(&e))),
                 }
             })
             .collect()
@@ -48,6 +48,16 @@ impl Library {
         remove_file: impl Fn(&std::path::Path) -> Result<()>,
     ) -> Vec<ClipDeleteOutcome> {
         self.delete_clips_by(ids, refuse, |id| self.delete_clip_with(id, &remove_file))
+    }
+}
+
+/// Why a clip's file was not removed, for the result's toast: an I/O error's own text (the
+/// Recycle Bin's refusals are plain sentences, see `recycle_bin`) without the kind's label;
+/// any other error's message.
+fn skip_detail(e: &AppError) -> String {
+    match e {
+        AppError::Io(io) => io.to_string(),
+        other => other.message(),
     }
 }
 
@@ -151,7 +161,9 @@ mod tests {
         assert_eq!(outcomes[1], deleted(other.id));
         assert_eq!(outcomes[0].reason, Some(DeleteSkipReason::NotRemoved));
         assert!(!outcomes[0].deleted);
-        assert!(outcomes[0].detail.as_deref().unwrap().contains("used by another program"));
+        // The reason as it is, a plain sentence (the Recycle Bin's; see `recycle_bin`), without the
+        // kind's "I/O error: " label.
+        assert_eq!(outcomes[0].detail.as_deref(), Some("the file is used by another program"));
         // Nothing of it is gone: row, favourite, file, thumbnail.
         let still = lib.get(locked.id).unwrap();
         assert!(still.favourite);

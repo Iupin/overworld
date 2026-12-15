@@ -555,9 +555,10 @@ pub fn set_ffmpeg_custom_path(app: &AppHandle, path: Option<&Path>) -> Result<()
 /// starts (also for a game already running); with a recorder (the user switched FFmpeg
 /// while the app runs) the recorder refuses to start until the encoders of the new FFmpeg
 /// are chosen, then records with them (sessions, saves, exports and the quality re-probe
-/// all use the new FFmpeg). When it arrived during this run (`fresh`), the thumbnails and
-/// durations that could not be made meanwhile are made.
-pub fn ffmpeg_available(app: &AppHandle, info: &ffmpeg::FfmpegInfo, fresh: bool) {
+/// all use the new FFmpeg). Then (at start-up too, whether or not it arrived during this run)
+/// the thumbnails and durations the library lacks are made: those that could not be made
+/// meanwhile, and those an earlier run failed to make (see `library::backfill`).
+pub fn ffmpeg_available(app: &AppHandle, info: &ffmpeg::FfmpegInfo, _fresh: bool) {
     let Ok(state) = state(app) else { return };
     let switching = state.recorder().is_some();
     if let Some(recorder) = state.recorder() {
@@ -605,15 +606,18 @@ pub fn ffmpeg_available(app: &AppHandle, info: &ffmpeg::FfmpegInfo, fresh: bool)
         }
     }
     state.engine.set_ffmpeg_missing(false);
-    if fresh && state.settings().setup_complete {
+    if state.settings().setup_complete {
         backfill_in_background(app);
     }
 }
 
-/// Clips [`backfill_media`] has tried in this run (each is tried once; see
+/// How often [`backfill_media`] has tried each clip in this run (a few times at most; see
 /// `library::backfill`), and whether it runs now.
-static BACKFILL_TRIED: Mutex<std::collections::BTreeSet<i64>> = Mutex::new(std::collections::BTreeSet::new());
+static BACKFILL_TRIES: Mutex<std::collections::BTreeMap<i64, u32>> = Mutex::new(std::collections::BTreeMap::new());
 static BACKFILL: crate::library::backfill::Runner = crate::library::backfill::Runner::new();
+/// The last round left clips that may be tried again: the next rescan starts a round even
+/// when it changed nothing.
+static BACKFILL_RETRY: AtomicBool = AtomicBool::new(false);
 
 /// [`backfill_media`] on a thread of its own; when one runs already, it goes round once more
 /// at its end (so clips a rescan adds meanwhile are not missed).
@@ -643,9 +647,9 @@ fn backfill_in_background(app: &AppHandle) {
 /// because their file was modified moments ago.
 fn backfill_media(app: &AppHandle) -> bool {
     let Ok(state) = state(app) else { return false };
-    let mut tried: std::collections::HashSet<i64> = lock(&BACKFILL_TRIED).iter().copied().collect();
+    let mut tries: crate::library::backfill::Tries = lock(&BACKFILL_TRIES).iter().map(|(k, v)| (*k, *v)).collect();
     let now = std::time::SystemTime::now();
-    let filled = crate::library::backfill::fill_missing(&state.library, &mut tried, now, |clip, needs_probe| {
+    let filled = crate::library::backfill::fill_missing(&state.library, &mut tries, now, |clip, needs_probe| {
         let lease = ffmpeg::acquire(app).ok()?;
         let probe = if needs_probe { probe_clip_file(&lease.path, &clip.path) } else { FileProbe::default() };
         let duration = probe.duration_ms.unwrap_or(clip.duration_ms);
@@ -656,7 +660,8 @@ fn backfill_media(app: &AppHandle) -> bool {
             .flatten();
         Some((probe, thumbnail))
     });
-    *lock(&BACKFILL_TRIED) = tried.into_iter().collect();
+    *lock(&BACKFILL_TRIES) = tries.into_iter().collect();
+    BACKFILL_RETRY.store(filled.as_ref().is_ok_and(|f| f.retry > 0), Ordering::SeqCst);
     match filled {
         Ok(filled) => {
             if filled.changed > 0 {
@@ -1724,7 +1729,7 @@ pub fn set_clip_favourite(app: &AppHandle, id: i64, favourite: bool) -> Result<C
 
 /// Moves a file to the Recycle Bin (undo allowed).
 fn recycle(path: &Path) -> Result<()> {
-    trash::delete(path).map_err(|e| AppError::Io(io::Error::other(e.to_string())))
+    crate::recycle_bin::move_to_recycle_bin(path)
 }
 
 /// Refuses a change to clip `id` while it is being exported (ffmpeg has its file open,
@@ -1991,15 +1996,17 @@ pub fn rescan_library(app: &AppHandle) -> Result<Vec<Clip>> {
     if let (Some(_gate), Some(dir)) = (gate, state.settings().clips_dir) {
         let ffmpeg = ffmpeg::acquire(app).ok();
         let ops = LibraryMoves(&state.library);
-        if clips_move::rescan_with_repairs(&state.library, &state.pending, &ops, &dir, |p| {
+        let changed = clips_move::rescan_with_repairs(&state.library, &state.pending, &ops, &dir, |p| {
             probe_with(ffmpeg.as_ref(), p)
-        })? {
+        })?;
+        if changed {
             let _ = app.emit(events::LIBRARY_CHANGED, ());
-            // Clips the rescan added get their thumbnails now (with FFmpeg there they would
-            // otherwise never get one; without it they get them when it arrives).
-            if ffmpeg.is_some() {
-                backfill_in_background(app);
-            }
+        }
+        // Clips the rescan added get their thumbnails now (with FFmpeg there they would
+        // otherwise never get one; without it they get them when it arrives), and so do clips
+        // an earlier round could not make them for (tried a few times in all).
+        if ffmpeg.is_some() && (changed || BACKFILL_RETRY.load(Ordering::SeqCst)) {
+            backfill_in_background(app);
         }
     }
     allow_library_dirs(app, &state);

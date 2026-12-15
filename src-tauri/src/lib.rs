@@ -23,6 +23,7 @@ pub mod mouse_hotkey;
 pub mod notice;
 pub mod platform;
 pub mod recorder;
+pub mod recycle_bin;
 pub mod screenshot;
 pub mod settings;
 pub mod theme;

@@ -1,8 +1,10 @@
 //! Making what the library lacks for clips a rescan added (or that FFmpeg was missing for):
-//! thumbnails, durations and track lists. Each clip is tried once per run of the app, so a
-//! file FFmpeg cannot read is not read again at every rescan (they run on every window focus).
+//! thumbnails, durations and track lists. A clip that did not get them is tried again at later
+//! rounds (the app's start, the next rescan), at most [`MAX_TRIES`] times per run of the app,
+//! so a file FFmpeg cannot read is not read again at every rescan (they run on every window
+//! focus), and one that failed for a moment still gets its thumbnail.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
@@ -16,13 +18,20 @@ use crate::types::Clip;
 /// hand, or an import's copy): it is left for a later round, not marked as tried.
 pub const SETTLE: Duration = Duration::from_secs(60);
 
-/// For each clip lacking a thumbnail or duration and not in `tried`: `make` gives what it can
-/// (a probe when the duration or tracks are missing, a thumbnail when that is missing), and
-/// the clip gets what it lacked. `make` gets the clip and whether it needs a probe. A file
-/// modified within [`SETTLE`] of `now` is skipped and not marked (counted as waiting).
+/// How often one clip is tried in one run of the app.
+pub const MAX_TRIES: u32 = 3;
+
+/// How often each clip was tried in this run (by clip id).
+pub type Tries = HashMap<i64, u32>;
+
+/// For each clip lacking a thumbnail or duration and tried fewer than [`MAX_TRIES`] times:
+/// `make` gives what it can (a probe when the duration or tracks are missing, a thumbnail when
+/// that is missing), and the clip gets what it lacked. `make` gets the clip and whether it
+/// needs a probe. A file modified within [`SETTLE`] of `now` is skipped and not counted as a
+/// try (it is counted as waiting).
 pub fn fill_missing(
     library: &Library,
-    tried: &mut HashSet<i64>,
+    tries: &mut Tries,
     now: SystemTime,
     mut make: impl FnMut(&Clip, bool) -> Option<(FileProbe, Option<PathBuf>)>,
 ) -> Result<Filled> {
@@ -30,22 +39,27 @@ pub fn fill_missing(
     for clip in library.clips_missing_media()? {
         let Ok(meta) = std::fs::metadata(&clip.path) else { continue };
         let settled = meta.modified().is_ok_and(|m| settled_at(m, now));
-        if !meta.is_file() || tried.contains(&clip.id) {
+        let tried = tries.get(&clip.id).copied().unwrap_or(0);
+        if !meta.is_file() || tried >= MAX_TRIES {
             continue;
         }
         if !settled {
             filled.waiting += 1;
             continue;
         }
-        tried.insert(clip.id);
         let needs_probe = clip.duration_ms == 0 || clip.tracks.is_empty();
-        // `None`: FFmpeg went away; the clip is tried again later.
+        // `None`: FFmpeg went away; not a try, the clip is tried again later.
         let Some((probe, thumbnail)) = make(&clip, needs_probe) else {
-            tried.remove(&clip.id);
             return Ok(filled);
         };
+        tries.insert(clip.id, tried + 1);
         if library.fill_missing_media(clip.id, probe.duration_ms, &probe.track_titles, thumbnail.as_deref())? {
             filled.changed += 1;
+        }
+        let still_missing = (clip.thumbnail_path.is_none() && thumbnail.is_none())
+            || (clip.duration_ms == 0 && probe.duration_ms.is_none());
+        if still_missing && tried + 1 < MAX_TRIES {
+            filled.retry += 1;
         }
     }
     Ok(filled)
@@ -69,6 +83,8 @@ pub struct Filled {
     pub changed: usize,
     /// Clips left because their file was modified moments ago (try after [`SETTLE`]).
     pub waiting: usize,
+    /// Clips that still lack something and may be tried again (at the next start or rescan).
+    pub retry: usize,
 }
 
 /// One background worker for the fill, run again when asked while it works.
@@ -127,7 +143,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rescanned_clip_gets_its_thumbnail_and_a_failing_one_is_tried_once() {
+    fn a_rescanned_clip_gets_its_thumbnail_and_a_failing_one_is_retried_a_few_times() {
         let dir = tempfile::tempdir().unwrap();
         let lib = Library::open_in_memory().unwrap();
         let game = dir.path().join("Ember Run");
@@ -137,7 +153,7 @@ mod tests {
         assert!(lib.rescan(dir.path(), |_| Some(5000)).unwrap());
         assert_eq!(lib.clips_missing_media().unwrap().len(), 2, "a rescan makes no thumbnails");
 
-        let mut tried = HashSet::new();
+        let mut tries = Tries::new();
         let mut calls = Vec::new();
         let thumb = dir.path().join("good.jpg");
         let mut make = |clip: &Clip, _: bool| {
@@ -145,13 +161,40 @@ mod tests {
             let thumbnail = (clip.name == "good").then(|| thumb.clone());
             Some((FileProbe::default(), thumbnail))
         };
-        assert_eq!(fill_missing(&lib, &mut tried, far(), &mut make).unwrap().changed, 1);
+        assert_eq!(fill_missing(&lib, &mut tries, far(), &mut make).unwrap(), Filled { changed: 1, waiting: 0, retry: 1 });
         let good = lib.list_clips().unwrap().into_iter().find(|c| c.name == "good").unwrap();
         assert_eq!(good.thumbnail_path, Some(thumb.clone()));
-        // The next rescan's fill does not read the failing file again.
-        assert_eq!(fill_missing(&lib, &mut tried, far(), &mut make).unwrap().changed, 0);
+        // The failing file is tried again at the next rounds (a start, a rescan), a few times
+        // in all; then no more in this run.
+        for round in 2..=MAX_TRIES {
+            let filled = fill_missing(&lib, &mut tries, far(), &mut make).unwrap();
+            assert_eq!(filled, Filled { changed: 0, waiting: 0, retry: usize::from(round < MAX_TRIES) }, "round {round}");
+        }
+        assert_eq!(fill_missing(&lib, &mut tries, far(), &mut make).unwrap(), Filled::default());
         calls.sort();
-        assert_eq!(calls, ["bad", "good"]);
+        let mut wanted = vec!["bad"; MAX_TRIES as usize];
+        wanted.push("good");
+        assert_eq!(calls, wanted);
+    }
+
+    #[test]
+    fn a_thumbnail_that_failed_once_is_made_at_the_next_round() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        fs::create_dir_all(dir.path().join("G")).unwrap();
+        fs::write(dir.path().join("G").join("a.mp4"), b"x").unwrap();
+        lib.rescan(dir.path(), |_| Some(1000)).unwrap();
+        let mut tries = Tries::new();
+        let thumb = dir.path().join("a.jpg");
+        let mut first = true;
+        let mut make = |_: &Clip, _: bool| {
+            // A transient failure the first time.
+            let thumbnail = (!std::mem::replace(&mut first, false)).then(|| thumb.clone());
+            Some((FileProbe::default(), thumbnail))
+        };
+        assert_eq!(fill_missing(&lib, &mut tries, far(), &mut make).unwrap(), Filled { changed: 0, waiting: 0, retry: 1 });
+        assert_eq!(fill_missing(&lib, &mut tries, far(), &mut make).unwrap(), Filled { changed: 1, waiting: 0, retry: 0 });
+        assert_eq!(lib.list_clips().unwrap()[0].thumbnail_path, Some(thumb));
     }
 
     #[test]
@@ -161,11 +204,11 @@ mod tests {
         fs::create_dir_all(dir.path().join("G")).unwrap();
         fs::write(dir.path().join("G").join("a.mp4"), b"x").unwrap();
         lib.rescan(dir.path(), |_| None).unwrap();
-        let mut tried = HashSet::new();
-        assert_eq!(fill_missing(&lib, &mut tried, far(), |_, _| None).unwrap().changed, 0);
-        assert!(tried.is_empty());
+        let mut tries = Tries::new();
+        assert_eq!(fill_missing(&lib, &mut tries, far(), |_, _| None).unwrap().changed, 0);
+        assert!(tries.is_empty());
         let mut asked_probe = false;
-        let n = fill_missing(&lib, &mut tried, far(), |_, probe| {
+        let n = fill_missing(&lib, &mut tries, far(), |_, probe| {
             asked_probe = probe;
             Some((FileProbe { duration_ms: Some(1000), track_titles: Vec::new() }, None))
         })
@@ -197,7 +240,7 @@ mod tests {
         fs::create_dir_all(dir.path().join("G")).unwrap();
         fs::write(dir.path().join("G").join("a.mp4"), b"x").unwrap();
         lib.rescan(dir.path(), |_| Some(1000)).unwrap();
-        let mut tried = HashSet::new();
+        let mut tries = Tries::new();
         let mut calls = 0;
         let thumb = dir.path().join("a.jpg");
         let mut make = |_: &Clip, _: bool| {
@@ -205,11 +248,11 @@ mod tests {
             Some((FileProbe::default(), Some(thumb.clone())))
         };
         // Just written: not tried, not marked.
-        assert_eq!(fill_missing(&lib, &mut tried, SystemTime::now(), &mut make).unwrap().changed, 0);
-        assert!(tried.is_empty());
+        assert_eq!(fill_missing(&lib, &mut tries, SystemTime::now(), &mut make).unwrap().changed, 0);
+        assert!(tries.is_empty());
         // A minute later it is.
         let later = SystemTime::now() + std::time::Duration::from_secs(120);
-        assert_eq!(fill_missing(&lib, &mut tried, later, &mut make).unwrap().changed, 1);
+        assert_eq!(fill_missing(&lib, &mut tries, later, &mut make).unwrap().changed, 1);
         assert_eq!(calls, 1);
     }
 
@@ -229,9 +272,9 @@ mod tests {
             .set_modified(now + std::time::Duration::from_secs(3 * 3600))
             .unwrap();
         lib.rescan(dir.path(), |_| Some(1000)).unwrap();
-        let mut tried = HashSet::new();
+        let mut tries = Tries::new();
         let thumb = dir.path().join("a.jpg");
-        let filled = fill_missing(&lib, &mut tried, now, |_, _| Some((FileProbe::default(), Some(thumb.clone())))).unwrap();
-        assert_eq!(filled, Filled { changed: 1, waiting: 0 });
+        let filled = fill_missing(&lib, &mut tries, now, |_, _| Some((FileProbe::default(), Some(thumb.clone())))).unwrap();
+        assert_eq!(filled, Filled { changed: 1, waiting: 0, retry: 0 });
     }
 }
