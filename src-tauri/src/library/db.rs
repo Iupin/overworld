@@ -21,9 +21,9 @@ const SCHEMA_VERSION: i64 = 4;
 pub(super) const SCHEMA_V1_FOR_TESTS: &str = SCHEMA_V1;
 #[cfg(test)]
 pub(super) const SCHEMA_V2_FOR_TESTS: &str = SCHEMA_V2;
-
 #[cfg(test)]
 pub(super) const SCHEMA_V3_FOR_TESTS: &str = SCHEMA_V3;
+
 const SCHEMA_V1: &str = "
 CREATE TABLE games (id TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE clips (
@@ -90,7 +90,6 @@ ALTER TABLE clips ADD COLUMN loudness_before REAL;
 ALTER TABLE clips ADD COLUMN loudness_after REAL;
 ";
 
-const SELECT_CLIP: &str = "SELECT c.id, c.path, c.game_id, g.name, c.name, c.created_at, \
 /// Version 4: favourite clips (`clips.favourite`), and the user's order of the games in the
 /// sidebar (`games.position`, NULL for a game never ordered: until the user orders them, and
 /// for a game seen for the first time). Every clip of an older library is no favourite.
@@ -99,6 +98,7 @@ ALTER TABLE clips ADD COLUMN favourite INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE games ADD COLUMN position INTEGER;
 ";
 
+const SELECT_CLIP: &str = "SELECT c.id, c.path, c.game_id, g.name, c.name, c.created_at, \
      c.duration_ms, c.size_bytes, c.thumbnail_path, c.origin, \
      c.loudness_normalised, c.loudness_before, c.loudness_after, c.favourite \
      FROM clips c JOIN games g ON g.id = c.game_id";
@@ -396,8 +396,6 @@ impl Library {
         get_clip(&conn, id)
     }
 
-    /// Sets which source tracks are in the clip's mix. `remix` rebuilds the file's mix
-    /// track from the clip's path, the labels of all its tracks in index order, and the
     /// Makes clip `id` a favourite or no longer one; nothing else changes.
     pub fn set_favourite(&self, id: i64, favourite: bool) -> Result<Clip> {
         let conn = self.conn();
@@ -408,6 +406,8 @@ impl Library {
         get_clip(&conn, id)
     }
 
+    /// Sets which source tracks are in the clip's mix. `remix` rebuilds the file's mix
+    /// track from the clip's path, the labels of all its tracks in index order, and the
     /// requested indices, and says whether it normalised the new mix (its loudness, or
     /// `None`); the rows change only if it succeeds.
     pub fn set_mix(
@@ -726,13 +726,13 @@ fn clip_from_row(r: &Row) -> rusqlite::Result<Clip> {
         size_bytes: r.get(7)?,
         thumbnail_path: r.get::<_, Option<String>>(8)?.map(PathBuf::from),
         tags: Vec::new(),
-        favourite: r.get(13)?,
         tracks: Vec::new(),
         origin: r.get::<_, Option<String>>(9)?.as_deref().and_then(ClipOrigin::parse),
         loudness: r.get::<_, bool>(10)?.then_some(ClipLoudness {
             before_lufs: r.get(11)?,
             after_lufs: r.get(12)?,
         }),
+        favourite: r.get(13)?,
     })
 }
 

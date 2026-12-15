@@ -6,9 +6,9 @@ pub mod imports;
 pub mod names;
 pub mod rescan;
 #[cfg(test)]
-mod loudness_tests;
 mod favourite_tests;
 #[cfg(test)]
+mod loudness_tests;
 
 pub use db::{normalize_tag, Library, NewClip, ReplacedFile};
 pub use imports::ImportSource;
