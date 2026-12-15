@@ -91,3 +91,21 @@ describe("game order", () => {
     expect(changes).toBe(1);
   });
 });
+
+import { deleteClips, setClipFavourite } from "./api";
+
+describe("batch delete and favourites", () => {
+  beforeEach(() => invoke.mockReset());
+
+  it("sends the clip ids and returns the outcomes", async () => {
+    const outcomes = [{ clipId: 1, deleted: true, reason: null, detail: null }];
+    invoke.mockResolvedValueOnce(outcomes);
+    await expect(deleteClips([1, 2])).resolves.toBe(outcomes);
+    expect(invoke).toHaveBeenCalledWith("delete_clips", { ids: [1, 2] });
+  });
+
+  it("sets a clip's favourite", async () => {
+    await setClipFavourite(7, true);
+    expect(invoke).toHaveBeenCalledWith("set_clip_favourite", { id: 7, favourite: true });
+  });
+});

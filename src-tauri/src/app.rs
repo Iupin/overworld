@@ -44,7 +44,7 @@ use crate::settings;
 use crate::theme;
 use crate::trim;
 use crate::types::{
-    events, About, CaptureMode, Clip, ClipSaveFailed, Game, InGameNotice, NoticeKind, RecorderStatus,
+    events, About, CaptureMode, Clip, ClipDeleteOutcome, ClipSaveFailed, DeleteSkipReason, Game, InGameNotice, NoticeKind, RecorderStatus,
     Settings, Theme, VideoEncoder,
 };
 use crate::updater;
@@ -1641,6 +1641,58 @@ pub fn delete_clip(app: &AppHandle, id: i64) -> Result<()> {
     }
     let _ = app.emit(events::LIBRARY_CHANGED, ());
     Ok(())
+}
+
+/// Deletes the clips `ids` (the library's selection, a game's "Delete all clips"), each by
+/// the rules of [`delete_clip`], and says what happened to each (see
+/// [`Library::delete_clips_by`]). Skipped, and left whole: a clip open in the player or the
+/// Editor, one being exported, one being normalised right now, one whose file the Recycle
+/// Bin refuses. Like a single delete it waits for a rescan (and so for a quick trim, which
+/// holds the same gate) and is refused as busy, deleting nothing, while the clips folder is
+/// being moved. Emits `library-changed` once if anything was deleted.
+pub fn delete_clips(app: &AppHandle, ids: &[i64]) -> Result<Vec<ClipDeleteOutcome>> {
+    let state = state(app)?;
+    let queue = crate::loudness::host::queue(app);
+    let clip_editor = app.try_state::<Editor>();
+    // Read before the holds below, which would stop it.
+    let normalising = queue.as_ref().and_then(|q| q.running_clip());
+    let refuse = |clip: &Clip| {
+        if clip_editor.as_ref().is_some_and(|e| e.is_exporting(clip.id)) {
+            Some(DeleteSkipReason::Exporting)
+        } else if queue.as_ref().is_some_and(|q| q.is_open(clip.id)) {
+            Some(DeleteSkipReason::Open)
+        } else if normalising == Some(clip.id) {
+            Some(DeleteSkipReason::Normalising)
+        } else {
+            None
+        }
+    };
+    // Queued normalisations of the others do not start meanwhile (as for a single delete,
+    // the holds are taken before the gate; one that started since is stopped).
+    let _held: Vec<_> = ids
+        .iter()
+        .filter(|&&id| normalising != Some(id))
+        .filter_map(|&id| hold_normalisation(app, id))
+        .collect();
+    let _no_scans_or_moves = no_scans_or_moves(&state.scan_or_move, &state.moving)?;
+    let outcomes = state.library.delete_clips_by(ids, refuse, |id| {
+        clips_move::delete_clip(&state.library, &state.pending, id, recycle)
+    });
+    let deleted: Vec<i64> = outcomes.iter().filter(|o| o.deleted).map(|o| o.clip_id).collect();
+    if let Some(clip_editor) = &clip_editor {
+        for &id in &deleted {
+            clip_editor.clip_deleted(id);
+        }
+    }
+    if !deleted.is_empty() {
+        let _ = app.emit(events::LIBRARY_CHANGED, ());
+    }
+    Ok(outcomes)
+}
+
+/// Makes clip `id` a favourite or no longer one; emits `library-changed`.
+pub fn set_clip_favourite(app: &AppHandle, id: i64, favourite: bool) -> Result<Clip> {
+    change_library(app, |library| library.set_favourite(id, favourite))
 }
 
 /// Moves a file to the Recycle Bin (undo allowed).

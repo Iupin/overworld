@@ -316,6 +316,35 @@ pub struct Clip {
     pub favourite: bool,
 }
 
+/// Why a clip of a batch delete (`delete_clips`) was not deleted.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum DeleteSkipReason {
+    /// It is no longer in the library (deleted meanwhile).
+    NotFound,
+    /// It is open in the player or the Editor.
+    Open,
+    /// The Editor is exporting it.
+    Exporting,
+    /// Its loudness is being normalised right now.
+    Normalising,
+    /// Its file could not be moved to the Recycle Bin (in use by another program, no
+    /// permission, ...); `detail` says what happened.
+    NotRemoved,
+}
+
+/// What a batch delete did with one clip.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipDeleteOutcome {
+    pub clip_id: i64,
+    pub deleted: bool,
+    /// Set when not deleted.
+    pub reason: Option<DeleteSkipReason>,
+    /// The error, for `NotRemoved`.
+    pub detail: Option<String>,
+}
+
 /// A normalised clip's mix: its measured integrated loudness before and after, in LUFS.
 /// Both `None` for a clip without sound (nothing to normalise).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]

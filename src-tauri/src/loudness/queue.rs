@@ -266,6 +266,11 @@ impl Queue {
             .collect()
     }
 
+    /// The clip being normalised now, if any (a batch delete skips it).
+    pub fn running_clip(&self) -> Option<i64> {
+        self.shared.lock().running.as_ref().map(|r| r.req.clip_id)
+    }
+
     /// Whether a job runs now (the update install waits for it).
     pub fn is_running(&self) -> bool {
         self.shared.lock().running.is_some()

@@ -92,6 +92,8 @@ pub fn run() {
             commands::set_open_clip,
             commands::trim_clip,
             commands::delete_clip,
+            commands::delete_clips,
+            commands::set_clip_favourite,
             commands::reveal_clip,
             commands::reveal_screenshot,
             commands::editor_open,

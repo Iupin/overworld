@@ -185,6 +185,19 @@ export interface Clip {
   favourite: boolean;
 }
 
+/** Why a clip of a batch delete was not deleted. */
+export type DeleteSkipReason = "notFound" | "open" | "exporting" | "normalising" | "notRemoved";
+
+/** What a batch delete (`deleteClips`) did with one clip. */
+export interface ClipDeleteOutcome {
+  clipId: number;
+  deleted: boolean;
+  /** Set when not deleted. */
+  reason: DeleteSkipReason | null;
+  /** The error, for `notRemoved`. */
+  detail: string | null;
+}
+
 export type ClipOrigin = "medal";
 
 /** A normalised clip's mix: integrated loudness before and after, LUFS. Both null: the clip

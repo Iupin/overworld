@@ -302,10 +302,12 @@ fn holding_a_clip_stops_its_job_and_it_runs_again_once_released() {
     let q = Queue::start(r.clone());
     q.enqueue(req(7));
     assert!(wait_for(LONG, || q.is_running()));
+    assert_eq!(q.running_clip(), Some(7));
     let begun = Instant::now();
     let hold = q.hold_clip(7);
     assert!(begun.elapsed() < Duration::from_secs(1), "the hold waited for the whole job");
     assert!(!q.is_running());
+    assert_eq!(q.running_clip(), None);
     // Held: it does not start again.
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(r.calls.load(Ordering::SeqCst), 1);

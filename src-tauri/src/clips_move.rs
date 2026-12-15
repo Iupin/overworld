@@ -465,7 +465,7 @@ pub fn rescan_with_repairs<P: Into<crate::library::FileProbe>>(
     library.rescan_probing(dir, |p| probe(p).into())
 }
 
-/// Deletes a clip like [`Library::delete_clip`]. If the clip is waiting for a repair (its
+/// Deletes a clip like [`Library::delete_clip`], its file through `recycle`. If the clip is waiting for a repair (its
 /// row names a path where the file is not), the real file at the pending entry's path is
 /// sent through `recycle` too and the entry is dropped, so the file does not come back as a
 /// new clip. A file that another library row holds belongs to that clip and is kept.
@@ -494,7 +494,7 @@ pub fn delete_clip(
             }
         }
     }
-    library.delete_clip(id)?;
+    library.delete_clip_with(id, &recycle)?;
     if !waiting.is_empty() {
         pending.remove_for_row(&clip.path)?;
     }

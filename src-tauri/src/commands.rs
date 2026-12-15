@@ -20,7 +20,7 @@ use crate::hotkey;
 use crate::updater::{self, machine::UpdateState, whats_new::Notes};
 use crate::desktop;
 use crate::types::{
-    About, AudioApp, AudioDevice, Clip, GameCount, ImportPreview, ImportSummary, Monitor, RecorderStatus, Settings,
+    About, AudioApp, AudioDevice, Clip, ClipDeleteOutcome, GameCount, ImportPreview, ImportSummary, Monitor, RecorderStatus, Settings,
     Theme,
 };
 
@@ -196,6 +196,18 @@ pub async fn trim_clip(app: AppHandle, clip_id: i64, start_ms: i64, end_ms: i64)
 #[tauri::command]
 pub async fn delete_clip(app: AppHandle, id: i64) -> Result<()> {
     blocking(move || app::delete_clip(&app, id)).await
+}
+
+/// Deletes several clips (files to the Recycle Bin); one outcome per clip, in order.
+#[tauri::command]
+pub async fn delete_clips(app: AppHandle, ids: Vec<i64>) -> Result<Vec<ClipDeleteOutcome>> {
+    blocking(move || app::delete_clips(&app, &ids)).await
+}
+
+/// Makes the clip a favourite or no longer one; returns it as it is now.
+#[tauri::command]
+pub async fn set_clip_favourite(app: AppHandle, id: i64, favourite: bool) -> Result<Clip> {
+    blocking(move || app::set_clip_favourite(&app, id, favourite)).await
 }
 
 /// Opens the editor on a clip: its preview media and saved draft (if it still fits).

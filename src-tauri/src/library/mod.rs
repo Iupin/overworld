@@ -2,6 +2,7 @@
 
 pub mod backfill;
 pub mod db;
+pub mod delete_many;
 pub mod imports;
 pub mod names;
 mod order;

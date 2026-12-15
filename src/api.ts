@@ -8,6 +8,7 @@ import type {
   AudioApp,
   AudioDevice,
   Clip,
+  ClipDeleteOutcome,
   ClipLoudnessEvent,
   ClipSaveFailed,
   GameCount,
@@ -113,6 +114,13 @@ export const setOpenClip = (id: number | null) => invoke<void>("set_open_clip", 
 export const editorHasDraft = (clipId: number) => invoke<boolean>("editor_has_draft", { clipId });
 
 export const deleteClip = (id: number) => invoke<void>("delete_clip", { id });
+/** Deletes several clips (files to the Recycle Bin); one outcome per clip, in order. A clip
+ *  that cannot be deleted is skipped and left whole. Refused (nothing deleted) while the
+ *  clips folder is being moved. */
+export const deleteClips = (ids: number[]) => invoke<ClipDeleteOutcome[]>("delete_clips", { ids });
+/** Makes the clip a favourite or no longer one; returns it as it is now. */
+export const setClipFavourite = (id: number, favourite: boolean) =>
+  invoke<Clip>("set_clip_favourite", { id, favourite });
 
 export const revealClip = (id: number) => invoke<void>("reveal_clip", { id });
 
