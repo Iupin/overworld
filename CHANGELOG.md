@@ -3,6 +3,27 @@
 All notable changes to Overworld. The release notes shown in the app and on GitHub for each
 version are in `docs/releases/v<version>.md`.
 
+## 1.3.0 — 2026-12-15
+
+### Added
+
+- **Month sections** in the library for the date sorts (local-time months, counts).
+- **Favourites**: `clips.favourite` (schema 4), a star on the thumbnail (hover) and on the playing
+  video, a Favourites filter, context-menu items.
+- **Multi-select and batch delete** (`delete_clips`): checkbox, Ctrl/Shift+click, Ctrl+A, Delete;
+  per-clip outcomes, Recycle Bin, clips in use skipped and reported; a highlighted warning when
+  favourites are selected.
+- **Delete all clips of a game** from the sidebar (`delete_game_clips`): favourites kept by the
+  backend, screenshots untouched.
+- **Game order** in the sidebar (`games.position`): drag, Move up/down, Alt+Up/Down.
+- **Previous / next clip** in the player: edge arrows and the Left/Right keys, in the shown order.
+
+### Fixed
+
+- Quick trim checks the result's length from the key frame it really starts at.
+- Missing thumbnails are retried at the next start or rescan (three tries per run).
+- Recycle Bin refusals are reported in plain words.
+
 ## 1.2.0 — 2026-12-14
 
 ### Added
