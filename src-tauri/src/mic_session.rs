@@ -224,6 +224,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!(lock(&session.inner).test.as_ref().map(MicTest::volume), Some(30));
+        session.settings_changed(&mic(200));
+        assert_eq!(lock(&session.inner).test.as_ref().map(MicTest::volume), Some(200), "a boost applies live");
         session.stop();
     }
 

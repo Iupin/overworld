@@ -190,6 +190,37 @@ legend.ow-card-group-title + * {
 .ow-range-db {
   min-width: 7ch;
 }
+.ow-range-percent {
+  min-width: 6ch;
+}
+/* A range with one labelled mark under it (the microphone volume's 100 %). */
+.ow-range-marked {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 140px;
+  padding-bottom: 18px;
+}
+.ow-range-mark {
+  position: absolute;
+  top: 22px;
+  transform: translateX(-50%);
+  padding-top: 4px;
+  font-size: var(--ow-fs-xs);
+  line-height: 1;
+  white-space: nowrap;
+  color: var(--ow-text-muted);
+  pointer-events: none;
+}
+.ow-range-mark::before {
+  content: "";
+  position: absolute;
+  top: -4px;
+  left: 50%;
+  width: 1px;
+  height: 6px;
+  background: var(--ow-text-muted);
+}
 .ow-meter-row {
   display: flex;
   align-items: center;

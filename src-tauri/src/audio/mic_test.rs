@@ -21,8 +21,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::dsp::{Blocks, Meter, MeterReading, BLOCK_FRAMES};
-use super::micfx::{FxControl, FxSettings, MicChain};
-use super::mixer::{gain, mix, RATE};
+use super::level::Limiter;
+use super::micfx::{apply_volume, FxControl, FxSettings, MicChain};
+use super::mixer::{gain, MAX_VOLUME, RATE};
 use super::monitor_mute::MuteBoard;
 use super::playout::Playout;
 use crate::types::AudioSettings;
@@ -42,12 +43,15 @@ const REOPEN_INTERVAL: Duration = Duration::from_secs(1);
 // ---- the processing (pure) ----
 
 /// Microphone audio in, processed audio and levels out: volume (as the recorder applies
-/// it), then suppression and gate ([`MicChain`]), then the playout cushion. The meter
-/// measures the level after suppression and before the gate, which is what the gate
-/// compares with its threshold.
+/// it, [`apply_volume`]: above 100 boosted and limited), then suppression and gate
+/// ([`MicChain`]), then the playout cushion. The meter measures the level after the volume
+/// and suppression and before the gate, which is what the gate compares with its
+/// threshold.
 #[derive(Default)]
 pub struct Monitor {
     blocks: Blocks,
+    /// The volume's limiter (engaged only above 100).
+    limiter: Limiter,
     chain: MicChain,
     meter: Meter,
     scratch: Vec<f32>,
@@ -66,11 +70,11 @@ impl Monitor {
     /// Processes captured interleaved stereo audio at `volume` with `fx`, queues it for the
     /// output and calls `on_level` for every 40 ms processed.
     pub fn push(&mut self, captured: &[f32], volume: u8, fx: FxSettings, mut on_level: impl FnMut(Level)) {
-        let Monitor { blocks, chain, meter, scratch, playout, blocks_since_level } = self;
+        let Monitor { blocks, limiter, chain, meter, scratch, playout, blocks_since_level } = self;
         scratch.resize(BLOCK_FRAMES * 2, 0.0);
         let gain = gain(volume);
         blocks.push(captured, |block| {
-            mix(&[(&*block, gain)], scratch);
+            apply_volume(&[(&*block, gain)], limiter, scratch);
             chain.process(scratch, fx, |pre_gate| meter.add(pre_gate));
             playout.push(scratch);
             *blocks_since_level += 1;
@@ -99,6 +103,7 @@ impl Monitor {
     /// After a device change: drops partial and queued audio and restarts the effects.
     pub fn reset(&mut self) {
         self.blocks.clear();
+        self.limiter = Limiter::default();
         self.chain.reset();
         self.playout.reset();
         self.blocks_since_level = 0;
@@ -129,7 +134,7 @@ impl MicTestControl {
         MicTestControl {
             device: Mutex::new(device),
             device_gen: AtomicU64::new(0),
-            volume: AtomicU8::new(settings.mic_volume.min(100)),
+            volume: AtomicU8::new(settings.mic_volume.min(MAX_VOLUME)),
             fx: FxControl::new(FxSettings::from_audio(settings)),
             stop: AtomicBool::new(false),
             silent,
@@ -140,7 +145,7 @@ impl MicTestControl {
     /// the next round of the loop. No microphone keeps the current one (the caller stops
     /// the test instead).
     pub fn update(&self, settings: &AudioSettings) {
-        self.volume.store(settings.mic_volume.min(100), Ordering::SeqCst);
+        self.volume.store(settings.mic_volume.min(MAX_VOLUME), Ordering::SeqCst);
         self.fx.set(FxSettings::from_audio(settings));
         if let Some(device) = &settings.microphone {
             let mut current = self.device.lock().unwrap_or_else(|p| p.into_inner());
@@ -618,6 +623,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::audio::dsp::tests::{noise, sine};
     use crate::audio::dsp::SILENCE_DB;
+    use crate::audio::mixer::mix;
     use crate::types::{MicNoiseGate, MicNoiseSuppression};
 
     const OFF: FxSettings = FxSettings { suppression: false, gate: false, threshold_db: -45.0 };
@@ -647,6 +653,38 @@ pub(crate) mod tests {
         let mut expected = vec![0.0; ms(10) * 2];
         mix(&[(&input[..ms(10) * 2], 0.5)], &mut expected);
         assert_eq!(out, expected, "same arithmetic as the recorder's mix");
+    }
+
+    #[test]
+    fn monitor_meters_and_plays_the_boosted_level_above_100() {
+        let mut monitor = Monitor::default();
+        let input = sine(1000.0, 0.25, ms(80), 0);
+        let mut levels = Vec::new();
+        monitor.push(&input, 200, OFF, |l| levels.push(l));
+        // Volume 200: amplitude 0.5, RMS -9.03 dB (6 dB above the -15.05 dB at 100).
+        assert!((levels[0].reading.db + 9.03).abs() < 0.5, "{levels:?}");
+        let mut monitor = Monitor::default();
+        monitor.push(&input[..ms(20) * 2], 200, OFF, |_| {});
+        let mut out = Vec::new();
+        monitor.fill(ms(15), &mut out);
+        assert!(!out.is_empty() && out.iter().zip(&input).all(|(o, i)| *o == i * 2.0), "played twice as loud");
+
+        // A full-scale microphone at 200 is limited, never clipped.
+        let mut monitor = Monitor::default();
+        monitor.push(&sine(300.0, 1.0, ms(200), 0), 200, OFF, |_| {});
+        let mut out = Vec::new();
+        monitor.fill(ms(15), &mut out);
+        assert!(!out.is_empty() && out.iter().all(|s| s.abs() <= crate::audio::level::LIMIT));
+    }
+
+    #[test]
+    fn a_boosted_volume_is_kept_by_the_control() {
+        let settings = AudioSettings { microphone: Some("{mic}".into()), mic_volume: 200, ..AudioSettings::default() };
+        let test = fake_test(1, &settings);
+        assert_eq!(test.volume(), 200);
+        test.update(&AudioSettings { mic_volume: 150, ..settings });
+        assert_eq!(test.volume(), 150);
+        test.stop();
     }
 
     #[test]

@@ -429,6 +429,42 @@ describe("Settings", () => {
     await vi.waitFor(() => expect(lastUpdate()?.audio.micVolume).toBe(40));
   });
 
+  it("the microphone volume goes to 200 % with a mark at 100 % and a hint above it", async () => {
+    renderSettings({ ...base, audio: { ...base.audio, microphone: "{mic-usb}" } });
+    openSection("Audio");
+    const volume = screen.getByLabelText("Microphone volume");
+    expect(volume).toHaveAttribute("min", "0");
+    expect(volume).toHaveAttribute("max", "200");
+    expect(volume).toHaveAttribute("step", "1");
+    expect(volume).toHaveAttribute("aria-valuetext", "100 %");
+    expect(screen.getByText("100 %", { selector: ".ow-range-value" })).toBeInTheDocument();
+    expect(screen.getByText("100 % — as recorded")).toBeInTheDocument();
+    const hint = "Louder than your microphone delivers; a limiter prevents clipping";
+    expect(screen.queryByText(hint)).not.toBeInTheDocument();
+
+    fireEvent.change(volume, { target: { value: "150" } });
+    expect(volume).toHaveAttribute("aria-valuetext", "150 %");
+    expect(screen.getByText("150 %", { selector: ".ow-range-value" })).toBeInTheDocument();
+    expect(screen.getByText(hint)).toBeInTheDocument();
+    fireEvent.keyUp(volume, { key: "ArrowRight" });
+    await vi.waitFor(() => expect(lastUpdate()?.audio.micVolume).toBe(150));
+
+    fireEvent.change(volume, { target: { value: "200" } });
+    fireEvent.pointerUp(volume);
+    await vi.waitFor(() => expect(lastUpdate()?.audio.micVolume).toBe(200));
+
+    fireEvent.change(volume, { target: { value: "100" } });
+    expect(screen.queryByText(hint)).not.toBeInTheDocument();
+  });
+
+  it("shows a saved boosted microphone volume", () => {
+    renderSettings({ ...base, audio: { ...base.audio, microphone: "{mic-usb}", micVolume: 180 } });
+    openSection("Audio");
+    expect(screen.getByLabelText("Microphone volume")).toHaveValue("180");
+    expect(screen.getByText("180 %", { selector: ".ow-range-value" })).toBeInTheDocument();
+    expect(screen.getByText("Louder than your microphone delivers; a limiter prevents clipping")).toBeInTheDocument();
+  });
+
   it("switches noise suppression on and off", async () => {
     const user = userEvent.setup();
     renderSettings({ ...base, audio: { ...base.audio, microphone: "{mic-usb}" } });

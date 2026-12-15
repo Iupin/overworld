@@ -638,14 +638,20 @@ The round button with a down arrow at the bottom left of the window is the updat
 
 - **Game audio** is always recorded and cannot be removed. On Windows 11 this is the sound
   of the game's own processes only.
-- **Microphone:** the one you selected, with its own volume (0 to 100). Volume changes apply
-  at once. Two optional effects, both off by default and both applied at once, also during a
+- **Microphone:** the one you selected, with its own volume from 0 to 200 %. 100 % is the
+  microphone as Windows delivers it; above that it is boosted, up to twice as loud at 200 %
+  (+6 dB), for a microphone that sounds quieter than in other recorders. A boosted microphone
+  goes through a limiter that keeps it just below full scale, so loud speech is never
+  clipped; quieter sound is boosted exactly. At 100 % or below nothing changes from earlier
+  versions. The separate microphone track and the mix both get the volume. Volume changes
+  apply at once, also during a game. Two optional effects, both off by default and both applied at once, also during a
   game: **Noise suppression** removes steady background noise (fans, hum, keyboard) with
   RNNoise; it makes a stereo microphone mono and delays the microphone track by 10 ms. The
   **Noise gate** silences the microphone while you are not speaking: it opens when your voice is
   louder than the threshold (-70 to -10 dB, default -45) and closes 6 dB lower after a short
-  hold, fading in and out so nothing clicks. The order is volume, suppression, gate. Only the
-  microphone is affected.
+  hold, fading in and out so nothing clicks. The order is volume, suppression, gate, so the
+  gate compares its threshold with the level after the volume (the level the test below
+  shows); if you raise the volume, check the threshold again. Only the microphone is affected.
 - **Test microphone** (Settings, Audio) plays your microphone back to you with the volume,
   suppression and gate applied, so you hear what will be recorded, and shows its level in dB
   with a marker at the gate threshold and whether the gate is open. Use headphones. The test
@@ -740,7 +746,7 @@ name in that file.
 | Frame rate (`fps`) | 60 | 30, 60 | Applies at once: changing it while a game is recorded restarts the recording, and the buffer starts again from then. |
 | Picture quality (`bitrate`) | Medium | Low, Medium, High | NVIDIA and AMD encoders keep a picture quality and use only the data a scene needs, capped at 12, 20 or 35 Mbit/s at 1080p and 60 fps (scaled by picture size, 0.6 times at 30 fps, never above 60 Mbit/s), so calm scenes give smaller clips. Intel and the CPU encoder record at that bitrate. Applies at once: changing it while a game is recorded restarts the recording, and the buffer starts again from then. |
 | Microphone (`audio.microphone`) | the Windows default, chosen at setup | a microphone, or none | |
-| Microphone volume (`audio.micVolume`) | 100 | 0–100 | Applies at once. |
+| Microphone volume (`audio.micVolume`) | 100 | 0–200 (%) | Applies at once. 100 is the microphone as captured; above 100 it is boosted (200 = +6 dB) through a limiter that prevents clipping. |
 | Noise suppression (`audio.micNoiseSuppression`) | `off` | `off`, `on` | Applies at once. |
 | Noise gate (`audio.micNoiseGate`) | `{ "enabled": false, "thresholdDb": -45 }` | threshold -70 to -10 dB | Applies at once. A threshold outside the range is moved to the nearest end. |
 | Record surround devices channel by channel (`audio.surroundCapture`) | off | true, false | Experimental: a 5.1/7.1 output device is recorded in its own channels and mixed down by Overworld (see "Recorded at full level"). Applies when a recording starts; switching it while a game is recorded restarts the recording. Settings, Audio. |

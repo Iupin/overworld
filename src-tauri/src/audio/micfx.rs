@@ -1,7 +1,8 @@
 //! The microphone's effects: noise suppression (RNNoise, through the pure-Rust
 //! `nnnoiseless`) and the noise gate, in that order, on 10 ms blocks of interleaved stereo
 //! at 48 kHz. The microphone volume comes before both and is applied by the caller with
-//! [`super::mixer::mix`] (as it always was), so the order is volume, suppression, gate.
+//! [`apply_volume`] (up to 100 the plain [`super::mixer::mix`], as it always was; above 100
+//! a boost with a safety limiter), so the order is volume, suppression, gate.
 //!
 //! The same chain runs in the recorder's writer (on the microphone slot, one tick at a
 //! time) and in the microphone test, so the test plays exactly what is recorded. With both
@@ -12,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use nnnoiseless::DenoiseState;
 
 use super::dsp::{Gate, BLOCK_FRAMES};
+use super::level::Limiter;
 use crate::types::{AudioSettings, MicNoiseSuppression};
 
 const _: () = assert!(DenoiseState::FRAME_SIZE == BLOCK_FRAMES, "RNNoise frames must be 10 ms");
@@ -289,6 +291,29 @@ impl MicChain {
             if !fx.gate && gate.gain() >= 1.0 {
                 self.gate = None;
             }
+        }
+    }
+}
+
+/// The microphone volume, before suppression and gate: overwrites `out` with the sum of
+/// `inputs` at their gains (all at the volume's gain, see [`super::mixer::gain`]).
+///
+/// - Up to unity (volume ≤ 100) this is [`super::mixer::mix`] (clamped at ±1), exactly as
+///   in 1.3.0, once `limiter` has finished releasing after a boost.
+/// - Above unity the sum is not clamped but goes through `limiter`, so the boosted
+///   microphone never exceeds [`super::level::LIMIT`] and the suppressor and gate after it
+///   never see a clipped signal. The limiter is transparent while the boosted sound stays
+///   below that ceiling: then the boost is exactly linear.
+///
+/// No allocation, no lock: runs on the writer's and the microphone test's threads.
+pub fn apply_volume(inputs: &[(&[f32], f32)], limiter: &mut Limiter, out: &mut [f32]) {
+    if inputs.iter().any(|(_, gain)| *gain > 1.0) {
+        super::mixer::sum(inputs, out);
+        limiter.process(out);
+    } else {
+        super::mixer::mix(inputs, out);
+        if limiter.active() {
+            limiter.release_only(out);
         }
     }
 }
@@ -581,6 +606,80 @@ mod tests {
         let control = FxControl::new(OFF);
         control.set(fx);
         assert_eq!(control.get(), fx);
+    }
+
+    // ---- volume ----
+
+    use crate::audio::level::LIMIT;
+    use crate::audio::mixer::{gain, mix};
+
+    /// `input` through [`apply_volume`] at `volume` in 10 ms blocks with one limiter.
+    fn at_volume(input: &[f32], volume: u8, limiter: &mut Limiter) -> Vec<f32> {
+        let mut out = vec![0.0; input.len()];
+        for (block, o) in input.chunks(BLOCK_FRAMES * 2).zip(out.chunks_mut(BLOCK_FRAMES * 2)) {
+            apply_volume(&[(block, gain(volume))], limiter, o);
+        }
+        out
+    }
+
+    #[test]
+    fn volume_up_to_100_is_bit_identical_to_the_plain_mix_of_1_3_0() {
+        // Includes overs (a source above full scale), which the plain mix clamps.
+        let input: Vec<f32> = noise(0.6, ms(200), 8).iter().map(|s| s * 2.0).collect();
+        for volume in [0, 1, 37, 50, 99, 100] {
+            let got = at_volume(&input, volume, &mut Limiter::default());
+            let mut expected = vec![0.0; input.len()];
+            for (block, e) in input.chunks(BLOCK_FRAMES * 2).zip(expected.chunks_mut(BLOCK_FRAMES * 2)) {
+                mix(&[(block, gain(volume))], e);
+            }
+            assert!(got.iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()), "volume {volume}");
+        }
+    }
+
+    #[test]
+    fn volume_above_100_is_a_linear_boost_while_below_the_limit() {
+        let input = sine(440.0, 0.4, ms(100), 0);
+        let mut limiter = Limiter::default();
+        let out = at_volume(&input, 150, &mut limiter);
+        assert!(out.iter().zip(&input).all(|(o, i)| *o == i * 1.5), "0.4 at 150 % is 0.6, untouched by the limiter");
+        assert!(!limiter.active());
+        let out = at_volume(&input, 200, &mut limiter);
+        assert!(out.iter().zip(&input).all(|(o, i)| *o == i * 2.0), "0.4 at 200 % is 0.8 (+6 dB)");
+        assert!(!limiter.active());
+    }
+
+    #[test]
+    fn volume_200_on_a_full_scale_input_never_exceeds_the_limit() {
+        let square: Vec<f32> = (0..ms(500)).flat_map(|i| if (i / 50) % 2 == 0 { [1.0, 1.0] } else { [-1.0, -1.0] }).collect();
+        let mut overs = sine(1000.0, 1.0, ms(500), 0);
+        overs.extend(noise(1.0, ms(500), 9));
+        overs.extend(square);
+        let mut limiter = Limiter::default();
+        let out = at_volume(&overs, 200, &mut limiter);
+        let peak = out.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(peak <= LIMIT, "peak {peak}");
+        assert!(limiter.active(), "the limiter engaged");
+        // Several inputs on the slot (a source restarting) are limited together.
+        let mut out = vec![0.0; BLOCK_FRAMES * 2];
+        let full = vec![1.0; BLOCK_FRAMES * 2];
+        apply_volume(&[(&full, 2.0), (&full, 2.0)], &mut Limiter::default(), &mut out);
+        assert!(out.iter().all(|s| s.abs() <= LIMIT));
+    }
+
+    #[test]
+    fn lowering_the_volume_to_100_fades_the_limiter_out_then_is_the_plain_mix_again() {
+        let mut limiter = Limiter::default();
+        at_volume(&sine(500.0, 1.0, ms(100), 0), 200, &mut limiter);
+        assert!(limiter.active());
+        let input = sine(500.0, 0.5, ms(2000), 0);
+        let out = at_volume(&input, 100, &mut limiter);
+        // No jump back up to the full level: the first peak is still held down.
+        assert!(out[48].abs() < input[48].abs() * 0.6, "{} vs {}", out[48], input[48]);
+        let step = out.chunks(2).zip(out.chunks(2).skip(1)).map(|(a, b)| (b[0] - a[0]).abs()).fold(0.0, f32::max);
+        assert!(step < 0.1, "a jump of {step}");
+        assert!(!limiter.active());
+        let tail = ms(1500) * 2;
+        assert!(out[tail..].iter().zip(&input[tail..]).all(|(a, b)| a.to_bits() == b.to_bits()));
     }
 
     /// Measures what suppression costs, on noise and on exact digital silence (a muted

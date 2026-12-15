@@ -195,7 +195,7 @@ pub struct DesktopStatus {
 pub struct AudioSettings {
     /// WASAPI device id; `None` = no microphone.
     pub microphone: Option<String>,
-    /// 0..=100, default 100.
+    /// 0..=200 (percent of the captured level), default 100.
     pub mic_volume: u8,
     /// Exe file names, lowercase, e.g. `"discord.exe"`.
     pub allowed_apps: Vec<String>,

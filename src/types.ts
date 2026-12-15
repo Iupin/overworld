@@ -94,7 +94,7 @@ export interface DesktopStatus {
 export interface AudioSettings {
   /** WASAPI device id; null = no microphone. */
   microphone: string | null;
-  /** 0..=100, default 100. */
+  /** 0–200 percent of the captured level (100 = as captured), default 100. */
   micVolume: number;
   /** Exe file names, lowercase, e.g. "discord.exe". */
   allowedApps: string[];

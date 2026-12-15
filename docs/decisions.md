@@ -3405,3 +3405,37 @@ win.
   `DeleteSkipReason` variant in `types.rs` and `types.ts`, the frozen shared interface, so it
   is reported to the lead instead of changed here. It is rare (a game id changes only through a
   rescan or an import repoint).
+
+### Microphone volume up to 200 % (2026-12-15)
+
+- **Range and meaning.** `audio.micVolume` is 0–200 (still a `u8`; default 100). The gain stays
+  linear, `volume / 100`: 100 is the microphone as captured, 200 twice its amplitude (+6 dB).
+  Validation rejects values above 200 when settings are saved; a hand-edited larger value that
+  loads is treated as 200 by the audio paths (`mixer::gain`, the recorder's and the test's
+  atomics), as values above 100 were treated as 100 before. Settings files load unchanged.
+- **Where the boost sits.** Where the volume always was: volume, then suppression, then gate,
+  in the recorder's writer (microphone slot, so both the Microphone track and the mix get it)
+  and in the microphone test (one shared function, `micfx::apply_volume`). Above 100 the slot is
+  summed without the ±1 clamp and goes through the safety limiter of the full-level work
+  (`level::Limiter`: per-slot state, no allocation or lock, ceiling −0.26 dBFS, transparent below
+  it), so the suppressor and the gate never get a clipped signal. The suppressor clamps its own
+  output at ±1 and the gate only lowers the level, so the recorded microphone stays at or below
+  full scale with every effect combination.
+- **The gate's threshold.** The gate compares the level after the volume, as it did for volumes
+  below 100; the test's meter shows that same level with the threshold marker, so the threshold
+  keeps its meaning against what is shown. A boost raises background noise and voice alike, so
+  the user may need a higher threshold — README says so. The limiter acts only near full scale,
+  far above the highest threshold (−10 dB), so it never decides whether the gate opens.
+  Applying the boost after the gate instead was rejected: the meter (and so the threshold the
+  user sets) would not show the boosted level the user wants to judge.
+- **Up to 100 nothing changes.** At ≤ 100 the path is `mixer::mix` exactly as in 1.3.0 (pinned
+  bit for bit in `micfx` and `TickMixer` tests, also with sources above full scale). After a
+  boost is turned down, the limiter fades back to unity over the plain mix
+  (`Limiter::release_only`, about 100 ms) instead of jumping; from then on the samples are
+  identical again.
+- **Live, as before.** A volume change is stored in the recorder's and the test's atomics by
+  `AudioCapture::update` / `MicTestControl::update`; no recording restart.
+- **UI.** The slider runs 0–200 in steps of 1 (arrow keys as before), shows the value as
+  "N %", has a labelled mark "100 % — as recorded" under the middle, and above 100 shows the
+  hint "Louder than your microphone delivers; a limiter prevents clipping" (also linked with
+  `aria-describedby`).

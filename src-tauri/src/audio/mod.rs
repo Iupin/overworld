@@ -35,9 +35,9 @@ pub use sources::ProcEntry;
 
 use crate::error::{AppError, Result};
 use crate::types::{AudioMode, AudioSettings};
-use micfx::{FxControl, FxSettings, MicChain};
+use micfx::{apply_volume, FxControl, FxSettings, MicChain};
 use level::Limiter;
-use mixer::{frames_due, gain, interleave_slots, mix, sum, TICK_FRAMES};
+use mixer::{frames_due, gain, interleave_slots, mix, sum, MAX_VOLUME, TICK_FRAMES};
 use pipe::{Event, Pipe};
 use sources::{
     app_roots, lock_ring, stop_all, CaptureOptions, SharedRing, Source, SourceKind, SourceState,
@@ -181,7 +181,7 @@ fn start_with(
     let shared = Arc::new(Shared {
         stop: AtomicBool::new(false),
         stop_event: Event::new()?,
-        mic_volume: AtomicU8::new(settings.mic_volume.min(100)),
+        mic_volume: AtomicU8::new(settings.mic_volume.min(MAX_VOLUME)),
         mic_fx: FxControl::new(FxSettings::from_audio(&settings)),
         microphone: Mutex::new(settings.microphone.clone()),
         routes: Mutex::new(vec![Vec::new(); labels.len()]),
@@ -233,7 +233,7 @@ impl AudioCapture {
         {
             return false;
         }
-        self.shared.mic_volume.store(settings.mic_volume.min(100), Ordering::SeqCst);
+        self.shared.mic_volume.store(settings.mic_volume.min(MAX_VOLUME), Ordering::SeqCst);
         self.shared.mic_fx.set(FxSettings::from_audio(&settings));
         *lock(&self.shared.microphone) = settings.microphone;
         true
@@ -656,7 +656,8 @@ struct TickMixer {
     mixed: Vec<Vec<f32>>,
     /// Noise suppression and gate of the microphone slot, after its volume.
     mic_chain: MicChain,
-    /// Per slot, the safety limiter of a loopback slot (unused for the microphone's).
+    /// Per slot, the safety limiter: of a loopback slot while a gain or mix-down is
+    /// active, of the microphone slot while its volume is above 100.
     limiters: Vec<Limiter>,
     /// Identities of the rings the microphone slot was mixed from last; when they change
     /// (another device, a restarted source) the effects start afresh.
@@ -686,8 +687,10 @@ impl TickMixer {
 
     /// Appends one tick (`TICK_FRAMES` frames of `2 * slots` channels) to `out`. A slot
     /// without sources, or whose rings are short, is silent where data is missing. The
-    /// microphone slot gets `mic_gain`, then `mic_fx`; with both effects off (and none
-    /// fading out) its samples are exactly the plain mix. Every other slot is the plain mix
+    /// microphone slot gets `mic_gain` ([`apply_volume`]: up to 1 the plain mix, above 1 a
+    /// boost kept below [`level::LIMIT`] by the slot's limiter), then `mic_fx`; at a gain up
+    /// to 1 with both effects off (and nothing fading out) its samples are exactly the plain
+    /// mix. Every other slot is the plain mix
     /// of 1.1.3 (sum, clamp at ±1) unless one of its sources pushed samples with a
     /// compensation gain or mix-down in this tick: then it is summed without the clamp and
     /// goes through its safety limiter (transparent below [`level::LIMIT`]). After such
@@ -707,16 +710,19 @@ impl TickMixer {
             let slot_gain = if is_mic { mic_gain } else { 1.0 };
             let inputs: Vec<(&[f32], f32)> =
                 self.taken[..rings.len()].iter().map(|t| (t.as_slice(), slot_gain)).collect();
-            if !is_mic && boosted {
-                sum(&inputs, &mut self.mixed[slot]);
-                self.limiters[slot].process(&mut self.mixed[slot]);
-            } else {
-                mix(&inputs, &mut self.mixed[slot]);
-                if !is_mic && self.limiters[slot].active() {
-                    self.limiters[slot].release_only(&mut self.mixed[slot]);
+            if !is_mic {
+                if boosted {
+                    sum(&inputs, &mut self.mixed[slot]);
+                    self.limiters[slot].process(&mut self.mixed[slot]);
+                } else {
+                    mix(&inputs, &mut self.mixed[slot]);
+                    if self.limiters[slot].active() {
+                        self.limiters[slot].release_only(&mut self.mixed[slot]);
+                    }
                 }
-            }
-            if is_mic {
+            } else {
+                // Up to 100 the plain mix; above, the boost through the slot's limiter.
+                apply_volume(&inputs, &mut self.limiters[slot], &mut self.mixed[slot]);
                 let ring_id = |ring: &SharedRing| Arc::as_ptr(ring) as usize;
                 if !rings.iter().map(ring_id).eq(self.mic_rings.iter().copied()) {
                     self.mic_rings = rings.iter().map(ring_id).collect();
@@ -881,6 +887,65 @@ mod tests {
                 "tick {t} differs from the plain mix"
             );
         }
+    }
+
+    #[test]
+    fn tick_mixer_at_microphone_volume_100_is_bit_identical_to_the_plain_mix_even_with_overs() {
+        let ticks = 3;
+        let (mut routes, mut data) = primed_routes(1, ticks);
+        // The microphone's ring holds samples above full scale, which the plain mix clamps.
+        let loud: Vec<f32> = signal(TICK_FRAMES * ticks, 5).iter().map(|s| s * 1.8).collect();
+        let mic = SharedRing::default();
+        lock_ring(&mic).push(&loud);
+        routes.push(vec![mic]);
+        data.push(loud);
+        let mut ticker = TickMixer::new(2, Some(1));
+        ticker.trim(&routes, TICK_FRAMES * ticks);
+        for t in 0..ticks {
+            let mut out = Vec::new();
+            ticker.tick(&routes, gain(100), FX_OFF, &mut out);
+            let slice = |d: &Vec<f32>| d[t * TICK_FRAMES * 2..(t + 1) * TICK_FRAMES * 2].to_vec();
+            let expected = plain_mix(&data.iter().map(slice).collect::<Vec<_>>(), 1, 1.0);
+            assert!(out.iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()), "tick {t}");
+        }
+    }
+
+    #[test]
+    fn tick_mixer_boosts_the_microphone_above_100_and_limits_it_below_full_scale() {
+        let mic: SharedRing = SharedRing::default();
+        let mut input = vec![0.3; TICK_FRAMES * 2];
+        input.extend(vec![1.0; TICK_FRAMES * 2 * 3]);
+        lock_ring(&mic).push(&input);
+        let routes = vec![Vec::new(), vec![mic]];
+        let mut ticker = TickMixer::new(2, Some(1));
+        ticker.trim(&routes, TICK_FRAMES * 4);
+        let mut out = Vec::new();
+        ticker.tick(&routes, gain(200), FX_OFF, &mut out);
+        assert!(out.chunks(4).all(|f| f[2] == 0.6 && f[3] == 0.6), "0.3 at 200 % is 0.6 exactly");
+        for _ in 0..3 {
+            out.clear();
+            ticker.tick(&routes, gain(200), FX_OFF, &mut out);
+            assert!(out.chunks(4).all(|f| f[2].abs() <= level::LIMIT && f[3].abs() <= level::LIMIT));
+        }
+        // With effects on, the boosted and limited microphone still stays at or below full scale.
+        let fx = FxSettings { suppression: true, gate: true, threshold_db: -45.0 };
+        lock_ring(&routes[1][0]).push(&sine_full(TICK_FRAMES * 20));
+        ticker.trim(&routes, TICK_FRAMES * 20);
+        for _ in 0..20 {
+            out.clear();
+            ticker.tick(&routes, gain(200), fx, &mut out);
+            assert!(out.chunks(4).all(|f| f[2].abs() <= 1.0 && f[3].abs() <= 1.0));
+        }
+    }
+
+    /// A full-scale 300 Hz tone, interleaved stereo.
+    fn sine_full(frames: usize) -> Vec<f32> {
+        (0..frames)
+            .flat_map(|i| {
+                let s = (2.0 * std::f32::consts::PI * 300.0 * i as f32 / 48_000.0).sin();
+                [s, s]
+            })
+            .collect()
     }
 
     /// Runs a two-slot ticker (game, microphone) for `ticks` ticks, feeding both rings the
@@ -1401,6 +1466,11 @@ mod tests {
         quieter.mic_volume = 40;
         assert!(capture.update(quieter), "allowed apps do not change System slots");
         assert_eq!(capture.shared.mic_volume.load(Ordering::SeqCst), 40);
+        // A boost applies in place too, without a restart.
+        let mut louder = settings(None, &[]);
+        louder.mic_volume = 200;
+        assert!(capture.update(louder));
+        assert_eq!(capture.shared.mic_volume.load(Ordering::SeqCst), 200);
         assert!(!capture.update(settings(Some("{mic}"), &[])));
         assert_eq!(capture.labels(), ["System sound"]);
         capture.stop();

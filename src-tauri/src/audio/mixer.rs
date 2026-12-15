@@ -43,9 +43,13 @@ pub fn sum(inputs: &[(&[f32], f32)], out: &mut [f32]) {
     }
 }
 
-/// Linear gain for a 0..=100 volume; values above 100 count as 100.
+/// The highest microphone volume: twice the captured amplitude (+6 dB).
+pub const MAX_VOLUME: u8 = 200;
+
+/// Linear gain for a 0..=[`MAX_VOLUME`] volume: 100 is the sound as captured (1.0), 200
+/// twice its amplitude; values above [`MAX_VOLUME`] count as [`MAX_VOLUME`].
 pub fn gain(volume: u8) -> f32 {
-    f32::from(volume.min(100)) / 100.0
+    f32::from(volume.min(MAX_VOLUME)) / 100.0
 }
 
 /// Appends to `out` one frame per stereo frame of the slots: `[s0L,s0R,s1L,s1R,...]`.
@@ -133,7 +137,11 @@ mod tests {
         assert_eq!(gain(0), 0.0);
         assert_eq!(gain(100), 1.0);
         assert_eq!(gain(50), 0.5);
-        assert_eq!(gain(200), 1.0);
+        assert_eq!(gain(150), 1.5);
+        assert_eq!(gain(200), 2.0, "200 is twice the amplitude (+6 dB)");
+        assert_eq!(gain(201), 2.0);
+        assert_eq!(gain(255), 2.0);
+        assert_eq!(MAX_VOLUME, 200);
     }
 
     #[test]

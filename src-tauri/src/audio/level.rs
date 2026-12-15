@@ -9,7 +9,9 @@
 //!   in the device's channel layout and mixed down here ([`downmix_gains`], [`downmix`])
 //!   with headroom, and [`ChannelMeter`] / [`assess_channels`] log what each channel held.
 //! - [`Limiter`] keeps a non-microphone slot below full scale while a gain or mix-down is
-//!   active; without either the slot is exactly as in 1.1.3 (see `audio/mod.rs`).
+//!   active; without either the slot is exactly as in 1.1.3 (see `audio/mod.rs`). The
+//!   microphone slot (and the microphone test) uses one too, only while the microphone
+//!   volume is above 100 (see `micfx::apply_volume`).
 //! - [`LevelInfo`] and [`describe`]: what is logged at the start of a recording and on change.
 //!
 //! The Windows reads that feed these live in `volumes.rs`.

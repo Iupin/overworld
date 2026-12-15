@@ -65,6 +65,11 @@ const NO_MIC = "";
 /** Noise gate threshold range and default (the backend clamps to the same range). */
 const GATE_MIN_DB = -70;
 const GATE_MAX_DB = -10;
+/** Microphone volume in percent: 100 is the microphone as captured, 200 twice its amplitude
+ *  (+6 dB, kept below full scale by a limiter; the backend validates the same range). */
+const MIC_VOLUME_UNITY = 100;
+const MIC_VOLUME_MAX = 200;
+const MIC_BOOST_HINT = "Louder than your microphone delivers; a limiter prevents clipping";
 const DEFAULT_GATE: MicNoiseGate = { enabled: false, thresholdDb: -45 };
 /** The microphone's noise gate; absent in settings from older versions. */
 const gateOf = (audio: AudioSettings): MicNoiseGate => audio.micNoiseGate ?? DEFAULT_GATE;
@@ -914,12 +919,14 @@ function Setting({
   label,
   htmlFor,
   description,
+  descriptionId,
   wide = false,
   children,
 }: {
   label: ReactNode;
   htmlFor?: string;
   description?: string;
+  descriptionId?: string;
   wide?: boolean;
   children: ReactNode;
 }) {
@@ -933,7 +940,11 @@ function Setting({
         ) : (
           <span className="ow-setting-label">{label}</span>
         )}
-        {description && <p className="ow-setting-desc">{description}</p>}
+        {description && (
+          <p className="ow-setting-desc" id={descriptionId}>
+            {description}
+          </p>
+        )}
       </div>
       <div className={wide ? "ow-setting-control is-wide" : "ow-setting-control"}>{children}</div>
     </div>
@@ -1119,23 +1130,42 @@ function AudioSection({
             <option value={NO_MIC}>No microphone</option>
           </select>
         </Setting>
-        <Setting label="Microphone volume" htmlFor="settings-volume" wide>
-          <input
-            id="settings-volume"
-            className="ow-range"
-            type="range"
-            min={0}
-            max={100}
-            step={1}
-            value={volumeDraft}
-            style={{ "--fill": `${volumeDraft}%` } as CSSProperties}
-            disabled={mic === null}
-            onChange={(e) => setVolumeDraft(Number(e.target.value))}
-            onPointerUp={onCommitVolume}
-            onKeyUp={onCommitVolume}
-            onBlur={onCommitVolume}
-          />
-          <span className="ow-range-value">{volumeDraft}</span>
+        <Setting
+          label="Microphone volume"
+          htmlFor="settings-volume"
+          description={volumeDraft > MIC_VOLUME_UNITY ? MIC_BOOST_HINT : undefined}
+          descriptionId="settings-volume-hint"
+          wide
+        >
+          <div className="ow-range-marked">
+            <input
+              id="settings-volume"
+              className="ow-range"
+              type="range"
+              min={0}
+              max={MIC_VOLUME_MAX}
+              step={1}
+              value={volumeDraft}
+              aria-valuetext={`${volumeDraft} %`}
+              aria-describedby={
+                volumeDraft > MIC_VOLUME_UNITY ? "settings-volume-mark settings-volume-hint" : "settings-volume-mark"
+              }
+              style={{ "--fill": `${(volumeDraft / MIC_VOLUME_MAX) * 100}%` } as CSSProperties}
+              disabled={mic === null}
+              onChange={(e) => setVolumeDraft(Number(e.target.value))}
+              onPointerUp={onCommitVolume}
+              onKeyUp={onCommitVolume}
+              onBlur={onCommitVolume}
+            />
+            <span
+              id="settings-volume-mark"
+              className="ow-range-mark"
+              style={{ left: `${(MIC_VOLUME_UNITY / MIC_VOLUME_MAX) * 100}%` }}
+            >
+              100 % — as recorded
+            </span>
+          </div>
+          <span className="ow-range-value ow-range-percent">{volumeDraft} %</span>
         </Setting>
         <SwitchSetting
           id="settings-noise-suppression"

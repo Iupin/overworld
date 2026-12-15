@@ -12,7 +12,9 @@ use crate::types::{AudioSettings, BitratePreset, Settings};
 const CLIP_SECONDS: std::ops::RangeInclusive<u32> = 15..=300;
 const ALLOWED_FPS: [u32; 2] = [30, 60];
 const ALLOWED_MAX_HEIGHTS: [u32; 4] = [720, 1080, 1440, 2160];
-const MAX_MIC_VOLUME: u8 = 100;
+/// 100 is the microphone as captured; 200 twice its amplitude (see `audio::mixer::gain`).
+const DEFAULT_MIC_VOLUME: u8 = 100;
+const MAX_MIC_VOLUME: u8 = crate::audio::mixer::MAX_VOLUME;
 /// Reads of the settings file tried before a read error counts as lasting (another program,
 /// such as an antivirus scanner or a backup tool, may hold the file for a moment).
 const READ_ATTEMPTS: u32 = 5;
@@ -49,7 +51,7 @@ impl Default for AudioSettings {
     fn default() -> Self {
         AudioSettings {
             microphone: None,
-            mic_volume: MAX_MIC_VOLUME,
+            mic_volume: DEFAULT_MIC_VOLUME,
             allowed_apps: Vec::new(),
             mic_noise_suppression: Default::default(),
             mic_noise_gate: Default::default(),
@@ -706,10 +708,24 @@ mod tests {
     #[test]
     fn validate_mic_volume() {
         let mut s = Settings::default();
-        s.audio.mic_volume = 100;
-        assert!(validate(&s).is_ok());
-        s.audio.mic_volume = 101;
+        assert_eq!(s.audio.mic_volume, 100, "the default stays 100 (as captured)");
+        for ok in [0, 100, 150, 200] {
+            s.audio.mic_volume = ok;
+            assert!(validate(&s).is_ok(), "{ok}");
+        }
+        s.audio.mic_volume = 201;
         assert!(matches!(validate(&s), Err(AppError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn a_boosted_mic_volume_loads_and_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = settings_file(&dir);
+        fs::write(&file, r#"{"audio": {"microphone": "{mic}", "micVolume": 180, "allowedApps": []}}"#).unwrap();
+        let s = try_load(&file).unwrap();
+        assert_eq!(s.audio.mic_volume, 180);
+        save(&file, &s).unwrap();
+        assert_eq!(try_load(&file).unwrap().audio.mic_volume, 180);
     }
 
     #[test]
