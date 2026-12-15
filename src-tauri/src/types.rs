@@ -46,6 +46,9 @@ pub mod events {
     /// Payload: `ClipLoudnessEvent`, as a clip's loudness normalisation is queued, starts,
     /// finishes or fails. Sent only to the main window.
     pub const CLIP_LOUDNESS: &str = "clip-loudness";
+    /// Payload: `()`. The user changed the order of the games in the sidebar
+    /// (`set_game_order`); `list_games` has the new order.
+    pub const GAME_ORDER_CHANGED: &str = "game-order-changed";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

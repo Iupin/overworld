@@ -82,6 +82,7 @@ pub fn run() {
             commands::save_clip_now,
             commands::list_clips,
             commands::list_games,
+            commands::set_game_order,
             commands::list_tags,
             commands::rename_clip,
             commands::set_clip_tags,

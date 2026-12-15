@@ -8,6 +8,7 @@ use std::sync::{Mutex, MutexGuard};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use super::names::{sanitize_file_name, unique_path};
+use super::order::{upsert_game, GAME_ORDER};
 use crate::error::{AppError, Result};
 use crate::types::{Clip, ClipLoudness, ClipOrigin, ClipTrack, GameCount};
 
@@ -289,13 +290,14 @@ impl Library {
         Ok(changed)
     }
 
-    /// Games that have at least one clip, by name.
+    /// Games that have at least one clip, in the user's order (see `order`; by name until
+    /// the user orders them).
     pub fn list_games(&self) -> Result<Vec<GameCount>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT g.id, g.name, COUNT(*) FROM games g JOIN clips c ON c.game_id = g.id \
-             GROUP BY g.id ORDER BY g.name, g.id",
-        )?;
+             GROUP BY g.id ORDER BY {GAME_ORDER}"
+        ))?;
         let games = stmt
             .query_map([], |r| {
                 Ok(GameCount {
@@ -518,11 +520,7 @@ impl Library {
         )?;
         if !has_tracks {
             let tx = conn.transaction()?;
-            tx.execute(
-                "INSERT INTO games (id, name) VALUES (?1, ?2) \
-                 ON CONFLICT(id) DO UPDATE SET name = excluded.name",
-                params![c.game_id, c.game_name],
-            )?;
+            upsert_game(&tx, &c.game_id, &c.game_name)?;
             tx.execute(
                 "UPDATE clips SET game_id = ?1, duration_ms = ?2, \
                  thumbnail_path = COALESCE(thumbnail_path, ?3) WHERE id = ?4",
@@ -610,11 +608,7 @@ pub(super) fn path_text(path: &Path) -> String {
 
 /// Inserts (or renames) the clip's game, the clip and its tracks; returns the clip id.
 pub(super) fn insert_clip(conn: &Connection, c: &NewClip) -> Result<i64> {
-    conn.execute(
-        "INSERT INTO games (id, name) VALUES (?1, ?2) \
-         ON CONFLICT(id) DO UPDATE SET name = excluded.name",
-        params![c.game_id, c.game_name],
-    )?;
+    upsert_game(conn, &c.game_id, &c.game_name)?;
     conn.execute(
         "INSERT INTO clips (path, game_id, name, created_at, duration_ms, size_bytes, thumbnail_path) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",

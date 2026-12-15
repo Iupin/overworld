@@ -137,6 +137,12 @@ pub async fn list_games(app: AppHandle) -> Result<Vec<GameCount>> {
     blocking(move || app::state(&app)?.library.list_games()).await
 }
 
+/// Stores the order of the games in the sidebar: `ids` are the games shown, top to bottom.
+#[tauri::command]
+pub async fn set_game_order(app: AppHandle, ids: Vec<String>) -> Result<()> {
+    blocking(move || app::set_game_order(&app, &ids)).await
+}
+
 #[tauri::command]
 pub async fn list_tags(app: AppHandle) -> Result<Vec<String>> {
     blocking(move || app::state(&app)?.library.list_tags()).await

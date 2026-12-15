@@ -1617,6 +1617,14 @@ pub fn change_library<T>(app: &AppHandle, f: impl FnOnce(&Library) -> Result<T>)
     Ok(result)
 }
 
+/// Stores the sidebar's game order (`ids`: the games shown, top to bottom; see
+/// [`Library::set_game_order`]) and emits `game-order-changed`.
+pub fn set_game_order(app: &AppHandle, ids: &[String]) -> Result<()> {
+    state(app)?.library.set_game_order(ids)?;
+    let _ = app.emit(events::GAME_ORDER_CHANGED, ());
+    Ok(())
+}
+
 /// Deletes a clip (its file goes to the Recycle Bin). For a clip still waiting to be
 /// matched to its file after a failed move, that file goes too (see
 /// [`clips_move::delete_clip`]). Like every other user of the pending repairs, it holds

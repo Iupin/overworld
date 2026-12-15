@@ -4,6 +4,7 @@ pub mod backfill;
 pub mod db;
 pub mod imports;
 pub mod names;
+mod order;
 pub mod rescan;
 #[cfg(test)]
 mod favourite_tests;
