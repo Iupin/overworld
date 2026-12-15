@@ -95,7 +95,9 @@ describe("game order", () => {
 import { deleteClips, setClipFavourite } from "./api";
 
 describe("batch delete and favourites", () => {
-  beforeEach(() => invoke.mockReset());
+  beforeEach(() => {
+    invoke.mockReset();
+  });
 
   it("sends the clip ids and returns the outcomes", async () => {
     const outcomes = [{ clipId: 1, deleted: true, reason: null, detail: null }];

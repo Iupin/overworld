@@ -45,6 +45,13 @@ describe("applyQuery", () => {
     expect(ids(applyQuery(all, query()))).toEqual([2, 3, 1]);
   });
 
+  it("filters to favourites when asked, with the other filters", () => {
+    const starred = [{ ...a, favourite: true }, b, { ...c, favourite: true }];
+    expect(ids(applyQuery(starred, query({ favourites: true })))).toEqual([3, 1]);
+    expect(ids(applyQuery(starred, query({ favourites: true, tags: ["boss"] })))).toEqual([1]);
+    expect(ids(applyQuery(starred, query({ favourites: false })))).toEqual([2, 3, 1]);
+  });
+
   it("filters by game", () => {
     expect(ids(applyQuery(all, query({ gameId: "steam:1240440" })))).toEqual([3]);
   });

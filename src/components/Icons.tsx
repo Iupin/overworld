@@ -230,6 +230,29 @@ export const CloseGlyph = () => (
   </Caption>
 );
 
+/** A five-pointed star: favourites. `filled` for a favourite. */
+export const StarIcon = ({ size, filled = false }: IconProps & { filled?: boolean }) => (
+  <Svg size={size}>
+    <path
+      d="M12 3.6l2.6 5.3 5.8.8-4.2 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.2-4.1 5.8-.8z"
+      fill={filled ? "currentColor" : "none"}
+    />
+  </Svg>
+);
+
+/** Chevrons: the player's previous / next clip. */
+export const ChevronLeftIcon = ({ size }: IconProps) => (
+  <Svg size={size}>
+    <path d="M14.5 5.5 8 12l6.5 6.5" />
+  </Svg>
+);
+
+export const ChevronRightIcon = ({ size }: IconProps) => (
+  <Svg size={size}>
+    <path d="M9.5 5.5 16 12l-6.5 6.5" />
+  </Svg>
+);
+
 export const TagIcon = ({ size }: IconProps) => (
   <Svg size={size}>
     <path d="M3.8 12.2V5.3a1.5 1.5 0 0 1 1.5-1.5h6.9l8 8a1.5 1.5 0 0 1 0 2.1l-6.8 6.8a1.5 1.5 0 0 1-2.1 0z" />

@@ -10,6 +10,8 @@ export interface Query {
   text: string;
   /** Text typed in the tag filter, not yet a tag: clips with a tag containing it. */
   tagText?: string;
+  /** Only favourite clips. */
+  favourites?: boolean;
   sort: SortKey;
   ascending: boolean;
 }
@@ -23,7 +25,7 @@ const COMPARE: Record<SortKey, (a: Clip, b: Clip) => number> = {
   duration: (a, b) => a.durationMs - b.durationMs,
 };
 
-/** Clips of `q.gameId` (any game when null) that carry every tag in `q.tags` (and, with
+/** Clips of `q.gameId` (any game when null), only favourites with `q.favourites`, that carry every tag in `q.tags` (and, with
  *  `q.tagText`, a tag containing it) and whose name contains `q.text`, sorted by `q.sort`.
  *  Tags and text match case-insensitively. */
 export function applyQuery(clips: Clip[], q: Query): Clip[] {
@@ -35,6 +37,7 @@ export function applyQuery(clips: Clip[], q: Query): Clip[] {
 
   return clips
     .filter((c) => q.gameId === null || c.gameId === q.gameId)
+    .filter((c) => !q.favourites || c.favourite)
     .filter((c) => {
       const own = c.tags.map((t) => t.toLocaleLowerCase());
       return tags.every((t) => own.includes(t)) && (!tagText || own.some((t) => t.includes(tagText)));

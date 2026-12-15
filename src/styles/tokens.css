@@ -43,6 +43,8 @@
   --ow-warn-line: color-mix(in srgb, #ff8a6e 50%, transparent);
   --ow-ok: #7fdca4;
   --ow-danger-fill: #c42b1c;
+  /* A favourite clip's star. */
+  --ow-favourite: #ffcf4a;
 
   --ow-hairline: color-mix(in srgb, var(--ow-text) 10%, transparent);
   --ow-hairline-strong: color-mix(in srgb, var(--ow-text) 18%, transparent);

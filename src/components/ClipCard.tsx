@@ -2,6 +2,11 @@
 // click-to-rename name, game and date, tags, "Show in folder" and delete with confirmation.
 // Right-click, the Menu key, Shift+F10 or the "More" button open a menu with the same
 // actions; Delete on the focused card asks to delete it.
+// Over the thumbnail, while the pointer is on the card or it has focus: a star (top right) that
+// makes the clip a favourite (a favourite's filled star shows at all times) and a checkbox (top
+// left; shown at all times while clips are selected) that selects it. Ctrl+click toggles the
+// selection, Shift+click selects a range, and while a selection exists a plain click on the
+// card toggles it instead of opening the clip (the Library keeps the selection).
 
 import { thumbnailUrl } from "../lib/clipUrls";
 import {
@@ -13,7 +18,7 @@ import {
   type KeyboardEvent,
   type MouseEvent,
 } from "react";
-import { deleteClip, normaliseClip, renameClip, revealClip, setClipTags } from "../api";
+import { deleteClip, normaliseClip, renameClip, revealClip, setClipFavourite, setClipTags } from "../api";
 import { errorMessage } from "../lib/errors";
 import { formatDuration } from "../lib/filter";
 import { canNormalise, useNormalising } from "../lib/loudness";
@@ -22,7 +27,7 @@ import ContextMenu, { type MenuItem } from "./ContextMenu";
 import { useFfmpeg } from "./Ffmpeg";
 import GameIcon from "./GameIcon";
 import { useHoverPreview } from "./useHoverPreview";
-import { FolderIcon, MoreIcon, PlayIcon, SpeakerIcon, TagIcon, TextIcon, TrashIcon } from "./Icons";
+import { FolderIcon, MoreIcon, PlayIcon, SpeakerIcon, StarIcon, TagIcon, TextIcon, TrashIcon } from "./Icons";
 import TagEditor from "./TagEditor";
 import { ScissorsIcon } from "../editor/icons";
 
@@ -35,6 +40,13 @@ interface Props {
   onEdit?: () => void;
   onChanged: (clip: Clip) => void;
   onDeleted: (id: number) => void;
+  /** The clip is in the library's selection. */
+  selected?: boolean;
+  /** Clips are selected: the checkbox shows, and a plain click toggles instead of opening. */
+  selecting?: boolean;
+  /** A selection gesture on this clip: "toggle" (Ctrl+click, the checkbox, a plain click while
+   *  selecting) or "range" (Shift+click). Without it the card does not select. */
+  onSelect?: (how: "toggle" | "range") => void;
 }
 
 const shortDate = new Intl.DateTimeFormat(undefined, {
@@ -47,7 +59,24 @@ const longDate = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeS
 /** "Dec 12, 20:15"; the year only when it is not this year. */
 const formatDate = (d: Date) => (d.getFullYear() === new Date().getFullYear() ? shortDate : longDate).format(d);
 
-export default function ClipCard({ clip, allTags, onOpen, onEdit, onChanged, onDeleted }: Props) {
+/** A click that selects rather than opens: what it does, or null to open. */
+function selectGesture(e: MouseEvent<HTMLElement>, selecting: boolean): "toggle" | "range" | null {
+  if (e.shiftKey) return "range";
+  if (e.ctrlKey || e.metaKey || selecting) return "toggle";
+  return null;
+}
+
+export default function ClipCard({
+  clip,
+  allTags,
+  onOpen,
+  onEdit,
+  onChanged,
+  onDeleted,
+  selected = false,
+  selecting = false,
+  onSelect,
+}: Props) {
   const [editing, setEditing] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -126,6 +155,31 @@ export default function ClipCard({ clip, allTags, onOpen, onEdit, onChanged, onD
     void run(() => revealClip(clip.id));
   }
 
+  async function toggleFavourite() {
+    const updated = await run(() => setClipFavourite(clip.id, !clip.favourite));
+    if (updated) onChanged(updated);
+  }
+
+  function onThumbClick(e: MouseEvent<HTMLButtonElement>) {
+    const how = onSelect ? selectGesture(e, selecting) : null;
+    if (how) {
+      e.preventDefault();
+      preview.stop();
+      onSelect?.(how);
+    } else {
+      open();
+    }
+  }
+
+  // A click on the card's own empty space (not a control in it) selects like the thumbnail.
+  function onCardClick(e: MouseEvent<HTMLElement>) {
+    if (!onSelect) return;
+    const target = e.target as HTMLElement;
+    if (target.closest("button, input, textarea, select, a, [role=menu]") || !e.currentTarget.contains(target)) return;
+    const how = selectGesture(e, selecting);
+    if (how) onSelect(how);
+  }
+
   function normalise() {
     // Runs in the background; how it ends comes as a clip-loudness event (the Library shows a
     // failure as a toast, and reloads the clip when it is done).
@@ -155,6 +209,11 @@ export default function ClipCard({ clip, allTags, onOpen, onEdit, onChanged, onD
       : []),
     { label: "Rename", onSelect: () => setEditing(clip.name), icon: <TextIcon size={16} /> },
     { label: "Edit tags", onSelect: editTags, icon: <TagIcon size={16} /> },
+    {
+      label: clip.favourite ? "Remove from favourites" : "Add to favourites",
+      onSelect: () => void toggleFavourite(),
+      icon: <StarIcon size={16} filled={clip.favourite} />,
+    },
     ...(canNormalise(clip) && !normalising
       ? [{ label: "Normalise loudness", onSelect: normalise, icon: <SpeakerIcon size={16} /> }]
       : []),
@@ -209,10 +268,12 @@ export default function ClipCard({ clip, allTags, onOpen, onEdit, onChanged, onD
   const date = new Date(clip.createdAt * 1000);
   const showThumb = clip.thumbnailPath && !thumbFailed;
 
+  const cardClass = ["ow-card", selected && "is-selected", selecting && "is-selecting"].filter(Boolean).join(" ");
+
   return (
     <article
       ref={card}
-      className="ow-card"
+      className={cardClass}
       aria-label={clip.name}
       tabIndex={0}
       onContextMenu={onContextMenu}
@@ -220,15 +281,20 @@ export default function ClipCard({ clip, allTags, onOpen, onEdit, onChanged, onD
       onFocus={onFocus}
       onBlur={onBlur}
       onPointerDown={preview.stop}
+      onClick={onCardClick}
     >
+      {/* The preview follows the pointer over the whole thumbnail, the star and checkbox too. */}
+      <div
+        className="ow-thumb-wrap"
+        onPointerEnter={preview.onPointerEnter}
+        onPointerMove={preview.onPointerMove}
+        onPointerLeave={preview.onPointerLeave}
+      >
       <button
         type="button"
         className={preview.active ? "ow-thumb is-previewing" : "ow-thumb"}
         aria-label={`Play ${clip.name}`}
-        onClick={open}
-        onPointerEnter={preview.onPointerEnter}
-        onPointerMove={preview.onPointerMove}
-        onPointerLeave={preview.onPointerLeave}
+        onClick={onThumbClick}
       >
         {showThumb ? (
           <img
@@ -255,6 +321,40 @@ export default function ClipCard({ clip, allTags, onOpen, onEdit, onChanged, onD
           </span>
         )}
       </button>
+      {onSelect && (
+        <label className="ow-select" data-tip={selected ? "Deselect" : "Select"} onPointerDown={(e) => e.stopPropagation()}>
+          <input
+            type="checkbox"
+            className="ow-select-box"
+            aria-label={`Select ${clip.name}`}
+            checked={selected}
+            onClick={(e) => {
+              e.stopPropagation();
+              preview.stop();
+              onSelect(e.shiftKey ? "range" : "toggle");
+            }}
+            // The Library owns the state; onClick above changes it.
+            onChange={() => {}}
+          />
+        </label>
+      )}
+      <button
+        type="button"
+        className={clip.favourite ? "ow-star is-on" : "ow-star"}
+        aria-label="Favourite"
+        aria-pressed={clip.favourite}
+        data-tip={clip.favourite ? "Remove from favourites" : "Add to favourites"}
+        // Pressing it neither stops the preview nor starts a drag or a selection.
+        onPointerDown={(e) => e.stopPropagation()}
+        onDragStart={(e) => e.preventDefault()}
+        onClick={(e) => {
+          e.stopPropagation();
+          void toggleFavourite();
+        }}
+      >
+        <StarIcon size={16} filled={clip.favourite} />
+      </button>
+      </div>
       <div className="ow-card-body">
         {editing === null ? (
           <button type="button" className="ow-clip-name" title="Click to rename" onClick={() => setEditing(clip.name)}>

@@ -84,6 +84,28 @@ scene("library-hover-preview-1280", "theme=bright", { actions: [hover(".ow-card:
 scene("library-hover-preview-dark-1280", "theme=dark", { actions: [hover(".ow-card:nth-child(1) .ow-thumb", 0.3), wait(1800), hover(".ow-card:nth-child(1) .ow-thumb", 0.32), wait(600)] });
 scene("library-context-menu-1280", "theme=dark", { actions: [{ do: "rightclick", selector: ".ow-card:nth-child(2) .ow-thumb", fx: 0.6, fy: 0.5 }, wait(300)] });
 scene("library-context-menu-960", "theme=bright", { width: 960, actions: [{ do: "rightclick", selector: ".ow-card:nth-child(3) .ow-thumb", fx: 0.8, fy: 0.6 }, wait(300)] });
+// Library QoL (2026-12-15): month sections, favourites, multi-select, the player's arrows.
+scene("qol-sections-star-hover-1280", "theme=bright", { actions: [hover(".ow-month:nth-of-type(1) .ow-card:nth-child(2) .ow-thumb", 0.5), wait(300)] });
+scene("qol-sections-scrolled-dark-1280", "theme=dark", { actions: [evaluate("document.querySelectorAll('.ow-month')[1].scrollIntoView()"), wait(400)] });
+scene("qol-selection-bar-1280", "theme=dark", {
+  actions: [click(".ow-card:nth-child(2) .ow-select-box"), click(".ow-card:nth-child(3) .ow-select-box"), click(".ow-card:nth-child(1) .ow-select-box"), hover(".ow-library-title", 0.5), wait(300)],
+});
+scene("qol-delete-dialog-1280", "theme=bright", {
+  actions: [click(".ow-card:nth-child(1) .ow-select-box"), click(".ow-card:nth-child(2) .ow-select-box"), { do: "clickText", selector: ".ow-selection-bar button", text: "Delete" }, wait(400)],
+});
+scene("qol-delete-result-1280", "theme=dark&delete=partial", {
+  actions: [click(".ow-card:nth-child(1) .ow-select-box"), click(".ow-card:nth-child(2) .ow-select-box"), { do: "clickText", selector: ".ow-selection-bar button", text: "Delete" }, wait(300), { do: "clickText", selector: ".ow-delete-clips button", text: "Delete 2 clips" }, wait(600)],
+});
+scene("qol-favourites-filter-960", "theme=default", { width: 960, actions: [{ do: "clickText", selector: ".ow-toolbar button", text: "Favourites" }, wait(400)] });
+for (const w of [1280, 960]) {
+  scene(`qol-player-arrows-star-${w}`, "theme=bright", {
+    width: w,
+    actions: [click(".ow-card:nth-child(2) .ow-thumb"), wait(1500), evaluate("const v=document.querySelector('.ow-player-video'); v.pause(); v.currentTime=4.2;"), hover(".ow-video-frame", 0.5), wait(400)],
+  });
+}
+scene("qol-player-busy-arrows-1280", "theme=dark&mix=pending", {
+  actions: [click(".ow-card:nth-child(2) .ow-thumb"), wait(1500), evaluate("const v=document.querySelector('.ow-player-video'); v.pause(); v.currentTime=4.2;"), { do: "clickText", selector: ".ow-track", text: "Microphone" }, hover(".ow-video-frame", 0.4), wait(500)],
+});
 scene("library-game-selected-1280", "theme=default", { actions: [click(".ow-game"), wait(1200)] });
 scene("library-empty-1280", "theme=default&clips=empty");
 scene("focus-card-1280", "theme=bright", { actions: [evaluate("document.querySelector('.ow-sort').focus()"), key("Tab"), wait(400)] });

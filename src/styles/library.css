@@ -83,6 +83,68 @@
   margin: 0;
 }
 
+/* The favourites filter beside the sort. */
+.ow-favourites-filter {
+  gap: 6px;
+}
+.ow-favourites-filter.is-on {
+  border-color: color-mix(in srgb, var(--ow-favourite) 55%, transparent);
+  background: color-mix(in srgb, var(--ow-favourite) 14%, transparent);
+}
+.ow-favourites-filter.is-on svg {
+  color: var(--ow-favourite);
+}
+
+/* While clips are selected: "N selected" with Delete, Select all and Clear. Stays in view. */
+.ow-selection-bar {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ow-space-2);
+  margin: calc(-1 * var(--ow-space-2)) 0 var(--ow-space-4);
+  padding: var(--ow-space-2) var(--ow-space-3);
+  border-radius: var(--ow-radius-lg);
+  border: 1px solid color-mix(in srgb, var(--ow-accent) 45%, transparent);
+  background: var(--ow-glass-solid);
+  box-shadow: var(--ow-shadow-2);
+  animation: ow-fade-in var(--ow-dur-fast) linear;
+}
+.ow-selection-count {
+  margin-right: auto;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Month sections (the date sorts): a heading with the count, then that month's grid. */
+.ow-month + .ow-month {
+  margin-top: var(--ow-space-6);
+}
+.ow-month-title {
+  margin: 0 0 var(--ow-space-3);
+  font-size: var(--ow-fs-md, 15px);
+  font-weight: 650;
+}
+.ow-month-count {
+  color: var(--ow-text-muted);
+  font-size: var(--ow-fs-sm);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+/* The batch delete's warning when favourites are among the clips. */
+.ow-delete-warning {
+  margin: 0;
+  padding: var(--ow-space-2) var(--ow-space-3);
+  border-radius: var(--ow-radius-sm);
+  border: 1px solid var(--ow-warn-line);
+  background: var(--ow-warn-soft);
+  color: var(--ow-warn);
+  font-weight: 650;
+}
+
 .ow-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
@@ -243,6 +305,92 @@
   height: 100%;
   width: calc(var(--at, 0) * 100%);
   background: var(--ow-accent);
+}
+
+/* The thumbnail with its star (top right) and selection checkbox (top left) over it. */
+.ow-thumb-wrap {
+  position: relative;
+}
+.ow-star,
+.ow-select {
+  position: absolute;
+  top: 6px;
+  z-index: 4;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--ow-radius-sm);
+  color: #fff;
+  background: rgb(0 0 0 / 0.5);
+  border: 1px solid rgb(255 255 255 / 0.22);
+  opacity: 0;
+  transition:
+    opacity var(--ow-dur-fast) linear,
+    background-color var(--ow-dur-fast) linear,
+    transform var(--ow-dur-fast) var(--ow-ease);
+}
+.ow-star {
+  right: 6px;
+  padding: 0;
+  cursor: pointer;
+}
+.ow-select {
+  left: 6px;
+  cursor: pointer;
+}
+/* Shown while the pointer is on the card or it has focus. */
+.ow-card:hover .ow-star,
+.ow-card:focus-within .ow-star,
+.ow-card:hover .ow-select,
+.ow-card:focus-within .ow-select,
+.ow-card.is-selecting .ow-select {
+  opacity: 1;
+}
+.ow-star:hover,
+.ow-select:hover {
+  background: rgb(0 0 0 / 0.7);
+}
+.ow-star:focus-visible,
+.ow-select:focus-within {
+  opacity: 1;
+  box-shadow: var(--ow-focus-ring);
+}
+/* A favourite's star stays, small and quiet, when the card is not hovered. */
+.ow-star.is-on {
+  opacity: 1;
+  color: var(--ow-favourite);
+  background: transparent;
+  border-color: transparent;
+  transform: scale(0.85);
+  filter: drop-shadow(0 1px 2px rgb(0 0 0 / 0.7));
+}
+.ow-card:hover .ow-star.is-on,
+.ow-card:focus-within .ow-star.is-on {
+  background: rgb(0 0 0 / 0.5);
+  border-color: rgb(255 255 255 / 0.22);
+  transform: none;
+  filter: none;
+}
+.ow-select-box {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--ow-accent);
+  cursor: pointer;
+}
+/* The checkbox takes the game icon's corner while it shows. */
+.ow-card:hover .ow-thumb-game,
+.ow-card:focus-within .ow-thumb-game,
+.ow-card.is-selecting .ow-thumb-game {
+  opacity: 0;
+}
+.ow-thumb-game {
+  transition: opacity var(--ow-dur-fast) linear;
+}
+.ow-card.is-selected {
+  border-color: var(--ow-accent);
+  box-shadow: 0 0 0 1px var(--ow-accent), var(--ow-shadow-2);
 }
 
 .ow-card-body {

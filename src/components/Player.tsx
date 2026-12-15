@@ -9,6 +9,13 @@
 // file has loaded (at the old position after a mix change, at its start after a trim).
 // "Normalise" (in the details, for a clip whose loudness is not normalised yet) lets go of the
 // file the same way while the background job normalises this clip, then plays the new file.
+//
+// Over the video, shown while the pointer moves there (or they have focus): a star (top right)
+// that makes the clip a favourite, and arrows at the left and right edges that go to the
+// previous / next clip of the Library's shown order (as do the plain Left / Right keys, unless
+// the focus is in a control that uses them). Going is refused while the clip is busy, and asks
+// first when the trim handles were moved but not applied. The Library keys the Player on the
+// clip, so going to another clip is a close and an open.
 
 import {
   useEffect,
@@ -20,7 +27,16 @@ import {
   type ReactNode,
 } from "react";
 import { flushSync } from "react-dom";
-import { deleteClip, editorHasDraft, normaliseClip, revealClip, setClipMix, setOpenClip, trimClip } from "../api";
+import {
+  deleteClip,
+  editorHasDraft,
+  normaliseClip,
+  revealClip,
+  setClipFavourite,
+  setClipMix,
+  setOpenClip,
+  trimClip,
+} from "../api";
 import { errorMessage, hasErrorMarker } from "../lib/errors";
 import { clipVideoUrl, thumbnailUrl } from "../lib/clipUrls";
 import { formatDuration } from "../lib/filter";
@@ -29,7 +45,18 @@ import { fullRange, isTrimmed, type TrimRange } from "../lib/trimRange";
 import { onVisibilityChange } from "../lib/visibility";
 import type { Clip } from "../types";
 import { ScissorsIcon } from "../editor/icons";
-import { AppIcon, BackIcon, FolderIcon, GamepadIcon, MicIcon, SpeakerIcon, TrashIcon } from "./Icons";
+import {
+  AppIcon,
+  BackIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  FolderIcon,
+  GamepadIcon,
+  MicIcon,
+  SpeakerIcon,
+  StarIcon,
+  TrashIcon,
+} from "./Icons";
 import LiveRegion, { announce } from "./LiveRegion";
 import { togglePlay } from "./playback";
 import PlayerBar from "./PlayerBar";
@@ -45,7 +72,20 @@ interface Props {
   onEdit?: () => void;
   /** A short note for the details panel (e.g. that an edit is kept as a draft). */
   notice?: string | null;
+  /** Opens the clip before / after this one in the Library's shown order; none at the ends. */
+  onPrevious?: () => void;
+  onNext?: () => void;
+  /** This Player was opened by going to the previous / next clip: the focus goes to that
+   *  arrow (the Player itself at the end of the list) and the clip is announced. */
+  arrivedBy?: "previous" | "next";
 }
+
+type Direction = "previous" | "next";
+
+/** How long the arrows and the star stay after the pointer stopped moving over the video. */
+const POINTER_IDLE_MS = 2500;
+/** The announcement waits this long, so the new Player's live region is in the tree first. */
+const ANNOUNCE_DELAY_MS = 150;
 
 /** Longest the last frame is held once the source is back, if the video never reports back. */
 const HOLD_LIMIT_MS = 6000;
@@ -70,6 +110,17 @@ function spaceIsTheControls(target: EventTarget | null): boolean {
   );
 }
 
+/** Whether Left / Right belong to the focused element (sliders, fields, switches, menus): they
+ *  then do not go to another clip. */
+function arrowsAreTheControls(target: EventTarget | null): boolean {
+  return (
+    target instanceof Element &&
+    target.closest(
+      "input, select, textarea, [role=slider], [role=menu], [role=menuitem], [contenteditable=''], [contenteditable='true']",
+    ) !== null
+  );
+}
+
 function trackIcon(label: string): ReactNode {
   const l = label.toLowerCase();
   if (l === "game") return <GamepadIcon size={18} />;
@@ -78,7 +129,7 @@ function trackIcon(label: string): ReactNode {
   return <AppIcon size={18} />;
 }
 
-export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, notice }: Props) {
+export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, notice, onPrevious, onNext, arrivedBy }: Props) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const holdRef = useRef<HTMLCanvasElement>(null);
@@ -130,6 +181,18 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [revealError, setRevealError] = useState<string | null>(null);
+  const [favouriteError, setFavouriteError] = useState<string | null>(null);
+  // Going to another clip was asked while the trim handles are moved: the question is shown.
+  const [leaving, setLeaving] = useState<Direction | null>(null);
+  const leavingRef = useRef(leaving);
+  leavingRef.current = leaving;
+  const stayRef = useRef<HTMLButtonElement>(null);
+  const previousRef = useRef<HTMLButtonElement>(null);
+  const nextRef = useRef<HTMLButtonElement>(null);
+  // The pointer moved over the video lately: the arrows and the star show.
+  const [pointerActive, setPointerActive] = useState(false);
+  const pointerTimer = useRef(0);
+  useEffect(() => () => window.clearTimeout(pointerTimer.current), []);
   // Whether this Player is still open, and the clip it shows (read by late callbacks).
   const mountedRef = useRef(true);
   const clipIdRef = useRef(clip.id);
@@ -160,12 +223,20 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
   // render; re-running this on each would pull focus away from the control in use.
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  // Left / Right go to another clip; read by the key handler, which is attached once.
+  const arrowKey = useRef<(e: KeyboardEvent) => void>(() => {});
   useEffect(() => {
-    dialogRef.current?.focus();
+    const arrow = arrivedBy === "previous" ? previousRef.current : arrivedBy === "next" ? nextRef.current : null;
+    (arrow ?? dialogRef.current)?.focus();
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        arrowKey.current(e);
+        return;
+      }
       if (e.key !== "Escape") return;
       // The trim question is answered "Cancel", as a click on the background does.
       if (confirmingTrimRef.current) setConfirmingTrim(false);
+      else if (leavingRef.current) setLeaving(null);
       // In full screen Escape only leaves it (where the webview lets the page see the key).
       else if (document.fullscreenElement) void document.exitFullscreen?.().catch(() => {});
       else onCloseRef.current();
@@ -179,6 +250,19 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
       document.removeEventListener("fullscreenchange", onFullscreenChange);
     };
   }, []);
+
+  // Says which clip this is when it was reached with an arrow.
+  useEffect(() => {
+    if (!arrivedBy) return;
+    const said = `${arrivedBy === "next" ? "Next" : "Previous"} clip: ${clip.name}`;
+    const timer = window.setTimeout(() => announce(said), ANNOUNCE_DELAY_MS);
+    return () => window.clearTimeout(timer);
+    // Once, for the clip it arrived at (the Player is keyed on it).
+  }, []);
+
+  useEffect(() => {
+    if (leaving) stayRef.current?.focus();
+  }, [leaving]);
 
   // Hidden to the tray or minimised: play stops (nobody is watching).
   useEffect(
@@ -428,6 +512,76 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
     revealClip(clip.id).catch((e) => setRevealError(errorMessage(e)));
   }
 
+  async function toggleFavourite() {
+    const id = clip.id;
+    setFavouriteError(null);
+    try {
+      const updated = await setClipFavourite(id, !clip.favourite);
+      if (mountedRef.current && clipIdRef.current === id) onChanged(updated);
+    } catch (e) {
+      if (mountedRef.current && clipIdRef.current === id) setFavouriteError(errorMessage(e));
+    }
+  }
+
+  // Another clip may be opened only while nothing runs on this one and no question is open.
+  const canGo = !locked && !confirmingTrim && !confirmingDelete && leaving === null;
+  const goTo = (direction: Direction) => (direction === "previous" ? onPrevious : onNext);
+
+  /** An arrow or key asked for the previous / next clip. */
+  function go(direction: Direction) {
+    if (!canGo || checkingDraft.current || !goTo(direction)) return;
+    // Handles moved but not applied: ask before they are lost.
+    if (trimmed) setLeaving(direction);
+    else goTo(direction)?.();
+  }
+
+  function leave() {
+    const direction = leaving;
+    setLeaving(null);
+    if (direction) goTo(direction)?.();
+  }
+
+  arrowKey.current = (e: KeyboardEvent) => {
+    if (e.defaultPrevented || e.ctrlKey || e.altKey || e.shiftKey || e.metaKey || arrowsAreTheControls(e.target)) return;
+    // Not while a menu or another dialog (over this one) is open.
+    const dialogs = Array.from(document.querySelectorAll("[role=dialog], [role=alertdialog]"));
+    if (document.querySelector("[role=menu]") || dialogs.some((d) => d !== dialogRef.current)) return;
+    const direction: Direction = e.key === "ArrowLeft" ? "previous" : "next";
+    if (!goTo(direction)) return;
+    e.preventDefault();
+    go(direction);
+  };
+
+  function onFramePointerMove() {
+    setPointerActive(true);
+    window.clearTimeout(pointerTimer.current);
+    pointerTimer.current = window.setTimeout(() => setPointerActive(false), POINTER_IDLE_MS);
+  }
+
+  function onFramePointerLeave() {
+    window.clearTimeout(pointerTimer.current);
+    setPointerActive(false);
+  }
+
+  function arrow(direction: Direction) {
+    if (!goTo(direction)) return null;
+    const label = direction === "previous" ? "Previous clip" : "Next clip";
+    return (
+      <button
+        ref={direction === "previous" ? previousRef : nextRef}
+        type="button"
+        className={`ow-player-nav is-${direction}`}
+        aria-label={label}
+        data-tip={label}
+        aria-disabled={!canGo}
+        onClick={() => go(direction)}
+        onDoubleClick={(e) => e.stopPropagation()}
+      >
+        {direction === "previous" ? <ChevronLeftIcon size={26} /> : <ChevronRightIcon size={26} />}
+      </button>
+    );
+  }
+
   // A plain primary click that starts and ends on the empty background (around the video and
   // the panels, not on them or the title) closes the player, like Back. A press that starts
   // elsewhere (the video's scrubber, a text selection) never counts. While the delete
@@ -447,9 +601,10 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
     const pressed = pressOnEmpty.current;
     pressOnEmpty.current = false;
     if (!pressed || !isEmpty(e.target) || e.button !== 0) return;
-    if (confirmingDelete || confirmingTrim) {
+    if (confirmingDelete || confirmingTrim || leaving) {
       setConfirmingDelete(false);
       setConfirmingTrim(false);
+      setLeaving(null);
       return;
     }
     onClose();
@@ -505,9 +660,11 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
             style={{ "--ratio": ratio } as CSSProperties}
           >
           <div
-            className="ow-video-frame"
+            className={pointerActive ? "ow-video-frame is-pointer-active" : "ow-video-frame"}
             data-testid="video-frame"
             style={{ "--ratio": ratio } as CSSProperties}
+            onPointerMove={onFramePointerMove}
+            onPointerLeave={onFramePointerLeave}
           >
             <video
               ref={videoRef}
@@ -541,6 +698,19 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
                 {trimming ? "Trimming…" : normalising ? "Normalising loudness…" : "Updating mix…"}
               </span>
             )}
+            {arrow("previous")}
+            {arrow("next")}
+            <button
+              type="button"
+              className={clip.favourite ? "ow-star ow-player-star is-on" : "ow-star ow-player-star"}
+              aria-label="Favourite"
+              aria-pressed={clip.favourite}
+              data-tip={clip.favourite ? "Remove from favourites" : "Add to favourites"}
+              onDoubleClick={(e) => e.stopPropagation()}
+              onClick={() => void toggleFavourite()}
+            >
+              <StarIcon size={18} filled={clip.favourite} />
+            </button>
           </div>
           <PlayerBar
             videoRef={videoRef}
@@ -558,6 +728,19 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
             onFullscreen={toggleFullscreen}
             playButtonRef={playButtonRef}
           />
+          {leaving && (
+            <div className="ow-confirm ow-leave-confirm" role="group" aria-label="Leave the trim selection">
+              <span>Your trim selection is not applied. Go to the {leaving} clip anyway?</span>
+              <div className="ow-row">
+                <button ref={stayRef} type="button" className="ow-button ow-button-small" onClick={() => setLeaving(null)}>
+                  Stay
+                </button>
+                <button type="button" className="ow-button ow-button-small ow-button-primary" onClick={leave}>
+                  Go to the {leaving} clip
+                </button>
+              </div>
+            </div>
+          )}
           </div>
         </div>
 
@@ -696,6 +879,11 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
             {revealError && (
               <p className="ow-error" role="alert">
                 {revealError}
+              </p>
+            )}
+            {favouriteError && (
+              <p className="ow-error" role="alert">
+                Could not change the favourite: {favouriteError}
               </p>
             )}
           </section>

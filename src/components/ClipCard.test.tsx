@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import type { Clip } from "../types";
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -16,9 +16,10 @@ vi.mock("../api", () => ({
   renameClip: vi.fn(),
   revealClip: vi.fn(),
   setClipTags: vi.fn(),
+  setClipFavourite: vi.fn(),
 }));
 
-import { normaliseClip } from "../api";
+import { normaliseClip, setClipFavourite } from "../api";
 import { receiveLoudnessEvent } from "../lib/loudness";
 import { PREVIEW_DELAY_MS } from "../lib/preview";
 import ClipCard from "./ClipCard";
@@ -132,7 +133,8 @@ describe("ClipCard hover preview", () => {
   it("scrubs to the pointer's position across the thumbnail", () => {
     renderCards(clip(1, "Boss run"));
     const button = thumb("Boss run");
-    vi.spyOn(button, "getBoundingClientRect").mockReturnValue({ left: 100, width: 200, top: 0, height: 112 } as DOMRect);
+    // The preview follows the pointer over the thumbnail's wrapper (the star and checkbox too).
+    vi.spyOn(button.parentElement as HTMLElement, "getBoundingClientRect").mockReturnValue({ left: 100, width: 200, top: 0, height: 112 } as DOMRect);
     hover("Boss run", 100);
     const video = previewIn("Boss run") as HTMLVideoElement;
     Object.defineProperty(video, "readyState", { configurable: true, get: () => 4 });
@@ -266,5 +268,150 @@ describe("ClipCard loudness normalisation", () => {
     expect(within(screen.getByRole("menu")).queryByRole("menuitem", { name: "Normalise loudness" })).not.toBeInTheDocument();
     act(() => receiveLoudnessEvent({ clipId: 8, phase: "done", message: null, asked: false }));
     expect(within(card).queryByText("Normalising…")).not.toBeInTheDocument();
+  });
+});
+
+describe("ClipCard favourite star", () => {
+  beforeEach(() => {
+    vi.mocked(setClipFavourite).mockReset();
+  });
+
+  const renderOne = (c: Clip, over: { onOpen?: () => void; onChanged?: (c: Clip) => void } = {}) =>
+    render(<ClipCard clip={c} allTags={[]} onOpen={over.onOpen ?? (() => {})} onChanged={over.onChanged ?? (() => {})} onDeleted={() => {}} />);
+  const star = (name: string) => within(screen.getByRole("article", { name })).getByRole("button", { name: "Favourite" });
+
+  it("is a toggle button with its state, a tooltip, and no filled mark while not a favourite", () => {
+    renderOne(clip(1, "Boss run"));
+    const button = star("Boss run");
+    expect(button).toHaveAttribute("aria-pressed", "false");
+    expect(button).toHaveAttribute("data-tip", "Add to favourites");
+    expect(button).not.toHaveClass("is-on");
+  });
+
+  it("shows a favourite's filled star at all times", () => {
+    renderOne({ ...clip(1, "Boss run"), favourite: true });
+    const button = star("Boss run");
+    expect(button).toHaveAttribute("aria-pressed", "true");
+    expect(button).toHaveClass("is-on");
+    expect(button).toHaveAttribute("data-tip", "Remove from favourites");
+  });
+
+  it("toggles the favourite without opening the clip, and hands the clip on", async () => {
+    const onOpen = vi.fn();
+    const onChanged = vi.fn();
+    const starred = { ...clip(1, "Boss run"), favourite: true };
+    vi.mocked(setClipFavourite).mockResolvedValue(starred);
+    renderOne(clip(1, "Boss run"), { onOpen, onChanged });
+    fireEvent.click(star("Boss run"));
+    await vi.waitFor(() => expect(onChanged).toHaveBeenCalledWith(starred));
+    expect(setClipFavourite).toHaveBeenCalledWith(1, true);
+    expect(onOpen).not.toHaveBeenCalled();
+  });
+
+  it("takes it away again", async () => {
+    vi.mocked(setClipFavourite).mockResolvedValue(clip(1, "Boss run"));
+    renderOne({ ...clip(1, "Boss run"), favourite: true });
+    fireEvent.click(star("Boss run"));
+    await vi.waitFor(() => expect(setClipFavourite).toHaveBeenCalledWith(1, false));
+  });
+
+  it("says when it could not be changed", async () => {
+    vi.mocked(setClipFavourite).mockImplementation(async () => {
+      throw { kind: "io", message: "database is locked" };
+    });
+    renderOne(clip(1, "Boss run"));
+    fireEvent.click(star("Boss run"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("database is locked");
+  });
+
+  it("does not stop the hover preview when pressed", () => {
+    vi.useFakeTimers();
+    vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    try {
+      renderOne(clip(1, "Boss run"));
+      hover("Boss run");
+      expect(previewIn("Boss run")).not.toBeNull();
+      fireEvent.pointerDown(star("Boss run"));
+      expect(previewIn("Boss run")).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("is in the context menu as Add to / Remove from favourites", async () => {
+    vi.mocked(setClipFavourite).mockResolvedValue({ ...clip(1, "Boss run"), favourite: true });
+    renderOne(clip(1, "Boss run"));
+    fireEvent.contextMenu(screen.getByRole("article", { name: "Boss run" }));
+    fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Add to favourites" }));
+    await vi.waitFor(() => expect(setClipFavourite).toHaveBeenCalledWith(1, true));
+  });
+
+  it("offers Remove from favourites for a favourite", () => {
+    renderOne({ ...clip(1, "Boss run"), favourite: true });
+    fireEvent.contextMenu(screen.getByRole("article", { name: "Boss run" }));
+    expect(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Remove from favourites" })).toBeInTheDocument();
+  });
+});
+
+describe("ClipCard selection", () => {
+  function renderSelectable(over: { selected?: boolean; selecting?: boolean } = {}) {
+    const onOpen = vi.fn();
+    const onSelect = vi.fn();
+    render(
+      <ClipCard
+        clip={clip(1, "Boss run")}
+        allTags={[]}
+        onOpen={onOpen}
+        onChanged={() => {}}
+        onDeleted={() => {}}
+        selected={over.selected ?? false}
+        selecting={over.selecting ?? false}
+        onSelect={onSelect}
+      />,
+    );
+    return { onOpen, onSelect, card: screen.getByRole("article", { name: "Boss run" }) };
+  }
+
+  it("has a checkbox for the clip, checked when selected", () => {
+    const { card } = renderSelectable({ selected: true, selecting: true });
+    expect(within(card).getByRole("checkbox", { name: "Select Boss run" })).toBeChecked();
+    expect(card).toHaveClass("is-selected", "is-selecting");
+  });
+
+  it("toggles with the checkbox, and selects a range with Shift on it", () => {
+    const { card, onSelect } = renderSelectable();
+    const box = within(card).getByRole("checkbox", { name: "Select Boss run" });
+    fireEvent.click(box);
+    fireEvent.click(box, { shiftKey: true });
+    expect(onSelect.mock.calls).toEqual([["toggle"], ["range"]]);
+  });
+
+  it("toggles on Ctrl+click and selects a range on Shift+click, without opening", () => {
+    const { onOpen, onSelect } = renderSelectable();
+    fireEvent.click(thumb("Boss run"), { ctrlKey: true });
+    fireEvent.click(thumb("Boss run"), { shiftKey: true });
+    expect(onSelect.mock.calls).toEqual([["toggle"], ["range"]]);
+    expect(onOpen).not.toHaveBeenCalled();
+  });
+
+  it("opens on a plain click without a selection, and toggles instead while one exists", () => {
+    const first = renderSelectable();
+    fireEvent.click(thumb("Boss run"));
+    expect(first.onOpen).toHaveBeenCalledTimes(1);
+    expect(first.onSelect).not.toHaveBeenCalled();
+    cleanup();
+    const second = renderSelectable({ selecting: true });
+    fireEvent.click(within(second.card).getByRole("button", { name: "Play Boss run" }));
+    expect(second.onOpen).not.toHaveBeenCalled();
+    expect(second.onSelect).toHaveBeenCalledWith("toggle");
+  });
+
+  it("toggles on a plain click on the card's empty space while a selection exists", () => {
+    const { card, onSelect, onOpen } = renderSelectable({ selecting: true });
+    fireEvent.click(card);
+    expect(onSelect).toHaveBeenCalledWith("toggle");
+    expect(onOpen).not.toHaveBeenCalled();
   });
 });

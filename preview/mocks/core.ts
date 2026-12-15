@@ -35,6 +35,12 @@ const COMMANDS: Record<string, (args: Record<string, unknown>) => unknown> = {
     return c && { ...c, tracks: c.tracks.map((t) => ({ ...t, inMix: (a.tracks as number[]).includes(t.index) })) };
   },
   delete_clip: () => undefined,
+  delete_clips: (a) => (a.ids as number[]).map((clipId, i) =>
+    i === 0 && params.get("delete") === "partial"
+      ? { clipId, deleted: false, reason: "notRemoved", detail: "the file is used by another program" }
+      : { clipId, deleted: true, reason: null, detail: null },
+  ),
+  set_clip_favourite: (a) => ({ ...library.find((c) => c.id === a.id), favourite: a.favourite }),
   reveal_clip: () => undefined,
   get_about: () => about,
   start_mic_test: () => {

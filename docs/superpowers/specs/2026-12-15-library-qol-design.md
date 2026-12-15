@@ -53,6 +53,29 @@ Owner's request (2026-12-15) and decisions.
   top. A game seen for the first time goes to the bottom. Until the user reorders anything the
   order is today's.
 
+## 6. Previous / next clip in the player (added 2026-12-15)
+
+- While a clip plays in the preview, arrows at the left and right edges of the video open the
+  previous / next clip; the plain Left / Right keys do the same. They follow the grid's shown
+  order at that moment (game, tags, text, favourites filter, sort; month sections do not
+  interrupt it). No wrap-around: at the first / last clip that arrow is hidden (the key does
+  nothing).
+- The arrows appear on pointer movement over the video like the star, are keyboard-focusable,
+  have the tooltips "Previous clip" / "Next clip", and cover neither the star, the player bar
+  nor the trim timeline.
+- The keys are not taken while the focus is in a text field, the tag editor, a slider (volume,
+  position, trim handles), a switch, a menu, or while a dialog or context menu is open.
+- Refused while the clip is busy (trimming, remixing, normalising, deleting) or a question is
+  open (delete, trim); if the trim handles were moved but not applied, it asks first ("Your
+  trim selection is not applied. Go to the next clip anyway?" — Stay / Go).
+- Going to another clip is an ordinary close then open (the Player is keyed on the clip): the
+  file is let go, the backend is told which clip is open, trim state starts fresh, the new clip
+  autoplays. The new clip is announced ("Next clip: <name>"), and the focus stays on the arrow.
+- If the shown list changes meanwhile the arrows use the current list. If the open clip itself
+  is no longer shown (deleted elsewhere, filtered out, un-starred under the favourites filter),
+  the arrows go from the place it had: previous is the clip before that place, next the clip
+  that took it.
+
 ## Approaches
 
 Favourite as a column on the clip and the order as a position on the game (chosen: one

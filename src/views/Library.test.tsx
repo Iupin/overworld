@@ -517,7 +517,7 @@ describe("Library", () => {
     });
     expect(event.defaultPrevented).toBe(true);
     expect(screen.getByRole("menu", { name: "Actions for Chase" })).toBeInTheDocument();
-    expect(menuItems()).toEqual(["Play", "Edit", "Rename", "Edit tags", "Normalise loudness", "Show in folder", "Delete"]);
+    expect(menuItems()).toEqual(["Play", "Edit", "Rename", "Edit tags", "Add to favourites", "Normalise loudness", "Show in folder", "Delete"]);
     expect(screen.getByRole("menuitem", { name: "Play" })).toHaveFocus();
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();

@@ -370,6 +370,15 @@ tags. The game tiles in the sidebar choose one game's clips; **All clips** shows
   player's bar has play/pause (also Space or a click on the video), the time and length, the
   volume with a mute button, full screen (also a double-click on the video; Escape leaves it)
   and the timeline: click or drag it to move, or use its playhead with the arrow keys (5 s).
+- **Previous / next clip:** in the player, move the pointer over the video: arrows at its
+  left and right edges open the clip before or after this one, in the order the grid shows
+  (same game, filters, favourites switch and sort; the month headings do not interrupt it).
+  The Left and Right arrow keys do the same, except while a slider, a field or the timeline
+  has the focus (they keep their own arrow keys). There is no wrap-around: at the first or
+  last clip that arrow is not shown. It waits while the clip is being trimmed, remixed,
+  normalised or deleted, and asks first if you moved the trim handles without trimming. If
+  the open clip leaves the grid meanwhile (for example you remove its star while only
+  favourites are shown), the arrows go on from the place it had.
 - **Rename:** click the clip's name, type the new name and press Enter. The file on disk is
   renamed too. Escape or clicking elsewhere cancels.
 - **Tags:** type in a clip's **+ Tag** field. Tags are shared across clips and suggested as you
@@ -379,13 +388,36 @@ tags. The game tiles in the sidebar choose one game's clips; **All clips** shows
   suggested tag adds it, and while you type, only clips with a tag containing the text are
   shown (clear the field to drop that). Enter adds the tag you typed when it names a known
   tag (or the only one that contains the text).
-- **Sort:** Newest, Oldest, Name (A–Z), Name (Z–A), Longest, Shortest.
+- **Sort:** Newest, Oldest, Name (A–Z), Name (Z–A), Longest, Shortest. With Newest and
+  Oldest the grid is divided by month (local time), each with a heading such as
+  "December 2026 · 12 clips"; months with no clip shown have none.
+- **Favourites:** point at a clip (or move the focus to it) and click the star at the top
+  right of its thumbnail; it does not open the clip. A favourite keeps a small filled star.
+  The player has the same star at the top right of the video, and the clip menu has **Add to
+  favourites** / **Remove from favourites**. The **Favourites** button beside the sort shows
+  only favourites. A clip stays a favourite when it is renamed, trimmed, remixed, normalised,
+  edited and replaced, or moved with the clips folder (a clip whose file disappeared from the
+  folder and came back later is a new clip, without its tags or star).
+- **Select several clips:** point at a clip and tick the box at the top left of its
+  thumbnail, or Ctrl+click it; Shift+click selects every clip from the last one you ticked
+  to this one, in the grid's order; Ctrl+A selects every clip shown (not while you type in a
+  field); Escape clears. While clips are selected a bar shows "N selected" with **Delete**,
+  **Select all** and **Clear**, every box stays visible, and a plain click on a clip ticks it
+  instead of opening it. Only clips the grid shows stay selected: a filter that hides a
+  selected clip drops it from the selection (showing it again does not bring it back).
+  **Delete** asks once ("Delete 12 clips?") and points out favourites among them ("3 of these
+  are favourites"); they are deleted too. The clips go to the Recycle Bin like a single
+  delete. A clip that is open in the player or the Editor, being exported or normalised, or
+  whose file cannot be moved (for example another program has it open) is skipped and left as
+  it was, and a message says "Deleted 10 of 12 clips" with the reasons; the skipped clips stay
+  selected. While the clips folder is being moved nothing is deleted.
 - **Show in folder:** the folder button on a clip opens File Explorer with the clip selected.
 - **Delete:** the bin button on every clip, the **Delete** button in the player, or the
   Delete key on a selected clip. It asks for confirmation, then deletes the clip. The file goes
   to the Recycle Bin if its drive has one.
 - **Clip menu:** right-click a clip, or press the Menu key or Shift+F10 on a selected clip, or
-  click its **⋯** button, for Play, Edit, Rename, Edit tags, Show in folder and Delete. Use the arrow
+  click its **⋯** button, for Play, Edit, Rename, Edit tags, Add to (or Remove from)
+  favourites, Show in folder and Delete. Use the arrow
   keys and Enter to choose; Escape or a click elsewhere closes it. Text fields keep Windows'
   own copy-and-paste menu; elsewhere the browser's right-click menu does not appear.
 

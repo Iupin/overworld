@@ -157,6 +157,7 @@ function clip(
     durationMs: 30_000,
     sizeBytes: 48_000_000,
     thumbnailPath: `fixture:thumb-${id}`,
+    favourite: false,
     tags: [],
     tracks: [track(1, "Game"), track(2, "Microphone")],
     ...opts,
@@ -166,7 +167,7 @@ function clip(
 export function clips(): Clip[] {
   if (param("clips", "normal") === "empty") return [];
   return [
-    clip(1, GAMES.ember, "Final boss, no damage", { ago: 1, tags: ["boss", "clutch"], tracks: TRACKS4, durationMs: 45_000 }),
+    clip(1, GAMES.ember, "Final boss, no damage", { ago: 1, tags: ["boss", "clutch"], tracks: TRACKS4, durationMs: 45_000, favourite: true }),
     clip(2, GAMES.ember, "Ember Run 2026-12-12 19-02-11", { ago: 2 }),
     clip(3, GAMES.harbor, "Harbor chase across the rooftops at midnight, the long version", {
       ago: 3,
@@ -176,12 +177,12 @@ export function clips(): Clip[] {
     clip(4, GAMES.saga, "Ship battle", { ago: 5, tags: ["epic"], thumbnailPath: null, durationMs: 60_000 }),
     clip(5, GAMES.ember, "Speedrun split 3", { ago: 8, tags: ["speedrun"] }),
     clip(6, GAMES.harbor, "Lighthouse", { ago: 20, durationMs: 15_000 }),
-    clip(7, GAMES.saga, "Kraken!!", { ago: 26, tags: ["funny"] }),
+    clip(7, GAMES.saga, "Kraken!!", { ago: 26, tags: ["funny"], favourite: true }),
     clip(8, GAMES.ember, "Perfect parry", { ago: 30, tags: ["clutch"], durationMs: 20_000 }),
     clip(9, GAMES.harbor, "Night Harbor 2026-12-10 22-41-09", { ago: 50 }),
-    clip(10, GAMES.saga, "Storm", { ago: 70, durationMs: 300_000 }),
-    clip(11, GAMES.ember, "With friends", { ago: 90, tags: ["friends"] }),
-    clip(12, GAMES.harbor, "Fireworks", { ago: 120, tags: ["pretty"] }),
+    clip(10, GAMES.saga, "Storm", { ago: 24 * 30, durationMs: 300_000 }),
+    clip(11, GAMES.ember, "With friends", { ago: 24 * 45, tags: ["friends"] }),
+    clip(12, GAMES.harbor, "Fireworks", { ago: 24 * 75, tags: ["pretty"] }),
   ];
 }
 

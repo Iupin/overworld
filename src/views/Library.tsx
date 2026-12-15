@@ -1,5 +1,7 @@
-// Clip library: grid of clips filtered by the rail's game, tags and text, sorted; plays a clip
-// in the Player. Reloads on clip-saved / library-changed and rescans the folder on window focus.
+// Clip library: grid of clips filtered by the rail's game, tags, text and favourites, sorted
+// (by month sections for the date sorts); plays a clip in the Player, whose previous / next
+// arrows follow the grid's order. Several clips can be selected (see `lib/selection`) and
+// deleted at once. Reloads on clip-saved / library-changed and rescans the folder on window focus.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -13,7 +15,8 @@ import {
   setOpenClip,
 } from "../api";
 import ClipCard from "../components/ClipCard";
-import { LibraryIcon, SearchIcon } from "../components/Icons";
+import DeleteClipsDialog from "../components/DeleteClipsDialog";
+import { CloseIcon, LibraryIcon, SearchIcon, StarIcon, TrashIcon } from "../components/Icons";
 import Player from "../components/Player";
 import Editor from "../editor/Editor";
 import EditorToast, { type EditorToastMessage } from "../editor/EditorToast";
@@ -23,7 +26,9 @@ import { hotkeyLabel } from "../lib/hotkeys";
 import { applyQuery, type SortKey } from "../lib/filter";
 import { keepListening } from "../lib/listeners";
 import { trackLoudness, waitNoticeDue } from "../lib/loudness";
-import type { Clip } from "../types";
+import { monthSections } from "../lib/sections";
+import { deleteResult, keepShown, NO_SELECTION, selectAll, selectRange, toggle, type Selection } from "../lib/selection";
+import type { Clip, ClipDeleteOutcome } from "../types";
 
 interface Props {
   /** The game selected in the rail; null = all clips. */
@@ -44,6 +49,10 @@ const SORTS: { label: string; sort: SortKey; ascending: boolean }[] = [
   { label: "Shortest", sort: "duration", ascending: true },
 ];
 
+/** Whether keys belong to the focused element (Ctrl+A selects its text, Escape is its own). */
+const isTypingTarget = (target: EventTarget | null) =>
+  target instanceof Element && target.closest("input, textarea, select, [contenteditable=''], [contenteditable='true']") !== null;
+
 const upsert = (clips: Clip[], clip: Clip) =>
   clips.some((c) => c.id === clip.id) ? clips.map((c) => (c.id === clip.id ? clip : c)) : [clip, ...clips];
 
@@ -59,7 +68,12 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
   // Text typed in the tag filter, applied live before it becomes a tag.
   const [tagText, setTagText] = useState("");
   const [sortIndex, setSortIndex] = useState(0);
+  const [favouritesOnly, setFavouritesOnly] = useState(false);
+  const [selection, setSelection] = useState<Selection>(NO_SELECTION);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [playingId, setPlayingId] = useState<number | null>(null);
+  // The Player was reached with its previous / next arrow (or key).
+  const [arrivedBy, setArrivedBy] = useState<"previous" | "next" | undefined>(undefined);
   // The playing clip is open in the Editor (in place of the Player; Back returns to it).
   const [editing, setEditing] = useState(false);
   // Shown in the Player after the Editor closed with its changes kept as a draft.
@@ -131,10 +145,54 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
 
   const { sort, ascending } = SORTS[sortIndex];
   const shown = useMemo(
-    () => (clips ? applyQuery(clips, { gameId, tags: filterTags, tagText, text, sort, ascending }) : []),
-    [clips, gameId, filterTags, tagText, text, sort, ascending],
+    () =>
+      clips ? applyQuery(clips, { gameId, tags: filterTags, tagText, text, sort, ascending, favourites: favouritesOnly }) : [],
+    [clips, gameId, filterTags, tagText, text, sort, ascending, favouritesOnly],
   );
+  const shownIds = useMemo(() => shown.map((c) => c.id), [shown]);
+  const sections = useMemo(() => (sort === "date" ? monthSections(shown) : null), [shown, sort]);
   const playing = clips?.find((c) => c.id === playingId) ?? null;
+
+  // Only clips the grid shows stay selected (see `lib/selection`).
+  useEffect(() => setSelection((sel) => keepShown(sel, shownIds)), [shownIds]);
+  const selected = selection.ids;
+  const selecting = selected.size > 0;
+  const shownIdsRef = useRef(shownIds);
+  shownIdsRef.current = shownIds;
+  const onSelect = useCallback((id: number, how: "toggle" | "range") => {
+    setSelection((sel) => (how === "range" ? selectRange(sel, id, shownIdsRef.current) : toggle(sel, id)));
+  }, []);
+  const clearSelection = useCallback(() => setSelection(NO_SELECTION), []);
+
+  // Ctrl+A selects everything shown, Escape clears: not while typing in a field, nor while the
+  // Player, the Editor, a menu or a dialog has the keys.
+  const keysFree = playingId === null && !confirmingDelete;
+  useEffect(() => {
+    if (!keysFree) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || isTypingTarget(e.target)) return;
+      if (document.querySelector("[role=menu], [role=dialog], [role=alertdialog]")) return;
+      if (e.key === "a" && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
+        e.preventDefault();
+        setSelection(selectAll(shownIdsRef.current));
+      } else if (e.key === "Escape" && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
+        setSelection((sel) => (sel.ids.size > 0 ? NO_SELECTION : sel));
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [keysFree]);
+
+  // The Player's previous / next: the neighbours in the shown order. When the open clip is no
+  // longer shown (deleted, filtered out, un-starred under the favourites filter) they are taken
+  // from the place it had: the clip before it, and the one that took its place.
+  const lastPlace = useRef(-1);
+  const place = playingId === null ? -1 : shownIds.indexOf(playingId);
+  if (place >= 0) lastPlace.current = place;
+  else if (playingId === null) lastPlace.current = -1;
+  const formerPlace = Math.min(lastPlace.current, shownIds.length);
+  const previousId = place >= 0 ? shownIds[place - 1] : formerPlace > 0 ? shownIds[formerPlace - 1] : undefined;
+  const nextId = place >= 0 ? shownIds[place + 1] : formerPlace >= 0 ? shownIds[formerPlace] : undefined;
 
   // Clip loudness normalisation: which clips are queued (cards and the Player show it), and a
   // failure or a wait (with its reason) the user asked for from a card's menu as a toast (the
@@ -190,14 +248,64 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
   );
   const closePlayer = useCallback(() => {
     setPlayingId(null);
+    setArrivedBy(undefined);
     setEditing(false);
     setDraftNotice(null);
   }, []);
+  const openClip = useCallback((id: number) => {
+    setPlayingId(id);
+    setArrivedBy(undefined);
+  }, []);
+  // Another clip in the Player: the Player is keyed on the clip, so this closes the one and
+  // opens the other (its file let go, the backend told which clip is open, trim state reset).
+  const goTo = (id: number | undefined, by: "previous" | "next") =>
+    id === undefined
+      ? undefined
+      : () => {
+          setPlayingId(id);
+          setArrivedBy(by);
+          setDraftNotice(null);
+        };
+
+  const deleting = useMemo(() => shown.filter((c) => selected.has(c.id)), [shown, selected]);
+  const onBatchDeleted = useCallback(
+    (outcomes: ClipDeleteOutcome[]) => {
+      setConfirmingDelete(false);
+      const gone = new Set(outcomes.filter((o) => o.deleted).map((o) => o.clipId));
+      // What was not deleted stays selected, to try again.
+      setSelection((sel) => ({ ids: new Set([...sel.ids].filter((id) => !gone.has(id))), anchor: null }));
+      if (gone.size > 0) {
+        setClips((cs) => cs && cs.filter((c) => !gone.has(c.id)));
+        loadTags();
+        onMutatedRef.current?.();
+      }
+      showToast(deleteResult(outcomes));
+    },
+    [loadTags, showToast],
+  );
   const openEditor = useCallback((id: number) => {
     setPlayingId(id);
+    setArrivedBy(undefined);
     setEditing(true);
     setDraftNotice(null);
   }, []);
+
+  function renderCard(clip: Clip) {
+    return (
+      <ClipCard
+        key={clip.id}
+        clip={clip}
+        allTags={allTags}
+        onOpen={() => openClip(clip.id)}
+        onEdit={() => openEditor(clip.id)}
+        onChanged={onChanged}
+        onDeleted={onDeleted}
+        selected={selected.has(clip.id)}
+        selecting={selecting}
+        onSelect={(how) => onSelect(clip.id, how)}
+      />
+    );
+  }
 
   const gameName = gameId === null ? null : (clips?.find((c) => c.gameId === gameId)?.gameName ?? null);
   const count = shown.length;
@@ -250,8 +358,37 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
               </option>
             ))}
           </select>
+          <button
+            type="button"
+            className={favouritesOnly ? "ow-button ow-favourites-filter is-on" : "ow-button ow-favourites-filter"}
+            aria-pressed={favouritesOnly}
+            data-tip={favouritesOnly ? "Show all clips" : "Show only favourites"}
+            onClick={() => setFavouritesOnly((on) => !on)}
+          >
+            <StarIcon size={16} filled={favouritesOnly} />
+            Favourites
+          </button>
         </div>
       </div>
+
+      {selecting && (
+        <div className="ow-selection-bar" role="toolbar" aria-label="Selection">
+          <span className="ow-selection-count" aria-live="polite">
+            {selected.size} selected
+          </span>
+          <button type="button" className="ow-button ow-button-danger" onClick={() => setConfirmingDelete(true)}>
+            <TrashIcon size={16} />
+            Delete
+          </button>
+          <button type="button" className="ow-button" onClick={() => setSelection(selectAll(shownIds))}>
+            Select all
+          </button>
+          <button type="button" className="ow-button ow-button-quiet" onClick={clearSelection}>
+            <CloseIcon size={16} />
+            Clear
+          </button>
+        </div>
+      )}
 
       {loadError && (
         <p className="ow-error" role="alert">
@@ -271,24 +408,35 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
       ) : shown.length === 0 ? (
         <div className="ow-empty">
           <span className="ow-empty-icon" aria-hidden="true">
-            <SearchIcon size={24} />
+            {favouritesOnly ? <StarIcon size={24} /> : <SearchIcon size={24} />}
           </span>
-          <p>No clips match.</p>
+          <p>{favouritesOnly ? "No favourites match. The star on a clip makes it one." : "No clips match."}</p>
         </div>
+      ) : sections ? (
+        // One grid per month; the cards are in the same order (Tab goes through them as before).
+        sections.map((section) => (
+          <section key={section.key} className="ow-month" aria-labelledby={`ow-month-${section.key}`}>
+            <h3 className="ow-month-title" id={`ow-month-${section.key}`}>
+              {section.label}
+              <span className="ow-month-count">
+                {" · "}
+                {section.clips.length} {section.clips.length === 1 ? "clip" : "clips"}
+              </span>
+            </h3>
+            <div className="ow-grid">{section.clips.map(renderCard)}</div>
+          </section>
+        ))
       ) : (
-        <div className="ow-grid">
-          {shown.map((clip) => (
-            <ClipCard
-              key={clip.id}
-              clip={clip}
-              allTags={allTags}
-              onOpen={() => setPlayingId(clip.id)}
-              onEdit={() => openEditor(clip.id)}
-              onChanged={onChanged}
-              onDeleted={onDeleted}
-            />
-          ))}
-        </div>
+        <div className="ow-grid">{shown.map(renderCard)}</div>
+      )}
+
+      {confirmingDelete && deleting.length > 0 && (
+        <DeleteClipsDialog
+          ids={deleting.map((c) => c.id)}
+          favourites={deleting.filter((c) => c.favourite).length}
+          onCancel={() => setConfirmingDelete(false)}
+          onDone={onBatchDeleted}
+        />
       )}
 
       {playing && editing && (
@@ -333,6 +481,9 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
         <Player
           key={playing.id}
           clip={playing}
+          onPrevious={goTo(previousId, "previous")}
+          onNext={goTo(nextId, "next")}
+          arrivedBy={arrivedBy}
           onClose={closePlayer}
           onChanged={onChanged}
           onEdit={() => openEditor(playing.id)}
