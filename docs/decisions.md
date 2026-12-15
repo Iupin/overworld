@@ -3388,3 +3388,20 @@ win.
   so a time-zone change after start-up cannot label a section with the neighbouring month.
 - **Skipped: M12.** Neither README nor checklist G5 claims "its old place" for a game hidden
   during the first reorder; `order.rs` documents the exception. Nothing to change.
+
+### Re-review fixes (2026-12-15, review-qol N2, N4; N5 left)
+
+- **No older game order in between (N2).** While the rail's own order writes are queued, its
+  reloads on game-order-changed, library-changed and clip-saved are ignored (an earlier write's
+  event would show the order before the later move); the stored order is read back when the last
+  write is stored or fails. A failed earlier write shows its toast but puts nothing back while a
+  later one is on its way. With nothing queued, an order changed elsewhere reloads as before.
+- **The dialog holds the focus while busy (N4).** `ConfirmDialog` focuses its own box while
+  `busy` (its buttons are disabled, and a disabled focused button drops the focus to the page),
+  and gives it back to the `data-autofocus` choice when busy ends, so after a refused or failed
+  batch Escape and the Tab trap work without a click.
+- **Left: N5.** A clip that moved to another game before a game's "Delete all clips" reached it
+  is still reported as `NotFound` ("already gone"). A truthful reason needs a new
+  `DeleteSkipReason` variant in `types.rs` and `types.ts`, the frozen shared interface, so it
+  is reported to the lead instead of changed here. It is rare (a game id changes only through a
+  rescan or an import repoint).

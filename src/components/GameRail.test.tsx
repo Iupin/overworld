@@ -346,6 +346,67 @@ describe("GameRail", () => {
     await act(async () => finish[1]());
   });
 
+  it("shows no older order when an earlier move's order-changed event comes while a later move is queued", async () => {
+    renderRail();
+    const finish: (() => void)[] = [];
+    vi.mocked(setGameOrder).mockImplementation(
+      (ids) =>
+        new Promise<void>((resolve) => {
+          finish.push(() => {
+            vi.mocked(listGames).mockResolvedValue(ids.map((id) => three.find((g) => g.gameId === id)!));
+            resolve();
+          });
+        }),
+    );
+    const ember = await screen.findByRole("button", { name: /^Ember Run/ });
+    await vi.waitFor(() => expect(onGameOrderChanged).toHaveBeenCalled());
+    fireEvent.keyDown(ember, { key: "ArrowDown", altKey: true });
+    fireEvent.keyDown(tile(/^Ember Run/), { key: "ArrowDown", altKey: true });
+    await act(async () => finish[0]());
+    // The first order is stored and announced; the second is still on its way.
+    act(() => gameOrderChanged());
+    await act(() => new Promise((r) => setTimeout(r, 0)));
+    expect(shownOrder()).toEqual(["desktop", "medal:edits", "test:ember"]);
+    // The same for the library's own reloads in between.
+    act(() => libraryChanged());
+    await act(() => new Promise((r) => setTimeout(r, 0)));
+    expect(shownOrder()).toEqual(["desktop", "medal:edits", "test:ember"]);
+    // When the queue drains, the stored order is read back.
+    const reads = vi.mocked(listGames).mock.calls.length;
+    await act(async () => finish[1]());
+    await vi.waitFor(() => expect(vi.mocked(listGames).mock.calls.length).toBeGreaterThan(reads));
+    expect(shownOrder()).toEqual(["desktop", "medal:edits", "test:ember"]);
+    // With nothing on its way, an order change from elsewhere reloads again.
+    vi.mocked(listGames).mockResolvedValue([three[2], three[0], three[1]]);
+    act(() => gameOrderChanged());
+    await vi.waitFor(() => expect(shownOrder()).toEqual(["medal:edits", "test:ember", "desktop"]));
+  });
+
+  it("does not put an older order back when an earlier move fails while a later one is queued", async () => {
+    renderRail();
+    const settle: ((ok: boolean) => void)[] = [];
+    vi.mocked(setGameOrder).mockImplementation(
+      (ids) =>
+        new Promise<void>((resolve, reject) => {
+          settle.push((ok) => {
+            if (!ok) return reject({ kind: "db", message: "database is locked" });
+            vi.mocked(listGames).mockResolvedValue(ids.map((id) => three.find((g) => g.gameId === id)!));
+            resolve();
+          });
+        }),
+    );
+    const ember = await screen.findByRole("button", { name: /^Ember Run/ });
+    fireEvent.keyDown(ember, { key: "ArrowDown", altKey: true });
+    fireEvent.keyDown(tile(/^Ember Run/), { key: "ArrowDown", altKey: true });
+    await act(async () => settle[0](false));
+    expect(await screen.findByText("Could not change the order")).toBeInTheDocument();
+    await act(() => new Promise((r) => setTimeout(r, 0)));
+    expect(shownOrder()).toEqual(["desktop", "medal:edits", "test:ember"]);
+    await vi.waitFor(() => expect(settle).toHaveLength(2));
+    await act(async () => settle[1](true));
+    await vi.waitFor(() => expect(shownOrder()).toEqual(["desktop", "medal:edits", "test:ember"]));
+  });
+
   it("scrolls the sidebar while a drag is held near its bottom edge", async () => {
     const boxes = layout();
     const frames: FrameRequestCallback[] = [];
@@ -422,6 +483,21 @@ describe("GameRail", () => {
     expect(await screen.findByText("Deleted 1 of 2 clips")).toBeInTheDocument();
     expect(screen.getByText("Not deleted: 1 clip open in the player or the Editor.")).toBeInTheDocument();
     expect(await screen.findByRole("button", { name: "Ember Run 2" })).toBeInTheDocument();
+  });
+
+  it("keeps the focus in the delete-all dialog while deleting, and after a refused batch Escape still closes it", async () => {
+    vi.mocked(listClips).mockResolvedValue([clipOf(1, "test:ember")]);
+    let refuse: (e: unknown) => void = () => {};
+    vi.mocked(deleteGameClips).mockImplementation(() => new Promise((_, reject) => (refuse = reject)));
+    renderRail();
+    const dialog = await openDeleteAll(/^Ember Run/);
+    fireEvent.click(await within(dialog).findByRole("button", { name: "Delete 1 clip" }));
+    expect(dialog).toHaveFocus();
+    await act(async () => refuse({ kind: "invalidInput", message: "the clips folder is already being moved" }));
+    expect(within(dialog).getByRole("alert")).toHaveTextContent("already being moved");
+    expect(within(dialog).getByRole("button", { name: "Cancel" })).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
   });
 
   it("reports a clip the backend kept as a favourite (starred after the dialog opened)", async () => {

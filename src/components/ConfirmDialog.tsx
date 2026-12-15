@@ -1,7 +1,7 @@
 // A modal confirmation (the batch deletes' "Delete 12 clips?", a game's "Delete all clips"):
 // on the body over a scrim, an alertdialog named by its title and described by its body. Focus
 // moves in (to the element marked `data-autofocus`, else the dialog) and stays in (Tab cycles),
-// Escape closes unless busy, and focus returns where it was when it closes. Nothing typed in it
+// Escape closes unless busy (the dialog itself holds the focus then), and focus returns where it was when it closes. Nothing typed in it
 // reaches the page's own keys (the Library's Escape and Ctrl+A).
 
 import { useEffect, useId, useRef, type KeyboardEvent, type ReactNode } from "react";
@@ -42,9 +42,13 @@ export default function ConfirmDialog({ title, className, busy = false, loading 
     };
   }, []);
 
+  // While busy the buttons are disabled, and a disabled button loses the focus (to the page):
+  // the dialog itself holds it, so Escape and Tab still reach it. When busy ends (a refused or
+  // failed action), the safe choice has it again.
   useEffect(() => {
-    (box.current?.querySelector<HTMLElement>("[data-autofocus]") ?? box.current)?.focus();
-  }, [focusKey]);
+    if (busy) box.current?.focus();
+    else (box.current?.querySelector<HTMLElement>("[data-autofocus]") ?? box.current)?.focus();
+  }, [focusKey, busy]);
 
   function onKeyDown(e: KeyboardEvent<HTMLDivElement>) {
     e.stopPropagation();

@@ -69,6 +69,44 @@ describe("ConfirmDialog", () => {
     }
   });
 
+  it("keeps the focus inside while busy (its buttons disabled) and gives it to the safe choice after", () => {
+    const view = (busy: boolean) => (
+      <>
+        <button type="button">Outside</button>
+        <ConfirmDialog
+          title="Delete 2 clips?"
+          busy={busy}
+          onEscape={onEscape}
+          actions={
+            <>
+              <button type="button" data-autofocus disabled={busy}>
+                Cancel
+              </button>
+              <button type="button" disabled={busy}>
+                Delete 2 clips
+              </button>
+            </>
+          }
+        >
+          <p>The clips go to the Recycle Bin.</p>
+        </ConfirmDialog>
+      </>
+    );
+    const onEscape = vi.fn();
+    const { rerender } = render(view(false));
+    screen.getByRole("button", { name: "Delete 2 clips" }).focus();
+    rerender(view(true));
+    const dialog = screen.getByRole("alertdialog");
+    expect(dialog).toHaveFocus();
+    // Tab stays inside even with nothing to tab to.
+    fireEvent.keyDown(document.activeElement!, { key: "Tab" });
+    expect(dialog).toHaveFocus();
+    rerender(view(false));
+    expect(screen.getByRole("button", { name: "Cancel" })).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(onEscape).toHaveBeenCalledTimes(1);
+  });
+
   it("gives the focus back when it closes", () => {
     const { rerender } = render(<button type="button">Opener</button>);
     screen.getByRole("button", { name: "Opener" }).focus();

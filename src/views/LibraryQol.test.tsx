@@ -352,6 +352,24 @@ describe("multi-select", () => {
     expect(await within(screen.getByRole("alertdialog")).findByRole("alert")).toHaveTextContent("already being moved");
     expect(cardNames()).toHaveLength(4);
   });
+
+  it("keeps the focus in the dialog while deleting, and after a refused batch Escape still closes it", async () => {
+    let refuse: (e: unknown) => void = () => {};
+    vi.mocked(deleteClips).mockImplementation(() => new Promise((_, reject) => (refuse = reject)));
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.click(within(card("Alpha")).getByRole("checkbox", { name: "Select Alpha" }));
+    await user.click(within(bar()!).getByRole("button", { name: "Delete" }));
+    await user.click(screen.getByRole("button", { name: "Delete 1 clip" }));
+    const dialog = screen.getByRole("alertdialog", { name: "Delete 1 clip?" });
+    expect(dialog).toHaveFocus();
+    await act(async () => refuse({ kind: "invalidInput", message: "the app is still starting; try again in a moment" }));
+    expect(within(dialog).getByRole("alert")).toHaveTextContent("still starting");
+    expect(within(dialog).getByRole("button", { name: "Cancel" })).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(deleteClips).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("the Player's previous / next", () => {

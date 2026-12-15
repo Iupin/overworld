@@ -80,7 +80,16 @@ export default function GameRail({ selected, onSelect, reloadKey }: Props) {
   }, [reload, reloadKey]);
 
   useEffect(() => {
-    const stopListening = keepListening([onClipSaved(reload), onLibraryChanged(reload), onGameOrderChanged(reload)]);
+    // While own orders are on their way, a list read now could have an older order (an earlier
+    // one's game-order-changed); the list is read back once the last one is stored.
+    const reloadUnlessStoring = () => {
+      if (settled.current === lastWrite.current) reload();
+    };
+    const stopListening = keepListening([
+      onClipSaved(reloadUnlessStoring),
+      onLibraryChanged(reloadUnlessStoring),
+      onGameOrderChanged(reloadUnlessStoring),
+    ]);
     return () => {
       loadSeq.current++;
       stopListening();
@@ -99,8 +108,8 @@ export default function GameRail({ selected, onSelect, reloadKey }: Props) {
   }, [games]);
 
   /** Shows `next` (game ids, top to bottom) at once and stores it, after any order still on
-   *  its way; the stored order is read back once the last one is stored. A failure puts back
-   *  the stored order and says so. */
+   *  its way; the stored order is read back once the last one is stored (or failed). A failure
+   *  says so; the stored order comes back then, not while a later one is still on its way. */
   const reorder = useCallback(
     (next: string[], movedId: string) => {
       const current = gamesRef.current;
@@ -115,7 +124,7 @@ export default function GameRail({ selected, onSelect, reloadKey }: Props) {
         setGameOrder(next).then(
           () => write === lastWrite.current && reload(),
           (e) => {
-            reload();
+            if (write === lastWrite.current) reload();
             showToast({ title: "Could not change the order", body: errorMessage(e), tone: "error" });
           },
         );
