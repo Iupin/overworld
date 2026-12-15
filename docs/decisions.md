@@ -3359,3 +3359,32 @@ win.
 - **Tests (M8).** The level thread's arithmetic (`volumes::next_levels`, failure handling, the
   gain link), the surround request rule and the ring's marks are now pinned by ordinary tests;
   the Windows calls themselves are covered only by the ignored real-device tests.
+
+## Library QoL review fixes (2026-12-15, review-qol I1–I5, M1–M14)
+
+- **Delete all keeps favourites in the backend (I2).** A game's "Delete all clips" calls
+  `delete_game_clips(game_id, ids)`: the backend deletes only clips still of that game and
+  skips every favourite as it finds it (`DeleteSkipReason::Favourite`, shown as "kept"), so a
+  star set after the dialog counted is respected. The lead preferred the backend computing the
+  game's clips itself; the counted ids are still sent, but only as an upper bound, because the
+  reviewed behaviour "a clip saved while the dialog is open is not deleted" depends on them.
+  They can only narrow what is deleted, never decide a favourite.
+- **The batch rules are one testable function (I2, M10, M14).** `batch_delete::delete_batch`
+  takes the clips' users (loudness queue, Editor) through a trait, the scan/move gate and the
+  delete as closures; the app passes the real ones, the tests a stand-in remover (never the
+  Recycle Bin). While the app is starting (no loudness queue yet) a batch is refused whole: the
+  clip open in the player cannot be known then.
+- **One summary, one dialog, one toast (I4, I5, M4).** `lib/deleteResult.deleteSummary` is the
+  only wording ("Deleted 3 clips" / "Deleted 1 clip"; "Deleted 2 of 3 clips" when something was
+  skipped; reasons always favourite, open, normalising, exporting, not removed, already gone).
+  `ConfirmDialog` holds the focus trap for both delete dialogs (WhatsNew, the FFmpeg and Medal
+  dialogs keep their own: out of this round's scope). `ToastHost`/`showToast`: the Library and
+  the game rail each mount a host, only the first mounted shows the toast, a new one replaces it.
+- **The star's name (M5).** "Add <clip> to favourites" / "Remove <clip> from favourites"; since
+  the name now says the state, the button no longer also carries `aria-pressed`.
+- **A selection checkbox is not a text field.** Escape and Ctrl+A act on the selection while the
+  focus is on a card's box (found while testing the "N selected" announcement).
+- **Month labels (M14, second point).** The label is made from the month's key (its middle day),
+  so a time-zone change after start-up cannot label a section with the neighbouring month.
+- **Skipped: M12.** Neither README nor checklist G5 claims "its old place" for a game hidden
+  during the first reorder; `order.rs` documents the exception. Nothing to change.

@@ -135,16 +135,15 @@
   pointer-events: none;
   animation: ow-fade-in var(--ow-dur) linear;
 }
-/* Over the video, shown while the pointer moves there or they have focus: the favourite star
-   (top right) and the previous / next arrows (middle of the left and right edges). */
-.ow-player-star {
+/* Over the video: the favourite star (top right), always shown (the thumbnail's shows only on
+   hover), and the previous / next arrows (middle of the left and right edges), shown while the
+   pointer moves there or they have focus. */
+.ow-video-frame .ow-player-star {
   top: var(--ow-space-3);
   right: var(--ow-space-3);
-}
-.ow-video-frame.is-pointer-active .ow-player-star {
   opacity: 1;
 }
-.ow-video-frame.is-pointer-active .ow-player-star.is-on {
+.ow-video-frame .ow-player-star.is-on {
   background: rgb(0 0 0 / 0.5);
   border-color: rgb(255 255 255 / 0.22);
   transform: none;

@@ -92,7 +92,7 @@ describe("game order", () => {
   });
 });
 
-import { deleteClips, setClipFavourite } from "./api";
+import { deleteClips, deleteGameClips, setClipFavourite } from "./api";
 
 describe("batch delete and favourites", () => {
   beforeEach(() => {
@@ -104,6 +104,12 @@ describe("batch delete and favourites", () => {
     invoke.mockResolvedValueOnce(outcomes);
     await expect(deleteClips([1, 2])).resolves.toBe(outcomes);
     expect(invoke).toHaveBeenCalledWith("delete_clips", { ids: [1, 2] });
+  });
+
+  it("deletes a game's counted clips, the backend keeping its favourites", async () => {
+    invoke.mockResolvedValueOnce([]);
+    await deleteGameClips("steam:1", [3, 4]);
+    expect(invoke).toHaveBeenCalledWith("delete_game_clips", { gameId: "steam:1", ids: [3, 4] });
   });
 
   it("sets a clip's favourite", async () => {

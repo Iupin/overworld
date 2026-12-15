@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { Clip, ClipDeleteOutcome } from "../types";
-import { deleteAllPlan, deleteAllPrompt, deleteAllResult } from "./deleteAll";
+import type { Clip } from "../types";
+import { deleteAllPlan, deleteAllPrompt } from "./deleteAll";
 
 const clip = (id: number, gameId: string, favourite = false): Clip =>
   ({ id, gameId, gameName: gameId, favourite }) as Clip;
@@ -47,50 +47,6 @@ describe("deleteAllPrompt", () => {
       title: "Nothing to delete",
       body: "Ember Run has no clips.",
       confirm: null,
-    });
-  });
-});
-
-describe("deleteAllResult", () => {
-  const done = (clipId: number) => ({ clipId, deleted: true, reason: null, detail: null });
-  const skipped = (clipId: number, reason: ClipDeleteOutcome["reason"], detail: string | null = null) => ({
-    clipId,
-    deleted: false,
-    reason,
-    detail,
-  });
-
-  it("says how many of how many were deleted", () => {
-    expect(deleteAllResult([done(1), done(2)])).toEqual({ title: "Deleted 2 of 2 clips" });
-    expect(deleteAllResult([done(1)])).toEqual({ title: "Deleted 1 of 1 clip" });
-  });
-
-  it("groups the reasons of the clips skipped", () => {
-    expect(
-      deleteAllResult([
-        done(1),
-        skipped(2, "open"),
-        skipped(3, "notRemoved", "in use"),
-        skipped(4, "open"),
-        skipped(5, "notRemoved", "access denied"),
-        skipped(6, "normalising"),
-        skipped(7, "exporting"),
-        skipped(8, "notFound"),
-      ]),
-    ).toEqual({
-      title: "Deleted 1 of 8 clips",
-      body:
-        "Not deleted: 2 open in the player or the Editor; 2 could not go to the Recycle Bin (in use); " +
-        "1 being normalised; 1 being exported; 1 already gone.",
-      tone: "info",
-    });
-  });
-
-  it("is an error when nothing was deleted", () => {
-    expect(deleteAllResult([skipped(1, "open")])).toEqual({
-      title: "Deleted 0 of 1 clip",
-      body: "Not deleted: 1 open in the player or the Editor.",
-      tone: "error",
     });
   });
 });

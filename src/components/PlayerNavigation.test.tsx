@@ -4,6 +4,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { useState } from "react";
 import type { Clip } from "../types";
 
@@ -213,6 +215,27 @@ describe("Player previous / next", () => {
     expect(await screen.findByText(`Next clip: ${clip.name}`)).toBeInTheDocument();
   });
 
+  it("shows the arrows at once when it arrived by one (the pointer is still over the video)", () => {
+    vi.useFakeTimers();
+    try {
+      render(<Harness onPrevious={() => {}} onNext={() => {}} arrivedBy="next" />);
+      const frame = screen.getByTestId("video-frame");
+      expect(frame).toHaveClass("is-pointer-active");
+      // They go when the pointer rests, as after any movement.
+      act(() => {
+        vi.advanceTimersByTime(2600);
+      });
+      expect(frame).not.toHaveClass("is-pointer-active");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("starts without them when opened from the grid", () => {
+    render(<Harness onPrevious={() => {}} onNext={() => {}} />);
+    expect(screen.getByTestId("video-frame")).not.toHaveClass("is-pointer-active");
+  });
+
   it("focuses the player itself when it arrived at the last clip", () => {
     render(<Harness onPrevious={() => {}} arrivedBy="next" />);
     expect(screen.getByRole("dialog")).toHaveFocus();
@@ -228,12 +251,13 @@ describe("Player favourite star", () => {
     vi.mocked(setClipFavourite).mockResolvedValue({ ...clip, favourite: true });
     const user = userEvent.setup();
     render(<Harness />);
-    const star = within(screen.getByTestId("video-frame")).getByRole("button", { name: "Favourite" });
-    expect(star).toHaveAttribute("aria-pressed", "false");
+    const star = within(screen.getByTestId("video-frame")).getByRole("button", { name: `Add ${clip.name} to favourites` });
     expect(star).toHaveAttribute("data-tip", "Add to favourites");
     await user.click(star);
     expect(setClipFavourite).toHaveBeenCalledWith(7, true);
-    expect(await within(screen.getByTestId("video-frame")).findByRole("button", { name: "Favourite", pressed: true })).toHaveClass("is-on");
+    expect(
+      await within(screen.getByTestId("video-frame")).findByRole("button", { name: `Remove ${clip.name} from favourites` }),
+    ).toHaveClass("is-on");
   });
 
   it("says when it could not be changed", async () => {
@@ -242,7 +266,14 @@ describe("Player favourite star", () => {
     });
     const user = userEvent.setup();
     render(<Harness />);
-    await user.click(within(screen.getByTestId("video-frame")).getByRole("button", { name: "Favourite" }));
+    await user.click(within(screen.getByTestId("video-frame")).getByRole("button", { name: /to favourites$/ }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Could not change the favourite: database is locked");
+  });
+
+  it("is always shown over the video, not only while the pointer moves (the thumbnail's is hover-only)", () => {
+    const css = readFileSync(join(process.cwd(), "src/styles/player.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    const rule = /\.ow-video-frame \.ow-player-star\s*\{([^}]*)\}/.exec(css);
+    expect(rule?.[1]).toMatch(/opacity:\s*1;/);
+    expect(css).not.toMatch(/is-pointer-active[^{,]*\.ow-player-star/);
   });
 });

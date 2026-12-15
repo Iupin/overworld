@@ -186,7 +186,7 @@ export interface Clip {
 }
 
 /** Why a clip of a batch delete was not deleted. */
-export type DeleteSkipReason = "notFound" | "open" | "exporting" | "normalising" | "notRemoved";
+export type DeleteSkipReason = "notFound" | "favourite" | "open" | "exporting" | "normalising" | "notRemoved";
 
 /** What a batch delete (`deleteClips`) did with one clip. */
 export interface ClipDeleteOutcome {

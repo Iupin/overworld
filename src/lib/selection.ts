@@ -1,12 +1,10 @@
 // The library's multi-select: which clips are selected and the anchor of a Shift range, and
-// what the batch delete's confirmation and result say. Pure.
+// what the batch delete's confirmation says (its result: `deleteResult`). Pure.
 //
 // The rule: only clips the grid shows can be selected. When the filter, the game or the sort's
 // favourites switch hides a selected clip, it leaves the selection (a later filter change does
 // not bring it back), and a clip that leaves the library (deleted elsewhere, a rescan) too. So
 // Delete only ever deletes clips the user can see.
-
-import type { ClipDeleteOutcome, DeleteSkipReason } from "../types";
 
 export interface Selection {
   ids: ReadonlySet<number>;
@@ -47,8 +45,6 @@ export function keepShown(sel: Selection, shown: readonly number[]): Selection {
   return { ids: new Set([...sel.ids].filter((id) => visible.has(id))), anchor: anchorGone ? null : sel.anchor };
 }
 
-const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
-
 /** The delete confirmation: its title and, if favourites are among them, the warning. */
 export function deletePrompt(selected: number, favourites: number): { title: string; warning: string | null } {
   return {
@@ -62,34 +58,4 @@ export function deletePrompt(selected: number, favourites: number): { title: str
             ? `All ${selected} are favourites.`
             : `${favourites} of these ${favourites === 1 ? "is a favourite" : "are favourites"}.`,
   };
-}
-
-/** Why clips were skipped, in the order the result lists them. */
-const REASONS: [DeleteSkipReason, string][] = [
-  ["open", "open in the player or the Editor"],
-  ["normalising", "being normalised"],
-  ["exporting", "being exported"],
-  ["notRemoved", "could not go to the Recycle Bin"],
-  ["notFound", "already gone"],
-];
-
-/** The result toast: "Deleted N of M clips", and the skipped clips grouped by reason (the
- *  first error of a group in brackets). */
-export function deleteResult(outcomes: readonly ClipDeleteOutcome[]): {
-  title: string;
-  body?: string;
-  tone?: "info" | "error";
-} {
-  const deleted = outcomes.filter((o) => o.deleted).length;
-  const title =
-    outcomes.length === 1 && deleted === 1 ? "Deleted 1 clip" : `Deleted ${deleted} of ${count(outcomes.length, "clip", "clips")}`;
-  const skipped = outcomes.filter((o) => !o.deleted);
-  if (skipped.length === 0) return { title };
-  const groups = REASONS.flatMap(([reason, text]) => {
-    const these = skipped.filter((o) => (o.reason ?? "notRemoved") === reason);
-    if (these.length === 0) return [];
-    const detail = these.find((o) => o.detail)?.detail;
-    return [`${count(these.length, "clip", "clips")} ${text}${detail ? ` (${detail})` : ""}`];
-  });
-  return { title, body: `Not deleted: ${groups.join("; ")}.`, tone: deleted === 0 ? "error" : "info" };
 }

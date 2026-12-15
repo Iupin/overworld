@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ClipDeleteOutcome } from "../types";
-import { deletePrompt, deleteResult, keepShown, NO_SELECTION, selectAll, selectRange, toggle, type Selection } from "./selection";
+import { deletePrompt, keepShown, NO_SELECTION, selectAll, selectRange, toggle, type Selection } from "./selection";
 
 const ids = (sel: Selection) => [...sel.ids].sort((a, b) => a - b);
 
@@ -61,44 +60,5 @@ describe("deletePrompt", () => {
     expect(deletePrompt(12, 1).warning).toBe("1 of these is a favourite.");
     expect(deletePrompt(4, 4).warning).toBe("All 4 are favourites.");
     expect(deletePrompt(1, 1).warning).toBe("This clip is a favourite.");
-  });
-});
-
-describe("deleteResult", () => {
-  const done = (clipId: number): ClipDeleteOutcome => ({ clipId, deleted: true, reason: null, detail: null });
-  const skipped = (clipId: number, reason: ClipDeleteOutcome["reason"], detail: string | null = null): ClipDeleteOutcome => ({
-    clipId,
-    deleted: false,
-    reason,
-    detail,
-  });
-
-  it("says how many were deleted", () => {
-    expect(deleteResult([done(1), done(2)])).toEqual({ title: "Deleted 2 of 2 clips" });
-    expect(deleteResult([done(1)])).toEqual({ title: "Deleted 1 clip" });
-  });
-
-  it("groups the skipped clips by reason, with the first error", () => {
-    const result = deleteResult([
-      done(1),
-      skipped(2, "notRemoved", "the file is used by another program"),
-      skipped(3, "open"),
-      skipped(4, "notRemoved", "access denied"),
-      done(5),
-    ]);
-    expect(result.title).toBe("Deleted 2 of 5 clips");
-    expect(result.body).toBe(
-      "Not deleted: 1 clip open in the player or the Editor; 2 clips could not go to the Recycle Bin (the file is used by another program).",
-    );
-    expect(result.tone).toBe("info");
-  });
-
-  it("is an error when nothing was deleted", () => {
-    const result = deleteResult([skipped(1, "exporting"), skipped(2, "normalising")]);
-    expect(result).toEqual({
-      title: "Deleted 0 of 2 clips",
-      body: "Not deleted: 1 clip being normalised; 1 clip being exported.",
-      tone: "error",
-    });
   });
 });

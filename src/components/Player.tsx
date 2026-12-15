@@ -189,10 +189,15 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
   const stayRef = useRef<HTMLButtonElement>(null);
   const previousRef = useRef<HTMLButtonElement>(null);
   const nextRef = useRef<HTMLButtonElement>(null);
-  // The pointer moved over the video lately: the arrows and the star show.
-  const [pointerActive, setPointerActive] = useState(false);
+  // The pointer moved over the video lately: the arrows show. A Player reached with an arrow
+  // starts with them shown (the pointer that clicked it is still there), until it rests.
+  const [pointerActive, setPointerActive] = useState(arrivedBy !== undefined);
   const pointerTimer = useRef(0);
-  useEffect(() => () => window.clearTimeout(pointerTimer.current), []);
+  useEffect(() => {
+    if (arrivedBy) pointerTimer.current = window.setTimeout(() => setPointerActive(false), POINTER_IDLE_MS);
+    return () => window.clearTimeout(pointerTimer.current);
+    // Once, for the clip it arrived at (the Player is keyed on it).
+  }, []);
   // Whether this Player is still open, and the clip it shows (read by late callbacks).
   const mountedRef = useRef(true);
   const clipIdRef = useRef(clip.id);
@@ -703,8 +708,7 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
             <button
               type="button"
               className={clip.favourite ? "ow-star ow-player-star is-on" : "ow-star ow-player-star"}
-              aria-label="Favourite"
-              aria-pressed={clip.favourite}
+              aria-label={clip.favourite ? `Remove ${clip.name} from favourites` : `Add ${clip.name} to favourites`}
               data-tip={clip.favourite ? "Remove from favourites" : "Add to favourites"}
               onDoubleClick={(e) => e.stopPropagation()}
               onClick={() => void toggleFavourite()}

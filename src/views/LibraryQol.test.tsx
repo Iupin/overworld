@@ -35,6 +35,19 @@ vi.mock("../api", () => ({
 
 vi.mock("../editor/Editor", () => ({ default: () => null }));
 
+// Counts each card's renders (by clip path): the hover preview hook runs once per render.
+const cardRenders = vi.hoisted(() => new Map<string, number>());
+vi.mock("../components/useHoverPreview", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../components/useHoverPreview")>();
+  return {
+    ...real,
+    useHoverPreview: (clip: Parameters<typeof real.useHoverPreview>[0]) => {
+      cardRenders.set(clip.path, (cardRenders.get(clip.path) ?? 0) + 1);
+      return real.useHoverPreview(clip);
+    },
+  };
+});
+
 import { deleteClips, listClips, onLibraryChanged, rescanLibrary, setClipFavourite, setOpenClip } from "../api";
 import Library from "./Library";
 
@@ -147,7 +160,7 @@ describe("favourites", () => {
     const user = userEvent.setup();
     await renderLibrary();
     await user.click(screen.getByRole("button", { name: "Favourites" }));
-    await user.click(within(card("Bravo")).getByRole("button", { name: "Favourite" }));
+    await user.click(within(card("Bravo")).getByRole("button", { name: "Remove Bravo from favourites" }));
     await vi.waitFor(() => expect(cardNames()).toEqual(["Delta"]));
   });
 
@@ -156,16 +169,17 @@ describe("favourites", () => {
     const user = userEvent.setup();
     await renderLibrary();
     await user.click(screen.getByRole("button", { name: "Play Alpha" }));
-    await user.click(within(screen.getByTestId("video-frame")).getByRole("button", { name: "Favourite" }));
+    await user.click(within(screen.getByTestId("video-frame")).getByRole("button", { name: "Add Alpha to favourites" }));
     await user.keyboard("{Escape}");
     await vi.waitFor(() =>
-      expect(within(card("Alpha")).getByRole("button", { name: "Favourite" })).toHaveAttribute("aria-pressed", "true"),
+      expect(within(card("Alpha")).getByRole("button", { name: "Remove Alpha from favourites" })).toHaveClass("is-on"),
     );
   });
 });
 
 describe("multi-select", () => {
-  const bar = () => screen.queryByRole("toolbar", { name: "Selection" });
+  const bar = () => screen.queryByRole("group", { name: "Selection" });
+  const announced = () => Array.from(document.querySelectorAll('[aria-live="polite"]')).map((r) => r.textContent);
 
   it("selects with Ctrl+click and shows the bar; Escape clears", async () => {
     const user = userEvent.setup();
@@ -179,6 +193,58 @@ describe("multi-select", () => {
     expect(card("Bravo")).toHaveClass("is-selected");
     await user.keyboard("{Escape}");
     expect(bar()).toBeNull();
+  });
+
+  it("announces the count through a live region that was there before", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.click(within(card("Bravo")).getByRole("checkbox", { name: "Select Bravo" }));
+    expect(announced()).toContain("1 selected");
+    // The bar's own count is not a live region inserted with its text.
+    expect(within(bar()!).getByText("1 selected").closest("[aria-live]")).toBeNull();
+    await user.click(within(card("Charlie")).getByRole("checkbox", { name: "Select Charlie" }));
+    expect(announced()).toContain("2 selected");
+    await user.keyboard("{Escape}");
+    expect(announced()).toContain("Selection cleared");
+  });
+
+  it("re-renders only the card a selection click changes", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.click(within(card("Bravo")).getByRole("checkbox", { name: "Select Bravo" }));
+    cardRenders.clear();
+    await user.click(within(card("Charlie")).getByRole("checkbox", { name: "Select Charlie" }));
+    expect(bar()).toHaveTextContent("2 selected");
+    // Charlie's own (its pointer and focus events render it too); no other card.
+    expect([...cardRenders.keys()]).toEqual([c.path]);
+  });
+
+  it("asks to delete the selection when Delete is pressed on a card while clips are selected", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.click(within(card("Alpha")).getByRole("checkbox", { name: "Select Alpha" }));
+    await user.click(within(card("Bravo")).getByRole("checkbox", { name: "Select Bravo" }));
+    card("Charlie").focus();
+    await user.keyboard("{Delete}");
+    expect(screen.getByRole("alertdialog", { name: "Delete 2 clips?" })).toBeInTheDocument();
+  });
+
+  it("keeps the dialog and its clips while the library reloads during the delete", async () => {
+    let finish: (o: ClipDeleteOutcome[]) => void = () => {};
+    vi.mocked(deleteClips).mockImplementation(() => new Promise((r) => (finish = r)));
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.click(within(card("Alpha")).getByRole("checkbox", { name: "Select Alpha" }));
+    await user.click(within(bar()!).getByRole("button", { name: "Delete" }));
+    await user.click(screen.getByRole("button", { name: "Delete 1 clip" }));
+    // The backend deleted it and said library-changed before the answer came.
+    vi.mocked(listClips).mockResolvedValue([b, c, d]);
+    await act(async () => libraryChanged());
+    await vi.waitFor(() => expect(cardNames()).toEqual(["Bravo", "Charlie", "Delta"]));
+    expect(screen.getByRole("alertdialog", { name: "Delete 1 clip?" })).toHaveTextContent("Deleting…");
+    await act(async () => finish([{ clipId: 1, deleted: true, reason: null, detail: null }]));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(await screen.findByText("Deleted 1 clip")).toBeInTheDocument();
   });
 
   it("selects a range in the shown order with Shift+click, and a plain click then toggles", async () => {
@@ -328,7 +394,7 @@ describe("the Player's previous / next", () => {
     await user.click(screen.getByRole("button", { name: "Favourites" }));
     await user.click(screen.getByRole("button", { name: "Play Bravo" }));
     // Un-starred under the favourites filter: Bravo leaves the shown list but stays open.
-    await user.click(within(screen.getByTestId("video-frame")).getByRole("button", { name: "Favourite" }));
+    await user.click(within(screen.getByTestId("video-frame")).getByRole("button", { name: "Remove Bravo from favourites" }));
     await vi.waitFor(() => expect(screen.getByTestId("video-frame").querySelector(".ow-player-star")).not.toHaveClass("is-on"));
     expect(screen.queryByRole("button", { name: "Previous clip" })).toBeNull();
     await user.click(screen.getByRole("button", { name: "Next clip" }));

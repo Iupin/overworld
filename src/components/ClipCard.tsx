@@ -1,15 +1,18 @@
 // A clip tile in the library grid: thumbnail (opens the player) with a hover preview,
 // click-to-rename name, game and date, tags, "Show in folder" and delete with confirmation.
 // Right-click, the Menu key, Shift+F10 or the "More" button open a menu with the same
-// actions; Delete on the focused card asks to delete it.
+// actions; Delete on the focused card asks to delete it (while clips are selected, the selection).
 // Over the thumbnail, while the pointer is on the card or it has focus: a star (top right) that
 // makes the clip a favourite (a favourite's filled star shows at all times) and a checkbox (top
 // left; shown at all times while clips are selected) that selects it. Ctrl+click toggles the
 // selection, Shift+click selects a range, and while a selection exists a plain click on the
 // card toggles it instead of opening the clip (the Library keeps the selection).
+// Memoised: the callbacks take the clip's id, so the Library passes the same ones to every card
+// and a selection change re-renders only the cards it changes.
 
 import { thumbnailUrl } from "../lib/clipUrls";
 import {
+  memo,
   useCallback,
   useRef,
   useState,
@@ -35,9 +38,9 @@ interface Props {
   clip: Clip;
   /** Known tags, for autocomplete. */
   allTags: string[];
-  onOpen: () => void;
+  onOpen: (id: number) => void;
   /** Opens the clip in the Editor; without it the menu has no Edit item. */
-  onEdit?: () => void;
+  onEdit?: (id: number) => void;
   onChanged: (clip: Clip) => void;
   onDeleted: (id: number) => void;
   /** The clip is in the library's selection. */
@@ -46,7 +49,9 @@ interface Props {
   selecting?: boolean;
   /** A selection gesture on this clip: "toggle" (Ctrl+click, the checkbox, a plain click while
    *  selecting) or "range" (Shift+click). Without it the card does not select. */
-  onSelect?: (how: "toggle" | "range") => void;
+  onSelect?: (id: number, how: "toggle" | "range") => void;
+  /** Delete on the card while clips are selected: asks to delete the selection. */
+  onDeleteSelection?: () => void;
 }
 
 const shortDate = new Intl.DateTimeFormat(undefined, {
@@ -66,7 +71,7 @@ function selectGesture(e: MouseEvent<HTMLElement>, selecting: boolean): "toggle"
   return null;
 }
 
-export default function ClipCard({
+function ClipCard({
   clip,
   allTags,
   onOpen,
@@ -76,6 +81,7 @@ export default function ClipCard({
   selected = false,
   selecting = false,
   onSelect,
+  onDeleteSelection,
 }: Props) {
   const [editing, setEditing] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -148,7 +154,7 @@ export default function ClipCard({
 
   function open() {
     preview.stop();
-    onOpen();
+    onOpen(clip.id);
   }
 
   function showInFolder() {
@@ -165,19 +171,21 @@ export default function ClipCard({
     if (how) {
       e.preventDefault();
       preview.stop();
-      onSelect?.(how);
+      onSelect?.(clip.id, how);
     } else {
       open();
     }
   }
 
-  // A click on the card's own empty space (not a control in it) selects like the thumbnail.
+  // A click on the card's own empty space (not a control in it) selects like the thumbnail. A
+  // label is a control: the checkbox's box toggles through its input's click (a click on the
+  // label is passed on to the input).
   function onCardClick(e: MouseEvent<HTMLElement>) {
     if (!onSelect) return;
     const target = e.target as HTMLElement;
-    if (target.closest("button, input, textarea, select, a, [role=menu]") || !e.currentTarget.contains(target)) return;
+    if (target.closest("button, input, textarea, select, a, label, [role=menu]") || !e.currentTarget.contains(target)) return;
     const how = selectGesture(e, selecting);
-    if (how) onSelect(how);
+    if (how) onSelect(clip.id, how);
   }
 
   function normalise() {
@@ -201,7 +209,7 @@ export default function ClipCard({
             label: "Edit",
             onSelect: () => {
               preview.stop();
-              onEdit();
+              onEdit(clip.id);
             },
             icon: <ScissorsIcon size={16} />,
           },
@@ -247,7 +255,8 @@ export default function ClipCard({
     } else if (e.key === "Delete") {
       e.preventDefault();
       preview.stop();
-      setConfirmingDelete(true);
+      if (selecting && onDeleteSelection) onDeleteSelection();
+      else setConfirmingDelete(true);
     } else if (e.key === "Enter") {
       e.preventDefault();
       open();
@@ -331,7 +340,7 @@ export default function ClipCard({
             onClick={(e) => {
               e.stopPropagation();
               preview.stop();
-              onSelect(e.shiftKey ? "range" : "toggle");
+              onSelect(clip.id, e.shiftKey ? "range" : "toggle");
             }}
             // The Library owns the state; onClick above changes it.
             onChange={() => {}}
@@ -341,8 +350,7 @@ export default function ClipCard({
       <button
         type="button"
         className={clip.favourite ? "ow-star is-on" : "ow-star"}
-        aria-label="Favourite"
-        aria-pressed={clip.favourite}
+        aria-label={clip.favourite ? `Remove ${clip.name} from favourites` : `Add ${clip.name} to favourites`}
         data-tip={clip.favourite ? "Remove from favourites" : "Add to favourites"}
         // Pressing it neither stops the preview nor starts a drag or a selection.
         onPointerDown={(e) => e.stopPropagation()}
@@ -474,3 +482,5 @@ export default function ClipCard({
     </article>
   );
 }
+
+export default memo(ClipCard);

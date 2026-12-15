@@ -362,7 +362,8 @@ tags. The game tiles in the sidebar choose one game's clips; **All clips** shows
   kept." Favourites are never deleted this way (if every clip is a favourite it says so and
   deletes nothing), and screenshots are not touched. The clips go to the Recycle Bin like a
   single delete; a clip that is open, being exported or being normalised, or whose file
-  cannot be moved, is skipped, and a message says "Deleted 10 of 12 clips" with the reasons.
+  cannot be moved, is skipped, and a message says "Deleted 10 of 12 clips" with the reasons. A
+  clip starred while the question is open is kept too.
   A game left with no clips leaves the sidebar, and the library goes back to **All clips**.
 
 - **Play:** click a thumbnail to open the player. Back, Escape or a click on the empty
@@ -393,7 +394,7 @@ tags. The game tiles in the sidebar choose one game's clips; **All clips** shows
   "December 2026 · 12 clips"; months with no clip shown have none.
 - **Favourites:** point at a clip (or move the focus to it) and click the star at the top
   right of its thumbnail; it does not open the clip. A favourite keeps a small filled star.
-  The player has the same star at the top right of the video, and the clip menu has **Add to
+  The player has the same star at the top right of the video, always shown, and the clip menu has **Add to
   favourites** / **Remove from favourites**. The **Favourites** button beside the sort shows
   only favourites. A clip stays a favourite when it is renamed, trimmed, remixed, normalised,
   edited and replaced, or moved with the clips folder (a clip whose file disappeared from the
@@ -409,8 +410,10 @@ tags. The game tiles in the sidebar choose one game's clips; **All clips** shows
   are favourites"); they are deleted too. The clips go to the Recycle Bin like a single
   delete. A clip that is open in the player or the Editor, being exported or normalised, or
   whose file cannot be moved (for example another program has it open) is skipped and left as
-  it was, and a message says "Deleted 10 of 12 clips" with the reasons; the skipped clips stay
-  selected. While the clips folder is being moved nothing is deleted.
+  it was, and a message says "Deleted 10 of 12 clips" with the reasons ("Deleted 12 clips" when
+  none was skipped); the skipped clips stay selected. With clips selected, the Delete key on a
+  clip asks to delete the selection. While the clips folder is being moved, or while Overworld
+  is still starting, nothing is deleted.
 - **Show in folder:** the folder button on a clip opens File Explorer with the clip selected.
 - **Delete:** the bin button on every clip, the **Delete** button in the player, or the
   Delete key on a selected clip. It asks for confirmation, then deletes the clip. The file goes

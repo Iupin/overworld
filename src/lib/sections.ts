@@ -11,7 +11,13 @@ export interface MonthSection {
   clips: Clip[];
 }
 
+// Made once; it keeps the time zone of that moment, so it is given the middle of the month the
+// key names (local now), which no zone change moves into another month.
 const monthLabel = new Intl.DateTimeFormat(undefined, { month: "long", year: "numeric" });
+const labelOf = (key: string) => {
+  const [year, month] = key.split("-").map(Number);
+  return monthLabel.format(new Date(year, month - 1, 15));
+};
 
 /** The local calendar month of a clip's creation time (Unix seconds). */
 export function monthKey(createdAt: number): string {
@@ -29,7 +35,7 @@ export function monthSections(clips: readonly Clip[]): MonthSection[] {
     if (last && last.key === key) {
       last.clips.push(clip);
     } else {
-      sections.push({ key, label: monthLabel.format(new Date(clip.createdAt * 1000)), clips: [clip] });
+      sections.push({ key, label: labelOf(key), clips: [clip] });
     }
   }
   return sections;

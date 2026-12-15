@@ -116,8 +116,13 @@ export const editorHasDraft = (clipId: number) => invoke<boolean>("editor_has_dr
 export const deleteClip = (id: number) => invoke<void>("delete_clip", { id });
 /** Deletes several clips (files to the Recycle Bin); one outcome per clip, in order. A clip
  *  that cannot be deleted is skipped and left whole. Refused (nothing deleted) while the
- *  clips folder is being moved. */
+ *  clips folder is being moved, and while the app is still starting. */
 export const deleteClips = (ids: number[]) => invoke<ClipDeleteOutcome[]>("delete_clips", { ids });
+/** A game's "Delete all clips": deletes the clips `ids` the confirmation counted that are still
+ *  of game `gameId`. Favourites are never deleted (the backend decides, on the clip as it is
+ *  then): they come back as skipped with the reason "favourite". */
+export const deleteGameClips = (gameId: string, ids: number[]) =>
+  invoke<ClipDeleteOutcome[]>("delete_game_clips", { gameId, ids });
 /** Makes the clip a favourite or no longer one; returns it as it is now. */
 export const setClipFavourite = (id: number, favourite: boolean) =>
   invoke<Clip>("set_clip_favourite", { id, favourite });

@@ -1,5 +1,5 @@
 // A short toast for what the Editor did once it is gone (an export finished, the edit was kept
-// as a draft), and for a loudness normalisation asked for from a clip's menu that failed. Shown by the Library; goes away by itself, its time running only while the
+// as a draft), and for a loudness normalisation asked for from a clip's menu that failed. Shown through the ToastHost (one toast at a time); goes away by itself, its time running only while the
 // window is shown (one finished in the tray is still there to see). Styled like the app's
 // toasts, at the bottom centre so it never covers them; rendered on the body (see below).
 // Screen readers hear it through a live region (LiveRegion): the innermost one, which is the

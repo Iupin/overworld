@@ -278,12 +278,13 @@ describe("ClipCard favourite star", () => {
 
   const renderOne = (c: Clip, over: { onOpen?: () => void; onChanged?: (c: Clip) => void } = {}) =>
     render(<ClipCard clip={c} allTags={[]} onOpen={over.onOpen ?? (() => {})} onChanged={over.onChanged ?? (() => {})} onDeleted={() => {}} />);
-  const star = (name: string) => within(screen.getByRole("article", { name })).getByRole("button", { name: "Favourite" });
+  const star = (name: string) =>
+    within(screen.getByRole("article", { name })).getByRole("button", { name: /favourites$/ });
 
-  it("is a toggle button with its state, a tooltip, and no filled mark while not a favourite", () => {
+  it("is named for what it does and for its clip, with a tooltip, and no filled mark while not a favourite", () => {
     renderOne(clip(1, "Boss run"));
     const button = star("Boss run");
-    expect(button).toHaveAttribute("aria-pressed", "false");
+    expect(button).toHaveAccessibleName("Add Boss run to favourites");
     expect(button).toHaveAttribute("data-tip", "Add to favourites");
     expect(button).not.toHaveClass("is-on");
   });
@@ -291,7 +292,7 @@ describe("ClipCard favourite star", () => {
   it("shows a favourite's filled star at all times", () => {
     renderOne({ ...clip(1, "Boss run"), favourite: true });
     const button = star("Boss run");
-    expect(button).toHaveAttribute("aria-pressed", "true");
+    expect(button).toHaveAccessibleName("Remove Boss run from favourites");
     expect(button).toHaveClass("is-on");
     expect(button).toHaveAttribute("data-tip", "Remove from favourites");
   });
@@ -359,6 +360,7 @@ describe("ClipCard selection", () => {
   function renderSelectable(over: { selected?: boolean; selecting?: boolean } = {}) {
     const onOpen = vi.fn();
     const onSelect = vi.fn();
+    const onDeleteSelection = vi.fn();
     render(
       <ClipCard
         clip={clip(1, "Boss run")}
@@ -369,9 +371,10 @@ describe("ClipCard selection", () => {
         selected={over.selected ?? false}
         selecting={over.selecting ?? false}
         onSelect={onSelect}
+        onDeleteSelection={onDeleteSelection}
       />,
     );
-    return { onOpen, onSelect, card: screen.getByRole("article", { name: "Boss run" }) };
+    return { onOpen, onSelect, onDeleteSelection, card: screen.getByRole("article", { name: "Boss run" }) };
   }
 
   it("has a checkbox for the clip, checked when selected", () => {
@@ -385,14 +388,43 @@ describe("ClipCard selection", () => {
     const box = within(card).getByRole("checkbox", { name: "Select Boss run" });
     fireEvent.click(box);
     fireEvent.click(box, { shiftKey: true });
-    expect(onSelect.mock.calls).toEqual([["toggle"], ["range"]]);
+    expect(onSelect.mock.calls).toEqual([[1, "toggle"], [1, "range"]]);
+  });
+
+  it("toggles once for a click anywhere in the checkbox's box, the box itself or around it", () => {
+    for (const over of [{ selecting: true }, { selecting: false }]) {
+      for (const ctrlKey of [false, true]) {
+        const { card, onSelect } = renderSelectable(over);
+        const box = within(card).getByRole("checkbox", { name: "Select Boss run" });
+        const label = box.closest("label")!;
+        fireEvent.click(label, { ctrlKey });
+        expect(onSelect.mock.calls, `label, ${JSON.stringify({ ...over, ctrlKey })}`).toEqual([[1, "toggle"]]);
+        onSelect.mockClear();
+        fireEvent.click(box, { ctrlKey });
+        expect(onSelect.mock.calls, `box, ${JSON.stringify({ ...over, ctrlKey })}`).toEqual([[1, "toggle"]]);
+        cleanup();
+      }
+    }
+  });
+
+  it("asks to delete the whole selection on Delete while clips are selected", () => {
+    const { card, onDeleteSelection } = renderSelectable({ selected: true, selecting: true });
+    fireEvent.keyDown(card, { key: "Delete" });
+    expect(onDeleteSelection).toHaveBeenCalledTimes(1);
+    expect(within(card).queryByRole("group", { name: "Confirm delete" })).toBeNull();
+    cleanup();
+    // Without a selection it asks about this clip, as before.
+    const single = renderSelectable();
+    fireEvent.keyDown(single.card, { key: "Delete" });
+    expect(single.onDeleteSelection).not.toHaveBeenCalled();
+    expect(within(single.card).getByRole("group", { name: "Confirm delete" })).toBeInTheDocument();
   });
 
   it("toggles on Ctrl+click and selects a range on Shift+click, without opening", () => {
     const { onOpen, onSelect } = renderSelectable();
     fireEvent.click(thumb("Boss run"), { ctrlKey: true });
     fireEvent.click(thumb("Boss run"), { shiftKey: true });
-    expect(onSelect.mock.calls).toEqual([["toggle"], ["range"]]);
+    expect(onSelect.mock.calls).toEqual([[1, "toggle"], [1, "range"]]);
     expect(onOpen).not.toHaveBeenCalled();
   });
 
@@ -405,13 +437,13 @@ describe("ClipCard selection", () => {
     const second = renderSelectable({ selecting: true });
     fireEvent.click(within(second.card).getByRole("button", { name: "Play Boss run" }));
     expect(second.onOpen).not.toHaveBeenCalled();
-    expect(second.onSelect).toHaveBeenCalledWith("toggle");
+    expect(second.onSelect).toHaveBeenCalledWith(1, "toggle");
   });
 
   it("toggles on a plain click on the card's empty space while a selection exists", () => {
     const { card, onSelect, onOpen } = renderSelectable({ selecting: true });
     fireEvent.click(card);
-    expect(onSelect).toHaveBeenCalledWith("toggle");
+    expect(onSelect).toHaveBeenCalledWith(1, "toggle");
     expect(onOpen).not.toHaveBeenCalled();
   });
 });

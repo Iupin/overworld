@@ -40,6 +40,12 @@ const COMMANDS: Record<string, (args: Record<string, unknown>) => unknown> = {
       ? { clipId, deleted: false, reason: "notRemoved", detail: "the file is used by another program" }
       : { clipId, deleted: true, reason: null, detail: null },
   ),
+  delete_game_clips: (a) =>
+    (a.ids as number[]).map((clipId) =>
+      library.find((c) => c.id === clipId)?.favourite
+        ? { clipId, deleted: false, reason: "favourite", detail: null }
+        : { clipId, deleted: true, reason: null, detail: null },
+    ),
   set_clip_favourite: (a) => ({ ...library.find((c) => c.id === a.id), favourite: a.favourite }),
   reveal_clip: () => undefined,
   get_about: () => about,

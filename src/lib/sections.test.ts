@@ -73,6 +73,15 @@ describe("monthSections", () => {
     expect(monthKey(utcNoon)).toBe("2026-11");
   });
 
+  it("labels a section by its own month, also when the time zone changed after start-up", () => {
+    // The label's formatter is made once, when the app starts; the zone may change later.
+    const utcNoon = Date.UTC(2026, 10, 30, 12) / 1000;
+    process.env.TZ = "Pacific/Auckland";
+    expect(shape([clip(1, utcNoon)])).toEqual([["December 2026", [1]]]);
+    process.env.TZ = "Pacific/Honolulu";
+    expect(shape([clip(1, utcNoon)])).toEqual([["November 2026", [1]]]);
+  });
+
   it("has no sections without clips", () => {
     expect(monthSections([])).toEqual([]);
   });

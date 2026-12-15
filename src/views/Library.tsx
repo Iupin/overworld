@@ -19,15 +19,17 @@ import DeleteClipsDialog from "../components/DeleteClipsDialog";
 import { CloseIcon, LibraryIcon, SearchIcon, StarIcon, TrashIcon } from "../components/Icons";
 import Player from "../components/Player";
 import Editor from "../editor/Editor";
-import EditorToast, { type EditorToastMessage } from "../editor/EditorToast";
+import { announce } from "../components/LiveRegion";
 import TagEditor from "../components/TagEditor";
+import ToastHost, { showToast } from "../components/ToastHost";
 import { errorMessage } from "../lib/errors";
 import { hotkeyLabel } from "../lib/hotkeys";
+import { deleteSummary } from "../lib/deleteResult";
 import { applyQuery, type SortKey } from "../lib/filter";
 import { keepListening } from "../lib/listeners";
 import { trackLoudness, waitNoticeDue } from "../lib/loudness";
 import { monthSections } from "../lib/sections";
-import { deleteResult, keepShown, NO_SELECTION, selectAll, selectRange, toggle, type Selection } from "../lib/selection";
+import { keepShown, NO_SELECTION, selectAll, selectRange, toggle, type Selection } from "../lib/selection";
 import type { Clip, ClipDeleteOutcome } from "../types";
 
 interface Props {
@@ -49,9 +51,11 @@ const SORTS: { label: string; sort: SortKey; ascending: boolean }[] = [
   { label: "Shortest", sort: "duration", ascending: true },
 ];
 
-/** Whether keys belong to the focused element (Ctrl+A selects its text, Escape is its own). */
+/** Whether keys belong to the focused element (Ctrl+A selects its text, Escape is its own). A
+ *  checkbox (a card's selection box) has no text: the keys stay the Library's. */
 const isTypingTarget = (target: EventTarget | null) =>
-  target instanceof Element && target.closest("input, textarea, select, [contenteditable=''], [contenteditable='true']") !== null;
+  target instanceof Element &&
+  target.closest("input:not([type=checkbox]), textarea, select, [contenteditable=''], [contenteditable='true']") !== null;
 
 const upsert = (clips: Clip[], clip: Clip) =>
   clips.some((c) => c.id === clip.id) ? clips.map((c) => (c.id === clip.id ? clip : c)) : [clip, ...clips];
@@ -70,7 +74,9 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
   const [sortIndex, setSortIndex] = useState(0);
   const [favouritesOnly, setFavouritesOnly] = useState(false);
   const [selection, setSelection] = useState<Selection>(NO_SELECTION);
-  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  // The selection's delete question: the clips it asks about, fixed when it opens (a later
+  // reload, such as the batch's own library-changed, does not change or close it).
+  const [confirmingDelete, setConfirmingDelete] = useState<{ ids: number[]; favourites: number } | null>(null);
   const [playingId, setPlayingId] = useState<number | null>(null);
   // The Player was reached with its previous / next arrow (or key).
   const [arrivedBy, setArrivedBy] = useState<"previous" | "next" | undefined>(undefined);
@@ -78,11 +84,6 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
   const [editing, setEditing] = useState(false);
   // Shown in the Player after the Editor closed with its changes kept as a draft.
   const [draftNotice, setDraftNotice] = useState<string | null>(null);
-  // What the Editor did once it is gone (an export, a kept draft).
-  const [editorToast, setEditorToast] = useState<EditorToastMessage | null>(null);
-  const toastSeq = useRef(0);
-  const showToast = useCallback((t: Omit<EditorToastMessage, "id">) => setEditorToast({ ...t, id: ++toastSeq.current }), []);
-  const expireToast = useCallback((id: number) => setEditorToast((t) => (t?.id === id ? null : t)), []);
 
   // Only the latest load applies. Clips saved while a load is in flight may be missing from
   // its result, so they are kept until a load that started after them has landed.
@@ -163,10 +164,27 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
     setSelection((sel) => (how === "range" ? selectRange(sel, id, shownIdsRef.current) : toggle(sel, id)));
   }, []);
   const clearSelection = useCallback(() => setSelection(NO_SELECTION), []);
+  // The count is said through the page's live region (always there), not by the bar, which
+  // comes with its text.
+  const saidCount = useRef(0);
+  useEffect(() => {
+    if (selected.size === saidCount.current) return;
+    saidCount.current = selected.size;
+    announce(selected.size === 0 ? "Selection cleared" : `${selected.size} selected`);
+  }, [selected.size]);
+  // Delete (the bar's button, or the key on a card): asks about the clips selected and shown now.
+  const shownRef = useRef(shown);
+  shownRef.current = shown;
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
+  const askDeleteSelection = useCallback(() => {
+    const these = shownRef.current.filter((c) => selectedRef.current.has(c.id));
+    if (these.length > 0) setConfirmingDelete({ ids: these.map((c) => c.id), favourites: these.filter((c) => c.favourite).length });
+  }, []);
 
   // Ctrl+A selects everything shown, Escape clears: not while typing in a field, nor while the
   // Player, the Editor, a menu or a dialog has the keys.
-  const keysFree = playingId === null && !confirmingDelete;
+  const keysFree = playingId === null && confirmingDelete === null;
   useEffect(() => {
     if (!keysFree) return;
     const onKey = (e: KeyboardEvent) => {
@@ -224,7 +242,7 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
       stopListening();
       stopTracking();
     };
-  }, [showToast]);
+  }, []);
   // The clip open in the Player or the Editor is not normalised in the background meanwhile.
   useEffect(() => {
     setOpenClip(playingId).catch(() => {});
@@ -267,10 +285,9 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
           setDraftNotice(null);
         };
 
-  const deleting = useMemo(() => shown.filter((c) => selected.has(c.id)), [shown, selected]);
   const onBatchDeleted = useCallback(
     (outcomes: ClipDeleteOutcome[]) => {
-      setConfirmingDelete(false);
+      setConfirmingDelete(null);
       const gone = new Set(outcomes.filter((o) => o.deleted).map((o) => o.clipId));
       // What was not deleted stays selected, to try again.
       setSelection((sel) => ({ ids: new Set([...sel.ids].filter((id) => !gone.has(id))), anchor: null }));
@@ -279,9 +296,9 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
         loadTags();
         onMutatedRef.current?.();
       }
-      showToast(deleteResult(outcomes));
+      showToast(deleteSummary(outcomes));
     },
-    [loadTags, showToast],
+    [loadTags],
   );
   const openEditor = useCallback((id: number) => {
     setPlayingId(id);
@@ -296,13 +313,14 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
         key={clip.id}
         clip={clip}
         allTags={allTags}
-        onOpen={() => openClip(clip.id)}
-        onEdit={() => openEditor(clip.id)}
+        onOpen={openClip}
+        onEdit={openEditor}
         onChanged={onChanged}
         onDeleted={onDeleted}
         selected={selected.has(clip.id)}
         selecting={selecting}
-        onSelect={(how) => onSelect(clip.id, how)}
+        onSelect={onSelect}
+        onDeleteSelection={askDeleteSelection}
       />
     );
   }
@@ -372,11 +390,9 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
       </div>
 
       {selecting && (
-        <div className="ow-selection-bar" role="toolbar" aria-label="Selection">
-          <span className="ow-selection-count" aria-live="polite">
-            {selected.size} selected
-          </span>
-          <button type="button" className="ow-button ow-button-danger" onClick={() => setConfirmingDelete(true)}>
+        <div className="ow-selection-bar" role="group" aria-label="Selection">
+          <span className="ow-selection-count">{selected.size} selected</span>
+          <button type="button" className="ow-button ow-button-danger" onClick={askDeleteSelection}>
             <TrashIcon size={16} />
             Delete
           </button>
@@ -430,11 +446,11 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
         <div className="ow-grid">{shown.map(renderCard)}</div>
       )}
 
-      {confirmingDelete && deleting.length > 0 && (
+      {confirmingDelete && (
         <DeleteClipsDialog
-          ids={deleting.map((c) => c.id)}
-          favourites={deleting.filter((c) => c.favourite).length}
-          onCancel={() => setConfirmingDelete(false)}
+          ids={confirmingDelete.ids}
+          favourites={confirmingDelete.favourites}
+          onCancel={() => setConfirmingDelete(null)}
           onDone={onBatchDeleted}
         />
       )}
@@ -494,7 +510,7 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
           }}
         />
       )}
-      <EditorToast toast={editorToast} onDone={expireToast} />
+      <ToastHost />
     </section>
   );
 }

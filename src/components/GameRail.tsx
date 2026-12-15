@@ -11,7 +11,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { listGames, onClipSaved, onGameOrderChanged, onLibraryChanged, setGameOrder } from "../api";
 import { trackDrag } from "../editor/drag";
-import EditorToast, { type EditorToastMessage } from "../editor/EditorToast";
+import { deleteSummary } from "../lib/deleteResult";
 import { keepListening } from "../lib/listeners";
 import { isDesktopGame } from "../lib/desktop";
 import { errorMessage } from "../lib/errors";
@@ -23,6 +23,7 @@ import DeleteGameClips from "./DeleteGameClips";
 import GameIcon from "./GameIcon";
 import { ArrowDownIcon, ArrowUpIcon, GridIcon, TrashIcon } from "./Icons";
 import { announce } from "./LiveRegion";
+import ToastHost, { showToast } from "./ToastHost";
 
 interface Props {
   /** The selected game id; null = All clips. */
@@ -54,10 +55,12 @@ export default function GameRail({ selected, onSelect, reloadKey }: Props) {
   // A game moved from the keyboard keeps the focus (its tile is moved in the page).
   const refocus = useRef<string | null>(null);
   const [deleting, setDeleting] = useState<GameCount | null>(null);
-  const [toast, setToast] = useState<EditorToastMessage | null>(null);
-  const toastSeq = useRef(0);
-  const showToast = useCallback((t: Omit<EditorToastMessage, "id">) => setToast({ ...t, id: ++toastSeq.current }), []);
-  const expireToast = useCallback((id: number) => setToast((t) => (t?.id === id ? null : t)), []);
+  // Orders are stored one after another (two quick moves never land out of order); the
+  // number of the latest asked for.
+  const writes = useRef<Promise<unknown>>(Promise.resolve());
+  const lastWrite = useRef(0);
+  // The number of the last order stored (or failed).
+  const settled = useRef(0);
 
   const reload = useCallback(() => {
     const seq = ++loadSeq.current;
@@ -95,8 +98,9 @@ export default function GameRail({ selected, onSelect, reloadKey }: Props) {
     if (id !== null) tiles.current.get(id)?.focus();
   }, [games]);
 
-  /** Shows `next` (game ids, top to bottom) at once and stores it; a failure puts back the
-   *  stored order and says so. */
+  /** Shows `next` (game ids, top to bottom) at once and stores it, after any order still on
+   *  its way; the stored order is read back once the last one is stored. A failure puts back
+   *  the stored order and says so. */
   const reorder = useCallback(
     (next: string[], movedId: string) => {
       const current = gamesRef.current;
@@ -106,12 +110,21 @@ export default function GameRail({ selected, onSelect, reloadKey }: Props) {
       setGames(inOrder(current, next));
       const name = current.find((g) => g.gameId === movedId)?.gameName ?? "Game";
       announce(movedText(name, next, movedId));
-      setGameOrder(next).then(reload, (e) => {
-        reload();
-        showToast({ title: "Could not change the order", body: errorMessage(e), tone: "error" });
+      const write = ++lastWrite.current;
+      const store = () =>
+        setGameOrder(next).then(
+          () => write === lastWrite.current && reload(),
+          (e) => {
+            reload();
+            showToast({ title: "Could not change the order", body: errorMessage(e), tone: "error" });
+          },
+        );
+      // Nothing on its way: stored at once; else after the one before.
+      writes.current = (write === settled.current + 1 ? store() : writes.current.then(store)).finally(() => {
+        settled.current = write;
       });
     },
-    [reload, showToast],
+    [reload],
   );
 
   const order = games?.map((g) => g.gameId) ?? [];
@@ -193,6 +206,9 @@ export default function GameRail({ selected, onSelect, reloadKey }: Props) {
       frame = window.requestAnimationFrame(scroll);
     };
 
+    // The click that may follow the release has come by the next task: from then on a click
+    // (a key press on a tile) is a click again.
+    const unswallowSoon = () => window.setTimeout(() => (swallowClick.current = false), 0);
     trackDrag(el, e.pointerId, {
       move: (ev) => {
         pointerY = ev.clientY;
@@ -209,6 +225,18 @@ export default function GameRail({ selected, onSelect, reloadKey }: Props) {
         if (frame !== 0) window.cancelAnimationFrame(frame);
         if (!dragging) return;
         setDrag(null);
+        if (how === "cancel") {
+          // Escape came before the release; the release's click is still to be swallowed.
+          const released = () => {
+            window.removeEventListener("pointerup", released, true);
+            window.removeEventListener("pointercancel", released, true);
+            unswallowSoon();
+          };
+          window.addEventListener("pointerup", released, true);
+          window.addEventListener("pointercancel", released, true);
+        } else {
+          unswallowSoon();
+        }
         if (how !== "up") {
           if (how === "cancel") announce("Move cancelled.");
           return;
@@ -296,14 +324,14 @@ export default function GameRail({ selected, onSelect, reloadKey }: Props) {
         <DeleteGameClips
           game={deleting}
           onClose={() => setDeleting(null)}
-          onDone={(result) => {
+          onDone={(outcomes) => {
             setDeleting(null);
             reload();
-            showToast(result);
+            showToast(deleteSummary(outcomes));
           }}
         />
       )}
-      <EditorToast toast={toast} onDone={expireToast} />
+      <ToastHost />
     </div>
   );
 }

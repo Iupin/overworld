@@ -19,7 +19,10 @@ Owner's request (2026-12-15) and decisions.
 - A star button in the top-right corner of the clip thumbnail: shown only while the pointer is
   over the card (or the card has keyboard focus). A favourite clip additionally shows a small
   filled star at all times. Clicking the star toggles it without opening the clip.
-- The same star in the top-right corner of the playing video in the preview.
+- The same star in the top-right corner of the playing video in the preview, shown there at all
+  times (only the thumbnail's star is hover-only; owner's wording, ruled 2026-12-15).
+- The star's accessible name says what it does and to which clip ("Add <clip> to favourites" /
+  "Remove <clip> from favourites"); its tooltip is "Add to favourites" / "Remove from favourites".
 - A "Favourites" toggle beside the sort box filters the grid to favourites.
 - Context menu of a clip: "Add to favourites" / "Remove from favourites".
 
@@ -42,7 +45,11 @@ Owner's request (2026-12-15) and decisions.
 
 - Right-click a game icon in the sidebar → "Delete all clips…". The confirmation names the game
   and the counts. **Favourites are kept**: "Delete 12 clips of <game>? 3 favourites are kept."
-  If every clip is a favourite, the action says so and deletes nothing.
+  If every clip is a favourite, the action says so and deletes nothing. The backend enforces it:
+  the delete names the game and the clips the confirmation counted, and the backend skips any
+  of them that is a favourite when it gets to it (reported as kept), so a clip starred after the
+  dialog opened is kept too. A clip saved while the dialog is open is not among those counted
+  and is not deleted.
 - Same deletion rules and reporting as section 3. Screenshots are not touched. A game left
   with no clips disappears from the sidebar as it does today. Not offered on "All clips".
 
@@ -60,7 +67,8 @@ Owner's request (2026-12-15) and decisions.
   order at that moment (game, tags, text, favourites filter, sort; month sections do not
   interrupt it). No wrap-around: at the first / last clip that arrow is hidden (the key does
   nothing).
-- The arrows appear on pointer movement over the video like the star, are keyboard-focusable,
+- The arrows appear on pointer movement over the video (and at once on a clip reached with an
+  arrow, as the pointer is still there), are keyboard-focusable,
   have the tooltips "Previous clip" / "Next clip", and cover neither the star, the player bar
   nor the trim timeline.
 - The keys are not taken while the focus is in a text field, the tag editor, a slider (volume,

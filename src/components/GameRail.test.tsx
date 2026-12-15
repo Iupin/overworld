@@ -11,13 +11,13 @@ vi.mock("../api", () => ({
   onGameOrderChanged: vi.fn(),
   setGameOrder: vi.fn(),
   listClips: vi.fn(),
-  deleteClips: vi.fn(),
+  deleteGameClips: vi.fn(),
 }));
 vi.mock("@tauri-apps/api/core", () => ({
   convertFileSrc: (path: string) => `http://asset.localhost/${encodeURIComponent(path)}`,
 }));
 
-import { deleteClips, getTheme, listClips, listGames, onClipSaved, onGameOrderChanged, onLibraryChanged, setGameOrder } from "../api";
+import { deleteGameClips, getTheme, listClips, listGames, onClipSaved, onGameOrderChanged, onLibraryChanged, setGameOrder } from "../api";
 import { resetGameArt } from "../lib/gameArt";
 import GameRail from "./GameRail";
 
@@ -67,7 +67,7 @@ describe("GameRail", () => {
       });
     vi.mocked(setGameOrder).mockReset().mockResolvedValue(undefined);
     vi.mocked(listClips).mockReset().mockResolvedValue([]);
-    vi.mocked(deleteClips).mockReset().mockResolvedValue([]);
+    vi.mocked(deleteGameClips).mockReset().mockResolvedValue([]);
   });
 
   it("lists All clips and each game with its count", async () => {
@@ -305,6 +305,47 @@ describe("GameRail", () => {
     boxes.mockRestore();
   });
 
+  it("lets a key press on a game select it after a drag cancelled with Escape and released elsewhere", async () => {
+    const boxes = layout();
+    const { onSelect } = renderRail();
+    const ember = await screen.findByRole("button", { name: /^Ember Run/ });
+    fireEvent.pointerDown(ember, { button: 0, isPrimary: true, pointerId: 1, clientX: 24, clientY: 124 });
+    fireEvent.pointerMove(window, { buttons: 1, pointerId: 1, clientX: 24, clientY: 260 });
+    fireEvent.keyDown(window, { key: "Escape" });
+    // Released outside the tile: no click reaches it.
+    fireEvent.pointerUp(window, { pointerId: 1, clientX: 200, clientY: 260 });
+    await act(() => new Promise((r) => setTimeout(r, 0)));
+    // Later, Enter on the focused tile (a click with no pointer).
+    fireEvent.click(tile(/^Desktop/));
+    expect(onSelect).toHaveBeenCalledWith("desktop");
+    boxes.mockRestore();
+  });
+
+  it("stores quick moves one after another, in the order they were made", async () => {
+    renderRail();
+    const stored: string[][] = [];
+    const finish: (() => void)[] = [];
+    vi.mocked(setGameOrder).mockImplementation(
+      (ids) =>
+        new Promise<void>((resolve) => {
+          stored.push(ids);
+          finish.push(resolve);
+        }),
+    );
+    const ember = await screen.findByRole("button", { name: /^Ember Run/ });
+    fireEvent.keyDown(ember, { key: "ArrowDown", altKey: true });
+    fireEvent.keyDown(tile(/^Ember Run/), { key: "ArrowDown", altKey: true });
+    expect(shownOrder()).toEqual(["desktop", "medal:edits", "test:ember"]);
+    // The second waits for the first to be stored.
+    expect(stored).toEqual([["desktop", "test:ember", "medal:edits"]]);
+    await act(async () => finish[0]());
+    await vi.waitFor(() => expect(stored).toHaveLength(2));
+    expect(stored[1]).toEqual(["desktop", "medal:edits", "test:ember"]);
+    // Nothing reloads the older order in between.
+    expect(shownOrder()).toEqual(["desktop", "medal:edits", "test:ember"]);
+    await act(async () => finish[1]());
+  });
+
   it("scrolls the sidebar while a drag is held near its bottom edge", async () => {
     const boxes = layout();
     const frames: FrameRequestCallback[] = [];
@@ -364,7 +405,7 @@ describe("GameRail", () => {
       clipOf(3, "desktop"),
       clipOf(4, "test:ember"),
     ]);
-    vi.mocked(deleteClips).mockResolvedValue([
+    vi.mocked(deleteGameClips).mockResolvedValue([
       { clipId: 1, deleted: true, reason: null, detail: null },
       { clipId: 4, deleted: false, reason: "open", detail: null },
     ]);
@@ -377,10 +418,23 @@ describe("GameRail", () => {
     vi.mocked(listGames).mockResolvedValue([{ ...three[0], clips: 2 }, three[1], three[2]]);
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete 2 clips" }));
     await vi.waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
-    expect(deleteClips).toHaveBeenCalledWith([1, 4]);
+    expect(deleteGameClips).toHaveBeenCalledWith("test:ember", [1, 4]);
     expect(await screen.findByText("Deleted 1 of 2 clips")).toBeInTheDocument();
-    expect(screen.getByText("Not deleted: 1 open in the player or the Editor.")).toBeInTheDocument();
+    expect(screen.getByText("Not deleted: 1 clip open in the player or the Editor.")).toBeInTheDocument();
     expect(await screen.findByRole("button", { name: "Ember Run 2" })).toBeInTheDocument();
+  });
+
+  it("reports a clip the backend kept as a favourite (starred after the dialog opened)", async () => {
+    vi.mocked(listClips).mockResolvedValue([clipOf(1, "test:ember"), clipOf(4, "test:ember")]);
+    vi.mocked(deleteGameClips).mockResolvedValue([
+      { clipId: 1, deleted: true, reason: null, detail: null },
+      { clipId: 4, deleted: false, reason: "favourite", detail: null },
+    ]);
+    renderRail();
+    const dialog = await openDeleteAll(/^Ember Run/);
+    fireEvent.click(await within(dialog).findByRole("button", { name: "Delete 2 clips" }));
+    expect(await screen.findByText("Deleted 1 of 2 clips")).toBeInTheDocument();
+    expect(screen.getByText("Not deleted: 1 clip is a favourite (kept).")).toBeInTheDocument();
   });
 
   it("deletes nothing when every clip is a favourite, and Cancel deletes nothing either", async () => {
@@ -398,12 +452,12 @@ describe("GameRail", () => {
     expect(await within(dialog).findByRole("heading", { name: "Delete 1 clip of Medal edits?" })).toBeInTheDocument();
     fireEvent.keyDown(dialog, { key: "Escape" });
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
-    expect(deleteClips).not.toHaveBeenCalled();
+    expect(deleteGameClips).not.toHaveBeenCalled();
   });
 
   it("falls back to All clips when the shown game's clips are all deleted", async () => {
     vi.mocked(listClips).mockResolvedValue([clipOf(1, "desktop"), clipOf(2, "desktop")]);
-    vi.mocked(deleteClips).mockResolvedValue([
+    vi.mocked(deleteGameClips).mockResolvedValue([
       { clipId: 1, deleted: true, reason: null, detail: null },
       { clipId: 2, deleted: true, reason: null, detail: null },
     ]);
@@ -411,14 +465,14 @@ describe("GameRail", () => {
     const dialog = await openDeleteAll(/^Desktop/);
     vi.mocked(listGames).mockResolvedValue([three[0], three[2]]);
     fireEvent.click(await within(dialog).findByRole("button", { name: "Delete 2 clips" }));
-    expect(await screen.findByText("Deleted 2 of 2 clips")).toBeInTheDocument();
+    expect(await screen.findByText("Deleted 2 clips")).toBeInTheDocument();
     await vi.waitFor(() => expect(onSelect).toHaveBeenCalledWith(null));
     expect(screen.queryByRole("button", { name: /^Desktop/ })).not.toBeInTheDocument();
   });
 
   it("shows a deletion that failed as a whole in the dialog", async () => {
     vi.mocked(listClips).mockResolvedValue([clipOf(1, "desktop")]);
-    vi.mocked(deleteClips).mockRejectedValue({ kind: "busy", message: "the clips folder is being moved" });
+    vi.mocked(deleteGameClips).mockRejectedValue({ kind: "busy", message: "the clips folder is being moved" });
     renderRail();
     const dialog = await openDeleteAll(/^Desktop/);
     fireEvent.click(await within(dialog).findByRole("button", { name: "Delete 1 clip" }));
