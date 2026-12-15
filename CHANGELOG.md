@@ -3,6 +3,15 @@
 All notable changes to Overworld. The release notes shown in the app and on GitHub for each
 version are in `docs/releases/v<version>.md`.
 
+## 1.3.1 — 2026-12-15
+
+### Added
+
+- **Microphone volume 0–200 %.** Above 100 the microphone is boosted linearly (200 = +6 dB)
+  before suppression and gate and kept below full scale by the safety limiter; at 100 and
+  below the path is identical to 1.3.0. Slider with a 100 % mark; the microphone test shows
+  the boosted level.
+
 ## 1.3.0 — 2026-12-15
 
 ### Added

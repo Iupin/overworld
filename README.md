@@ -16,7 +16,7 @@ is not included in its installer.
 
 ## Status
 
-**Version 1.3.0**: the library gains month sections, favourites, multi-select delete, a per-game "Delete all clips", your own game order in the sidebar, and previous/next clip in the player. 1.2.0 added full-level recording and clip loudness normalisation; 1.1.x whole desktop capture, quick trim, a screenshot hotkey, import from Medal and the AMD encoder fix; 1.0.0 was the first public release. See `CHANGELOG.md` and `docs/releases/`.
+**Version 1.3.1**: the microphone volume goes up to 200 %. 1.3.0: the library gained month sections, favourites, multi-select delete, a per-game "Delete all clips", your own game order in the sidebar, and previous/next clip in the player. 1.2.0 added full-level recording and clip loudness normalisation; 1.1.x whole desktop capture, quick trim, a screenshot hotkey, import from Medal and the AMD encoder fix; 1.0.0 was the first public release. See `CHANGELOG.md` and `docs/releases/`.
 
 What has been verified, all on one development machine (an NVIDIA RTX 3080 system on
 Windows 11):
