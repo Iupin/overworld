@@ -1064,7 +1064,7 @@ pub fn save_clip_flow(app: &AppHandle, pressed: Instant) -> Result<Clip> {
         .and_then(|state| save_and_add(&state, &mut marks));
     let saving_id = saving_card.and_then(|card| card.join().ok()).and_then(|(id, at)| {
         if id.is_some() {
-            marks.acknowledged = Some(at);
+            marks.card = Some(at);
         }
         id
     });
@@ -1077,6 +1077,14 @@ pub fn save_clip_flow(app: &AppHandle, pressed: Instant) -> Result<Clip> {
         notice::show(app, notice, context.hwnd).is_some()
     });
     let outcome = save_outcome(&result);
+    // Taken before the clip is announced (nothing can ask to change it before that), so the
+    // thumbnail step below comes before any change to it (see `thumbnail_after_save`).
+    let after = self::state(app).ok();
+    let gate = after.as_ref().filter(|_| result.is_ok()).and_then(|state| match state.scan_or_move.try_lock() {
+        Ok(gate) => Some(gate),
+        Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    });
     let result = match result {
         Ok(clip) => {
             let _ = app.emit(events::CLIP_SAVED, &clip);
@@ -1085,9 +1093,23 @@ pub fn save_clip_flow(app: &AppHandle, pressed: Instant) -> Result<Clip> {
                 notify(app, &format!("Clip saved — {}", clip.game_name));
             }
             marks.feedback = Some(Instant::now());
-            if let Ok(state) = self::state(app) {
-                if add_thumbnail(&state.library, &clip, |clip| make_thumbnail(app, &state, clip)) {
-                    let _ = app.emit(events::LIBRARY_CHANGED, ());
+            if let Some(state) = after.as_ref() {
+                let made = thumbnail_after_save(&state.scan_or_move, &state.moving, gate, &state.library, clip.id, |clip| {
+                    make_thumbnail(app, state, clip)
+                });
+                match made {
+                    ThumbnailOutcome::Added => {
+                        let _ = app.emit(events::LIBRARY_CHANGED, ());
+                    }
+                    ThumbnailOutcome::NotNeeded => {}
+                    ThumbnailOutcome::Missing => {
+                        // The next rescan (also the one ending a clips-folder move) makes it.
+                        applog::info(&format!("clip {}: no thumbnail yet; it is made later", clip.id));
+                        BACKFILL_RETRY.store(true, Ordering::SeqCst);
+                        if !state.moving.load(Ordering::SeqCst) {
+                            backfill_in_background(app);
+                        }
+                    }
                 }
                 marks.thumbnail = Some(Instant::now());
             }
@@ -1122,8 +1144,10 @@ pub fn save_clip_flow(app: &AppHandle, pressed: Instant) -> Result<Clip> {
 /// When each step of one save ended (see [`SaveMarks::log`]).
 #[derive(Debug, Clone, Copy, Default)]
 struct SaveMarks {
-    /// The press was acknowledged: its sound started, or its "Saving clip…" card showed.
+    /// The press was acknowledged: its sound started (or, with the sound off, would have).
     acknowledged: Option<Instant>,
+    /// Its in-game "Saving clip…" card showed (confirmed by the card's page).
+    card: Option<Instant>,
     /// The save chose its segments (after waiting for the segment being written).
     segments: Option<Instant>,
     /// The clip file was written.
@@ -1142,6 +1166,7 @@ impl SaveMarks {
     fn log(&self, pressed: Instant) -> String {
         let steps = [
             ("acknowledged", self.acknowledged),
+            ("card", self.card),
             ("segments", self.segments),
             ("joined", self.joined),
             ("in library", self.added),
@@ -1213,17 +1238,69 @@ fn outcome_notice(
     }
 }
 
-/// Gives a just-saved `clip` its thumbnail (made by `make`, after the save's feedback so it
-/// does not delay it). Returns whether the library changed. A picture the clip does not take
-/// (deleted meanwhile, or given one by a rescan) is deleted again; a clip left without one
-/// gets it from the next start's or rescan's backfill.
-fn add_thumbnail(library: &Library, clip: &Clip, make: impl FnOnce(&Clip) -> Option<PathBuf>) -> bool {
-    let Some(jpg) = make(clip) else { return false };
-    let taken = library.fill_missing_media(clip.id, None, &[], Some(&jpg)).unwrap_or(false);
-    if !taken {
-        let _ = fs::remove_file(&jpg);
+/// What became of a just-saved clip's thumbnail (see [`add_thumbnail`]).
+#[derive(Debug, PartialEq)]
+enum ThumbnailOutcome {
+    /// Made and added to the clip.
+    Added,
+    /// None needed: the clip was deleted meanwhile, or a rescan's backfill gave it one.
+    NotNeeded,
+    /// The clip has none (the picture could not be made or stored now): the backfill makes
+    /// it (see [`BACKFILL_RETRY`]).
+    Missing,
+}
+
+/// The thumbnail step of a save, made after its feedback so it does not delay it. Runs under
+/// `scan_or_move` (`held`: taken before the clip was announced, else waited for), the gate
+/// that deletes, renames, re-mixes, trims, exports and clips-folder moves take, so none of
+/// them changes the clip while its picture is made: a rename or delete asked meanwhile runs
+/// right after it. During a clips-folder move (the gate is the move's) the picture is left
+/// to the backfill.
+fn thumbnail_after_save<'a>(
+    scan_or_move: &'a Mutex<()>,
+    moving: &AtomicBool,
+    held: Option<MutexGuard<'a, ()>>,
+    library: &Library,
+    id: i64,
+    make: impl FnOnce(&Clip) -> Option<PathBuf>,
+) -> ThumbnailOutcome {
+    let gate = match held {
+        Some(gate) => gate,
+        None => match no_scans_or_moves(scan_or_move, moving) {
+            Ok(gate) => gate,
+            Err(_) => return ThumbnailOutcome::Missing,
+        },
+    };
+    let outcome = add_thumbnail(library, id, make);
+    drop(gate);
+    outcome
+}
+
+/// Gives clip `id` its thumbnail, made by `make` from the clip as the library has it now
+/// (renamed or moved since the save: its current file; deleted: nothing is made). A picture
+/// the clip does not take (deleted meanwhile, or given one by a rescan) is deleted again.
+fn add_thumbnail(library: &Library, id: i64, make: impl FnOnce(&Clip) -> Option<PathBuf>) -> ThumbnailOutcome {
+    let still_missing = || match library.get(id) {
+        Ok(clip) if clip.thumbnail_path.is_none() => ThumbnailOutcome::Missing,
+        _ => ThumbnailOutcome::NotNeeded,
+    };
+    let Ok(clip) = library.get(id) else { return ThumbnailOutcome::NotNeeded };
+    if clip.thumbnail_path.is_some() {
+        return ThumbnailOutcome::NotNeeded;
     }
-    taken
+    let Some(jpg) = make(&clip) else { return still_missing() };
+    match library.fill_missing_media(id, None, &[], Some(&jpg)) {
+        Ok(true) => ThumbnailOutcome::Added,
+        Ok(false) => {
+            let _ = fs::remove_file(&jpg);
+            still_missing()
+        }
+        Err(e) => {
+            applog::warn(&format!("cannot store the thumbnail of clip {id}: {e}"));
+            let _ = fs::remove_file(&jpg);
+            ThumbnailOutcome::Missing
+        }
+    }
 }
 
 /// A thumbnail of a just-saved clip, as the recorder made them during the save.
@@ -3095,6 +3172,7 @@ mod tests {
         let at = |ms: u64| Some(pressed + std::time::Duration::from_millis(ms));
         let marks = SaveMarks {
             acknowledged: at(31),
+            card: at(140),
             segments: at(512),
             joined: at(1230),
             added: at(1241),
@@ -3103,11 +3181,21 @@ mod tests {
         };
         assert_eq!(
             marks.log(pressed),
-            "ms after the press: acknowledged 31, segments 512, joined 1230, in library 1241, outcome shown 1290, thumbnail 1700"
+            "ms after the press: acknowledged 31, card 140, segments 512, joined 1230, in library 1241, outcome shown 1290, thumbnail 1700"
         );
         // Steps that did not happen are left out.
         let quick = SaveMarks { feedback: at(4), ..SaveMarks::default() };
         assert_eq!(quick.log(pressed), "ms after the press: outcome shown 4");
+    }
+
+    /// Makes a picture at `dir/<name>.jpg` from the clip it is given, recording the path.
+    fn jpg_maker<'a>(dir: &Path, name: &str, seen: &'a Mutex<Vec<PathBuf>>) -> impl FnOnce(&Clip) -> Option<PathBuf> + 'a {
+        let jpg = dir.join(format!("{name}.jpg"));
+        move |clip: &Clip| {
+            lock(seen).push(clip.path.clone());
+            std::fs::write(&jpg, b"jpg").unwrap();
+            Some(jpg)
+        }
     }
 
     #[test]
@@ -3117,25 +3205,132 @@ mod tests {
         let library = Library::open_in_memory().unwrap();
         let clip = add_saved_clip(&library, &game(), saved(&path)).unwrap();
         assert_eq!(clip.thumbnail_path, None);
-        let jpg = dir.path().join("thumb.jpg");
-        let made = jpg.clone();
-        assert!(add_thumbnail(&library, &clip, |_| {
-            std::fs::write(&made, b"jpg").unwrap();
-            Some(made.clone())
-        }));
-        assert_eq!(library.get(clip.id).unwrap().thumbnail_path, Some(jpg.clone()));
+        let seen = Mutex::new(Vec::new());
+        assert_eq!(add_thumbnail(&library, clip.id, jpg_maker(dir.path(), "thumb", &seen)), ThumbnailOutcome::Added);
+        assert_eq!(library.get(clip.id).unwrap().thumbnail_path, Some(dir.path().join("thumb.jpg")));
 
-        // Deleted meanwhile (or given a thumbnail by a rescan): the new picture is not kept.
-        let other = dir.path().join("other.jpg");
-        let made = other.clone();
-        assert!(!add_thumbnail(&library, &clip, |_| {
-            std::fs::write(&made, b"jpg").unwrap();
-            Some(made.clone())
-        }));
-        assert!(!other.exists());
-        assert_eq!(library.get(clip.id).unwrap().thumbnail_path, Some(jpg));
-        // No picture made: nothing changes.
-        assert!(!add_thumbnail(&library, &clip, |_| None));
+        // Given one meanwhile (a rescan's backfill): none is made.
+        let seen = Mutex::new(Vec::new());
+        assert_eq!(add_thumbnail(&library, clip.id, jpg_maker(dir.path(), "other", &seen)), ThumbnailOutcome::NotNeeded);
+        assert!(lock(&seen).is_empty());
+        assert!(!dir.path().join("other.jpg").exists());
+    }
+
+    #[test]
+    fn a_thumbnail_after_the_save_is_made_from_the_clip_as_it_is_then() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = clip_file(dir.path(), "Hades", "Hades 2026-12-13 10-00-00.mp4");
+        let library = Library::open_in_memory().unwrap();
+        let clip = add_saved_clip(&library, &game(), saved(&path)).unwrap();
+        // Renamed after the outcome, before the picture is made: made from the new file.
+        let renamed = library.rename_clip(clip.id, "Best run").unwrap();
+        let seen = Mutex::new(Vec::new());
+        assert_eq!(add_thumbnail(&library, clip.id, jpg_maker(dir.path(), "thumb", &seen)), ThumbnailOutcome::Added);
+        assert_eq!(*lock(&seen), [renamed.path.clone()]);
+        assert_eq!(library.get(clip.id).unwrap().thumbnail_path, Some(dir.path().join("thumb.jpg")));
+    }
+
+    #[test]
+    fn a_clip_deleted_before_its_thumbnail_gets_none_and_leaves_no_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = clip_file(dir.path(), "Hades", "Hades 2026-12-13 10-00-00.mp4");
+        let library = Library::open_in_memory().unwrap();
+        let clip = add_saved_clip(&library, &game(), saved(&path)).unwrap();
+        library.delete_clip_with(clip.id, |p| Ok(std::fs::remove_file(p)?)).unwrap();
+        let seen = Mutex::new(Vec::new());
+        assert_eq!(add_thumbnail(&library, clip.id, jpg_maker(dir.path(), "thumb", &seen)), ThumbnailOutcome::NotNeeded);
+        assert!(lock(&seen).is_empty(), "nothing is made for a deleted clip");
+        assert!(!dir.path().join("thumb.jpg").exists());
+
+        // Deleted while the picture was being made: the picture goes again.
+        let path = clip_file(dir.path(), "Hades", "Hades 2026-12-13 10-05-00.mp4");
+        let clip = add_saved_clip(&library, &game(), saved(&path)).unwrap();
+        let jpg = dir.path().join("late.jpg");
+        let outcome = add_thumbnail(&library, clip.id, |c| {
+            library.delete_clip_with(c.id, |p| Ok(std::fs::remove_file(p)?)).unwrap();
+            std::fs::write(&jpg, b"jpg").unwrap();
+            Some(jpg.clone())
+        });
+        assert_eq!(outcome, ThumbnailOutcome::NotNeeded);
+        assert!(!jpg.exists(), "no orphan picture");
+    }
+
+    #[test]
+    fn a_thumbnail_that_could_not_be_made_is_left_to_the_backfill() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = clip_file(dir.path(), "Hades", "Hades 2026-12-13 10-00-00.mp4");
+        let library = Library::open_in_memory().unwrap();
+        let clip = add_saved_clip(&library, &game(), saved(&path)).unwrap();
+        assert_eq!(add_thumbnail(&library, clip.id, |_| None), ThumbnailOutcome::Missing);
+    }
+
+    #[test]
+    fn a_rename_or_delete_right_after_the_save_waits_for_the_thumbnail() {
+        // The deferred step holds the library gate that deletes, renames, re-mixes, trims,
+        // exports and folder moves take: a rename asked meanwhile runs after it, and the clip
+        // ends up renamed with its thumbnail; a delete removes the picture with the clip.
+        let dir = tempfile::tempdir().unwrap();
+        let path = clip_file(dir.path(), "Hades", "Hades 2026-12-13 10-00-00.mp4");
+        let library = Library::open_in_memory().unwrap();
+        let clip = add_saved_clip(&library, &game(), saved(&path)).unwrap();
+        let gate = Mutex::new(());
+        let moving = AtomicBool::new(false);
+        let (making, made) = (std::sync::Barrier::new(2), dir.path().join("thumb.jpg"));
+        std::thread::scope(|scope| {
+            let step = scope.spawn(|| {
+                // Taken by the save before the clip is announced.
+                let held = gate.try_lock().ok();
+                assert!(held.is_some());
+                thumbnail_after_save(&gate, &moving, held, &library, clip.id, |c| {
+                    making.wait();
+                    // The rename below is waiting now.
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    assert!(c.path.exists());
+                    std::fs::write(&made, b"jpg").unwrap();
+                    Some(made.clone())
+                })
+            });
+            making.wait();
+            let _gate = no_scans_or_moves(&gate, &moving).unwrap();
+            let renamed = library.rename_clip(clip.id, "Best run").unwrap();
+            assert_eq!(renamed.thumbnail_path, Some(made.clone()));
+            assert_eq!(step.join().unwrap(), ThumbnailOutcome::Added);
+        });
+
+        let path = clip_file(dir.path(), "Hades", "Hades 2026-12-13 10-05-00.mp4");
+        let clip = add_saved_clip(&library, &game(), saved(&path)).unwrap();
+        let made = dir.path().join("thumb2.jpg");
+        std::thread::scope(|scope| {
+            let step = scope.spawn(|| {
+                // Taken by the save before the clip is announced.
+                let held = gate.try_lock().ok();
+                assert!(held.is_some());
+                thumbnail_after_save(&gate, &moving, held, &library, clip.id, |_| {
+                    making.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    std::fs::write(&made, b"jpg").unwrap();
+                    Some(made.clone())
+                })
+            });
+            making.wait();
+            let _gate = no_scans_or_moves(&gate, &moving).unwrap();
+            library.delete_clip_with(clip.id, |p| Ok(std::fs::remove_file(p)?)).unwrap();
+            assert_eq!(step.join().unwrap(), ThumbnailOutcome::Added);
+        });
+        assert!(!made.exists(), "the delete took the picture with the clip");
+    }
+
+    #[test]
+    fn during_a_clips_folder_move_the_thumbnail_is_left_to_the_backfill() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = clip_file(dir.path(), "Hades", "Hades 2026-12-13 10-00-00.mp4");
+        let library = Library::open_in_memory().unwrap();
+        let clip = add_saved_clip(&library, &game(), saved(&path)).unwrap();
+        let gate = Mutex::new(());
+        let moving = AtomicBool::new(true);
+        let _move = gate.lock().unwrap();
+        let outcome = thumbnail_after_save(&gate, &moving, None, &library, clip.id, |_| panic!("made during a move"));
+        assert_eq!(outcome, ThumbnailOutcome::Missing);
     }
 
     #[test]
