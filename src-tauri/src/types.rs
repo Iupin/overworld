@@ -606,12 +606,14 @@ pub struct ClipSaveFailed {
     pub message: String,
 }
 
-/// Whether an in-game notice reports a saved clip or a failed save.
+/// Whether an in-game notice reports a saved clip, a failed save, or a save still running
+/// (shown at the key press and then updated in place to its outcome).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub enum NoticeKind {
     Saved,
     Failed,
+    Saving,
 }
 
 /// Payload of the `ingame-notice` event: what the in-game card shows.
@@ -631,6 +633,9 @@ pub struct InGameNotice {
     pub theme: Theme,
     /// How long the card stays before it animates out.
     pub show_ms: u64,
+    /// The id of a "saving" card this notice completes: while that card still shows, it is
+    /// updated in place (no new card) and its time starts again from now.
+    pub replaces: Option<u64>,
 }
 
 #[cfg(test)]
@@ -696,9 +701,12 @@ mod tests {
             message: None,
             theme: crate::theme::default_theme(),
             show_ms: 3600,
+            replaces: Some(2),
         };
         let value = serde_json::to_value(notice).unwrap();
         assert_eq!(value["kind"], json!("saved"));
+        assert_eq!(value["replaces"], json!(2));
+        assert_eq!(serde_json::to_value(NoticeKind::Saving).unwrap(), json!("saving"));
         assert_eq!(value["gameName"], json!("Ember Run"));
         assert_eq!(value["durationMs"], json!(30_000));
         assert_eq!(value["showMs"], json!(3600));

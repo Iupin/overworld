@@ -233,7 +233,7 @@ fn e2e_watcher_engine_recorder_save_and_stop_with_a_real_window() {
 
     let library = Library::open(&root.path().join("library.db")).unwrap();
     let saving = Instant::now();
-    let (saved_game, saved) = engine.save_clip(&settings, &thumbs_dir).expect("save");
+    let (saved_game, saved) = engine.save_clip(&settings, Some(&thumbs_dir)).expect("save");
     println!("save took {:?}: {}", saving.elapsed(), saved.path.display());
     assert_eq!(saved_game.id, game.id);
     let clip = add_saved_clip(&library, &saved_game, saved.clone()).expect("add to library");
@@ -382,7 +382,7 @@ fn e2e_desktop_capture_records_the_screen_and_games_change_only_the_attribution(
     };
     let target = CaptureTarget { pid: 1, hwnd: 0, monitor_index: 0, exe: PathBuf::new(), width: 1, height: 1 };
     engine.on_detect(DetectEvent::GameStarted { game: game.clone(), target });
-    let (filed, saved) = engine.save_clip(&settings, &thumbs_dir).expect("save with a game");
+    let (filed, saved) = engine.save_clip(&settings, Some(&thumbs_dir)).expect("save with a game");
     assert_eq!(filed, game);
     assert_eq!(saved.path.parent(), Some(clips_dir.join("Ember Run").as_path()));
     assert_eq!(recorder.pids().0, Some(video_pid), "a game start does not restart the recording");
@@ -390,7 +390,7 @@ fn e2e_desktop_capture_records_the_screen_and_games_change_only_the_attribution(
     // The game stopping: still no restart, the next clip is filed under Desktop.
     engine.on_detect(DetectEvent::GameStopped);
     std::thread::sleep(Duration::from_secs(1));
-    let (filed, saved) = engine.save_clip(&settings, &thumbs_dir).expect("save without a game");
+    let (filed, saved) = engine.save_clip(&settings, Some(&thumbs_dir)).expect("save without a game");
     assert_eq!(filed, desktop::desktop_game());
     assert_eq!(saved.path.parent(), Some(clips_dir.join("Desktop").as_path()));
     assert_eq!(recorder.pids().0, Some(video_pid), "a game stop does not restart the recording");

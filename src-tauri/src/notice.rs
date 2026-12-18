@@ -25,7 +25,10 @@
 //! acknowledgement in time (page not loaded, crashed, busy) the save gets the Windows
 //! notification.
 //!
-//! A second notice while one shows replaces the card and restarts its timer.
+//! A second notice while one shows replaces the card and restarts its timer. A clip save
+//! shows a "Saving clip…" card at the key press; its outcome names that card (`replaces`)
+//! and the page completes it in place, so no second card pops in. The outcome is a new
+//! notice (a new id), so the saving card's long safety hide never cuts the outcome short.
 //!
 //! After `create`, no tao/Tauri setter that changes window styles may be called on this
 //! window (tao would recompute the extended styles and drop the tool-window style); the
@@ -39,7 +42,7 @@ use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Emitter, Listener, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::applog;
-use crate::types::{events, InGameNotice, Theme};
+use crate::types::{events, InGameNotice, NoticeKind, Theme};
 
 /// Label of the notification window (capabilities/notice.json grants it event listening only).
 pub const WINDOW_LABEL: &str = "notice";
@@ -52,9 +55,28 @@ pub const LOGICAL_HEIGHT: i32 = 140;
 pub const LOGICAL_MARGIN: i32 = 20;
 /// How long the card stays before it animates out.
 pub const SHOW_MS: u64 = 3600;
-/// The window is hidden this long after the last notice: the card's exit animation (about
-/// 300 ms) has ended by then.
-const HIDE_AFTER: Duration = Duration::from_millis(SHOW_MS + 700);
+/// How long a "Saving clip…" card may stay without its outcome (a save normally ends within
+/// a few seconds and its outcome replaces the card); only a safety limit.
+pub const SAVING_SHOW_MS: u64 = 60_000;
+const _: () = assert!(SAVING_SHOW_MS >= 30_000, "longer than any normal save");
+/// Past a card's own time, how long its exit animation (about 300 ms) may take before the
+/// window is hidden.
+const EXIT_GRACE_MS: u64 = 700;
+
+/// How long a card of `kind` stays: until its outcome for a save in progress, else
+/// [`SHOW_MS`].
+pub fn show_ms_for(kind: &NoticeKind) -> u64 {
+    match kind {
+        NoticeKind::Saving => SAVING_SHOW_MS,
+        NoticeKind::Saved | NoticeKind::Failed => SHOW_MS,
+    }
+}
+
+/// When the window is hidden after a card that stays `show_ms`: its exit animation has
+/// ended by then.
+fn hide_after(show_ms: u64) -> Duration {
+    Duration::from_millis(show_ms + EXIT_GRACE_MS)
+}
 /// How long a save waits for the page to confirm a card before it uses a Windows
 /// notification instead.
 const ACK_TIMEOUT: Duration = Duration::from_millis(700);
@@ -288,20 +310,22 @@ pub fn ready(app: &AppHandle) -> bool {
 }
 
 /// Shows `notice` on the monitor of `game_hwnd` (the primary monitor if there is none),
-/// without activating anything, and hides it after [`SHOW_MS`] plus the exit animation.
-/// False (the caller then uses a Windows notification) if the card cannot be shown or the
-/// page did not confirm it in time. Waits up to [`ACK_TIMEOUT`]: never call it on the main
-/// thread (the confirmation arrives through it).
-pub fn show(app: &AppHandle, mut notice: InGameNotice, game_hwnd: Option<isize>) -> bool {
+/// without activating anything, and hides it after its time ([`show_ms_for`] its kind) plus
+/// the exit animation. Returns the notice's id, which a later notice's `replaces` names to
+/// complete this card in place; `None` (the caller then uses a Windows notification) if the
+/// card cannot be shown or the page did not confirm it in time. Waits up to
+/// [`ACK_TIMEOUT`]: never call it on the main thread (the confirmation arrives through it).
+pub fn show(app: &AppHandle, mut notice: InGameNotice, game_hwnd: Option<isize>) -> Option<u64> {
     let (Some(window), Some(state)) = (app.get_webview_window(WINDOW_LABEL), app.try_state::<NoticeState>()) else {
-        return false;
+        return None;
     };
     if !state.usable() {
-        return false;
+        return None;
     }
     let (generation, confirmed) = state.begin();
     notice.id = generation;
-    notice.show_ms = SHOW_MS;
+    notice.show_ms = show_ms_for(&notice.kind);
+    let hide_after = hide_after(notice.show_ms);
     // The card is rendered (and confirmed) before the window appears. On any failure from
     // here on, this notice is the latest one, so an earlier card's hide timer will skip: the
     // window is hidden here instead (a card shown before may be up, now with this card's
@@ -309,12 +333,12 @@ pub fn show(app: &AppHandle, mut notice: InGameNotice, game_hwnd: Option<isize>)
     if app.emit_to(WINDOW_LABEL, events::INGAME_NOTICE, &notice).is_err() {
         state.abandon(generation);
         hide_if_latest(app, generation);
-        return false;
+        return None;
     }
     if !state.settle(generation, &confirmed, ACK_TIMEOUT) {
         applog::warn("in-game notification page did not confirm the card; using a Windows notification");
         hide_if_latest(app, generation);
-        return false;
+        return None;
     }
     let target = window.clone();
     let shown = window.run_on_main_thread(move || {
@@ -324,17 +348,17 @@ pub fn show(app: &AppHandle, mut notice: InGameNotice, game_hwnd: Option<isize>)
     });
     if shown.is_err() {
         hide_if_latest(app, generation);
-        return false;
+        return None;
     }
     let app = app.clone();
     let _ = std::thread::Builder::new()
         .name("overworld-notice".into())
         .spawn(move || {
-            std::thread::sleep(HIDE_AFTER);
+            std::thread::sleep(hide_after);
             hide_if_latest(&app, generation);
         })
         .map_err(|e| applog::warn(&format!("in-game notification hide timer not started: {e}")));
-    true
+    Some(generation)
 }
 
 /// Hides the window if notice `generation` is still the latest (a newer notice owns the
@@ -369,7 +393,6 @@ pub const DEBUG_ENV: &str = "OVERWORLD_DEBUG_NOTICE";
 
 #[cfg(debug_assertions)]
 pub fn debug_demo(app: &AppHandle) {
-    use crate::types::NoticeKind;
     let Some(value) = std::env::var_os(DEBUG_ENV).filter(|v| !v.is_empty()) else { return };
     if value == "visible" {
         if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
@@ -388,20 +411,27 @@ pub fn debug_demo(app: &AppHandle) {
             message: message.map(Into::into),
             theme: crate::theme::default_theme(),
             show_ms: SHOW_MS,
+            replaces: None,
         };
         std::thread::sleep(Duration::from_secs(6));
-        let shown = show(&app, sample(NoticeKind::Saved, "Clip saved", None), None);
+        // A save as the hotkey shows it: "Saving clip…" at once, completed in place.
+        let saving = InGameNotice { duration_ms: None, ..sample(NoticeKind::Saving, "Saving clip…", None) };
         let played = crate::platform::play_wav(crate::chime::SAVED_WAV);
-        applog::info(&format!("sample saved card shown: {shown}; chime started: {played}"));
+        let saving = show(&app, saving, None);
+        applog::info(&format!("sample saving card shown: {}; chime started: {played}", saving.is_some()));
+        std::thread::sleep(Duration::from_millis(1500));
+        let saved = InGameNotice { replaces: saving, ..sample(NoticeKind::Saved, "Clip saved", None) };
+        let shown = show(&app, saved, None).is_some();
+        applog::info(&format!("sample saved card shown: {shown}"));
         // A second notice while the first shows: replaces the card and restarts the timer.
         std::thread::sleep(Duration::from_secs(2));
-        let shown = show(&app, sample(NoticeKind::Failed, "Clip not saved", Some("Recording is off: sample")), None);
+        let shown = show(&app, sample(NoticeKind::Failed, "Clip not saved", Some("Recording is off: sample")), None).is_some();
         let played = crate::platform::play_wav(crate::chime::FAILED_WAV);
         applog::info(&format!("sample failure card shown: {shown}; failure sound started: {played}"));
         let other = std::env::var("OVERWORLD_DEBUG_NOTICE_HWND").ok().and_then(|v| v.trim().parse::<isize>().ok());
         if let Some(hwnd) = other {
             std::thread::sleep(Duration::from_secs(8));
-            let shown = show(&app, sample(NoticeKind::Saved, "Clip saved", None), Some(hwnd));
+            let shown = show(&app, sample(NoticeKind::Saved, "Clip saved", None), Some(hwnd)).is_some();
             applog::info(&format!("sample card on the monitor of window {hwnd} shown: {shown}"));
         }
     });
@@ -539,6 +569,7 @@ mod win32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::NoticeKind;
 
     const FULL_HD: Rect = Rect { left: 0, top: 0, right: 1920, bottom: 1040 };
 
@@ -548,6 +579,27 @@ mod tests {
         assert_eq!(route(false, true, true), Route::Toast);
         assert_eq!(route(true, false, true), Route::Toast);
         assert_eq!(route(true, true, false), Route::Toast);
+    }
+
+    #[test]
+    fn a_saving_card_stays_until_its_outcome_and_an_outcome_for_the_usual_time() {
+        assert_eq!(show_ms_for(&NoticeKind::Saved), SHOW_MS);
+        assert_eq!(show_ms_for(&NoticeKind::Failed), SHOW_MS);
+        assert_eq!(show_ms_for(&NoticeKind::Saving), SAVING_SHOW_MS);
+        // The window is hidden after the card's own time plus its exit animation.
+        assert_eq!(hide_after(SHOW_MS), Duration::from_millis(SHOW_MS + 700));
+        assert_eq!(hide_after(SAVING_SHOW_MS), Duration::from_millis(SAVING_SHOW_MS + 700));
+    }
+
+    #[test]
+    fn an_outcome_owns_the_window_so_the_saving_cards_hide_skips() {
+        // The saving card (notice 1) is completed by notice 2 (`replaces: 1`): notice 2 is
+        // the latest, so the saving card's long safety hide never hides the outcome early.
+        let state = NoticeState::default();
+        let (saving, _) = state.begin();
+        let (outcome, _) = state.begin();
+        assert!(!state.is_latest(saving));
+        assert!(state.is_latest(outcome));
     }
 
     #[test]

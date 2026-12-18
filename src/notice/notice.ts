@@ -1,6 +1,7 @@
 // The in-game card's content and its timing, in plain DOM (the notification window is a
 // small page of its own, without React). One card at a time: a new notice replaces the card
-// and restarts its timer. Once the card has left, nothing is left running on the page.
+// and restarts its timer, except a save's outcome, which completes its "Saving clip…" card
+// in place. Once the card has left, nothing is left running on the page.
 
 import { formatDuration } from "../lib/filter";
 import type { InGameNotice } from "../types";
@@ -45,11 +46,23 @@ const alertIcon = () =>
     ["path", { d: "M12 10v4.2", ...stroke }],
   ]);
 
-/** The card for `notice`. `src` turns a file path into a URL the page can load. */
-export function renderNotice(notice: InGameNotice, src: (path: string) => string): HTMLElement {
-  const failed = notice.kind === "failed";
-  const card = el("div", `ow-notice ${failed ? "is-failed" : "is-saved"}`);
-  card.setAttribute("role", failed ? "alert" : "status");
+/** A small ring turning while a save runs (still with reduced motion; see notice.css). */
+const spinner = () => {
+  const mark = svg("0 0 24 24", [
+    ["circle", { cx: "12", cy: "12", r: "8", fill: "none", stroke: "currentColor", "stroke-width": "2.6", opacity: "0.25" }],
+    ["path", { d: "M12 4a8 8 0 0 1 8 8", ...stroke, "stroke-width": "2.6" }],
+  ]);
+  mark.classList.add("ow-notice-spinner");
+  return mark;
+};
+
+const KIND_CLASSES = { saved: "is-saved", failed: "is-failed", saving: "is-saving" } as const;
+
+/** Sets what depends on the notice's kind and id: state class, role, colours and time. */
+function applyState(card: HTMLElement, notice: InGameNotice) {
+  card.classList.remove(...Object.values(KIND_CLASSES));
+  card.classList.add(KIND_CLASSES[notice.kind]);
+  card.setAttribute("role", notice.kind === "failed" ? "alert" : "status");
   card.dataset.id = String(notice.id);
   const t = notice.theme;
   for (const [name, value] of [
@@ -61,6 +74,40 @@ export function renderNotice(notice: InGameNotice, src: (path: string) => string
     card.style.setProperty(name, value);
   }
   card.style.setProperty("--ow-notice-show", `${notice.showMs}ms`);
+}
+
+/** The title, game, length and message of `notice`. */
+function renderText(notice: InGameNotice): HTMLElement {
+  const text = el("div", "ow-notice-text");
+  const title = el("div", "ow-notice-title");
+  const icon = el("span", "ow-notice-icon");
+  icon.append(notice.kind === "failed" ? alertIcon() : notice.kind === "saving" ? spinner() : checkIcon());
+  title.append(icon, el("span", "", notice.title));
+  text.append(title);
+  const detail = [notice.gameName, notice.durationMs !== null ? formatDuration(notice.durationMs) : null]
+    .filter((part): part is string => !!part)
+    .join(" · ");
+  if (detail) text.append(el("div", "ow-notice-detail", detail));
+  if (notice.message) text.append(el("div", "ow-notice-message", notice.message));
+  return text;
+}
+
+/**
+ * Turns a shown card into `notice` in place: the artwork, wash and mark stay (no flicker,
+ * no new entrance); the text, state and colours change and the time-left line starts again.
+ */
+export function updateNotice(card: HTMLElement, notice: InGameNotice) {
+  applyState(card, notice);
+  card.querySelector(".ow-notice-text")?.replaceWith(renderText(notice));
+  // A new element starts its animation again (for the outcome's time).
+  card.querySelector(".ow-notice-progress")?.replaceWith(el("div", "ow-notice-progress"));
+}
+
+/** The card for `notice`. `src` turns a file path into a URL the page can load. */
+export function renderNotice(notice: InGameNotice, src: (path: string) => string): HTMLElement {
+  const card = el("div", "ow-notice");
+  applyState(card, notice);
+  const t = notice.theme;
   if (t.heroPath) {
     const wash = el("div", "ow-notice-wash");
     wash.style.backgroundImage = `url("${src(t.heroPath)}")`;
@@ -79,26 +126,17 @@ export function renderNotice(notice: InGameNotice, src: (path: string) => string
     art.append(appMark());
   }
 
-  const text = el("div", "ow-notice-text");
-  const title = el("div", "ow-notice-title");
-  const icon = el("span", "ow-notice-icon");
-  icon.append(failed ? alertIcon() : checkIcon());
-  title.append(icon, el("span", "", notice.title));
-  text.append(title);
-  const detail = [notice.gameName, notice.durationMs !== null ? formatDuration(notice.durationMs) : null]
-    .filter((part): part is string => !!part)
-    .join(" · ");
-  if (detail) text.append(el("div", "ow-notice-detail", detail));
-  if (notice.message) text.append(el("div", "ow-notice-message", notice.message));
-
   const brand = el("div", "ow-notice-brand");
   brand.append(appMark());
 
-  card.append(art, text, brand, el("div", "ow-notice-progress"));
+  card.append(art, renderText(notice), brand, el("div", "ow-notice-progress"));
   return card;
 }
 
-/** Shows notices in `root`: one card, animated in, out after `showMs`, then removed. */
+/**
+ * Shows notices in `root`: one card, animated in, out after `showMs`, then removed. A
+ * notice that `replaces` the saving card still shown completes that card in place.
+ */
 export function createNoticeController(root: HTMLElement, src: (path: string) => string) {
   let leaveTimer: number | undefined;
   let removeTimer: number | undefined;
@@ -109,17 +147,34 @@ export function createNoticeController(root: HTMLElement, src: (path: string) =>
     leaveTimer = removeTimer = undefined;
   };
 
+  /** The card `notice` completes in place: the saving card it names, still shown. */
+  const toComplete = (notice: InGameNotice): HTMLElement | null => {
+    if (notice.replaces === null) return null;
+    const current = root.querySelector<HTMLElement>(":scope > .ow-notice");
+    const completes =
+      current?.dataset.id === String(notice.replaces) &&
+      current.classList.contains("is-saving") &&
+      !current.classList.contains("is-leaving");
+    return completes ? current : null;
+  };
+
   return {
     show(notice: InGameNotice) {
       clear();
-      const card = renderNotice(notice, src);
-      root.replaceChildren(card);
+      let card = toComplete(notice);
+      if (card) {
+        updateNotice(card, notice);
+      } else {
+        card = renderNotice(notice, src);
+        root.replaceChildren(card);
+      }
+      const shown = card;
       leaveTimer = window.setTimeout(() => {
         leaveTimer = undefined;
-        card.classList.add("is-leaving");
+        shown.classList.add("is-leaving");
         removeTimer = window.setTimeout(() => {
           removeTimer = undefined;
-          card.remove();
+          shown.remove();
         }, EXIT_MS);
       }, notice.showMs);
     },

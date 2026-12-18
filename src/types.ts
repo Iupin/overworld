@@ -331,7 +331,8 @@ export interface About {
 export interface InGameNotice {
   /** Increases with every notice; a new id restarts the card's animation. */
   id: number;
-  kind: "saved" | "failed";
+  /** `saving`: a clip save still running (shown at the key press, then completed in place). */
+  kind: "saved" | "failed" | "saving";
   title: string;
   gameName: string | null;
   durationMs: number | null;
@@ -340,6 +341,11 @@ export interface InGameNotice {
   theme: Theme;
   /** How long the card stays before it animates out. */
   showMs: number;
+  /**
+   * The id of a `saving` card this notice completes: while that card shows, it is updated
+   * in place (no new card) and its time starts again.
+   */
+  replaces: number | null;
 }
 
 /** Payload of the `clip-save-failed` event. */

@@ -662,7 +662,7 @@ fn a_desktop_session_records_system_sound_ignores_the_foreground_and_files_clips
     assert!(recorder.pids().0.is_some(), "a game in the background does not pause the desktop");
     assert!(is_buffering(&recorder.status()));
     let saved = recorder
-        .save_clip_as(&s, &root.path().join("thumbs"), Some("Ember Run"))
+        .save_clip_as(&s, Some(&root.path().join("thumbs")), Some("Ember Run"))
         .unwrap();
     assert_eq!(saved.path.parent(), Some(clips.join("Ember Run").as_path()));
     assert_eq!(
@@ -1502,7 +1502,7 @@ fn a_save_in_progress_finishes_on_the_old_footage_when_video_settings_restart_th
     let save = {
         let (engine, s) = (engine.clone(), lock(&current).clone());
         let thumbs = root.path().join("thumbs");
-        std::thread::spawn(move || engine.save_clip(&s, &thumbs))
+        std::thread::spawn(move || engine.save_clip(&s, Some(&thumbs)))
     };
     assert!(gate.wait_arrived(1, Duration::from_secs(15)), "the save never chose its segments");
 

@@ -139,6 +139,8 @@ pub struct SavedClip {
     pub created_at: i64,
     /// One per audio source in slot order, all in the mix; empty for a video-only clip.
     pub tracks: Vec<ClipTrack>,
+    /// When each step of the save ended (for the save's log line).
+    pub times: save::SaveTimes,
 }
 
 /// What the video process records.
@@ -593,16 +595,17 @@ impl Recorder {
     /// the recording is stopped or replaced meanwhile. What housekeeping keeps is set by
     /// `start` and [`Recorder::set_clip_seconds`], not by this call.
     pub fn save_clip(&self, settings: &Settings, thumbs_dir: &Path) -> Result<SavedClip> {
-        self.save_clip_as(settings, thumbs_dir, None)
+        self.save_clip_as(settings, Some(thumbs_dir), None)
     }
 
     /// [`Recorder::save_clip`], filed under `game_name` (its folder and file name) instead
     /// of the session's game when given: desktop capture files a clip under the game
-    /// detected at the moment of the save.
+    /// detected at the moment of the save. Without `thumbs_dir` no thumbnail is made (the
+    /// app makes it after the clip is in the library and its feedback is out).
     pub fn save_clip_as(
         &self,
         settings: &Settings,
-        thumbs_dir: &Path,
+        thumbs_dir: Option<&Path>,
         game_name: Option<&str>,
     ) -> Result<SavedClip> {
         let view = {

@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -963,6 +964,7 @@ fn notify_titled(app: &AppHandle, title: &str, body: &str) {
 /// What the hotkey and the tray's `Save clip` do: [`save_clip_flow`] on a thread of its
 /// own. A press while a save is still running is ignored.
 pub fn trigger_save(app: &AppHandle) {
+    let pressed = Instant::now();
     let Ok(state) = state(app) else { return };
     if state.saving.load(Ordering::SeqCst) {
         return;
@@ -972,7 +974,7 @@ pub fn trigger_save(app: &AppHandle) {
         .name("overworld-save".into())
         .spawn(move || {
             // A press that races another save is refused here, silently as before.
-            let _ = save_clip_exclusive(&handle);
+            let _ = save_clip_exclusive_from(&handle, pressed);
         });
 }
 
@@ -986,8 +988,13 @@ pub fn trigger_screenshot(app: &AppHandle) {
 /// [`AppError::SaveInProgress`] (and no sound or notification). The hotkey, the tray and the
 /// header's Save clip button all come through here, so they never save the same moment twice.
 pub fn save_clip_exclusive(app: &AppHandle) -> Result<Clip> {
+    save_clip_exclusive_from(app, Instant::now())
+}
+
+/// [`save_clip_exclusive`] for a press made at `pressed` (the save's log line counts from it).
+fn save_clip_exclusive_from(app: &AppHandle, pressed: Instant) -> Result<Clip> {
     let state = state(app)?;
-    run_exclusive(&state.saving, || save_clip_flow(app))
+    run_exclusive(&state.saving, || save_clip_flow(app, pressed))
 }
 
 /// Runs `f` while holding `flag`, or returns [`AppError::SaveInProgress`] without running it
@@ -1007,43 +1014,73 @@ pub fn run_exclusive<T>(flag: &AtomicBool, f: impl FnOnce() -> Result<T>) -> Res
     f()
 }
 
-/// Saves the last N seconds and adds the clip to the library, then emits `clip-saved` and
-/// `library-changed`, plays the save sound and shows a (silent) notification. On failure
-/// emits `clip-save-failed`, plays the failure sound and shows a notification (`No game is
-/// being recorded` when idle). Blocks for the length of the save; call off the main thread.
-pub fn save_clip_flow(app: &AppHandle) -> Result<Clip> {
+/// Saves the last N seconds and adds the clip to the library, with feedback:
+/// - While a recording runs (the save is expected to work), the press is acknowledged at
+///   once: the save sound plays and, in a game, a "Saving clip…" card shows. The outcome then
+///   completes that same card ("Clip saved", or "Clip not saved" with the failure sound); a
+///   clip that was saved gets no second sound. Outside a game the outcome is one silent
+///   Windows notification, as before.
+/// - Otherwise (nothing recorded, recording off) the outcome is the only feedback, as before:
+///   its sound and card or notification (`No game is being recorded` when idle).
+///
+/// Emits `clip-saved` and `library-changed`, or `clip-save-failed`. The clip's thumbnail is
+/// made after its outcome is out (`library-changed` again when it is in). `pressed` is when
+/// the save was asked for; the log line counts from it. Blocks for the length of the save;
+/// call off the main thread.
+pub fn save_clip_flow(app: &AppHandle, pressed: Instant) -> Result<Clip> {
     let state = state(app);
     let sound_on = state.as_ref().map_or(true, |s| s.settings().save_sound);
     // The running game (before the save: a game that stops meanwhile still gets its card).
     let in_game = state.as_ref().ok().and_then(|s| in_game_context(app, s));
+    let mut marks = SaveMarks::default();
+    let acknowledged = state.as_ref().is_ok_and(|s| {
+        acknowledge_at_press(s.engine.check_can_save(&s.settings()).is_ok(), &s.engine.status())
+    });
+    let mut press_outcome = SoundOutcome::Off;
+    let mut saving_card = None;
+    if acknowledged {
+        press_outcome = play_feedback_sound(press_sound(sound_on));
+        marks.acknowledged = Some(Instant::now());
+        // The card is confirmed by its page while the save already runs.
+        saving_card = in_game.as_ref().and_then(|context| {
+            let (handle, notice, hwnd) = (app.clone(), saving_notice(&context.game.name, &context.theme), context.hwnd);
+            std::thread::Builder::new()
+                .name("overworld-save-notice".into())
+                .spawn(move || (notice::show(&handle, notice, hwnd), Instant::now()))
+                .ok()
+        });
+    }
     let result = state
         .map_err(SaveFailure::NotSaved)
-        .and_then(|state| save_and_add(&state));
-    let sound = play_feedback_sound(save_sound(sound_on, &result));
-    let shown_in_game = in_game.is_some_and(|context| {
-        let (kind, title, message) = notice_content(&result);
-        let notice = InGameNotice {
-            id: 0,
-            kind,
-            title: title.to_string(),
-            game_name: Some(match &result {
-                Ok(clip) => clip.game_name.clone(),
-                Err(_) => context.game.name.clone(),
-            }),
-            duration_ms: result.as_ref().ok().map(|clip| clip.duration_ms),
-            message,
-            theme: context.theme,
-            show_ms: notice::SHOW_MS,
-        };
-        notice::show(app, notice, context.hwnd)
+        .and_then(|state| save_and_add(&state, &mut marks));
+    let saving_id = saving_card.and_then(|card| card.join().ok()).and_then(|(id, at)| {
+        if id.is_some() {
+            marks.acknowledged = Some(at);
+        }
+        id
     });
-    applog::info(&feedback_log(&save_outcome(&result), sound, shown_in_game, notice::notification_state()));
-    match result {
+    let sound = match save_sound(sound_on, acknowledged, &result) {
+        None if acknowledged => press_outcome,
+        wav => play_feedback_sound(wav),
+    };
+    let shown_in_game = in_game.is_some_and(|context| {
+        let notice = outcome_notice(&result, &context.game.name, &context.theme, saving_id);
+        notice::show(app, notice, context.hwnd).is_some()
+    });
+    let outcome = save_outcome(&result);
+    let result = match result {
         Ok(clip) => {
             let _ = app.emit(events::CLIP_SAVED, &clip);
             let _ = app.emit(events::LIBRARY_CHANGED, ());
             if !shown_in_game {
                 notify(app, &format!("Clip saved — {}", clip.game_name));
+            }
+            marks.feedback = Some(Instant::now());
+            if let Ok(state) = self::state(app) {
+                if add_thumbnail(&state.library, &clip, |clip| make_thumbnail(app, &state, clip)) {
+                    let _ = app.emit(events::LIBRARY_CHANGED, ());
+                }
+                marks.thumbnail = Some(Instant::now());
             }
             // Only now, with the clip in the library and its sound and card out: its mix is
             // normalised in the background (this only queues it).
@@ -1061,12 +1098,125 @@ pub fn save_clip_flow(app: &AppHandle) -> Result<Clip> {
             if !shown_in_game {
                 notify(app, &message);
             }
+            marks.feedback = Some(Instant::now());
             Err(match failure {
                 SaveFailure::NotSaved(e) => e,
                 SaveFailure::NotAdded { .. } => AppError::Io(io::Error::other(message)),
             })
         }
+    };
+    let line = feedback_log(&outcome, sound, shown_in_game, notice::notification_state());
+    applog::info(&format!("{line}; {}", marks.log(pressed)));
+    result
+}
+
+/// When each step of one save ended (see [`SaveMarks::log`]).
+#[derive(Debug, Clone, Copy, Default)]
+struct SaveMarks {
+    /// The press was acknowledged: its sound started, or its "Saving clip…" card showed.
+    acknowledged: Option<Instant>,
+    /// The save chose its segments (after waiting for the segment being written).
+    segments: Option<Instant>,
+    /// The clip file was written.
+    joined: Option<Instant>,
+    /// The clip was added to the library.
+    added: Option<Instant>,
+    /// The outcome was shown (card or notification) and sent to the main window.
+    feedback: Option<Instant>,
+    /// The clip's thumbnail was made (after the outcome).
+    thumbnail: Option<Instant>,
+}
+
+impl SaveMarks {
+    /// `ms after the press: acknowledged 31, segments 512, …`, steps that did not happen
+    /// left out.
+    fn log(&self, pressed: Instant) -> String {
+        let steps = [
+            ("acknowledged", self.acknowledged),
+            ("segments", self.segments),
+            ("joined", self.joined),
+            ("in library", self.added),
+            ("outcome shown", self.feedback),
+            ("thumbnail", self.thumbnail),
+        ];
+        let parts: Vec<String> = steps
+            .iter()
+            .filter_map(|(name, at)| at.map(|at| format!("{name} {}", at.saturating_duration_since(pressed).as_millis())))
+            .collect();
+        format!("ms after the press: {}", parts.join(", "))
     }
+}
+
+/// Whether a save is acknowledged at the press (sound, "Saving clip…" card): only when it can
+/// be made (`can_save`) and a recording runs, so it is expected to work. Otherwise its
+/// outcome, which is quick then, is the only feedback.
+fn acknowledge_at_press(can_save: bool, status: &RecorderStatus) -> bool {
+    can_save && matches!(status, RecorderStatus::Buffering { .. } | RecorderStatus::Paused { .. })
+}
+
+/// The sound at the press of an acknowledged save, if sounds are on.
+fn press_sound(sound_on: bool) -> Option<&'static [u8]> {
+    sound_on.then_some(chime::SAVED_WAV)
+}
+
+/// The in-game card shown at the press: "Saving clip…" for `game_name`, until the outcome
+/// completes it.
+fn saving_notice(game_name: &str, theme: &Theme) -> InGameNotice {
+    InGameNotice {
+        id: 0,
+        kind: NoticeKind::Saving,
+        title: "Saving clip…".into(),
+        game_name: Some(game_name.to_string()),
+        duration_ms: None,
+        message: None,
+        theme: theme.clone(),
+        show_ms: notice::SAVING_SHOW_MS,
+        replaces: None,
+    }
+}
+
+/// The in-game card for a save's outcome; it completes the "Saving clip…" card `replaces`
+/// when there is one. `game_name`: the game running at the press (for a failure).
+fn outcome_notice(
+    result: &std::result::Result<Clip, SaveFailure>,
+    game_name: &str,
+    theme: &Theme,
+    replaces: Option<u64>,
+) -> InGameNotice {
+    let (kind, title, message) = notice_content(result);
+    InGameNotice {
+        id: 0,
+        kind,
+        title: title.to_string(),
+        game_name: Some(match result {
+            Ok(clip) => clip.game_name.clone(),
+            Err(_) => game_name.to_string(),
+        }),
+        duration_ms: result.as_ref().ok().map(|clip| clip.duration_ms),
+        message,
+        theme: theme.clone(),
+        show_ms: notice::SHOW_MS,
+        replaces,
+    }
+}
+
+/// Gives a just-saved `clip` its thumbnail (made by `make`, after the save's feedback so it
+/// does not delay it). Returns whether the library changed. A picture the clip does not take
+/// (deleted meanwhile, or given one by a rescan) is deleted again; a clip left without one
+/// gets it from the next start's or rescan's backfill.
+fn add_thumbnail(library: &Library, clip: &Clip, make: impl FnOnce(&Clip) -> Option<PathBuf>) -> bool {
+    let Some(jpg) = make(clip) else { return false };
+    let taken = library.fill_missing_media(clip.id, None, &[], Some(&jpg)).unwrap_or(false);
+    if !taken {
+        let _ = fs::remove_file(&jpg);
+    }
+    taken
+}
+
+/// A thumbnail of a just-saved clip, as the recorder made them during the save.
+fn make_thumbnail(app: &AppHandle, state: &AppState, clip: &Clip) -> Option<PathBuf> {
+    let lease = ffmpeg::acquire(app).ok()?;
+    recorder::save::thumbnail(&lease.path, &clip.path, &state.paths.thumbs_dir, clip.duration_ms)
 }
 
 /// Queues a saved clip's loudness normalisation when the setting is on and it has sound.
@@ -1213,21 +1363,25 @@ enum SaveFailure {
 /// - No repoint interleaves with the add.
 ///
 /// So the row always ends up pointing at the file.
-fn save_and_add(state: &AppState) -> std::result::Result<Clip, SaveFailure> {
+///
+/// No thumbnail is made here: the caller makes it once the save's feedback is out (see
+/// [`add_thumbnail`]). `marks` gets the times of the steps.
+fn save_and_add(state: &AppState, marks: &mut SaveMarks) -> std::result::Result<Clip, SaveFailure> {
     let _tracking = state.journal.track_save();
     let settings = state.settings();
-    let (game, mut saved) = state
-        .engine
-        .save_clip(&settings, &state.paths.thumbs_dir)
-        .map_err(SaveFailure::NotSaved)?;
+    let (game, mut saved) = state.engine.save_clip(&settings, None).map_err(SaveFailure::NotSaved)?;
+    marks.segments = saved.times.segments;
+    marks.joined = saved.times.joined;
     let written = saved.path.clone();
-    state.journal.with_current_path(&written, |current| {
+    let added = state.journal.with_current_path(&written, |current| {
         saved.path = current.to_path_buf();
         add_saved_clip(&state.library, &game, saved).map_err(|error| SaveFailure::NotAdded {
             path: current.to_path_buf(),
             error,
         })
-    })
+    });
+    marks.added = Some(Instant::now());
+    added
 }
 
 /// Adds a saved clip to the library. If a rescan already added the same file, that row is
@@ -1260,15 +1414,19 @@ pub fn add_saved_clip(library: &Library, game: &Game, saved: SavedClip) -> Resul
 
 /// The sound for a save's outcome, if sounds are on: our own chime whenever the clip file
 /// exists (also when only adding it to the library failed: the footage is safe), our own
-/// lower failure sound when no clip was written (see `chime.rs`).
+/// lower failure sound when no clip was written (see `chime.rs`). A save `acknowledged` at
+/// the press already had its chime: then only a failure sounds.
 fn save_sound<T>(
     sound_on: bool,
+    acknowledged: bool,
     result: &std::result::Result<T, SaveFailure>,
 ) -> Option<&'static [u8]> {
-    sound_on.then_some(match result {
+    let wav = match result {
+        Ok(_) | Err(SaveFailure::NotAdded { .. }) if acknowledged => return None,
         Ok(_) | Err(SaveFailure::NotAdded { .. }) => chime::SAVED_WAV,
         Err(SaveFailure::NotSaved(_)) => chime::FAILED_WAV,
-    })
+    };
+    sound_on.then_some(wav)
 }
 
 fn save_failure_message(failure: &SaveFailure) -> String {
@@ -2259,6 +2417,7 @@ mod tests {
             duration_ms: 30_000,
             size_bytes: 1234,
             created_at: 1_765_000_000,
+            times: Default::default(),
             tracks: vec![
                 ClipTrack {
                     index: 1,
@@ -2829,13 +2988,123 @@ mod tests {
             error: AppError::InvalidInput("database is locked".into()),
         });
         // Our own sounds, not Windows sound events.
-        assert_eq!(save_sound(true, &saved), Some(chime::SAVED_WAV));
-        assert_eq!(save_sound(true, &failed), Some(chime::FAILED_WAV));
+        assert_eq!(save_sound(true, false, &saved), Some(chime::SAVED_WAV));
+        assert_eq!(save_sound(true, false, &failed), Some(chime::FAILED_WAV));
         assert_ne!(chime::SAVED_WAV, chime::FAILED_WAV);
         // The file exists: the footage is safe.
-        assert_eq!(save_sound(true, &not_added), Some(chime::SAVED_WAV));
-        assert_eq!(save_sound(false, &saved), None);
-        assert_eq!(save_sound(false, &failed), None);
+        assert_eq!(save_sound(true, false, &not_added), Some(chime::SAVED_WAV));
+        assert_eq!(save_sound(false, false, &saved), None);
+        assert_eq!(save_sound(false, false, &failed), None);
+    }
+
+    #[test]
+    fn an_acknowledged_save_sounds_again_only_when_it_failed() {
+        let saved: std::result::Result<(), SaveFailure> = Ok(());
+        let failed: std::result::Result<(), SaveFailure> =
+            Err(SaveFailure::NotSaved(AppError::RecordingOff("Recording has stopped".into())));
+        let not_added: std::result::Result<(), SaveFailure> = Err(SaveFailure::NotAdded {
+            path: PathBuf::from(r"E:\Clips\Hades\Hades 1.mp4"),
+            error: AppError::InvalidInput("database is locked".into()),
+        });
+        // The chime played at the press: no second one for a clip that exists ...
+        assert_eq!(save_sound(true, true, &saved), None);
+        assert_eq!(save_sound(true, true, &not_added), None);
+        // ... the failure sound when none was written, and nothing with sounds off.
+        assert_eq!(save_sound(true, true, &failed), Some(chime::FAILED_WAV));
+        assert_eq!(save_sound(false, true, &failed), None);
+        // The sound at the press itself.
+        assert_eq!(press_sound(true), Some(chime::SAVED_WAV));
+        assert_eq!(press_sound(false), None);
+    }
+
+    fn buffering() -> RecorderStatus {
+        RecorderStatus::Buffering {
+            game: game(),
+            encoder: crate::types::VideoEncoder::Nvenc,
+            audio: true,
+            mic_live: false,
+            missing_audio: vec![],
+            muted_audio: vec![],
+            desktop: None,
+        }
+    }
+
+    #[test]
+    fn a_save_is_acknowledged_at_the_press_only_while_a_recording_runs() {
+        assert!(acknowledge_at_press(true, &buffering()));
+        assert!(acknowledge_at_press(true, &RecorderStatus::Paused { game: game() }));
+        // Refused or nothing recorded: the outcome (quick) is the only feedback, as before.
+        assert!(!acknowledge_at_press(false, &buffering()));
+        assert!(!acknowledge_at_press(true, &RecorderStatus::Idle));
+        assert!(!acknowledge_at_press(true, &RecorderStatus::Failed { message: "video capture keeps failing".into() }));
+    }
+
+    #[test]
+    fn the_saving_card_is_completed_in_place_by_the_outcome() {
+        let theme = theme::default_theme();
+        let saving = saving_notice("Hades", &theme);
+        assert_eq!(saving.kind, NoticeKind::Saving);
+        assert_eq!(saving.title, "Saving clip…");
+        assert_eq!(saving.game_name.as_deref(), Some("Hades"));
+        assert_eq!((saving.duration_ms, saving.message.as_deref(), saving.replaces), (None, None, None));
+        assert_eq!(saving.show_ms, notice::SAVING_SHOW_MS);
+
+        let clip = add_saved_clip(&Library::open_in_memory().unwrap(), &game(), saved(Path::new(r"E:\Clips\Hades\Hades 1.mp4"))).unwrap();
+        let done = outcome_notice(&Ok(clip), "Hades", &theme, Some(7));
+        assert_eq!((done.kind, done.title.as_str(), done.duration_ms, done.replaces), (NoticeKind::Saved, "Clip saved", Some(30_000), Some(7)));
+        assert_eq!(done.show_ms, notice::SHOW_MS);
+        let failed: std::result::Result<Clip, SaveFailure> = Err(SaveFailure::NotSaved(AppError::NotRecording));
+        let done = outcome_notice(&failed, "Hades", &theme, None);
+        assert_eq!((done.kind, done.game_name.as_deref(), done.replaces), (NoticeKind::Failed, Some("Hades"), None));
+    }
+
+    #[test]
+    fn the_save_log_says_how_long_after_the_press_each_step_ended() {
+        let pressed = Instant::now();
+        let at = |ms: u64| Some(pressed + std::time::Duration::from_millis(ms));
+        let marks = SaveMarks {
+            acknowledged: at(31),
+            segments: at(512),
+            joined: at(1230),
+            added: at(1241),
+            feedback: at(1290),
+            thumbnail: at(1700),
+        };
+        assert_eq!(
+            marks.log(pressed),
+            "ms after the press: acknowledged 31, segments 512, joined 1230, in library 1241, outcome shown 1290, thumbnail 1700"
+        );
+        // Steps that did not happen are left out.
+        let quick = SaveMarks { feedback: at(4), ..SaveMarks::default() };
+        assert_eq!(quick.log(pressed), "ms after the press: outcome shown 4");
+    }
+
+    #[test]
+    fn a_thumbnail_made_after_the_save_is_added_to_its_clip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = clip_file(dir.path(), "Hades", "Hades 2026-12-13 10-00-00.mp4");
+        let library = Library::open_in_memory().unwrap();
+        let clip = add_saved_clip(&library, &game(), saved(&path)).unwrap();
+        assert_eq!(clip.thumbnail_path, None);
+        let jpg = dir.path().join("thumb.jpg");
+        let made = jpg.clone();
+        assert!(add_thumbnail(&library, &clip, |_| {
+            std::fs::write(&made, b"jpg").unwrap();
+            Some(made.clone())
+        }));
+        assert_eq!(library.get(clip.id).unwrap().thumbnail_path, Some(jpg.clone()));
+
+        // Deleted meanwhile (or given a thumbnail by a rescan): the new picture is not kept.
+        let other = dir.path().join("other.jpg");
+        let made = other.clone();
+        assert!(!add_thumbnail(&library, &clip, |_| {
+            std::fs::write(&made, b"jpg").unwrap();
+            Some(made.clone())
+        }));
+        assert!(!other.exists());
+        assert_eq!(library.get(clip.id).unwrap().thumbnail_path, Some(jpg));
+        // No picture made: nothing changes.
+        assert!(!add_thumbnail(&library, &clip, |_| None));
     }
 
     #[test]

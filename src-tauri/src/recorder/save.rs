@@ -72,7 +72,8 @@ pub(crate) struct SaveRequest<'a> {
     pub game_name: &'a str,
     pub clips_dir: Option<&'a Path>,
     pub clip_seconds: u32,
-    pub thumbs_dir: &'a Path,
+    /// Where the thumbnail goes; `None`: no thumbnail (the caller makes it later).
+    pub thumbs_dir: Option<&'a Path>,
     /// Why the recording has stopped (the session's `Failed` reason); `None` while it runs.
     pub stopped: Option<&'a str>,
     #[cfg(test)]
@@ -185,11 +186,24 @@ impl Drop for TempFile {
     }
 }
 
+/// When the steps of one save ended, for the save's log line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SaveTimes {
+    /// The segments were chosen (after the wait for the segment being written).
+    pub segments: Option<Instant>,
+    /// The clip file was joined and renamed into place.
+    pub joined: Option<Instant>,
+    /// The thumbnail was made (or failed).
+    pub thumbnail: Option<Instant>,
+}
+
 pub(crate) fn save(req: &SaveRequest) -> Result<SavedClip> {
+    let mut times = SaveTimes::default();
     // A stopped recording writes no new segment to wait for.
     if req.stopped.is_none() {
         wait_for_next_segment(req.buffer);
     }
+    times.segments = Some(Instant::now());
     let video = existing(video_segments(req.buffer));
     check_fresh(req.stopped, newest_segment_age(&video))?;
     let audio = if req.labels.is_empty() {
@@ -235,10 +249,17 @@ pub(crate) fn save(req: &SaveRequest) -> Result<SavedClip> {
         path
     };
     temp.0 = None;
+    times.joined = Some(Instant::now());
 
     let size_bytes = std::fs::metadata(&path).map_or(0, |m| m.len() as i64);
+    let thumbnail = req.thumbs_dir.and_then(|dir| {
+        let made = thumbnail(req.ffmpeg, &path, dir, plan.duration_ms);
+        times.thumbnail = Some(Instant::now());
+        made
+    });
     Ok(SavedClip {
-        thumbnail: thumbnail(req.ffmpeg, &path, req.thumbs_dir, plan.duration_ms),
+        thumbnail,
+        times,
         path,
         duration_ms: plan.duration_ms,
         size_bytes,
@@ -552,6 +573,96 @@ mod tests {
         assert!(age < Duration::from_secs(5), "{age:?}");
         assert_eq!(newest_segment_age(&[]), None);
     }
+
+    /// Runs the bundled ffmpeg in `dir` and fails with its error output.
+    fn run_in(dir: &Path, args: &[String]) {
+        let out = std::process::Command::new(super::child::ffmpeg_exe())
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// The recorder's 1 s segment arguments, writing `list` and `pattern` in `dir`.
+    fn segments_into(list: &str, pattern: &str) -> Vec<String> {
+        [
+            "-f", "segment", "-segment_time", "1", "-segment_format", "mpegts",
+            "-segment_format_options", "mpegts_copyts=1", "-segment_list_type", "csv",
+            "-segment_list", list, "-segment_start_number", "1", "-reset_timestamps", "0", pattern,
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    /// Where the time of a save goes on a large recording: 31 s of 3440x1440 at 60 fps from
+    /// NVENC at the Medium preset's bitrate (busy content, so the bitrate is reached) and two
+    /// audio tracks, saved as a 30 s clip. The wait for the segment being written is not
+    /// part of this (the recording is "stopped"); it is 0 to 1 s plus up to one 100 ms poll.
+    #[test]
+    #[ignore = "benchmark: encodes 31 s of 3440x1440 video with NVENC, then saves it; run with --ignored --nocapture"]
+    fn bench_save_steps_on_a_large_recording() {
+        use crate::recorder::command::{bitrate_kbps, codec_args, quality_level};
+        use crate::types::{BitratePreset, VideoEncoder};
+        let root = tempfile::tempdir().unwrap();
+        let buffer = root.path().join("buffer");
+        std::fs::create_dir_all(&buffer).unwrap();
+        let (w, h, fps, secs) = (3440, 1440, 60, 31);
+        let rate = bitrate_kbps(BitratePreset::Medium, w, h, fps).min(super::super::command::MAX_BITRATE_KBPS);
+        let source = format!("testsrc2=size={w}x{h}:rate={fps},noise=alls=24:allf=t");
+        let mut video: Vec<String> = ["-hide_banner", "-v", "error", "-f", "lavfi", "-i", &source, "-t", &secs.to_string()]
+            .map(String::from)
+            .to_vec();
+        video.extend(["-map", "0:v:0", "-pix_fmt", "nv12"].map(String::from));
+        video.extend(codec_args(&VideoEncoder::Nvenc, fps, rate, quality_level(BitratePreset::Medium), crate::encoder::RateControl::Constant));
+        video.extend(["-force_key_frames", "expr:gte(t,n_forced*1)", "-copyts"].map(String::from));
+        video.extend(segments_into("video-1.csv", "v_%06d.ts"));
+        let begun = Instant::now();
+        run_in(&buffer, &video);
+        let mut audio: Vec<String> = [
+            "-hide_banner", "-v", "error", "-f", "lavfi", "-i", "sine=f=440:sample_rate=48000", "-f", "lavfi", "-i",
+            "sine=f=880:sample_rate=48000", "-t",
+        ]
+        .map(String::from)
+        .to_vec();
+        audio.push(secs.to_string());
+        audio.extend(["-map", "0:a", "-map", "1:a", "-c:a", "aac", "-b:a", "160k", "-copyts"].map(String::from));
+        audio.extend(segments_into(AUDIO_LIST_NAME, "a_%06d.ts"));
+        run_in(&buffer, &audio);
+        println!("buffer made in {:?} ({rate} kbit/s)", begun.elapsed());
+
+        let labels = vec!["Game".to_string(), "Microphone".to_string()];
+        let clips = root.path().join("clips");
+        let thumbs = root.path().join("thumbs");
+        let ffmpeg = super::child::ffmpeg_exe();
+        for round in 1..=3 {
+            let started = Instant::now();
+            let saved = save(&SaveRequest {
+                ffmpeg: &ffmpeg,
+                buffer: &buffer,
+                labels: &labels,
+                game_name: "Bench",
+                clips_dir: Some(&clips),
+                clip_seconds: 30,
+                thumbs_dir: Some(&thumbs),
+                stopped: Some("bench"),
+                gate: None,
+            })
+            .unwrap();
+            let ms = |at: Option<Instant>| at.map_or(-1, |at| at.duration_since(started).as_millis() as i64);
+            println!(
+                "round {round}: {:.1} MB, {} ms of clip: segments {} ms, joined {} ms, thumbnail {} ms",
+                saved.size_bytes as f64 / 1e6,
+                saved.duration_ms,
+                ms(saved.times.segments),
+                ms(saved.times.joined),
+                ms(saved.times.thumbnail),
+            );
+            assert!(saved.thumbnail.is_some());
+        }
+    }
+
+    const AUDIO_LIST_NAME: &str = super::super::folder::AUDIO_LIST;
 
     #[test]
     fn temp_names_are_unique() {

@@ -1490,7 +1490,7 @@ impl Engine<Recorder> {
     /// Saves the last `settings.clip_seconds` of the recording: the game it belongs to (for
     /// desktop capture, the game current now or the "Desktop" entry) and the saved clip. Refused as [`Engine::check_can_save`] says; `NotRecording` when
     /// nothing is recorded.
-    pub fn save_clip(&self, settings: &Settings, thumbs_dir: &Path) -> Result<(Game, SavedClip)> {
+    pub fn save_clip(&self, settings: &Settings, thumbs_dir: Option<&Path>) -> Result<(Game, SavedClip)> {
         self.check_can_save(settings)?;
         let recorder = self.recorder().ok_or(AppError::NotRecording)?;
         let (game, renamed) = self.clip_game(recorder).ok_or(AppError::NotRecording)?;

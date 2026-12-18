@@ -162,6 +162,37 @@ html.ow-notice-page,
   background: var(--ow-warn);
 }
 
+/* A save in progress: the accent's busy ring, and a short accent segment sweeping along the
+   bottom edge instead of the time left (the outcome completes this card in place and starts
+   its time-left line). */
+.ow-notice.is-saving .ow-notice-icon {
+  background: color-mix(in srgb, var(--ow-accent) 22%, transparent);
+  color: var(--ow-accent);
+}
+.ow-notice-spinner {
+  animation: ow-notice-spin 900ms linear infinite;
+}
+.ow-notice.is-saving .ow-notice-progress {
+  right: auto;
+  width: 34%;
+  opacity: 0.7;
+  animation: ow-notice-busy 1400ms var(--ow-ease-in-out) infinite;
+}
+
+@keyframes ow-notice-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes ow-notice-busy {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(300%);
+  }
+}
+
 @keyframes ow-notice-in {
   from {
     opacity: 0;
@@ -188,7 +219,9 @@ html.ow-notice-page,
   .ow-notice.is-leaving {
     animation-duration: 1ms;
   }
-  .ow-notice-progress {
+  .ow-notice-progress,
+  .ow-notice.is-saving .ow-notice-progress,
+  .ow-notice-spinner {
     animation: none;
   }
 }

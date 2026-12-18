@@ -197,8 +197,9 @@ fn finish(app: &AppHandle, press: Press, frame: Result<Frame>) {
             message: message.as_deref().map(short_message),
             theme: context.theme,
             show_ms: notice::SHOW_MS,
+            replaces: None,
         };
-        notice::show(app, notice, context.hwnd)
+        notice::show(app, notice, context.hwnd).is_some()
     });
     let outcome = match &result {
         Ok(_) => "screenshot saved".to_string(),
