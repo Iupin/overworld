@@ -163,6 +163,10 @@ pub enum RecordSource {
     /// (tests only): a failure after frames, as in a driver reset while recording.
     #[cfg(test)]
     LavfiEndsAfterFrames,
+    /// As `Lavfi`, but every run, with any encoder, records about 1 s and then its input
+    /// ends: ffmpeg exits with code 0, as when desktop duplication is lost (tests only).
+    #[cfg(test)]
+    LavfiEndsCleanly,
 }
 
 pub struct Recorder {

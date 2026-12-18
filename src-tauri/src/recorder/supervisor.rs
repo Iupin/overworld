@@ -77,16 +77,46 @@ enum AfterExit {
 struct VideoRestarts {
     /// Window-capture runs in a row that ended within [`EARLY_EXIT`].
     early_exits: u32,
-    /// Restarts since the last stable run.
+    /// Restarts since the last stable run after failures that may be the encoder's.
     attempts: u32,
+    /// Restarts since the last stable run after the capture ended or failed (see
+    /// [`capture_ended`]); these never give up.
+    capture_attempts: u32,
 }
+
+/// The longest wait between two tries of a capture that keeps ending.
+const CAPTURE_RETRY_MAX: Duration = Duration::from_secs(30);
 
 impl VideoRestarts {
     /// A run that lasted `age` exited. Window capture that exits early twice in a row falls
     /// back to Monitor capture (counters reset); otherwise retry after the backoff.
     fn on_exit(&mut self, window_capture: bool, age: Duration) -> AfterExit {
+        if let Some(fallback) = self.after_run(window_capture, age) {
+            return fallback;
+        }
+        self.retry()
+    }
+
+    /// A run that lasted `age` ended because its capture did ([`capture_ended`]): the same
+    /// window-to-monitor fallback, otherwise a retry after 1, 2, 4, 8, 16 s, then every
+    /// [`CAPTURE_RETRY_MAX`], for as long as the session lives. Such endings (a lost desktop
+    /// duplication, a window that closed) pass, and are not the encoder's: they never give
+    /// up, and they leave the encoder's own retries ([`VideoRestarts::attempts`]) alone.
+    fn on_capture_end(&mut self, window_capture: bool, age: Duration) -> AfterExit {
+        if let Some(fallback) = self.after_run(window_capture, age) {
+            return fallback;
+        }
+        let delay = capture_retry_delay(self.capture_attempts);
+        self.capture_attempts = self.capture_attempts.saturating_add(1);
+        AfterExit::RetryIn(delay)
+    }
+
+    /// What every exit counts: a stable run resets the backoffs; two early window-capture
+    /// exits in a row fall back to Monitor capture (`Some`, counters reset).
+    fn after_run(&mut self, window_capture: bool, age: Duration) -> Option<AfterExit> {
         if age >= STABLE_RUN {
             self.attempts = 0;
+            self.capture_attempts = 0;
         }
         if age >= EARLY_EXIT || !window_capture {
             self.early_exits = 0;
@@ -94,10 +124,10 @@ impl VideoRestarts {
             self.early_exits += 1;
             if self.early_exits >= EARLY_EXITS_FOR_FALLBACK {
                 *self = VideoRestarts::default();
-                return AfterExit::FallBackToMonitor;
+                return Some(AfterExit::FallBackToMonitor);
             }
         }
-        self.retry()
+        None
     }
 
     /// The next backoff step, or `GiveUp` after the last.
@@ -111,6 +141,26 @@ impl VideoRestarts {
         }
     }
 }
+
+/// The wait before capture retry number `attempts` (from 0): 1, 2, 4, 8, 16 s, then
+/// [`CAPTURE_RETRY_MAX`].
+fn capture_retry_delay(attempts: u32) -> Duration {
+    Duration::from_secs(1u64 << attempts.min(5)).min(CAPTURE_RETRY_MAX)
+}
+
+/// The wait before a failed game recording is tried again for the `attempts`-th time (from
+/// 0): 1, 2, 4 minutes, then every 5 minutes (see [`Session::revive`]).
+fn revive_delay(attempts: u32) -> Duration {
+    Duration::from_secs(60 << attempts.min(3)).min(REVIVE_MAX)
+}
+
+/// The longest wait between two tries of a failed game recording.
+const REVIVE_MAX: Duration = Duration::from_secs(300);
+
+/// What a "Recording stopped" notification and the status say when video gave up; the
+/// details (ffmpeg's last lines) are in the log, not in front of the user.
+pub(crate) const VIDEO_FAILED_MESSAGE: &str =
+    "video capture keeps failing. Overworld tries again by itself; the log has the details";
 
 // ---- what saves and the public API see ----
 
@@ -249,6 +299,17 @@ pub(crate) struct Session {
     /// The session switched to constant bitrate after the quality mode was rejected, and
     /// the constant-bitrate run has not yet lasted [`FALLBACK_PROVEN`].
     constant_trial: bool,
+    /// The encoder and path the session began with: a failed game recording is tried
+    /// again with them (see [`Session::revive`]).
+    start_choice: (VideoEncoder, InputPath),
+    /// When a failed game recording is tried again (see [`Session::revive`]).
+    revive_at: Option<Instant>,
+    /// Tries of a failed game recording since it last recorded.
+    revive_attempts: u32,
+    /// A failed game recording is being tried again: its processes run while the status
+    /// still shows the failure, until video has recorded (so a try that fails again is not
+    /// reported again).
+    reviving: bool,
 }
 
 impl Session {
@@ -280,6 +341,10 @@ impl Session {
         let mut session = Session {
             mode: cfg.capture_mode.clone(),
             start_mode: cfg.rate_control,
+            start_choice: (cfg.encoder.clone(), cfg.path),
+            revive_at: None,
+            revive_attempts: 0,
+            reviving: false,
             stepping: false,
             cfg,
             view: view.clone(),
@@ -402,6 +467,9 @@ impl Session {
         let audio_follows_pid = new_process && self.cfg.audio_mode == AudioMode::Process;
         if audio_follows_pid || self.failed.is_some() {
             self.failed = None;
+            self.reviving = false;
+            self.revive_at = None;
+            self.revive_attempts = 0;
             self.audio_attempts = 0;
             self.restart_all(Duration::ZERO);
         } else {
@@ -412,7 +480,12 @@ impl Session {
 
     fn set_foreground(&mut self, foreground: bool) {
         // Desktop capture records the screen whatever is in front.
-        if self.mode != CaptureMode::Monitor || self.failed.is_some() || self.cfg.desktop.is_some() {
+        if self.mode != CaptureMode::Monitor || self.cfg.desktop.is_some() {
+            return;
+        }
+        if self.dead() {
+            // Remembered for when the recording is tried again (see `Session::revive`).
+            self.paused = !foreground;
             return;
         }
         if !foreground && !self.paused {
@@ -434,7 +507,7 @@ impl Session {
     /// [`Session::begin_audio`]).
     fn update_audio(&mut self, settings: AudioSettings) {
         self.cfg.settings.audio = settings.clone();
-        if self.failed.is_some() {
+        if self.dead() {
             return;
         }
         match &self.audio {
@@ -473,23 +546,32 @@ impl Session {
     /// buffer trimmed.
     fn poll(&mut self) {
         let now = Instant::now();
-        if let Some(run) = &mut self.video {
-            if let Some(exit) = run.child.exited() {
+        let exited = self.video.as_mut().and_then(|run| run.child.exited());
+        if let Some(exit) = exited {
+            let target_state = self.target_state();
+            if let Some(run) = self.video.take() {
                 // What the exit is judged by: the first error and encoder lines too.
                 let judged = format!("{exit}: {}", run.child.stderr_text());
                 // What a user may see (a "Recording stopped" message): the last lines, as in
                 // 1.1.2. The log line below has both.
                 let shown = format!("{exit}: {}", run.child.stderr_tail());
                 let age = run.child.age();
+                let segments = read_list(&run.list).len();
                 crate::applog::warn(&format!(
-                    "video ffmpeg exited after {:.1} s ({:?} capture, {} on the {} path): {exit}: {}",
+                    "video ffmpeg exited after {:.1} s ({:?} capture of {}, {} on the {} path, \
+                     {segments} segments closed; retries so far: encoder {}, capture {}{}): \
+                     {exit}: {}",
                     age.as_secs_f64(),
                     self.mode,
+                    target_state,
                     ffmpeg_name(self.cfg.encoder.clone()),
                     self.cfg.path.label(),
+                    self.video_restarts.attempts,
+                    self.video_restarts.capture_attempts,
+                    if self.reviving { "; trying a stopped recording again" } else { "" },
                     run.child.stderr_summary(6)
                 ));
-                self.video = None;
+                drop(run);
                 lock(&self.view).video_pid = None;
                 self.on_video_exit(age, &judged, &shown);
             }
@@ -543,6 +625,21 @@ impl Session {
             self.audio_start_at = None;
             self.begin_audio();
         }
+        if self.dead() && self.revive_at.is_some_and(|at| now >= at) {
+            self.revive_at = None;
+            self.revive();
+        }
+        if self.reviving
+            && self
+                .video
+                .as_ref()
+                .is_some_and(|run| recorded(run.child.age(), &run.list))
+        {
+            crate::applog::info("the stopped game recording works again");
+            self.reviving = false;
+            self.failed = None;
+            self.revive_attempts = 0;
+        }
         let lists_size = self.lists_size();
         if lists_size != self.lists_size
             || now.duration_since(self.last_housekeeping) >= HOUSEKEEPING_INTERVAL
@@ -581,6 +678,23 @@ impl Session {
             OnExit::ConstantBitrate => self.fall_back_to_constant_bitrate(shown),
             OnExit::RetryPath => self.video_restart_at = Some(Instant::now() + PIPELINE_RETRY),
             OnExit::StepDown => self.step_down(judged, shown),
+            OnExit::CaptureEnded(next) => {
+                let what = match &next {
+                    AfterExit::RetryIn(delay) => format!(
+                        "capture retry {} in {} s",
+                        self.video_restarts.capture_attempts,
+                        delay.as_secs()
+                    ),
+                    other => format!("{other:?}"),
+                };
+                crate::applog::warn(&format!(
+                    "the capture ended or failed, not the encoder: keeping {} ({what}; the \
+                     encoder's retries stay at {})",
+                    ffmpeg_name(self.cfg.encoder.clone()),
+                    self.video_restarts.attempts
+                ));
+                self.after_video_exit(next, shown)
+            }
             OnExit::Ordinary(next) => self.after_video_exit(next, shown),
         }
     }
@@ -600,8 +714,20 @@ impl Session {
             AfterExit::GiveUp if self.cfg.encoder != VideoEncoder::Cpu => {
                 self.fall_back_to_cpu(message)
             }
-            AfterExit::GiveUp => self.fail(format!("video capture keeps failing ({message})")),
+            AfterExit::GiveUp => self.give_up(message),
         }
+    }
+
+    /// Video failed for good with the CPU encoder too (or with no step left): the details
+    /// go to the log, the user sees [`VIDEO_FAILED_MESSAGE`].
+    fn give_up(&mut self, message: &str) {
+        crate::applog::error(&format!(
+            "video with {} on the {} path keeps failing; stopping ({})",
+            ffmpeg_name(self.cfg.encoder.clone()),
+            self.cfg.path.label(),
+            crate::applog::last_lines(message, 6)
+        ));
+        self.fail(VIDEO_FAILED_MESSAGE.to_string());
     }
 
     /// The hardware encoder's retries are used up (runs that encoded frames, or capture
@@ -627,7 +753,7 @@ impl Session {
     /// ([`persist_step`]). `judged` (the full exit text) goes to the log, `shown` to a failure.
     fn step_down(&mut self, judged: &str, shown: &str) {
         let Some((encoder, path)) = next_step(&self.cfg.encoder, self.cfg.path) else {
-            self.fail(format!("video capture keeps failing ({shown})"));
+            self.give_up(shown);
             return;
         };
         let next = if encoder == VideoEncoder::Cpu {
@@ -717,13 +843,62 @@ impl Session {
         }
     }
 
-    /// Stops everything and reports `Failed`; a retarget starts over.
+    /// Stops everything and reports `Failed`; a retarget starts over. A game recording (not a
+    /// desktop one, which the engine starts again) is tried again later by itself (see
+    /// [`Session::revive`]); a try that fails keeps the first failure shown.
     fn fail(&mut self, message: String) {
         self.stop_video();
         self.stop_audio();
         self.video_restart_at = None;
         self.audio_start_at = None;
-        self.failed = Some(message);
+        if self.failed.is_none() {
+            self.failed = Some(message);
+        }
+        self.reviving = false;
+        if self.cfg.desktop.is_none() {
+            let delay = revive_delay(self.revive_attempts);
+            self.revive_attempts = self.revive_attempts.saturating_add(1);
+            self.revive_at = Some(Instant::now() + delay);
+            crate::applog::info(&format!(
+                "the game recording stopped; trying it again in {} s",
+                delay.as_secs()
+            ));
+        }
+    }
+
+    /// Failed, and not being tried again right now.
+    fn dead(&self) -> bool {
+        self.failed.is_some() && !self.reviving
+    }
+
+    /// Tries a failed game recording again, as it began (the encoder and path it started
+    /// with, its capture mode, fresh retries, a new epoch), while the game keeps running.
+    /// The failure stays shown until video has recorded (see [`Session::poll`]).
+    fn revive(&mut self) {
+        let (encoder, path) = self.start_choice.clone();
+        crate::applog::info(&format!(
+            "trying the stopped game recording again (try {}) with {} on the {} path",
+            self.revive_attempts,
+            ffmpeg_name(encoder.clone()),
+            path.label()
+        ));
+        self.reviving = true;
+        let constant_proven = self.cfg.constant_fallback.load(Ordering::SeqCst);
+        self.cfg.rate_control = step_mode(&encoder, self.start_mode, constant_proven);
+        self.cfg.encoder = encoder;
+        self.cfg.path = path;
+        self.step_trial = None;
+        self.stepping = false;
+        self.pipeline_failures = 0;
+        self.constant_trial = false;
+        self.video_restarts = VideoRestarts::default();
+        self.video_restart_at = None;
+        self.audio_attempts = 0;
+        self.mode = self.cfg.capture_mode.clone();
+        if self.mode != CaptureMode::Monitor {
+            self.paused = false;
+        }
+        self.restart_all(Duration::ZERO);
     }
 
     fn on_audio_failure(&mut self, why: &str) {
@@ -822,6 +997,10 @@ impl Session {
     /// `LavfiQualityRejected`, where it records in constant bitrate and refuses its
     /// parameters in the quality mode.
     fn test_codec(&self) -> TestCodec {
+        #[cfg(test)]
+        if self.cfg.source == RecordSource::LavfiEndsCleanly {
+            return TestCodec::EndsCleanly;
+        }
         if self.cfg.encoder == VideoEncoder::Cpu {
             return TestCodec::Works;
         }
@@ -844,6 +1023,31 @@ impl Session {
             };
         }
         TestCodec::Missing
+    }
+
+    /// For the log of a video exit: what was captured and whether it is still there (the
+    /// window and the game's process, or the screen's output), so a capture that ended can
+    /// be told from one whose window or screen went away.
+    fn target_state(&self) -> String {
+        let target = &self.cfg.target;
+        let yes_no = |b: bool| if b { "yes" } else { "no" };
+        if self.cfg.source != RecordSource::Capture {
+            return "a test source".into();
+        }
+        let screen = match crate::platform::monitor_size(target.monitor_index) {
+            Some((w, h)) => format!("screen output {} ({w}x{h})", target.monitor_index),
+            None => format!("screen output {} (not found now)", target.monitor_index),
+        };
+        if self.cfg.desktop.is_some() {
+            return format!("the desktop, {screen}");
+        }
+        format!(
+            "window {:#x} (still there: {}; game process {} alive: {}; {screen})",
+            target.hwnd,
+            yes_no(crate::platform::window_exists(target.hwnd)),
+            target.pid,
+            yes_no(crate::platform::process_alive(target.pid)),
+        )
     }
 
     /// The target, with the monitor's native size in Monitor mode (detection reports the
@@ -1147,9 +1351,13 @@ enum OnExit {
     /// That happened [`PIPELINE_FAILURES_FOR_STEP`] times in a row: the next path, then the
     /// CPU encoder ([`next_step`]).
     StepDown,
-    /// Anything else (failures after frames, capture errors, failures that may pass, a
-    /// window that closed): the ordinary retries and monitor fallback of 1.1.2, and once
-    /// those run out the CPU encoder for this app run only.
+    /// The capture ended or failed ([`capture_ended`]: exit code 0, or an error of the
+    /// capture), not the encoder: the capture's own retries ([`VideoRestarts::on_capture_end`]),
+    /// which never give up and never switch the encoder.
+    CaptureEnded(AfterExit),
+    /// Anything else (failures after frames, failures that may pass): the ordinary retries
+    /// and monitor fallback of 1.1.2, and once those run out the CPU encoder for this app
+    /// run only.
     Ordinary(AfterExit),
 }
 
@@ -1170,7 +1378,28 @@ fn on_exit(run: &RunEnd, pipeline_failures: &mut u32, restarts: &mut VideoRestar
         };
     }
     *pipeline_failures = 0;
+    if capture_ended(run.message) {
+        return OnExit::CaptureEnded(restarts.on_capture_end(run.window_capture, run.age));
+    }
     OnExit::Ordinary(restarts.on_exit(run.window_capture, run.age))
+}
+
+/// Whether a run ended because of its capture, not its encoder: ffmpeg exited with code 0
+/// ([`clean_exit`]: its input ended, as when a captured window closes or desktop duplication
+/// is lost, which ffmpeg's demuxer takes as the end of the input), or the capture reported
+/// an error ([`capture_failed`]). Desktop duplication is lost while a secure desktop (the
+/// lock screen, a UAC prompt, Ctrl+Alt+Del) or an exclusive full-screen program has the
+/// screen; that passes, and the CPU encoder would fail the same way.
+fn capture_ended(message: &str) -> bool {
+    clean_exit(message) || capture_failed(message)
+}
+
+/// Whether `message` (as built in [`Session::poll`]: "ffmpeg exited with code N: ...") is
+/// that of a run that exited with code 0.
+fn clean_exit(message: &str) -> bool {
+    message
+        .strip_prefix("ffmpeg exited with code 0")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
 }
 
 /// The rate control a session records in after a step to `encoder`: constant bitrate for an
@@ -1199,6 +1428,7 @@ fn step_mode(encoder: &VideoEncoder, start: RateControl, constant_proven: bool) 
 /// file is empty, nothing was encoded", in window and monitor capture alike.
 fn pipeline_failed(encoder: &VideoEncoder, age: Duration, message: &str) -> bool {
     *encoder != VideoEncoder::Cpu
+        && !clean_exit(message)
         && age < PIPELINE_FAILURE_WINDOW
         && encoded_nothing(message)
         && pipeline_error(message)
@@ -1288,12 +1518,17 @@ fn encoded_nothing(message: &str) -> bool {
 }
 
 /// Whether ffmpeg's output shows the capture failing: an error line of `gfxcapture` or
-/// `ddagrab`, or ffmpeg's demuxing error (the window closed, the desktop could not be
-/// duplicated). Such failures keep the ordinary retries and the monitor fallback.
+/// `ddagrab` (ffmpeg names them `[Parsed_gfxcapture_0 @ …]`, `[Parsed_ddagrab_0 @ …]`), or
+/// ffmpeg's demuxing error (the window closed, the desktop could not be duplicated). Such
+/// failures take the capture's own retries and the monitor fallback (see [`capture_ended`]).
 fn capture_failed(message: &str) -> bool {
     message.lines().any(|line| {
-        let lower = line.to_ascii_lowercase();
-        let capture = lower.contains("[gfxcapture") || lower.contains("[ddagrab") || lower.contains("[in#0");
+        let lower = line.trim_start().to_ascii_lowercase();
+        let tag = lower
+            .strip_prefix('[')
+            .and_then(|rest| rest.split([' ', ']']).next())
+            .unwrap_or("");
+        let capture = tag.contains("gfxcapture") || tag.contains("ddagrab") || tag.starts_with("in#0");
         let bad = ["error", "fail", "closed", "lost", "invalid", "denied"]
             .iter()
             .any(|m| lower.contains(m));
@@ -1308,8 +1543,10 @@ enum TestCodec {
     Works,
     /// A codec ffmpeg does not have: fails at once like a hardware encoder that cannot record.
     Missing,
-    /// A software codec that records 1 s of frames, then the run ends.
+    /// A software codec that records 1 s of frames, then fails (an encoder error).
     Brief,
+    /// A software codec whose input ends after 1 s of frames: ffmpeg exits with code 0.
+    EndsCleanly,
     /// A software codec given parameters it refuses when it opens, like an encoder rejecting
     /// its quality mode.
     Rejects,
@@ -1319,7 +1556,9 @@ enum TestCodec {
 /// software one, keeping the epoch, keyframe and segment arguments (see [`TestCodec`]).
 fn test_source_args(args: Vec<String>, fps: u32, codec: TestCodec) -> Vec<String> {
     let name = match codec {
-        TestCodec::Works | TestCodec::Rejects | TestCodec::Brief => "mpeg2video",
+        TestCodec::Works | TestCodec::Rejects | TestCodec::Brief | TestCodec::EndsCleanly => {
+            "mpeg2video"
+        }
         TestCodec::Missing => "overworld_unavailable_test_encoder",
     };
     let input = args.iter().position(|a| a == "-i").map(|i| i + 1);
@@ -1329,11 +1568,18 @@ fn test_source_args(args: Vec<String>, fps: u32, codec: TestCodec) -> Vec<String
         return args;
     };
     let mut out: Vec<String> = args[..filters].to_vec();
-    let duration = if codec == TestCodec::Brief { ":duration=1" } else { "" };
+    let duration = if codec == TestCodec::EndsCleanly { ":duration=1" } else { "" };
     out[input] = format!("testsrc=size=320x240:rate={fps}{duration},realtime");
+    // Brief: after `fps` frames the picture size changes, which the encoder refuses: the run
+    // ends with an encoder error after frames (exit code not 0), not a clean end of its input.
+    let brief = if codec == TestCodec::Brief {
+        format!(r",scale=w='if(gt(n\,{fps})\,640\,320)':h=240:eval=frame")
+    } else {
+        String::new()
+    };
     for a in [
         "-vf",
-        &format!("fps={fps}"),
+        &format!("fps={fps}{brief}"),
         "-c:v",
         name,
         "-g",
@@ -1385,6 +1631,7 @@ mod tests {
         let mut r = VideoRestarts {
             early_exits: 0,
             attempts: 3,
+            capture_attempts: 0,
         };
         assert_eq!(
             r.on_exit(true, STABLE_RUN),
@@ -1568,15 +1815,123 @@ mod tests {
     }
 
     #[test]
-    fn capture_errors_failures_after_frames_and_passing_failures_take_the_ordinary_chain() {
-        let capture = format!("[gfxcapture @ 0] Failed to capture frame: access lost\n{AMF_NOTHING_ENCODED}");
+    fn failures_after_frames_and_passing_failures_take_the_ordinary_chain() {
         let frames = "ffmpeg exited with code -1: [vost#0:0/h264_amf @ 0] Error submitting video frame\n\
             frame=  412 fps= 60 q=-0.0 size=    2048KiB time=00:00:06.86";
         let busy = format!("[h264_nvenc @ 0] EncodePicture failed!: encoder busy (19)\n{AMF_NOTHING_ENCODED}");
-        for message in [capture.as_str(), frames, busy.as_str()] {
+        for message in [frames, busy.as_str()] {
             let four = [message; 4];
             assert_eq!(actions(false, &four), ordinary_chain(), "{message}");
         }
+    }
+
+    /// The field report (an AMD machine, desktop capture): the run ended with exit code 0,
+    /// the capture's input having ended, with no error from the encoder. As the session
+    /// sees it.
+    const FIELD_REPORT_EXIT_0: &str = "ffmpeg exited with code 0: \
+        Input #0, lavfi, from 'ddagrab=output_idx=0:framerate=60:draw_mouse=1':\n\
+          Stream #0:0: Video: wrapped_avframe, d3d11, 2560x1440, 60 fps, 60 tbr, 1000k tbn\n\
+        Stream mapping:\n\
+          Stream #0:0 -> #0:0 (wrapped_avframe (native) -> h264 (h264_mf))\n\
+        Press [q] to stop, [?] for help";
+    /// Desktop duplication lost (a secure desktop, a full-screen switch): ffmpeg's demuxer
+    /// takes the source's error as the end of its input and exits with code 0.
+    const DDA_ACCESS_LOST: &str = "ffmpeg exited with code 0: \
+        [Parsed_ddagrab_0 @ 0] AcquireNextFrame failed: 887a0026\n\
+        [in#0/lavfi @ 0] Error during demuxing: Generic error in an external library\n\
+        [out#0/segment @ 0] video:5120KiB audio:0KiB subtitle:0KiB other streams:0KiB global headers:0KiB muxing overhead: unknown\n\
+        frame= 1812 fps= 60 q=-0.0 Lsize=N/A time=00:00:30.20 bitrate=N/A speed=   1x";
+    /// A window that closed while it was captured (measured with the bundled ffmpeg).
+    const WINDOW_CLOSED_EXIT_0: &str = "ffmpeg exited with code 0: \
+        [Parsed_gfxcapture_0 @ 0] Capture item closed\n\
+        [out#0/segment @ 0] video:273KiB audio:0KiB subtitle:0KiB other streams:0KiB global headers:0KiB muxing overhead: unknown\n\
+        frame=  212 fps= 60 q=-0.0 Lsize=N/A time=00:00:00.00 bitrate=N/A speed=   0x elapsed=0:00:03.54";
+    /// Desktop duplication could not start (no access to the desktop right now).
+    const DDA_NO_ACCESS: &str = "ffmpeg exited with code -542398533: \
+        [Parsed_ddagrab_0 @ 0] Failed to DuplicateOutput: E_ACCESSDENIED\n\
+        [in#0 @ 0] Error opening input: Generic error in an external library";
+
+    /// The capture's own retries: after 1, 2, 4, 8 and 16 s, then every 30 s, never giving up.
+    fn capture_chain(n: usize) -> Vec<OnExit> {
+        [1, 2, 4, 8, 16]
+            .into_iter()
+            .chain(std::iter::repeat(30))
+            .take(n)
+            .map(|s| OnExit::CaptureEnded(AfterExit::RetryIn(Duration::from_secs(s))))
+            .collect()
+    }
+
+    #[test]
+    fn a_capture_that_ends_or_fails_never_gives_up_and_never_leaves_the_hardware_encoder() {
+        let gfx = format!("[gfxcapture @ 0] Failed to capture frame: access lost\n{AMF_NOTHING_ENCODED}");
+        for message in [
+            FIELD_REPORT_EXIT_0,
+            DDA_ACCESS_LOST,
+            WINDOW_CLOSED_EXIT_0,
+            DDA_NO_ACCESS,
+            WINDOW_GONE,
+            gfx.as_str(),
+            "ffmpeg exited with code 0",
+        ] {
+            assert_eq!(actions(false, &[message; 12]), capture_chain(12), "{message}");
+        }
+    }
+
+    #[test]
+    fn capture_endings_do_not_use_up_the_encoders_retries() {
+        let frames = "ffmpeg exited with code -1: [vost#0:0/h264_amf @ 0] Error submitting video frame\n\
+            frame=  412 fps= 60 q=-0.0 size=    2048KiB time=00:00:06.86";
+        let mut messages = vec![DDA_ACCESS_LOST; 6];
+        messages.extend([frames; 4]);
+        let got = actions(false, &messages);
+        assert_eq!(got[..6], capture_chain(6)[..]);
+        // The encoder's own failures still get their full chain (1, 2, 4 s, then give up).
+        assert_eq!(got[6..], ordinary_chain()[..]);
+        // And the other way round: the encoder's retries do not shorten the capture's.
+        let mut messages = vec![frames; 3];
+        messages.extend([DDA_ACCESS_LOST; 3]);
+        let got = actions(false, &messages);
+        assert_eq!(got[3..], capture_chain(3)[..]);
+    }
+
+    #[test]
+    fn a_long_run_starts_the_capture_retries_over() {
+        let mut restarts = VideoRestarts::default();
+        let early = Duration::from_millis(800);
+        for _ in 0..7 {
+            restarts.on_capture_end(false, early);
+        }
+        assert_eq!(restarts.on_capture_end(false, early), AfterExit::RetryIn(Duration::from_secs(30)));
+        assert_eq!(restarts.on_capture_end(false, STABLE_RUN), AfterExit::RetryIn(Duration::from_secs(1)));
+        assert_eq!(restarts.on_capture_end(false, early), AfterExit::RetryIn(Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn a_window_capture_that_keeps_ending_at_once_falls_back_to_monitor_capture() {
+        let mut restarts = VideoRestarts::default();
+        let early = Duration::from_millis(500);
+        assert_eq!(restarts.on_capture_end(true, early), AfterExit::RetryIn(Duration::from_secs(1)));
+        assert_eq!(restarts.on_capture_end(true, early), AfterExit::FallBackToMonitor);
+        assert_eq!(restarts, VideoRestarts::default());
+    }
+
+    #[test]
+    fn only_exit_code_0_is_a_clean_end() {
+        assert!(clean_exit("ffmpeg exited with code 0"));
+        assert!(clean_exit(FIELD_REPORT_EXIT_0));
+        for message in ["ffmpeg exited with code 01: x", "ffmpeg exited with code -22: x", "ffmpeg exited", AMF_NOTHING_ENCODED] {
+            assert!(!clean_exit(message), "{message}");
+        }
+        // A clean end is no pipeline failure, even with nothing encoded.
+        let nothing = format!("{FIELD_REPORT_EXIT_0}\nframe=    0 fps=0.0 q=0.0");
+        assert!(!pipeline_failed(&VideoEncoder::Amf, Duration::from_millis(800), &nothing));
+    }
+
+    #[test]
+    fn a_failed_game_recording_is_tried_again_after_1_2_4_then_every_5_minutes() {
+        let minutes: Vec<u64> = (0..6).map(|n| revive_delay(n).as_secs()).collect();
+        assert_eq!(minutes, [60, 120, 240, 300, 300, 300]);
+        assert_eq!(revive_delay(u32::MAX), Duration::from_secs(300));
     }
 
     /// A capture that died before its first frame, with NVENC: the encoder was never opened
@@ -1639,7 +1994,7 @@ mod tests {
             actions(false, &[AMF_NOTHING_ENCODED, WINDOW_GONE, AMF_NOTHING_ENCODED]),
             [
                 OnExit::RetryPath,
-                OnExit::Ordinary(AfterExit::RetryIn(Duration::from_secs(1))),
+                OnExit::CaptureEnded(AfterExit::RetryIn(Duration::from_secs(1))),
                 OnExit::RetryPath
             ]
         );

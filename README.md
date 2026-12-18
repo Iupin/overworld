@@ -839,8 +839,14 @@ encoders again when the next game starts and at the next app start. Please repor
 the log attached.
 
 **A "Recording stopped" notification.** The recording of the running game stopped because
-of an error, and the notification says why. The log has the details (FFmpeg's last lines).
-Recording starts again when the game restarts. If the hardware encoder refuses its quality
+of an error. The log has the details (FFmpeg's last lines). Overworld tries the recording
+again by itself while the game runs (after 1, 2 and 4 minutes, then every 5 minutes), and it
+starts again when the game restarts. When the capture itself ends or fails (a window that
+closed, the desktop that could not be recorded for a moment: the lock screen, a UAC prompt,
+Ctrl+Alt+Del, a program that takes the whole screen), that is not the encoder's fault:
+Overworld keeps trying the capture with the same encoder (after 1, 2, 4, 8 and 16 s, then
+every 30 s; the log says `the capture ended or failed, not the encoder`), never switches to
+the CPU encoder for it and never stops the recording for it. If the hardware encoder refuses its quality
 mode when it opens (some older graphics cards or drivers), Overworld first switches that recording
 to a constant bitrate on the same encoder (the log says `retrying with constant bitrate`).
 If the graphics-card encoder encodes nothing at all (each attempt ends within a few seconds

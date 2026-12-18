@@ -572,8 +572,9 @@ was lost because the log kept only the last 6 lines.
    first 6 lines naming an encoder (whole names: `h264_amf`, `h264_nvenc`, `h264_qsv`, `[AMF @`,
    `nvEncodeAPI`, `vpp_amf`, `vpp_qsv`), each line cut at 400 bytes; the exit log line shows those
    first lines (when not among the last 6) and the last 6, at most 2000 bytes; paths are left as
-   before. The exit is judged by all kept lines; a "Recording stopped" message shows only the last
-   lines, as in 1.1.2. Probe failure reasons use the same summary (the AMF runtime's missing DLL
+   before. The exit is judged by all kept lines; a "Recording stopped" message shows a plain
+   sentence (the lines are in the log, with the capture target's state: window
+   still there, game process alive, screen output found, and the retry counts). Probe failure reasons use the same summary (the AMF runtime's missing DLL
    line, for instance, is far from the end). Start-up logs `encoder chosen: h264_amf (direct
    path, Quality rate control)`; each step-down and what was remembered are logged.
 

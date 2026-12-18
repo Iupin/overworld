@@ -2064,3 +2064,54 @@ fn a_failure_after_frames_falls_back_to_cpu_for_this_run_only_and_remembers_noth
     pids.assert_all_gone();
     println!("fell back to the CPU encoder after {fell_back_after:?}");
 }
+
+/// The field report (desktop capture on an AMD machine) in miniature: the capture's input
+/// keeps ending cleanly (exit code 0, no encoder error), as when desktop duplication is lost
+/// again and again. The session keeps its hardware encoder and keeps retrying: no CPU
+/// fallback (1.3.1 switched to it after about 11 s) and no failure, and what it records
+/// meanwhile can be saved.
+#[test]
+#[ignore = "runs the bundled ffmpeg for about 18 s"]
+fn a_capture_that_keeps_ending_cleanly_keeps_the_hardware_encoder_and_never_fails() {
+    let root = tempfile::tempdir().unwrap();
+    let (recorder, statuses) = recorder_with_source(
+        &root.path().join("buffer"),
+        Arc::new(ToneAudio),
+        (CaptureMode::Monitor, AudioMode::Process),
+        VideoEncoder::Amf,
+        RecordSource::LavfiEndsCleanly,
+    );
+    let mut pids = Pids::default();
+    let s = settings(30, &root.path().join("clips"), false);
+    recorder.start(game("Skyward Test"), target(), &s).unwrap();
+    // Runs of about 1 s, retried after 1, 2, 4 and 8 s: at least four runs in 16 s.
+    let mut videos: Vec<u32> = Vec::new();
+    let end = Instant::now() + Duration::from_secs(16);
+    while Instant::now() < end {
+        pids.note(&recorder);
+        if let Some(pid) = recorder.pids().0.filter(|p| !videos.contains(p)) {
+            videos.push(pid);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(videos.len() >= 4, "video runs: {videos:?}");
+    assert!(
+        lock(&statuses).iter().all(|st| encoder_of(st).is_none_or(|e| e == VideoEncoder::Amf)
+            && !matches!(st, RecorderStatus::Failed { .. })),
+        "{:?}",
+        lock(&statuses)
+    );
+    assert_eq!(recorder.encoder_choice().0, VideoEncoder::Amf);
+    assert!(is_buffering(&recorder.status()), "{:?}", recorder.status());
+    // Wait for a run to have recorded, then save it.
+    assert!(
+        wait_for(&recorder, &mut pids, 10, |r| r
+            .buffer_dir()
+            .is_some_and(|d| !super::folder::video_segments(&d).is_empty())),
+        "nothing recorded"
+    );
+    let saved = recorder.save_clip(&s, &root.path().join("thumbs")).unwrap();
+    assert!(saved.duration_ms > 0, "{} ms", saved.duration_ms);
+    recorder.stop();
+    pids.assert_all_gone();
+}

@@ -61,6 +61,35 @@ pub fn list_processes_with_windows() -> Vec<ProcInfo> {
         .collect()
 }
 
+/// Whether `hwnd` is (still) a window (for the log of a capture that ended).
+pub fn window_exists(hwnd: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+    // SAFETY: a plain query; any value is allowed.
+    unsafe { IsWindow(Some(HWND(hwnd as *mut _))).as_bool() }
+}
+
+/// Whether the process `pid` is running (query-only; for the log of a capture that ended).
+pub fn process_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: a query-only handle, closed before returning.
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(process, &mut code).is_ok();
+        let _ = CloseHandle(process);
+        ok && code == STILL_ACTIVE.0 as u32
+    }
+}
+
 /// The process owning the foreground window, if there is one.
 pub fn foreground_pid() -> Option<u32> {
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
