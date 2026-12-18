@@ -695,6 +695,7 @@ fn view(buffer: &Path) -> Mutex<View> {
         video_pid: None,
         audio_pid: None,
         ended: false,
+        video_down_since: None,
         delete_when_saved: None,
         audio_gave_up: false,
     })
@@ -2114,4 +2115,47 @@ fn a_capture_that_keeps_ending_cleanly_keeps_the_hardware_encoder_and_never_fail
     assert!(saved.duration_ms > 0, "{} ms", saved.duration_ms);
     recorder.stop();
     pids.assert_all_gone();
+}
+
+/// A capture that stops working for good after its first second (desktop duplication
+/// unavailable): the session keeps its encoder and never fails, a save soon after still gets
+/// what was recorded, and once video has been down for the stale age the status says the
+/// capture is interrupted and a save is refused with a plain message instead of presenting
+/// old footage as a new clip.
+#[test]
+#[ignore = "runs the bundled ffmpeg for about 14 s"]
+fn a_capture_that_stays_down_is_shown_as_interrupted_and_old_footage_is_not_saved() {
+    let root = tempfile::tempdir().unwrap();
+    let (recorder, statuses) = recorder_with_source(
+        &root.path().join("buffer"),
+        Arc::new(ToneAudio),
+        (CaptureMode::Monitor, AudioMode::Process),
+        VideoEncoder::Amf,
+        RecordSource::LavfiCaptureLost,
+    );
+    let mut pids = Pids::default();
+    let s = settings(30, &root.path().join("clips"), false);
+    let begun = Instant::now();
+    recorder.start(game("Skyward Test"), target(), &s).unwrap();
+    record_for(&recorder, &mut pids, 3.0);
+    // Down for about 2 s: not shown yet, and the footage up to the outage saves.
+    let interrupted = |st: &RecorderStatus| matches!(st, RecorderStatus::Buffering { interrupted: true, .. });
+    assert!(!interrupted(&recorder.status()), "{:?}", recorder.status());
+    let saved = recorder.save_clip(&s, &root.path().join("thumbs")).unwrap();
+    assert!(saved.duration_ms > 0);
+    assert!(
+        wait_for(&recorder, &mut pids, 14, |r| interrupted(&r.status())),
+        "never interrupted: {:?}",
+        recorder.status()
+    );
+    let shown_after = begun.elapsed();
+    match recorder.save_clip(&s, &root.path().join("thumbs")) {
+        Err(AppError::RecordingOff(message)) => assert_eq!(message, super::save::INTERRUPTED_SAVE_MESSAGE),
+        other => panic!("old footage saved while interrupted: {other:?}"),
+    }
+    assert!(lock(&statuses).iter().all(|st| encoder_of(st).is_none_or(|e| e == VideoEncoder::Amf)
+        && !matches!(st, RecorderStatus::Failed { .. })));
+    recorder.stop();
+    pids.assert_all_gone();
+    println!("shown as interrupted after {shown_after:?}");
 }

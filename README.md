@@ -839,14 +839,19 @@ encoders again when the next game starts and at the next app start. Please repor
 the log attached.
 
 **A "Recording stopped" notification.** The recording of the running game stopped because
-of an error. The log has the details (FFmpeg's last lines). Overworld tries the recording
-again by itself while the game runs (after 1, 2 and 4 minutes, then every 5 minutes), and it
-starts again when the game restarts. When the capture itself ends or fails (a window that
-closed, the desktop that could not be recorded for a moment: the lock screen, a UAC prompt,
-Ctrl+Alt+Del, a program that takes the whole screen), that is not the encoder's fault:
-Overworld keeps trying the capture with the same encoder (after 1, 2, 4, 8 and 16 s, then
-every 30 s; the log says `the capture ended or failed, not the encoder`), never switches to
-the CPU encoder for it and never stops the recording for it. If the hardware encoder refuses its quality
+of an error. The log has the details (FFmpeg's last lines). Overworld starts the recording
+again by itself while the game runs, with the current settings (three times 5 s apart, then
+further apart up to every 5 minutes; no further notification), and it starts again when the
+game restarts. When the capture itself ends or fails (a window that closed, the desktop that
+could not be recorded for a moment: the lock screen, a UAC prompt, Ctrl+Alt+Del, a program
+that takes the whole screen), that is not the encoder's fault: Overworld keeps trying the
+capture with the same encoder (after 1, 2 and 4 s, then every 5 s; the log says `the capture
+ended or failed, not the encoder` for the first tries, then about every 30 s, and `video
+records again after the capture was down for …` when it is back), never switches to the CPU
+encoder for it and never stops the recording for it. When the capture has been down for 10 s,
+the status shows "Capture interrupted — retrying", and a clip saved then is refused ("Capture
+is interrupted right now — nothing new to save") instead of saving old footage as new; a clip
+saved earlier still gets what was recorded up to the interruption. If the hardware encoder refuses its quality
 mode when it opens (some older graphics cards or drivers), Overworld first switches that recording
 to a constant bitrate on the same encoder (the log says `retrying with constant bitrate`).
 If the graphics-card encoder encodes nothing at all (each attempt ends within a few seconds

@@ -167,6 +167,10 @@ pub enum RecordSource {
     /// ends: ffmpeg exits with code 0, as when desktop duplication is lost (tests only).
     #[cfg(test)]
     LavfiEndsCleanly,
+    /// As `LavfiEndsCleanly` for the first run; every later run's capture cannot open, as
+    /// while desktop duplication is unavailable (tests only).
+    #[cfg(test)]
+    LavfiCaptureLost,
 }
 
 pub struct Recorder {
@@ -620,10 +624,17 @@ impl Recorder {
                 .map(|s| s.view.clone())
                 .ok_or_else(|| no_session_error(state.restarting))?
         };
-        // A failed session keeps its buffer but records nothing new (see `save::check_fresh`).
-        let stopped = match self.status() {
+        // A failed session keeps its buffer but records nothing new (see `save::check_fresh`);
+        // nor does one whose capture has been down for the stale age (it keeps trying).
+        let failed = match self.status() {
             RecorderStatus::Failed { message } => Some(message),
             _ => None,
+        };
+        let down_since = lock(&view).video_down_since;
+        let stopped = match (&failed, down_since) {
+            (Some(message), _) => Some(save::Halt::Stopped(message)),
+            (None, Some(_)) => Some(save::Halt::Interrupted),
+            (None, None) => None,
         };
         let (buffer, labels, session_game) = register_save(&view)?;
         let _guard = SaveGuard(&view);
@@ -639,7 +650,7 @@ impl Recorder {
             clips_dir: settings.clips_dir.as_deref(),
             clip_seconds: settings.clip_seconds,
             thumbs_dir,
-            stopped: stopped.as_deref(),
+            stopped,
             #[cfg(test)]
             gate,
         })

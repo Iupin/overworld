@@ -166,6 +166,25 @@ describe("Hero desktop capture", () => {
   });
 });
 
+describe("Hero capture interrupted chip", () => {
+  beforeEach(() => {
+    vi.mocked(listMonitors).mockReset().mockResolvedValue(monitors);
+  });
+
+  it("says the capture is interrupted while it is retried, as a warning", () => {
+    renderHero(desktopOn, buffering(desktopGame, { interrupted: true, desktop: { monitorMissing: false } }));
+    const chip = screen.getByText("Capture interrupted — retrying");
+    expect(chip).toHaveClass("ow-chip", "ow-chip-warn");
+  });
+
+  it("shows nothing while the capture works, or from builds without the flag", () => {
+    renderHero(base, buffering(ember, { interrupted: false }));
+    expect(screen.queryByText("Capture interrupted — retrying")).not.toBeInTheDocument();
+    renderHero(base, buffering(ember));
+    expect(screen.queryByText("Capture interrupted — retrying")).not.toBeInTheDocument();
+  });
+});
+
 describe("Hero muted-in-the-mixer chip", () => {
   beforeEach(() => {
     vi.mocked(listMonitors).mockReset().mockResolvedValue(monitors);

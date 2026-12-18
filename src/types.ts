@@ -313,6 +313,10 @@ export type RecorderStatus =
       /** Set while a whole screen is recorded; `game` is then the detected game, or the
        *  "Desktop" entry (id "desktop") when none is. */
       desktop?: DesktopStatus | null;
+      /** The capture has been ending or failing for a while (the screen could not be
+       *  duplicated, the window closed) and nothing new is recorded; Overworld keeps
+       *  retrying. Absent from older builds. */
+      interrupted?: boolean;
     }
   | { state: "paused"; game: Game }
   | { state: "failed"; message: string };

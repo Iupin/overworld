@@ -185,6 +185,14 @@ export default function Hero({
                 )}
               </span>
             )}
+            {buffering?.interrupted && (
+              <span
+                className="ow-chip ow-chip-warn"
+                data-tip="Nothing new is recorded right now. Overworld keeps trying and records again by itself"
+              >
+                Capture interrupted — retrying
+              </span>
+            )}
             {buffering && !buffering.audio && (
               <span className="ow-chip ow-chip-warn">
                 {desktop ? "No sound" : "No game audio"}

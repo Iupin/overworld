@@ -503,20 +503,21 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
             state.engine.start_watcher(watcher::installed_games);
             applog::info("game watcher started");
         })?;
-    // Desktop capture follows screens being plugged in and out (does nothing while off).
+    // Desktop capture follows screens being plugged in and out; a recording that stopped
+    // working (desktop or game) is started again.
     let screens = app.handle().clone();
     std::thread::Builder::new()
         .name("overworld-screens".into())
         .spawn(move || loop {
             std::thread::sleep(SCREEN_CHECK_INTERVAL);
             if let Ok(state) = state(&screens) {
-                state.engine.check_desktop_screen();
+                state.engine.check_recording();
             }
         })?;
     Ok(())
 }
 
-/// How often desktop capture checks that it records the right screen.
+/// How often the recording is checked (the right screen; running, else started again).
 const SCREEN_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 // ---- FFmpeg ----
@@ -934,6 +935,9 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
 /// `Overworld` / `Overworld — buffering <game>` / `Overworld — FFmpeg is needed to record`.
 pub fn tooltip_for(status: &RecorderStatus) -> String {
     match status {
+        RecorderStatus::Buffering { game, interrupted: true, .. } => {
+            format!("{APP_NAME} — capture interrupted ({}), retrying", game.name)
+        }
         RecorderStatus::Buffering { game, .. } => format!("{APP_NAME} — buffering {}", game.name),
         RecorderStatus::Failed { message } if message == engine::FFMPEG_MISSING_MESSAGE => {
             format!("{APP_NAME} — {message}")
@@ -1153,10 +1157,14 @@ impl SaveMarks {
 }
 
 /// Whether a save is acknowledged at the press (sound, "Saving clip…" card): only when it can
-/// be made (`can_save`) and a recording runs, so it is expected to work. Otherwise its
-/// outcome, which is quick then, is the only feedback.
+/// be made (`can_save`) and a recording runs with its capture not interrupted, so it is
+/// expected to work. Otherwise its outcome, which is quick then, is the only feedback.
 fn acknowledge_at_press(can_save: bool, status: &RecorderStatus) -> bool {
-    can_save && matches!(status, RecorderStatus::Buffering { .. } | RecorderStatus::Paused { .. })
+    can_save
+        && matches!(
+            status,
+            RecorderStatus::Buffering { interrupted: false, .. } | RecorderStatus::Paused { .. }
+        )
 }
 
 /// The sound at the press of an acknowledged save, if sounds are on.
@@ -2862,6 +2870,7 @@ mod tests {
             missing_audio: vec![],
             muted_audio: vec![],
             desktop: None,
+            interrupted: false,
         };
         assert_eq!(tooltip_for(&buffering), "Overworld — buffering Hades");
     }
@@ -3031,6 +3040,7 @@ mod tests {
             missing_audio: vec![],
             muted_audio: vec![],
             desktop: None,
+            interrupted: false,
         }
     }
 
@@ -3042,6 +3052,22 @@ mod tests {
         assert!(!acknowledge_at_press(false, &buffering()));
         assert!(!acknowledge_at_press(true, &RecorderStatus::Idle));
         assert!(!acknowledge_at_press(true, &RecorderStatus::Failed { message: "video capture keeps failing".into() }));
+        // The capture is interrupted: the save will refuse the old footage, so no chime and
+        // no "Saving clip…" for it.
+        let mut interrupted = buffering();
+        if let RecorderStatus::Buffering { interrupted: flag, .. } = &mut interrupted {
+            *flag = true;
+        }
+        assert!(!acknowledge_at_press(true, &interrupted));
+    }
+
+    #[test]
+    fn the_tray_tooltip_says_when_the_capture_is_interrupted() {
+        let mut status = buffering();
+        if let RecorderStatus::Buffering { interrupted, .. } = &mut status {
+            *interrupted = true;
+        }
+        assert_eq!(tooltip_for(&status), "Overworld — capture interrupted (Hades), retrying");
     }
 
     #[test]

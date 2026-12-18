@@ -203,12 +203,12 @@ pub struct Engine<R: Recording> {
     /// FFmpeg is being replaced or switched: desktop capture is stopped and does not start
     /// (see [`Engine::hold_desktop`]). Written under `lifecycle`.
     desktop_held: AtomicBool,
-    /// When a desktop recording that stopped working is started again (see
-    /// [`Engine::check_desktop_screen`]). Written under `lifecycle`.
+    /// When a desktop or game recording that stopped working is started again (see
+    /// [`Engine::check_recording`]). Written under `lifecycle`.
     revive: Mutex<Revive>,
-    /// Set while a desktop recording is being brought back: its failures are shown in the
-    /// status but not reported again as "recording stopped" (the first one was). Shared
-    /// with the status thread.
+    /// Set while a recording is being brought back: its failures are shown in the status
+    /// but not reported again as "recording stopped" (the first one was). Shared with the
+    /// status thread.
     quiet_failures: Arc<AtomicBool>,
     /// The current game's latest capture target (for a recording started by a re-probe).
     target: Mutex<Option<CaptureTarget>>,
@@ -259,7 +259,7 @@ impl<R: Recording> Engine<R> {
                     forward.status_changed(&status);
                     if let Some(reason) = newly_failed(last.as_ref(), &status) {
                         if quiet.load(Ordering::SeqCst) {
-                            applog::info("the desktop recording failed again; it is started again later");
+                            applog::info("the recording failed again; it is started again later");
                         } else {
                             forward.recording_stopped(reason);
                         }
@@ -660,6 +660,8 @@ impl<R: Recording> Engine<R> {
             if desktop_wanted(&(self.settings)()) {
                 self.desktop_game_started(recorder);
             } else {
+                // A game's start begins afresh: its failures are reported.
+                self.end_revive();
                 self.start_recording(recorder, game.clone(), target);
             }
         } else if self.ffmpeg_missing.load(Ordering::SeqCst) {
@@ -845,6 +847,58 @@ impl<R: Recording> Engine<R> {
         }
     }
 
+    /// Called every few seconds: with desktop capture on, [`Engine::check_desktop_screen`];
+    /// otherwise a game's recording that is not running (its session failed after the
+    /// recorder's own restarts, or its start did) is started again like a desktop one: three
+    /// times at once, then further apart (see `revive.rs`), with the settings, encoder and
+    /// FFmpeg of that moment. Only its first failure is reported; the failure is shown
+    /// meanwhile. Not without a current game, before setup is complete, while FFmpeg is
+    /// being replaced or after shutdown. A start in the background begins paused, and the
+    /// latest capture target is used.
+    pub fn check_recording(&self) {
+        if desktop_wanted(&(self.settings)()) {
+            self.check_desktop_screen();
+        } else {
+            self.check_game_recording();
+        }
+    }
+
+    fn check_game_recording(&self) {
+        let _lifecycle = lock(&self.lifecycle);
+        if self.shut_down.load(Ordering::SeqCst) || self.desktop_held.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(recorder) = self.recorder() else { return };
+        if desktop_wanted(&(self.settings)()) {
+            return;
+        }
+        let (Some(game), Some(target)) = (self.current_game(), lock(&self.target).clone()) else {
+            return;
+        };
+        let start_error = lock(&self.start_error).clone();
+        let why = match (start_error, recorder.status()) {
+            (Some(message), _) | (None, RecorderStatus::Failed { message }) => message,
+            (None, RecorderStatus::Buffering { .. } | RecorderStatus::Paused { .. }) => {
+                if lock(&self.revive).running() {
+                    applog::info(&format!("the recording of {} runs steadily again", game.name));
+                    self.end_revive();
+                }
+                return;
+            }
+            // Idle: nothing was started (setup, the encoder choice); those paths start it.
+            (None, _) => return,
+        };
+        if !(self.settings)().setup_complete || !lock(&self.revive).due() {
+            return;
+        }
+        applog::info(&format!(
+            "the recording of {} is not running ({why}); starting it again",
+            game.name
+        ));
+        self.quiet_failures.store(true, Ordering::SeqCst);
+        self.start_recording(recorder, game, target);
+    }
+
     /// The game a save now is filed under, and whether that is not the recorder's own game
     /// (desktop capture: the game current at this moment, else the "Desktop" entry). `None`
     /// when nothing is being recorded and no game is current.
@@ -996,6 +1050,7 @@ impl<R: Recording> Engine<R> {
             return;
         }
         applog::info("game stopped");
+        self.end_revive();
         if let Some(recorder) = self.recorder() {
             *lock(&self.desktop) = None;
             recorder.stop();
@@ -1219,6 +1274,7 @@ fn attributed_status(status: RecorderStatus, current: Option<Game>) -> RecorderS
             missing_audio,
             muted_audio,
             desktop: Some(desktop),
+            interrupted,
             ..
         } => RecorderStatus::Buffering {
             game: current.unwrap_or_else(desktop::desktop_game),
@@ -1228,6 +1284,7 @@ fn attributed_status(status: RecorderStatus, current: Option<Game>) -> RecorderS
             missing_audio,
             muted_audio,
             desktop: Some(desktop),
+            interrupted,
         },
         other => other,
     }

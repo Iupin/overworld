@@ -536,6 +536,11 @@ pub enum RecorderStatus {
         /// window. `game` is then the detected game, or the "Desktop" entry when none is.
         #[serde(default)]
         desktop: Option<DesktopStatus>,
+        /// The capture has been ending or failing for a while and nothing new is recorded
+        /// (the desktop could not be duplicated: the lock screen, a UAC prompt; a window that
+        /// closed). Overworld keeps retrying; a save then refuses the old footage.
+        #[serde(default)]
+        interrupted: bool,
     },
     Paused {
         game: Game,
@@ -672,6 +677,7 @@ mod tests {
             missing_audio: vec!["Microphone".into()],
             muted_audio: vec!["Game".into()],
             desktop: None,
+            interrupted: false,
         };
         let value = serde_json::to_value(&status).unwrap();
         assert_eq!(value["state"], json!("buffering"));

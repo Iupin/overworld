@@ -1,9 +1,9 @@
-//! When a desktop recording that stopped working is started again.
+//! When a recording that stopped working is started again.
 //!
-//! Desktop capture is meant to record whenever the app runs, so a session that failed (the
-//! recorder gave up after its own restarts: an exclusive-fullscreen game took the screen
-//! duplication, a driver reset, the secure desktop of a UAC prompt) is started again by the
-//! engine's periodic screen check. The first restarts come at once (one per check), then
+//! Desktop capture is meant to record whenever the app runs, and a game's recording while
+//! the game runs, so a session that failed (the recorder gave up after its own restarts: an
+//! exclusive-fullscreen game took the screen duplication, a driver reset, an encoder that
+//! kept failing) is started again by the engine's periodic recording check. The first restarts come at once (one per check), then
 //! further apart, so a screen that cannot be recorded for a long time does not restart a
 //! recording every few seconds. A recording that ran steadily for a while starts over with
 //! quick restarts.

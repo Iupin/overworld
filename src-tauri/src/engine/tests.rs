@@ -9,6 +9,7 @@ use crate::desktop::Screen;
 use crate::types::{BitratePreset, GameSource, Monitor, VideoEncoder};
 
 mod desktop;
+mod game_revive;
 mod screenshot;
 
 fn game(id: &str) -> Game {
@@ -48,6 +49,7 @@ fn buffering(id: &str) -> RecorderStatus {
         missing_audio: vec![],
         muted_audio: vec![],
         desktop: None,
+        interrupted: false,
     }
 }
 
@@ -191,6 +193,7 @@ impl Recording for FakeRecorder {
             missing_audio: vec![],
             muted_audio: vec![],
             desktop: Some(desktop),
+            interrupted: false,
         });
         Ok(())
     }

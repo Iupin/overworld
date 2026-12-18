@@ -23,6 +23,20 @@ const GROW_POLL: Duration = Duration::from_millis(100);
 /// is not saved: segments are 1 s long and a save waits up to 2.5 s for the next one, so a
 /// working recording is never this far behind.
 pub(crate) const STALE_AFTER: Duration = Duration::from_secs(10);
+/// What a save says when the capture is interrupted (see [`Halt::Interrupted`]) and the
+/// footage it still has is older than [`STALE_AFTER`].
+pub(crate) const INTERRUPTED_SAVE_MESSAGE: &str =
+    "Capture is interrupted right now — nothing new to save. Overworld keeps trying.";
+
+/// Why a recording records nothing new at the moment of a save.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Halt<'a> {
+    /// The session failed (its `Failed` reason).
+    Stopped(&'a str),
+    /// The session runs, but its capture keeps ending or failing (the desktop cannot be
+    /// duplicated, the window closed) and nothing has been recorded since; it keeps trying.
+    Interrupted,
+}
 /// Upper bound for one join, remix or thumbnail run.
 const RUN_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -74,8 +88,8 @@ pub(crate) struct SaveRequest<'a> {
     pub clip_seconds: u32,
     /// Where the thumbnail goes; `None`: no thumbnail (the caller makes it later).
     pub thumbs_dir: Option<&'a Path>,
-    /// Why the recording has stopped (the session's `Failed` reason); `None` while it runs.
-    pub stopped: Option<&'a str>,
+    /// Why the recording records nothing new now; `None` while it records.
+    pub stopped: Option<Halt<'a>>,
     #[cfg(test)]
     pub gate: Option<std::sync::Arc<SaveGate>>,
 }
@@ -280,13 +294,14 @@ pub(crate) fn save(req: &SaveRequest) -> Result<SavedClip> {
 /// (failed) and its newest video segment was last written more than [`STALE_AFTER`] ago
 /// (or there is none). A running recording always saves, also when its picture is old: a
 /// static or minimised window writes no new segments in window-capture mode.
-pub(crate) fn check_fresh(stopped: Option<&str>, newest_age: Option<Duration>) -> Result<()> {
-    match stopped {
-        Some(reason) if newest_age.is_none_or(|age| age > STALE_AFTER) => Err(
-            AppError::RecordingOff(format!("Recording has stopped — nothing new to save: {reason}")),
-        ),
-        _ => Ok(()),
-    }
+pub(crate) fn check_fresh(stopped: Option<Halt>, newest_age: Option<Duration>) -> Result<()> {
+    let Some(halt) = stopped.filter(|_| newest_age.is_none_or(|age| age > STALE_AFTER)) else {
+        return Ok(());
+    };
+    Err(AppError::RecordingOff(match halt {
+        Halt::Stopped(reason) => format!("Recording has stopped — nothing new to save: {reason}"),
+        Halt::Interrupted => INTERRUPTED_SAVE_MESSAGE.to_string(),
+    }))
 }
 
 /// How long ago the last of `segments` (in order) was last written; `None` if there is
@@ -540,9 +555,9 @@ mod tests {
         assert!(check_fresh(None, old).is_ok());
         assert!(check_fresh(None, None).is_ok());
         // Stopped: recent footage is still saved, old footage is refused with the reason.
-        assert!(check_fresh(Some(reason), fresh).is_ok());
+        assert!(check_fresh(Some(Halt::Stopped(reason)), fresh).is_ok());
         for age in [old, None] {
-            match check_fresh(Some(reason), age) {
+            match check_fresh(Some(Halt::Stopped(reason)), age) {
                 Err(AppError::RecordingOff(message)) => assert_eq!(
                     message,
                     format!("Recording has stopped — nothing new to save: {reason}")
@@ -550,6 +565,19 @@ mod tests {
                 other => panic!("old footage of a stopped recorder saved: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn an_interrupted_capture_saves_what_it_recorded_until_that_is_old() {
+        // Down for a moment: the footage up to the outage is still new enough.
+        assert!(check_fresh(Some(Halt::Interrupted), Some(Duration::from_secs(4))).is_ok());
+        for age in [Some(STALE_AFTER + Duration::from_secs(1)), None] {
+            match check_fresh(Some(Halt::Interrupted), age) {
+                Err(AppError::RecordingOff(message)) => assert_eq!(message, INTERRUPTED_SAVE_MESSAGE),
+                other => panic!("old footage of an interrupted capture saved: {other:?}"),
+            }
+        }
+        assert!(!INTERRUPTED_SAVE_MESSAGE.contains("ffmpeg"));
     }
 
     #[test]
@@ -645,7 +673,7 @@ mod tests {
                 clips_dir: Some(&clips),
                 clip_seconds: 30,
                 thumbs_dir: Some(&thumbs),
-                stopped: Some("bench"),
+                stopped: Some(Halt::Stopped("bench")),
                 gate: None,
             })
             .unwrap();
