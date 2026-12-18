@@ -1030,17 +1030,22 @@ pub fn run_exclusive<T>(flag: &AtomicBool, f: impl FnOnce() -> Result<T>) -> Res
 pub fn save_clip_flow(app: &AppHandle, pressed: Instant) -> Result<Clip> {
     let state = state(app);
     let sound_on = state.as_ref().map_or(true, |s| s.settings().save_sound);
-    // The running game (before the save: a game that stops meanwhile still gets its card).
-    let in_game = state.as_ref().ok().and_then(|s| in_game_context(app, s));
     let mut marks = SaveMarks::default();
     let acknowledged = state.as_ref().is_ok_and(|s| {
         acknowledge_at_press(s.engine.check_can_save(&s.settings()).is_ok(), &s.engine.status())
     });
-    let mut press_outcome = SoundOutcome::Off;
+    // First the sound (nothing else is waited for), then the card.
+    let press_outcome = if acknowledged {
+        let played = play_feedback_sound(press_sound(sound_on));
+        marks.acknowledged = Some(Instant::now());
+        played
+    } else {
+        SoundOutcome::Off
+    };
+    // The running game (before the save: a game that stops meanwhile still gets its card).
+    let in_game = state.as_ref().ok().and_then(|s| in_game_context(app, s));
     let mut saving_card = None;
     if acknowledged {
-        press_outcome = play_feedback_sound(press_sound(sound_on));
-        marks.acknowledged = Some(Instant::now());
         // The card is confirmed by its page while the save already runs.
         saving_card = in_game.as_ref().and_then(|context| {
             let (handle, notice, hwnd) = (app.clone(), saving_notice(&context.game.name, &context.theme), context.hwnd);
