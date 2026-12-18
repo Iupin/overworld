@@ -3,6 +3,28 @@
 All notable changes to Overworld. The release notes shown in the app and on GitHub for each
 version are in `docs/releases/v<version>.md`.
 
+## 1.3.2 — 2026-12-18
+
+### Changed
+
+- **Save feedback at the press.** The save sound and, in a game, a "Saving clip…" card come at
+  the hotkey press; the card is completed in place by the outcome. The failure sound plays only
+  on failure. The thumbnail is made after the outcome (under the library gate); the save log
+  line gives the time of each step.
+
+### Fixed
+
+- **A capture that ends is not an encoder failure.** A clean end of the capture input (exit 0)
+  or a capture error (`ddagrab`, `gfxcapture`) has its own retries (1, 2, 4 s, then every 5 s)
+  for as long as the session lives; it no longer uses the encoder's retries, switches to the
+  CPU encoder or fails the session. Field report: whole-desktop recording stopped with
+  "video capture keeps failing" after the screen was unavailable for about 15 s.
+- **Capture interrupted** state: after 10 s without video the buffer bar says so and a save is
+  refused instead of saving stale footage.
+- **A failed game recording starts again by itself** from the engine's periodic check, with the
+  current settings, encoder and FFmpeg; only the first failure is reported.
+- The "Recording stopped" message no longer contains raw ffmpeg output.
+
 ## 1.3.1 — 2026-12-15
 
 ### Added
