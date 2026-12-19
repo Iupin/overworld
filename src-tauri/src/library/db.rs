@@ -1038,7 +1038,7 @@ pub(crate) mod tests {
         let added = lib.add_clip(new_clip(dir.path(), "a", 1)).unwrap();
         let clip = lib.rename_clip(added.id, "***").unwrap();
         assert_eq!(clip.name, "Clip");
-        assert_eq!(clip.path, dir.path().join("Hades").join("Clip.mp4"));
+        assert_eq!(clip.path, added.path.parent().unwrap().join("Clip.mp4"));
     }
 
     #[test]

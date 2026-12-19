@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 
 use super::backfill::{
-    fill_screenshot_thumbnails, fill_screenshot_thumbnails_timed, Tries, MAX_TRIES, SHOT_BATCH, SHOT_BATCH_INTERVAL,
+    fill_screenshot_thumbnails, fill_screenshot_thumbnails_timed, Tries, LARGE_SHOT_BYTES, MAX_TRIES, SHOT_BATCH,
+    SHOT_BATCH_INTERVAL, SHOT_MIN_GAP,
 };
 use super::db::{SCHEMA_V1_FOR_TESTS, SCHEMA_V2_FOR_TESTS, SCHEMA_V3_FOR_TESTS, SCHEMA_V4_FOR_TESTS};
 use super::screenshots::{created_at_from_name, png_size, NewScreenshot};
@@ -571,6 +572,34 @@ fn slow_thumbnails_are_told_one_by_one_and_quick_ones_in_batches() {
     assert_eq!(batches.iter().sum::<usize>(), 150);
     assert!(batches.iter().all(|&n| n <= SHOT_BATCH), "{batches:?}");
     assert_eq!(batches.len(), 6, "per batch of 25, not per picture: {batches:?}");
+}
+
+#[test]
+fn a_quick_thumbnail_is_told_before_a_large_picture_starts() {
+    use std::cell::{Cell, RefCell};
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open_in_memory().unwrap();
+    // Newest first: a small one, then a large one.
+    let large = lib
+        .add_screenshot(NewScreenshot { size_bytes: LARGE_SHOT_BYTES, ..new_shot(dir.path(), "large", 1) })
+        .unwrap();
+    lib.add_screenshot(new_shot(dir.path(), "small", 2)).unwrap();
+    let thumbs = dir.path().join("thumbs");
+    fs::create_dir_all(&thumbs).unwrap();
+    let clock = Cell::new(Instant::now());
+    let log = RefCell::new(Vec::new());
+    let make = |s: &Screenshot| {
+        log.borrow_mut().push(format!("make {}", s.name));
+        // The small one is quick (300 ms: past the gap, short of the interval), the large one slow.
+        clock.set(clock.get() + if s.id == large.id { Duration::from_secs(5) } else { SHOT_MIN_GAP + Duration::from_millis(50) });
+        let jpg = thumbs.join(format!("{}.jpg", s.id));
+        fs::write(&jpg, b"jpg").unwrap();
+        Some(jpg)
+    };
+    fill_screenshot_thumbnails_timed(&lib, &mut Tries::new(), make, |n| log.borrow_mut().push(format!("told {n}")), || clock.get())
+        .unwrap();
+    assert_eq!(*log.borrow(), ["make small", "told 1", "make large", "told 1"]);
 }
 
 #[test]

@@ -73,6 +73,13 @@ pub const SHOT_BATCH: usize = 25;
 /// while quick ones still come in batches (at most about one event a second, or per
 /// [`SHOT_BATCH`]).
 pub const SHOT_BATCH_INTERVAL: Duration = Duration::from_secs(1);
+/// A screenshot file at least this large is slow to make into a thumbnail (a 4K PNG takes a
+/// good part of a second or more): what is pending is told before it starts, rather than
+/// waiting for it to finish.
+pub const LARGE_SHOT_BYTES: i64 = 4 * 1024 * 1024;
+/// The shortest time between two tellings that a large picture starts early (so a round of
+/// large pictures sends at most about four events a second).
+pub const SHOT_MIN_GAP: Duration = Duration::from_millis(250);
 
 /// Makes the thumbnail of each screenshot lacking one whose file is there and that was tried
 /// fewer than [`MAX_TRIES`] times in this run (`tries`, by screenshot id; a separate map from
@@ -80,8 +87,11 @@ pub const SHOT_BATCH_INTERVAL: Duration = Duration::from_secs(1);
 /// `None` when it could not be made; a picture the screenshot does not take (deleted
 /// meanwhile, or given one by another round) is deleted again. `batch` is told how many were
 /// added each time [`SHOT_BATCH`] more have been or [`SHOT_BATCH_INTERVAL`] has passed since
-/// it was last told (or since the round began), and once more for the rest at the end. No
-/// lock is held while `make` runs, so a rename or delete never waits for it.
+/// it was last told (or since the round began), before a picture starts when that interval
+/// has passed or the picture is large ([`LARGE_SHOT_BYTES`], at least [`SHOT_MIN_GAP`] after
+/// the last telling), so a quick picture does not wait behind a slow one; and once more for
+/// the rest at the end. No lock is held while `make` runs, so a rename or delete never waits
+/// for it.
 pub fn fill_screenshot_thumbnails(
     library: &Library,
     tries: &mut Tries,
@@ -108,6 +118,13 @@ pub fn fill_screenshot_thumbnails_timed(
             continue;
         }
         tries.insert(shot.id, tried + 1);
+        if pending > 0 {
+            let since = now().duration_since(told);
+            if since >= SHOT_BATCH_INTERVAL || (shot.size_bytes >= LARGE_SHOT_BYTES && since >= SHOT_MIN_GAP) {
+                batch(std::mem::take(&mut pending));
+                told = now();
+            }
+        }
         let Some(jpg) = make(&shot) else {
             if tried + 1 < MAX_TRIES {
                 filled.retry += 1;
