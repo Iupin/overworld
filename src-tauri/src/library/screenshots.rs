@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use super::db::{path_text, rename_target, Library};
+use super::names::SCREENSHOT_FALLBACK_NAME;
 use super::delete_many::skip_detail;
 use super::order::upsert_game;
 use super::rescan::{game_id_for_folder, is_gone, path_key};
@@ -114,7 +115,7 @@ impl Library {
     pub fn rename_screenshot(&self, id: i64, new_name: &str) -> Result<Screenshot> {
         let conn = self.conn();
         let shot = get_screenshot(&conn, id)?;
-        let (target, name) = rename_target(&shot.path, new_name, "png")?;
+        let (target, name) = rename_target(&shot.path, new_name, "png", SCREENSHOT_FALLBACK_NAME)?;
         let moved = target != shot.path;
         if moved {
             fs::rename(&shot.path, &target)?;

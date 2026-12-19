@@ -686,6 +686,8 @@ fn backfill_media(app: &AppHandle) -> bool {
 static SHOT_TRIES: Mutex<std::collections::BTreeMap<i64, u32>> = Mutex::new(std::collections::BTreeMap::new());
 static SHOT_THUMBS: crate::library::backfill::Runner = crate::library::backfill::Runner::new();
 static SHOT_RETRY: AtomicBool = AtomicBool::new(false);
+/// The screenshots whose failed thumbnail was logged in this run (once each, not every round).
+static SHOT_FAILED: Mutex<std::collections::BTreeSet<i64>> = Mutex::new(std::collections::BTreeSet::new());
 
 /// Makes the screenshots' missing thumbnails on a thread of its own (just saved ones, and the
 /// ones a rescan imported: hundreds at a first start), telling the UI in batches; when one
@@ -716,8 +718,11 @@ fn fill_screenshot_thumbnails(app: &AppHandle) {
         &state.library,
         &mut tries,
         // Only the picture is made in background mode; the library is written at normal
-        // priority (see `make_in_background`).
-        |shot| crate::screenshot::thumbnail::make_in_background(&shot.path, &thumbs_dir, shot.id),
+        // priority (see `make_in_background`). A failure is logged once per screenshot.
+        |shot| {
+            let made = crate::screenshot::thumbnail::make_in_background(&shot.path, &thumbs_dir, shot.id);
+            crate::screenshot::thumbnail::note_failure(made, shot.id, &shot.path, &mut lock(&SHOT_FAILED), |line| applog::warn(line))
+        },
         |_| {
             let _ = app.emit(events::LIBRARY_CHANGED, ());
         },

@@ -8,6 +8,9 @@ const MAX_NAME_CHARS: usize = 120;
 /// Used when a name sanitises to nothing.
 const FALLBACK_NAME: &str = "Clip";
 
+/// A screenshot's name when the one it was given sanitises to nothing.
+pub const SCREENSHOT_FALLBACK_NAME: &str = "Screenshot";
+
 /// Device names Windows reserves regardless of extension.
 const RESERVED_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -21,6 +24,12 @@ const RESERVED_NAMES: &[&str] = &[
 /// reserved device name gets `_` appended to its base name, the result is cut to 120 chars,
 /// and an empty result becomes `Clip`. Non-ASCII letters and symbols such as `™` are kept.
 pub fn sanitize_file_name(raw: &str) -> String {
+    sanitize_file_name_or(raw, FALLBACK_NAME)
+}
+
+/// [`sanitize_file_name`], with `fallback` for a name that sanitises to nothing (e.g.
+/// `Screenshot` for a screenshot).
+pub fn sanitize_file_name_or(raw: &str, fallback: &str) -> String {
     let replaced: String = raw
         .chars()
         .map(|c| if is_forbidden(c) { ' ' } else { c })
@@ -43,7 +52,7 @@ pub fn sanitize_file_name(raw: &str) -> String {
     }
 
     if name.is_empty() {
-        FALLBACK_NAME.to_string()
+        fallback.to_string()
     } else {
         name
     }
@@ -233,6 +242,14 @@ mod tests {
     fn empty_becomes_clip() {
         assert_eq!(sanitize_file_name(""), "Clip");
         assert_eq!(sanitize_file_name(" ?*. "), "Clip");
+    }
+
+    #[test]
+    fn empty_becomes_the_given_fallback() {
+        assert_eq!(sanitize_file_name_or("***", SCREENSHOT_FALLBACK_NAME), "Screenshot");
+        assert_eq!(sanitize_file_name_or("", "Screenshot"), "Screenshot");
+        assert_eq!(sanitize_file_name_or("Best: run?", "Screenshot"), "Best run");
+        assert_eq!(sanitize_file_name_or("con", "Screenshot"), "con_");
     }
 
     #[test]

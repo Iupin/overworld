@@ -6,7 +6,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
-use super::names::{sanitize_file_name, unique_path};
+use super::names::{sanitize_file_name_or, unique_path};
 use super::order::{upsert_game, GAME_ORDER};
 use crate::error::{AppError, Result};
 use crate::types::{Clip, ClipLoudness, ClipOrigin, ClipTrack, GameCount};
@@ -355,7 +355,7 @@ impl Library {
     pub fn rename_clip(&self, id: i64, new_name: &str) -> Result<Clip> {
         let conn = self.conn();
         let clip = get_clip(&conn, id)?;
-        let (target, name) = rename_target(&clip.path, new_name, "mp4")?;
+        let (target, name) = rename_target(&clip.path, new_name, "mp4", "Clip")?;
         let moved = target != clip.path;
         if moved {
             fs::rename(&clip.path, &target)?;
@@ -558,11 +558,17 @@ impl Library {
 }
 
 /// Where a library file at `path` goes when renamed to `new_name`, and its new name: the
-/// sanitized name in the same folder with the same extension (`default_ext` if it has none),
+/// sanitized name (`fallback` if nothing is left of it) in the same folder with the same
+/// extension (`default_ext` if it has none),
 /// numbered (` (2)`, ...) if taken by another file; the file itself does not count as taken,
 /// so its current name (or a case-only change) gets no number. Fails for a missing file even
 /// when the name would not change.
-pub(super) fn rename_target(path: &Path, new_name: &str, default_ext: &str) -> Result<(PathBuf, String)> {
+pub(super) fn rename_target(
+    path: &Path,
+    new_name: &str,
+    default_ext: &str,
+    fallback: &str,
+) -> Result<(PathBuf, String)> {
     fs::metadata(path)?;
     let dir = path
         .parent()
@@ -570,7 +576,7 @@ pub(super) fn rename_target(path: &Path, new_name: &str, default_ext: &str) -> R
     let ext = path
         .extension()
         .map_or_else(|| default_ext.into(), |e| e.to_string_lossy());
-    let stem = sanitize_file_name(new_name);
+    let stem = sanitize_file_name_or(new_name, fallback);
     let target = unique_path(dir, &stem, &ext, |p| {
         !p.as_os_str().eq_ignore_ascii_case(path.as_os_str()) && p.exists()
     });
@@ -1023,6 +1029,16 @@ pub(crate) mod tests {
         assert!(expected.exists());
         assert!(!added.path.exists());
         assert_eq!(lib.get(added.id).unwrap(), clip);
+    }
+
+    #[test]
+    fn rename_to_only_forbidden_characters_names_the_clip_clip() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let added = lib.add_clip(new_clip(dir.path(), "a", 1)).unwrap();
+        let clip = lib.rename_clip(added.id, "***").unwrap();
+        assert_eq!(clip.name, "Clip");
+        assert_eq!(clip.path, dir.path().join("Hades").join("Clip.mp4"));
     }
 
     #[test]

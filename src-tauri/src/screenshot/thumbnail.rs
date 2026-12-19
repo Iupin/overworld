@@ -1,6 +1,7 @@
 //! A screenshot's thumbnail for its library card: a small JPEG in the app's thumbnails folder,
 //! so a card never loads the full PNG. Made from the PNG with the `image` crate (no FFmpeg).
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
@@ -20,27 +21,51 @@ const QUALITY: u8 = 82;
 /// named after the clip). `None` (and no file left) if the PNG cannot be read or the JPEG
 /// written.
 pub fn make(png: &Path, thumbs_dir: &Path, id: i64) -> Option<PathBuf> {
-    std::fs::create_dir_all(thumbs_dir).ok()?;
-    let mut reader = image::ImageReader::open(png).ok()?;
+    try_make(png, thumbs_dir, id).ok()
+}
+
+/// [`make`], saying why when it could not be made.
+pub fn try_make(png: &Path, thumbs_dir: &Path, id: i64) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(thumbs_dir).map_err(|e| format!("cannot create the thumbnails folder: {e}"))?;
+    let mut reader = image::ImageReader::open(png).map_err(|e| format!("cannot open the file: {e}"))?;
     reader.set_format(ImageFormat::Png);
-    let picture = reader.decode().ok()?;
+    let picture = reader.decode().map_err(|e| format!("not a readable PNG: {e}"))?;
     let small = if picture.width() > WIDTH {
         let height = (u64::from(picture.height()) * u64::from(WIDTH) / u64::from(picture.width())).max(1);
-        picture.thumbnail_exact(WIDTH, u32::try_from(height).ok()?)
+        let height = u32::try_from(height).map_err(|_| "the picture is too tall".to_string())?;
+        picture.thumbnail_exact(WIDTH, height)
     } else {
         picture
     };
     let jpg = unique_path(thumbs_dir, &format!("screenshot-{id}"), "jpg", |p| p.exists());
-    let written = File::create_new(&jpg).ok().and_then(|file| {
+    let written = File::create_new(&jpg).map_err(|e| e.to_string()).and_then(|file| {
         let mut out = BufWriter::new(file);
-        JpegEncoder::new_with_quality(&mut out, QUALITY).encode_image(&small.to_rgb8()).ok()?;
-        out.into_inner().ok()?.sync_all().ok()
+        JpegEncoder::new_with_quality(&mut out, QUALITY)
+            .encode_image(&small.to_rgb8())
+            .map_err(|e| e.to_string())?;
+        out.into_inner().map_err(|e| e.to_string())?.sync_all().map_err(|e| e.to_string())
     });
-    if written.is_none() {
+    if let Err(e) = written {
         let _ = std::fs::remove_file(&jpg);
-        return None;
+        return Err(format!("cannot write the thumbnail: {e}"));
     }
-    Some(jpg)
+    Ok(jpg)
+}
+
+/// The thumbnail `made` for `id`, or `None`; a failure is logged (`log`) with its reason the
+/// first time only for each screenshot (`said` remembers them across rounds), so a log says
+/// why a card has no picture without repeating it at every rescan.
+pub fn note_failure(made: Result<PathBuf, String>, id: i64, png: &Path, said: &mut BTreeSet<i64>, log: impl FnOnce(&str)) -> Option<PathBuf> {
+    match made {
+        Ok(jpg) => Some(jpg),
+        Err(why) => {
+            if said.insert(id) {
+                let file = png.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                log(&format!("no thumbnail for screenshot {id} ({file}): {why}"));
+            }
+            None
+        }
+    }
 }
 
 /// [`make`] in Windows' background mode (low CPU and I/O priority), so decoding a 4K PNG right
@@ -48,8 +73,8 @@ pub fn make(png: &Path, thumbs_dir: &Path, id: i64) -> Option<PathBuf> {
 /// picture is made in it: the mode ends before the caller touches the library, whose lock a
 /// low-priority thread must never hold (the next screenshot's row, before its feedback, waits
 /// for that lock).
-pub fn make_in_background(png: &Path, thumbs_dir: &Path, id: i64) -> Option<PathBuf> {
-    in_background_mode(set_thread_background, || make(png, thumbs_dir, id))
+pub fn make_in_background(png: &Path, thumbs_dir: &Path, id: i64) -> Result<PathBuf, String> {
+    in_background_mode(set_thread_background, || try_make(png, thumbs_dir, id))
 }
 
 /// Runs `work` with `set_mode(true)` before and `set_mode(false)` after, also when `work`
@@ -161,5 +186,25 @@ mod tests {
         assert_eq!(make(&shot, &thumbs, 1), None);
         assert_eq!(make(&dir.path().join("missing.png"), &thumbs, 2), None);
         assert_eq!(std::fs::read_dir(&thumbs).unwrap().count(), 0);
+        // With the reason.
+        assert!(try_make(&shot, &thumbs, 1).unwrap_err().starts_with("not a readable PNG"));
+        assert!(try_make(&dir.path().join("missing.png"), &thumbs, 2).unwrap_err().starts_with("cannot open the file"));
+    }
+
+    #[test]
+    fn a_failure_is_logged_once_per_screenshot_with_its_reason() {
+        let mut said = BTreeSet::new();
+        let mut lines = Vec::new();
+        let png = Path::new("D:\\Shots\\broken.png");
+        for _ in 0..3 {
+            let got = note_failure(Err("not a readable PNG: bad header".into()), 4, png, &mut said, |l| lines.push(l.to_string()));
+            assert_eq!(got, None);
+        }
+        assert_eq!(lines, ["no thumbnail for screenshot 4 (broken.png): not a readable PNG: bad header"]);
+        // Another screenshot is told about too; a made one gives its picture and no line.
+        note_failure(Err("x".into()), 5, png, &mut said, |l| lines.push(l.to_string()));
+        let jpg = PathBuf::from("t.jpg");
+        assert_eq!(note_failure(Ok(jpg.clone()), 6, png, &mut said, |l| lines.push(l.to_string())), Some(jpg));
+        assert_eq!(lines.len(), 2);
     }
 }

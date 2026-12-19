@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 
-use super::backfill::{fill_screenshot_thumbnails, Tries, MAX_TRIES, SHOT_BATCH};
+use super::backfill::{
+    fill_screenshot_thumbnails, fill_screenshot_thumbnails_timed, Tries, MAX_TRIES, SHOT_BATCH, SHOT_BATCH_INTERVAL,
+};
 use super::db::{SCHEMA_V1_FOR_TESTS, SCHEMA_V2_FOR_TESTS, SCHEMA_V3_FOR_TESTS, SCHEMA_V4_FOR_TESTS};
 use super::screenshots::{created_at_from_name, png_size, NewScreenshot};
 use super::{Library, NewClip};
@@ -220,6 +222,17 @@ fn rename_works_like_a_clips_rename() {
     assert!(lib.rename_screenshot(a.id, "x").is_err());
     assert_eq!(lib.get_screenshot(a.id).unwrap(), renamed);
     assert!(matches!(lib.rename_screenshot(999, "x"), Err(AppError::InvalidInput(_))));
+}
+
+#[test]
+fn a_name_of_only_forbidden_characters_becomes_screenshot_not_clip() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open_in_memory().unwrap();
+    let a = lib.add_screenshot(new_shot(dir.path(), "a", 1)).unwrap();
+    let renamed = lib.rename_screenshot(a.id, "***").unwrap();
+    assert_eq!(renamed.name, "Screenshot");
+    assert_eq!(renamed.path, dir.path().join(GAME).join("Screenshots").join("Screenshot.png"));
+    assert!(renamed.path.exists());
 }
 
 #[test]
@@ -516,6 +529,48 @@ fn missing_thumbnails_are_made_in_batches_and_a_failing_one_is_retried_a_few_tim
     }, |_| {})
     .unwrap();
     assert!(!called, "no more tries in this run");
+}
+
+#[test]
+fn slow_thumbnails_are_told_one_by_one_and_quick_ones_in_batches() {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open_in_memory().unwrap();
+    for n in 0..4 {
+        lib.add_screenshot(new_shot(dir.path(), &format!("big{n}"), n)).unwrap();
+    }
+    let thumbs = dir.path().join("thumbs");
+    fs::create_dir_all(&thumbs).unwrap();
+    let start = Instant::now();
+    let clock = Cell::new(start);
+    let make = |s: &Screenshot| {
+        // A large PNG: longer than the interval each.
+        clock.set(clock.get() + SHOT_BATCH_INTERVAL + Duration::from_millis(200));
+        let jpg = thumbs.join(format!("{}.jpg", s.id));
+        fs::write(&jpg, b"jpg").unwrap();
+        Some(jpg)
+    };
+    let mut batches = Vec::new();
+    let filled = fill_screenshot_thumbnails_timed(&lib, &mut Tries::new(), make, |n| batches.push(n), || clock.get()).unwrap();
+    assert_eq!(filled.changed, 4);
+    assert_eq!(batches, [1, 1, 1, 1], "each slow picture is told as soon as it is made");
+
+    // Quick ones (10 ms each): one telling per interval, the rest at the end.
+    for n in 0..150 {
+        lib.add_screenshot(new_shot(dir.path(), &format!("small{n}"), 100 + n)).unwrap();
+    }
+    let quick = |s: &Screenshot| {
+        clock.set(clock.get() + Duration::from_millis(10));
+        let jpg = thumbs.join(format!("{}.jpg", s.id));
+        fs::write(&jpg, b"jpg").unwrap();
+        Some(jpg)
+    };
+    let mut batches = Vec::new();
+    fill_screenshot_thumbnails_timed(&lib, &mut Tries::new(), quick, |n| batches.push(n), || clock.get()).unwrap();
+    assert_eq!(batches.iter().sum::<usize>(), 150);
+    assert!(batches.iter().all(|&n| n <= SHOT_BATCH), "{batches:?}");
+    assert_eq!(batches.len(), 6, "per batch of 25, not per picture: {batches:?}");
 }
 
 #[test]

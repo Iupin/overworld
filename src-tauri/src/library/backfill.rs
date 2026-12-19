@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::db::Library;
 use super::rescan::FileProbe;
@@ -68,22 +68,40 @@ pub fn fill_missing(
 /// How many screenshot thumbnails are made between two `library-changed` events (a first
 /// start that imports hundreds of screenshots must not send one event per picture).
 pub const SHOT_BATCH: usize = 25;
+/// How long new screenshot thumbnails wait to be told: those made this long after the last
+/// telling are told at once, so slow pictures (large PNGs) show one by one as they are made,
+/// while quick ones still come in batches (at most about one event a second, or per
+/// [`SHOT_BATCH`]).
+pub const SHOT_BATCH_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Makes the thumbnail of each screenshot lacking one whose file is there and that was tried
 /// fewer than [`MAX_TRIES`] times in this run (`tries`, by screenshot id; a separate map from
 /// the clips'). `make` gets the screenshot as the library has it now and gives the JPEG, or
 /// `None` when it could not be made; a picture the screenshot does not take (deleted
 /// meanwhile, or given one by another round) is deleted again. `batch` is told how many were
-/// added each time [`SHOT_BATCH`] more have been, and once more for the rest at the end. No
+/// added each time [`SHOT_BATCH`] more have been or [`SHOT_BATCH_INTERVAL`] has passed since
+/// it was last told (or since the round began), and once more for the rest at the end. No
 /// lock is held while `make` runs, so a rename or delete never waits for it.
 pub fn fill_screenshot_thumbnails(
     library: &Library,
     tries: &mut Tries,
+    make: impl FnMut(&Screenshot) -> Option<PathBuf>,
+    batch: impl FnMut(usize),
+) -> Result<Filled> {
+    fill_screenshot_thumbnails_timed(library, tries, make, batch, Instant::now)
+}
+
+/// [`fill_screenshot_thumbnails`] on the clock `now`.
+pub fn fill_screenshot_thumbnails_timed(
+    library: &Library,
+    tries: &mut Tries,
     mut make: impl FnMut(&Screenshot) -> Option<PathBuf>,
     mut batch: impl FnMut(usize),
+    mut now: impl FnMut() -> Instant,
 ) -> Result<Filled> {
     let mut filled = Filled::default();
     let mut pending = 0;
+    let mut told = now();
     for shot in library.screenshots_missing_thumbnail()? {
         let tried = tries.get(&shot.id).copied().unwrap_or(0);
         if tried >= MAX_TRIES || !shot.path.is_file() {
@@ -100,8 +118,10 @@ pub fn fill_screenshot_thumbnails(
             Ok(true) => {
                 filled.changed += 1;
                 pending += 1;
-                if pending == SHOT_BATCH {
+                let at = now();
+                if pending == SHOT_BATCH || at.duration_since(told) >= SHOT_BATCH_INTERVAL {
                     batch(std::mem::take(&mut pending));
+                    told = at;
                 }
             }
             Ok(false) => {
