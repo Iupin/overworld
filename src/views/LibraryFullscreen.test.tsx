@@ -198,6 +198,16 @@ describe("full screen across previous / next", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it("leaves full screen for the delete question, which is in the side panel", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.click(screen.getByRole("button", { name: "Open Sunset" }));
+    await user.click(inDialog("Full screen"));
+    await user.keyboard("{Delete}");
+    expect(exit).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("group", { name: "Confirm delete" })).toBeInTheDocument();
+  });
+
   it("leaves full screen when the Player or the viewer is closed", async () => {
     const user = userEvent.setup();
     await renderLibrary();

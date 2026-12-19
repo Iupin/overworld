@@ -34,6 +34,7 @@ import { keepListening } from "./lib/listeners";
 import { isDocumentHidden, onVisibilityChange, setWindowShown, windowShownReports } from "./lib/visibility";
 import { whatsNewAtStartup, whatsNewSeen, type ReleaseNotes } from "./lib/updates";
 import { takeFfmpegOffer } from "./lib/ffmpeg";
+import { openFailedNote } from "./lib/screenshotOpen";
 import { readWindowShown } from "./lib/window";
 import { applyTheme } from "./theme";
 import type { RecorderStatus, Settings as AppSettings, Theme } from "./types";
@@ -179,8 +180,7 @@ export default function App() {
       openShotToast.current = null;
       if (toastId === null) return;
       if (outcome === "opened") return expireScreenshotToast(toastId);
-      const note =
-        outcome === "busy" ? "Close the clip or screenshot that is open, then try again." : "It is not in the library yet.";
+      const note = openFailedNote(outcome);
       setScreenshotToast((t) => (t?.id === toastId && t.kind === "saved" ? { ...t, note } : t));
     },
     [expireScreenshotToast],

@@ -226,6 +226,37 @@ describe("the switch", () => {
     radio("All").focus();
     await user.keyboard("{End}");
     expect(screen.getByText("Screenshots have no tags. Clear the tag filter to see them.")).toBeInTheDocument();
+    // Not "0 screenshots · 2 screenshots hidden by the tag filter".
+    expect(count()).toBe("2 screenshots hidden by the tag filter");
+    // The same under All when the tag matches no clip.
+    await user.keyboard("{ArrowLeft}");
+    await user.type(screen.getByRole("combobox", { name: "Filter by tag" }), "zzz");
+    expect(count()).toBe("2 screenshots hidden by the tag filter");
+  });
+
+  it("says a game has only screenshots under Videos, and only clips under Screenshots", async () => {
+    const user = userEvent.setup();
+    // Night Harbor has one screenshot and no clips.
+    await renderLibrary("steam:2");
+    radio("All").focus();
+    await user.keyboard("{Home}");
+    expect(screen.getByText("Night Harbor has no clips yet, only screenshots.")).toBeInTheDocument();
+    expect(screen.queryByText("No clips match.")).toBeNull();
+    // A search that finds nothing still says so.
+    await user.type(screen.getByLabelText("Search"), "nothing");
+    expect(screen.getByText("No clips match.")).toBeInTheDocument();
+  });
+
+  it("says a game has only clips under Screenshots", async () => {
+    vi.mocked(listScreenshots).mockResolvedValue([harbor]);
+    const user = userEvent.setup();
+    // Ember Run has clips and, here, no screenshots.
+    await renderLibrary("steam:1");
+    radio("All").focus();
+    await user.keyboard("{End}");
+    expect(screen.getByText("Ember Run has no screenshots yet, only clips.")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Favourites" }));
+    expect(screen.getByText("No favourites match. The star on a screenshot makes it one.")).toBeInTheDocument();
   });
 
   it("has an empty state for each position", async () => {

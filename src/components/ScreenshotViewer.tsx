@@ -150,6 +150,8 @@ export default function ScreenshotViewer({
       go(direction);
     } else if (e.key === "Delete" && !deleting) {
       e.preventDefault();
+      // The question is in the side panel, which full screen hides: leave full screen first.
+      if (document.fullscreenElement) void document.exitFullscreen?.().catch(() => {});
       setConfirmingDelete(true);
     }
   };

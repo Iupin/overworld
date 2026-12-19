@@ -28,12 +28,12 @@ describe("deleteAllPrompt", () => {
   it("names the game and the counts, and says the favourites are kept", () => {
     expect(deleteAllPrompt("Ember Run", plan({ ids: [1, 2, 3], favourites: 3 }))).toEqual({
       title: "Delete 3 clips of Ember Run?",
-      body: "3 favourites are kept. The clips go to the Recycle Bin if the drive has one.",
+      body: "The clips go to the Recycle Bin if the drive has one. 3 favourites are not deleted.",
       confirm: "Delete 3 clips",
     });
     expect(deleteAllPrompt("Ember Run", plan({ ids: [1], favourites: 1 }))).toEqual({
       title: "Delete 1 clip of Ember Run?",
-      body: "1 favourite is kept. The clip goes to the Recycle Bin if the drive has one.",
+      body: "The clip goes to the Recycle Bin if the drive has one. 1 favourite is not deleted.",
       confirm: "Delete 1 clip",
     });
   });
@@ -41,12 +41,12 @@ describe("deleteAllPrompt", () => {
   it("names both counts when the game has screenshots, and counts the favourites of both kinds", () => {
     expect(deleteAllPrompt("Ember Run", plan({ ids: [1, 2], screenshotIds: [1, 2, 3], favourites: 1, favouriteScreenshots: 1 }))).toEqual({
       title: "Delete 2 clips and 3 screenshots of Ember Run?",
-      body: "2 favourites are kept. They go to the Recycle Bin if the drive has one.",
+      body: "The clips and screenshots go to the Recycle Bin if the drive has one. 2 favourites are not deleted.",
       confirm: "Delete 2 clips and 3 screenshots",
     });
     expect(deleteAllPrompt("Ember Run", plan({ screenshotIds: [7], favourites: 2 }))).toEqual({
       title: "Delete 1 screenshot of Ember Run?",
-      body: "2 favourites are kept. The screenshot goes to the Recycle Bin if the drive has one.",
+      body: "The screenshot goes to the Recycle Bin if the drive has one. 2 favourites are not deleted.",
       confirm: "Delete 1 screenshot",
     });
   });

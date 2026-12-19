@@ -493,7 +493,7 @@ describe("GameRail", () => {
     (await screen.findByRole("button", { name: /^Ember Run/ })).focus();
     const dialog = await openDeleteAll(/^Ember Run/);
     expect(await within(dialog).findByRole("heading", { name: "Delete 2 clips of Ember Run?" })).toBeInTheDocument();
-    expect(within(dialog).getByText(/^1 favourite is kept\./)).toBeInTheDocument();
+    expect(within(dialog).getByText(/1 favourite is not deleted\.$/)).toBeInTheDocument();
     expect(listClips).toHaveBeenCalledTimes(1);
     expect(within(dialog).getByRole("button", { name: "Cancel" })).toHaveFocus();
     vi.mocked(listGames).mockResolvedValue([{ ...three[0], clips: 2 }, three[1], three[2]]);
@@ -522,7 +522,7 @@ describe("GameRail", () => {
     renderRail();
     const dialog = await openDeleteAll(/^Ember Run/);
     expect(await within(dialog).findByRole("heading", { name: "Delete 1 clip and 2 screenshots of Ember Run?" })).toBeInTheDocument();
-    expect(within(dialog).getByText("2 favourites are kept. They go to the Recycle Bin if the drive has one.")).toBeInTheDocument();
+    expect(within(dialog).getByText("The clip and screenshots go to the Recycle Bin if the drive has one. 2 favourites are not deleted.")).toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete 1 clip and 2 screenshots" }));
     await vi.waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
     expect(deleteGameClips).toHaveBeenCalledWith("test:ember", [1], [1, 5]);

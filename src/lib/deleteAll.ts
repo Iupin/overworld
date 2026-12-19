@@ -51,13 +51,20 @@ export function deleteAllPrompt(
     };
   }
   const what = countText(clips, shots, "all", " and ");
-  const kept = favourites > 0 ? `${count(favourites, "favourite is", "favourites are")} kept. ` : "";
-  const one = clips + shots === 1;
+  // What goes to the Bin first, then the favourites: "They go…" after "N favourites are kept"
+  // read as if the favourites went.
+  const kept = favourites > 0 ? ` ${count(favourites, "favourite is", "favourites are")} not deleted.` : "";
+  const clipWord = clips === 1 ? "clip" : "clips";
+  const shotWord = shots === 1 ? "screenshot" : "screenshots";
   const bin =
-    shots === 0 ? (one ? "The clip goes" : "The clips go") : clips === 0 ? (one ? "The screenshot goes" : "The screenshots go") : "They go";
+    shots === 0
+      ? `The ${clipWord} ${clips === 1 ? "goes" : "go"}`
+      : clips === 0
+        ? `The ${shotWord} ${shots === 1 ? "goes" : "go"}`
+        : `The ${clipWord} and ${shotWord} go`;
   return {
     title: `Delete ${what} of ${gameName}?`,
-    body: `${kept}${bin} to the Recycle Bin if the drive has one.`,
+    body: `${bin} to the Recycle Bin if the drive has one.${kept}`,
     confirm: `Delete ${what}`,
   };
 }

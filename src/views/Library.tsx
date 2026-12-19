@@ -565,6 +565,21 @@ export default function Library({ gameId, onLibraryMutated, openScreenshot = nul
         ? `No clips or screenshots yet. Press ${saveHotkey} in a game to save a clip, or ${hotkeyLabel(screenshotHotkey)} for a screenshot.`
         : `No clips yet. Press ${saveHotkey} in a game to save one.`;
   const tagsHideAll = scope === "screenshots" && tagFilterActive(query);
+  // The selected game's own items, whatever the filters: a game with screenshots only (or
+  // clips only) says so under the other kind, rather than "No clips match.".
+  const inGame = useMemo(
+    () => (items && gameId !== null ? kindCounts(items.filter((i) => i.data.gameId === gameId)) : null),
+    [items, gameId],
+  );
+  const filtering = text.trim() !== "" || tagFilterActive(query) || favouritesOnly;
+  const gameHasOnlyOther =
+    !filtering && inGame !== null && gameName !== null
+      ? show === "videos" && inGame.clips === 0 && inGame.screenshots > 0
+        ? `${gameName} has no clips yet, only screenshots.`
+        : show === "screenshots" && inGame.screenshots === 0 && inGame.clips > 0
+          ? `${gameName} has no screenshots yet, only clips.`
+          : null
+      : null;
 
   return (
     <section className="ow-library" ref={libraryRef}>
@@ -575,8 +590,15 @@ export default function Library({ gameId, onLibraryMutated, openScreenshot = nul
           <h2 tabIndex={-1}>{gameName ?? "All"}</h2>
           {items !== null && items.length > 0 && (
             <span className="ow-library-count">
-              {countText(shownCounts.clips, shownCounts.screenshots, scope)}
-              {hiddenByTags > 0 && (
+              {shown.length === 0 && hiddenByTags > 0 ? (
+                // Nothing shown, only screenshots hidden: not "0 screenshots · 9 screenshots…".
+                <span className="ow-library-note" data-tip="Screenshots have no tags">
+                  {screenshotsText(hiddenByTags)} hidden by the tag filter
+                </span>
+              ) : (
+                countText(shownCounts.clips, shownCounts.screenshots, scope)
+              )}
+              {hiddenByTags > 0 && shown.length > 0 && (
                 <span className="ow-library-note" data-tip="Screenshots have no tags">
                   {" · "}
                   {screenshotsText(hiddenByTags)} hidden by the tag filter
@@ -677,6 +699,13 @@ export default function Library({ gameId, onLibraryMutated, openScreenshot = nul
             {emptyScope === "screenshots" ? <CameraIcon size={26} /> : <LibraryIcon size={26} />}
           </span>
           <p>{emptyText}</p>
+        </div>
+      ) : shown.length === 0 && gameHasOnlyOther ? (
+        <div className="ow-empty">
+          <span className="ow-empty-icon" aria-hidden="true">
+            {show === "videos" ? <CameraIcon size={26} /> : <LibraryIcon size={26} />}
+          </span>
+          <p>{gameHasOnlyOther}</p>
         </div>
       ) : shown.length === 0 ? (
         <div className="ow-empty">
