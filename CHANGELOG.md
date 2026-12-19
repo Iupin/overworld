@@ -3,6 +3,34 @@
 All notable changes to Overworld. The release notes shown in the app and on GitHub for each
 version are in `docs/releases/v<version>.md`.
 
+## 1.4.0 — 2026-12-19
+
+### Added
+
+- **Screenshots in the library.** Screenshots are listed under their games (library schema 5,
+  a `screenshots` table; existing PNGs in `<game>\Screenshots` are imported at the first start
+  and followed by rescans), with thumbnails, a full-size viewer, rename, favourite, delete,
+  "Show in folder" and "Copy image". Previous/next steps across clips and screenshots.
+- **Videos / All / Screenshots switch** at the top of the library: three stops, a click goes to
+  the nearest one; drag and keyboard work. It starts on All.
+- Sidebar counts for both kinds; "Delete all…" covers screenshots too (favourites kept).
+- "Screenshot saved" has an **Open** action.
+- Full screen in the screenshot viewer.
+
+### Changed
+
+- **Typed text is kept on blur.** A clip's or screenshot's name and a typed tag are saved when
+  the focus goes elsewhere (click, Tab, another window); Escape cancels; a refused rename keeps
+  the old name and shows the reason.
+- **Full screen lasts across previous / next**, between clips and screenshots alike (a host
+  element that stays mounted goes full screen).
+- Clearer wording for "Delete all…", counts under a tag filter and empty states.
+
+### Fixed
+
+- A tag's × pressed while another tag change was saving did nothing.
+- In full screen the trim "leave" question and errors show over the video.
+
 ## 1.3.2 — 2026-12-18
 
 ### Changed
