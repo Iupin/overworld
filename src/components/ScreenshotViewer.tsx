@@ -6,7 +6,9 @@
 // the Player for a clip). Escape closes (first a question open here); Left / Right go to the
 // previous / next item unless the focus is in a control that uses them; Delete asks to delete.
 // A file that cannot be shown (gone, unreadable) says so in plain words. The Library keys the
-// viewer on the screenshot.
+// viewer on the screenshot. Full screen as on the Player: the button at the bottom right of
+// the image or a double-click on it; Escape leaves it first; it lasts across previous / next
+// (the Library's FullscreenHost), clips included.
 
 import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { copyScreenshot, revealScreenshot, setScreenshotFavourite } from "../api";
@@ -14,8 +16,10 @@ import { deleteOneScreenshot } from "../lib/deleteOutcomes";
 import { errorMessage } from "../lib/errors";
 import { screenshotImageUrl } from "../lib/screenshotUrls";
 import type { Screenshot } from "../types";
+import { useFullscreen } from "./FullscreenHost";
 import { BackIcon, ChevronLeftIcon, ChevronRightIcon, CopyIcon, FolderIcon, StarIcon, TrashIcon } from "./Icons";
 import LiveRegion, { announce } from "./LiveRegion";
+import { ExitFullscreenIcon, FullscreenIcon } from "./playerIcons";
 
 type Direction = "previous" | "next";
 
@@ -69,6 +73,8 @@ export default function ScreenshotViewer({
   arrivedBy,
 }: Props) {
   const dialogRef = useRef<HTMLDivElement>(null);
+  const frameRef = useRef<HTMLDivElement>(null);
+  const { fullscreen, toggle: toggleFullscreen } = useFullscreen(frameRef);
   const previousRef = useRef<HTMLButtonElement>(null);
   const nextRef = useRef<HTMLButtonElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
@@ -131,6 +137,8 @@ export default function ScreenshotViewer({
     if (document.querySelector("[role=menu]") || dialogs.some((d) => d !== dialogRef.current)) return;
     if (e.key === "Escape") {
       if (confirmingDelete) setConfirmingDelete(false);
+      // In full screen Escape only leaves it (where the webview lets the page see the key).
+      else if (document.fullscreenElement) void document.exitFullscreen?.().catch(() => {});
       else onClose();
       return;
     }
@@ -254,6 +262,7 @@ export default function ScreenshotViewer({
 
       <div className="ow-player-body">
         <div
+          ref={frameRef}
           className={pointerActive ? "ow-video-frame ow-viewer-frame is-pointer-active" : "ow-video-frame ow-viewer-frame"}
           data-testid="viewer-frame"
           onPointerMove={onFramePointerMove}
@@ -272,6 +281,7 @@ export default function ScreenshotViewer({
               src={screenshotImageUrl(shot)}
               alt={shot.name}
               draggable={false}
+              onDoubleClick={toggleFullscreen}
               onLoad={(e) => setNatural({ width: e.currentTarget.naturalWidth, height: e.currentTarget.naturalHeight })}
               onError={() => setBroken(true)}
             />
@@ -286,6 +296,15 @@ export default function ScreenshotViewer({
             onClick={() => void toggleFavourite()}
           >
             <StarIcon size={18} filled={shot.favourite} />
+          </button>
+          <button
+            type="button"
+            className="ow-viewer-fullscreen"
+            aria-label={fullscreen ? "Exit full screen" : "Full screen"}
+            data-tip={fullscreen ? "Exit full screen (Esc)" : "Full screen (double-click the image)"}
+            onClick={toggleFullscreen}
+          >
+            {fullscreen ? <ExitFullscreenIcon size={18} /> : <FullscreenIcon size={18} />}
           </button>
           {copied > 0 && (
             <span className="ow-video-busy ow-viewer-copied" key={copied}>

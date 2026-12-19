@@ -19,6 +19,7 @@ import {
 } from "../api";
 import ClipCard from "../components/ClipCard";
 import DeleteClipsDialog from "../components/DeleteClipsDialog";
+import { FullscreenHost } from "../components/FullscreenHost";
 import { CameraIcon, CloseIcon, LibraryIcon, SearchIcon, StarIcon, TagIcon, TrashIcon } from "../components/Icons";
 import MediaSwitch from "../components/MediaSwitch";
 import Player from "../components/Player";
@@ -760,47 +761,53 @@ export default function Library({ gameId, onLibraryMutated, openScreenshot = nul
           }}
         />
       )}
-      {playing && !editing && (
-        <Player
-          key={playing.id}
-          clip={playing}
-          onPrevious={goTo(previousKey, "previous")}
-          onNext={goTo(nextKey, "next")}
-          previousLabel={arrowLabel(previousKey, "Previous")}
-          nextLabel={arrowLabel(nextKey, "Next")}
-          arrivedBy={arrivedBy}
-          onClose={closePlayer}
-          onChanged={onChanged}
-          onEdit={() => openEditor(playing.id)}
-          notice={draftNotice}
-          onDeleted={(id) => {
-            closePlayer();
-            onDeleted(id);
-          }}
-        />
-      )}
-      {viewing && (
-        <ScreenshotViewer
-          key={viewing.id}
-          shot={viewing}
-          onPrevious={goTo(previousKey, "previous")}
-          onNext={goTo(nextKey, "next")}
-          previousLabel={arrowLabel(previousKey, "Previous")}
-          nextLabel={arrowLabel(nextKey, "Next")}
-          arrivedBy={arrivedBy}
-          onClose={closePlayer}
-          onChanged={onShotChanged}
-          onDeleted={(id) => {
-            // The next item takes its place in the viewer (or the Player); at the end it closes.
-            const after = nextKey;
-            onShotDeleted(id);
-            if (after === undefined) closePlayer();
-            else {
-              setOpenKey(after);
-              setArrivedBy(undefined);
-            }
-          }}
-        />
+      {/* One host for the Player and the viewer: it stays while previous / next change the
+          item (either kind), so full screen lasts; closing them unmounts it. */}
+      {((playing && !editing) || viewing) && (
+        <FullscreenHost>
+          {playing && !editing && (
+            <Player
+              key={playing.id}
+              clip={playing}
+              onPrevious={goTo(previousKey, "previous")}
+              onNext={goTo(nextKey, "next")}
+              previousLabel={arrowLabel(previousKey, "Previous")}
+              nextLabel={arrowLabel(nextKey, "Next")}
+              arrivedBy={arrivedBy}
+              onClose={closePlayer}
+              onChanged={onChanged}
+              onEdit={() => openEditor(playing.id)}
+              notice={draftNotice}
+              onDeleted={(id) => {
+                closePlayer();
+                onDeleted(id);
+              }}
+            />
+          )}
+          {viewing && (
+            <ScreenshotViewer
+              key={viewing.id}
+              shot={viewing}
+              onPrevious={goTo(previousKey, "previous")}
+              onNext={goTo(nextKey, "next")}
+              previousLabel={arrowLabel(previousKey, "Previous")}
+              nextLabel={arrowLabel(nextKey, "Next")}
+              arrivedBy={arrivedBy}
+              onClose={closePlayer}
+              onChanged={onShotChanged}
+              onDeleted={(id) => {
+                // The next item takes its place in the viewer (or the Player); at the end it closes.
+                const after = nextKey;
+                onShotDeleted(id);
+                if (after === undefined) closePlayer();
+                else {
+                  setOpenKey(after);
+                  setArrivedBy(undefined);
+                }
+              }}
+            />
+          )}
+        </FullscreenHost>
       )}
       <ToastHost />
     </section>

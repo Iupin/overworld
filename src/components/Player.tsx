@@ -15,7 +15,8 @@
 // previous / next clip of the Library's shown order (as do the plain Left / Right keys, unless
 // the focus is in a control that uses them). Going is refused while the clip is busy, and asks
 // first when the trim handles were moved but not applied. The Library keys the Player on the
-// clip, so going to another clip is a close and an open.
+// clip, so going to another clip is a close and an open; full screen is the Library's host
+// (FullscreenHost), so it lasts across them.
 
 import {
   useEffect,
@@ -45,6 +46,7 @@ import { fullRange, isTrimmed, type TrimRange } from "../lib/trimRange";
 import { onVisibilityChange } from "../lib/visibility";
 import type { Clip } from "../types";
 import { ScissorsIcon } from "../editor/icons";
+import { useFullscreen } from "./FullscreenHost";
 import {
   AppIcon,
   BackIcon,
@@ -191,7 +193,8 @@ export default function Player({
   const [draftGone, setDraftGone] = useState(false);
   // The focus was on Trim, which goes once the trim is done: it moves to Play.
   const refocusPlay = useRef(false);
-  const [fullscreen, setFullscreen] = useState(false);
+  // On the Library's full-screen host, which stays while previous / next change the clip.
+  const { fullscreen, toggle: toggleFullscreen } = useFullscreen(screenRef);
   // The video failed to load (file gone, unreadable, or outside what the app may read).
   const [unplayable, setUnplayable] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -262,14 +265,8 @@ export default function Player({
       else if (document.fullscreenElement) void document.exitFullscreen?.().catch(() => {});
       else onCloseRef.current();
     };
-    const onFullscreenChange = () =>
-      setFullscreen(document.fullscreenElement !== null && document.fullscreenElement === screenRef.current);
     document.addEventListener("keydown", onKey);
-    document.addEventListener("fullscreenchange", onFullscreenChange);
-    return () => {
-      document.removeEventListener("keydown", onKey);
-      document.removeEventListener("fullscreenchange", onFullscreenChange);
-    };
+    return () => document.removeEventListener("keydown", onKey);
   }, []);
 
   // Says which clip this is when it was reached with an arrow.
@@ -413,11 +410,6 @@ export default function Player({
   function togglePlayback() {
     const video = videoRef.current;
     if (video && !noSource) togglePlay(video, selection, trimmed);
-  }
-
-  function toggleFullscreen() {
-    if (document.fullscreenElement) void document.exitFullscreen?.().catch(() => {});
-    else void screenRef.current?.requestFullscreen?.().catch(() => {});
   }
 
   /** Trim was pressed: asks first if that discards an Editor draft. */
