@@ -5,6 +5,7 @@ import Toasts, { SAVED_TOAST_MS, type ScreenshotToast } from "./Toasts";
 function renderShot(screenshot: ScreenshotToast | null) {
   const onScreenshotExpired = vi.fn();
   const onShowScreenshot = vi.fn();
+  const onOpenScreenshot = vi.fn();
   const utils = render(
     <Toasts
       saved={null}
@@ -14,9 +15,10 @@ function renderShot(screenshot: ScreenshotToast | null) {
       screenshot={screenshot}
       onScreenshotExpired={onScreenshotExpired}
       onShowScreenshot={onShowScreenshot}
+      onOpenScreenshot={onOpenScreenshot}
     />,
   );
-  return { ...utils, onScreenshotExpired, onShowScreenshot };
+  return { ...utils, onScreenshotExpired, onShowScreenshot, onOpenScreenshot };
 }
 
 describe("Toasts: screenshots", () => {
@@ -35,6 +37,15 @@ describe("Toasts: screenshots", () => {
       vi.advanceTimersByTime(SAVED_TOAST_MS);
     });
     expect(onScreenshotExpired).toHaveBeenCalledWith(3);
+  });
+
+  it("a saved screenshot offers Open, which opens it in the library", () => {
+    const path = "D:\\Clips\\Lantern Deep\\Screenshots\\Lantern Deep 2026-12-14 20-01-02.png";
+    const { onOpenScreenshot } = renderShot({ id: 6, kind: "saved", path, gameName: "Lantern Deep" });
+    const buttons = screen.getAllByRole("button").map((b) => b.textContent || b.getAttribute("aria-label"));
+    expect(buttons).toEqual(["Open", "Show in folder", "Dismiss"]);
+    fireEvent.click(screen.getByRole("button", { name: "Open" }));
+    expect(onOpenScreenshot).toHaveBeenCalledWith(path, 6);
   });
 
   it("nothing being recorded is a quiet note that goes away by itself", () => {

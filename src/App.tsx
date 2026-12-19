@@ -153,6 +153,17 @@ export default function App() {
       setScreenshotToast((t) => ({ id: (t?.id ?? 0) + 1, kind: "failed", message: errorMessage(e) })),
     );
   }, []);
+  // The "Screenshot saved" toast's Open: the Library, with that screenshot in its viewer.
+  const [openShotRequest, setOpenShotRequest] = useState<{ path: string; seq: number } | null>(null);
+  const openSavedScreenshot = useCallback(
+    (path: string, toastId: number) => {
+      setView("library");
+      setOpenShotRequest((r) => ({ path, seq: (r?.seq ?? 0) + 1 }));
+      expireScreenshotToast(toastId);
+    },
+    [expireScreenshotToast],
+  );
+  const openShotDone = useCallback(() => setOpenShotRequest(null), []);
   const expireRestartedToast = useCallback(
     (id: number) => setRestartedToast((t) => (t === id ? null : t)),
     [],
@@ -328,7 +339,14 @@ export default function App() {
           <FfmpegBanner />
           <main className="ow-main">
             <div className="ow-view" key={view}>
-              {view === "library" && <Library gameId={railGame} onLibraryMutated={reloadRail} />}
+              {view === "library" && (
+                <Library
+                  gameId={railGame}
+                  onLibraryMutated={reloadRail}
+                  openScreenshot={openShotRequest}
+                  onOpenScreenshotDone={openShotDone}
+                />
+              )}
               {view === "settings" && <Settings settings={settings} onChange={setSettings} />}
               {view === "about" && <About />}
             </div>
@@ -355,6 +373,7 @@ export default function App() {
         screenshot={screenshotToast}
         onScreenshotExpired={expireScreenshotToast}
         onShowScreenshot={showScreenshot}
+        onOpenScreenshot={openSavedScreenshot}
       />
       {whatsNew && <WhatsNew notes={whatsNew} onClose={closeWhatsNew} />}
       {ffmpegDialog && ffmpeg && <FfmpegDialog status={ffmpeg} onClose={() => setFfmpegDialog(false)} />}

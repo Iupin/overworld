@@ -302,9 +302,9 @@ export default function GameRail({ selected, onSelect, reloadKey }: Props) {
   return (
     <div className={drag ? "ow-games ow-games-dragging" : "ow-games"} role="group" aria-label="Games" ref={root}>
       <RailButton
-        label="All clips"
+        label="All"
         count={total}
-        tip={`All clips — ${itemsText(totalClips, totalShots)}`}
+        tip={`All — ${itemsText(totalClips, totalShots)}`}
         pressed={selected === null}
         onClick={() => onSelect(null)}
         buttonRef={(el) => {

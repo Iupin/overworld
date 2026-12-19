@@ -52,6 +52,18 @@ describe("MediaSwitch", () => {
     expect(radio("Screenshots")).toHaveAttribute("data-tip", "Screenshots only");
   });
 
+  it("does nothing for a click in the gap between an icon and the track", () => {
+    const onChange = vi.fn();
+    render(<Harness onChange={onChange} />);
+    layOut();
+    const group = screen.getByRole("radiogroup", { name: "Show" });
+    fireEvent.pointerDown(group, { clientX: 96, pointerId: 1, button: 0, buttons: 1, isPrimary: true });
+    fireEvent.pointerUp(window, { clientX: 96, pointerId: 1, button: 0, buttons: 0 });
+    fireEvent.click(group, { clientX: 96 });
+    expect(onChange).not.toHaveBeenCalled();
+    expect(checked()).toBe("All");
+  });
+
   it("goes to the stop nearest the click: from the middle, a click on the left goes left (no cycling)", () => {
     const onChange = vi.fn();
     render(<Harness onChange={onChange} />);

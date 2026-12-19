@@ -103,6 +103,7 @@ import {
   onThemeChanged,
   rescanLibrary,
   revealScreenshot,
+  listScreenshots,
   saveClipNow,
 } from "./api";
 import { applyTheme } from "./theme";
@@ -481,10 +482,10 @@ describe("App", () => {
       render(<App />);
       const rail = await screen.findByRole("navigation", { name: "Main" });
       expect(await within(rail).findByRole("button", { name: "Lantern Deep 1" })).toBeInTheDocument();
-      expect(within(rail).getByRole("button", { name: "All clips 2" })).toBeInTheDocument();
+      expect(within(rail).getByRole("button", { name: "All 2" })).toBeInTheDocument();
 
       await user.click(screen.getByRole("button", { name: "Settings" }));
-      expect(within(rail).queryByRole("button", { name: /^All clips/ })).not.toBeInTheDocument();
+      expect(within(rail).queryByRole("button", { name: /^All / })).not.toBeInTheDocument();
     });
 
     it("filters the Library and applies the game's theme, then restores the live theme", async () => {
@@ -503,12 +504,12 @@ describe("App", () => {
       expect(screen.queryByRole("article", { name: "Boss run" })).not.toBeInTheDocument();
       expect(screen.getByRole("article", { name: "Warthog" })).toBeInTheDocument();
 
-      await user.click(screen.getByRole("button", { name: /^All clips/ }));
+      await user.click(screen.getByRole("button", { name: /^All / }));
       await vi.waitFor(() => expect(applyTheme).toHaveBeenLastCalledWith(liveTheme));
       expect(screen.getByRole("article", { name: "Boss run" })).toBeInTheDocument();
     });
 
-    it("returns to All clips after deleting the selected game's only clip", async () => {
+    it("returns to All after deleting the selected game's only clip", async () => {
       vi.mocked(getTheme).mockImplementation(async (id) =>
         id === "steam:4100020" ? harborTheme : liveTheme,
       );
@@ -526,7 +527,7 @@ describe("App", () => {
 
       expect(deleteClip).toHaveBeenCalledWith(2);
       await vi.waitFor(() =>
-        expect(screen.getByRole("button", { name: "All clips 1" })).toHaveAttribute("aria-pressed", "true"),
+        expect(screen.getByRole("button", { name: "All 1" })).toHaveAttribute("aria-pressed", "true"),
       );
       expect(screen.queryByRole("button", { name: /^Glass Harbor/ })).not.toBeInTheDocument();
       await vi.waitFor(() => expect(applyTheme).toHaveBeenLastCalledWith(liveTheme));
@@ -786,6 +787,27 @@ describe("App", () => {
       const toast = await screen.findByRole("alert");
       expect(toast).toHaveTextContent("Screenshot not saved");
       expect(toast).toHaveTextContent("no clips folder is set");
+    });
+
+    it("opens a saved screenshot in the Library's viewer from its toast, from another view", async () => {
+      let saved: ((s: { path: string; gameName: string }) => void) | null = null;
+      vi.mocked(onScreenshotSaved).mockImplementation(async (h) => ((saved = h), () => {}));
+      const path = "D:\\Clips\\Lantern Deep\\Screenshots\\Lantern Deep 2026-12-14 20-01-02.png";
+      vi.mocked(listScreenshots).mockResolvedValue([
+        { id: 7, path, gameId: "test:lantern", gameName: "Lantern Deep", name: "Lantern Deep 2026-12-14 20-01-02", createdAt: 1797000000, sizeBytes: 10, width: 64, height: 36, thumbnailPath: null, favourite: false },
+      ]);
+      const user = userEvent.setup();
+      render(<App />);
+      await screen.findByRole("heading", { name: "Library" });
+      await vi.waitFor(() => expect(saved).toBeTruthy());
+      await user.click(screen.getByRole("button", { name: "Settings" }));
+      act(() => saved?.({ path, gameName: "Lantern Deep" }));
+      const savedToast = screen.getByText("Screenshot saved").closest(".ow-toast") as HTMLElement;
+      expect(within(savedToast).getByRole("button", { name: "Show in folder" })).toBeInTheDocument();
+      await user.click(within(savedToast).getByRole("button", { name: "Open" }));
+      expect(screen.getByRole("button", { name: "Library" })).toHaveAttribute("aria-current", "page");
+      expect(await screen.findByRole("dialog", { name: "Lantern Deep 2026-12-14 20-01-02" })).toBeInTheDocument();
+      expect(screen.queryByText("Screenshot saved")).not.toBeInTheDocument();
     });
 
     it("shows a failed save as a toast that stays", async () => {

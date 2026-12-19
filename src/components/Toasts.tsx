@@ -37,6 +37,8 @@ interface Props {
   onScreenshotExpired?: (id: number) => void;
   /** "Show in folder" on a saved screenshot. */
   onShowScreenshot?: (path: string) => void;
+  /** "Open" on a saved screenshot: it opens in the library's viewer (with the toast's id). */
+  onOpenScreenshot?: (path: string, id: number) => void;
 }
 
 const SCREENSHOT_FAILED_PREFIX = "Screenshot not saved: ";
@@ -51,6 +53,7 @@ export default function Toasts({
   screenshot = null,
   onScreenshotExpired,
   onShowScreenshot,
+  onOpenScreenshot,
 }: Props) {
   useEffect(() => {
     if (!screenshot || screenshot.kind === "failed" || !onScreenshotExpired) return;
@@ -123,6 +126,15 @@ export default function Toasts({
             <span className="ow-toast-title">Screenshot saved</span>
             <span className="ow-toast-body">{screenshot.gameName}</span>
           </span>
+          {onOpenScreenshot && (
+            <button
+              type="button"
+              className="ow-button ow-button-small"
+              onClick={() => onOpenScreenshot(screenshot.path, screenshot.id)}
+            >
+              Open
+            </button>
+          )}
           <button
             type="button"
             className="ow-button ow-button-small"

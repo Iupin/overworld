@@ -72,11 +72,11 @@ describe("GameRail", () => {
     vi.mocked(deleteGameClips).mockReset().mockResolvedValue({ clips: [], screenshots: [] });
   });
 
-  it("lists All clips and each game with its count", async () => {
+  it("lists All and each game with its count", async () => {
     render(<GameRail selected={null} onSelect={() => {}} reloadKey={0} />);
     expect(await screen.findByRole("button", { name: "Hades 12" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Halo 4" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "All clips 16" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "All 16" })).toHaveAttribute("aria-pressed", "true");
   });
 
   it("counts screenshots with the clips, lists a game with only screenshots, and spells both out in the tooltip", async () => {
@@ -90,7 +90,7 @@ describe("GameRail", () => {
     expect(ember).toHaveAttribute("data-tip", "Ember Run — 12 clips · 3 screenshots");
     expect(screen.getByRole("button", { name: "Night Harbor 1" })).toHaveAttribute("data-tip", "Night Harbor — 1 clip");
     expect(screen.getByRole("button", { name: "Starfall Outpost 1" })).toHaveAttribute("data-tip", "Starfall Outpost — 1 screenshot");
-    expect(screen.getByRole("button", { name: "All clips 17" })).toHaveAttribute("data-tip", "All clips — 13 clips · 4 screenshots");
+    expect(screen.getByRole("button", { name: "All 17" })).toHaveAttribute("data-tip", "All — 13 clips · 4 screenshots");
   });
 
   it("shows each game's artwork, cropped, and the monogram when it has none", async () => {
@@ -145,7 +145,7 @@ describe("GameRail", () => {
     expect(hades).toHaveAttribute("aria-pressed", "true");
     await user.click(screen.getByRole("button", { name: "Halo 4" }));
     expect(onSelect).toHaveBeenCalledWith("steam:1240440");
-    await user.click(screen.getByRole("button", { name: /^All clips/ }));
+    await user.click(screen.getByRole("button", { name: /^All / }));
     expect(onSelect).toHaveBeenCalledWith(null);
   });
 
@@ -167,7 +167,7 @@ describe("GameRail", () => {
     expect(await screen.findByRole("button", { name: "Hades 15" })).toBeInTheDocument();
   });
 
-  it("falls back to All clips when the selected game no longer has clips", async () => {
+  it("falls back to All when the selected game no longer has clips", async () => {
     const onSelect = vi.fn();
     render(<GameRail selected="steam:999" onSelect={onSelect} reloadKey={0} />);
     await screen.findByRole("button", { name: "Hades 12" });
@@ -215,7 +215,7 @@ describe("GameRail", () => {
 
   const tile = (name: RegExp) => screen.getByRole("button", { name });
 
-  it("offers Move up, Move down and Delete all clips in a game's menu, and no menu on All clips", async () => {
+  it("offers Move up, Move down and Delete all clips in a game's menu, and no menu on All", async () => {
     renderRail();
     fireEvent.contextMenu(await screen.findByRole("button", { name: /^Ember Run/ }));
     let menu = screen.getByRole("menu", { name: "Ember Run" });
@@ -232,7 +232,7 @@ describe("GameRail", () => {
     expect(within(menu).getAllByRole("menuitem").map((i) => i.textContent)).toEqual(["Move up", "Delete all…"]);
     fireEvent.keyDown(menu, { key: "Escape" });
 
-    fireEvent.contextMenu(tile(/^All clips/));
+    fireEvent.contextMenu(tile(/^All /));
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   });
 
@@ -587,7 +587,7 @@ describe("GameRail", () => {
     expect(deleteGameClips).not.toHaveBeenCalled();
   });
 
-  it("falls back to All clips when the shown game's clips are all deleted", async () => {
+  it("falls back to All when the shown game's clips are all deleted", async () => {
     vi.mocked(listClips).mockResolvedValue([clipOf(1, "desktop"), clipOf(2, "desktop")]);
     vi.mocked(deleteGameClips).mockResolvedValue({
       clips: [
@@ -604,8 +604,8 @@ describe("GameRail", () => {
     expect(await screen.findByText("Deleted 2 clips")).toBeInTheDocument();
     await vi.waitFor(() => expect(onSelect).toHaveBeenCalledWith(null));
     expect(screen.queryByRole("button", { name: /^Desktop/ })).not.toBeInTheDocument();
-    // Its tile went with it: the focus goes to All clips, not to the page.
-    expect(screen.getByRole("button", { name: /^All clips/ })).toHaveFocus();
+    // Its tile went with it: the focus goes to All, not to the page.
+    expect(screen.getByRole("button", { name: /^All / })).toHaveFocus();
   });
 
   it("shows a deletion that failed as a whole in the dialog", async () => {

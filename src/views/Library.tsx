@@ -55,13 +55,18 @@ import { keepShown, NO_SELECTION, selectAll, selectRange, toggle, type Selection
 import type { Clip, Screenshot } from "../types";
 
 interface Props {
-  /** The game selected in the rail; null = all clips. */
+  /** The game selected in the rail; null = everything. */
   gameId: string | null;
   /** Called when clips may have come or gone (a delete, or a rescan on window focus), so
    *  the game rail can reload its counts at once. (The backend also emits `library-changed`
    *  for these, which this view and the rail both listen to; this keeps the rail in step
    *  even if that event is missed.) */
   onLibraryMutated?: () => void;
+  /** A screenshot to open in the viewer, by its file (the "Screenshot saved" toast's Open).
+   *  `seq` tells requests apart; `onOpenScreenshotDone` is called once it was opened, or given
+   *  up (not in the library after a fresh load, or another item is open already). */
+  openScreenshot?: { path: string; seq: number } | null;
+  onOpenScreenshotDone?: () => void;
 }
 
 const SORTS: { label: string; sort: SortKey; ascending: boolean }[] = [
@@ -89,7 +94,7 @@ const shotKey = (id: number) => itemKey("screenshot", id);
 const arrowLabel = (key: ItemKey | undefined, direction: "Previous" | "Next") =>
   key === undefined ? undefined : `${direction} ${parseItemKey(key).kind === "clip" ? "clip" : "screenshot"}`;
 
-export default function Library({ gameId, onLibraryMutated }: Props) {
+export default function Library({ gameId, onLibraryMutated, openScreenshot = null, onOpenScreenshotDone }: Props) {
   const [clips, setClips] = useState<Clip[] | null>(null);
   const clipsRef = useRef(clips);
   clipsRef.current = clips;
@@ -151,13 +156,14 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
   }, []);
 
   const shotsSeq = useRef(0);
-  const loadShots = useCallback(() => {
+  const loadShots = useCallback((after?: (list: Screenshot[]) => void) => {
     const seq = ++shotsSeq.current;
     listScreenshots()
       .then((list) => {
         if (seq !== shotsSeq.current) return;
         setShots(list);
         setShotsError(null);
+        after?.(list);
       })
       .catch((e) => seq === shotsSeq.current && setShotsError(errorMessage(e)));
   }, []);
@@ -367,8 +373,34 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
     const key = focusCardAfterClose.current;
     focusCardAfterClose.current = null;
     if (openKey !== null || key === null) return;
-    libraryRef.current?.querySelector<HTMLElement>(`.ow-card[data-item-key="${key}"]`)?.focus();
+    const root = libraryRef.current;
+    const card = root?.querySelector<HTMLElement>(`.ow-card[data-item-key="${key}"]`);
+    if (card) card.focus();
+    // Its card is gone (the item left the library): not left on the page, the heading takes it.
+    else if (!document.activeElement || document.activeElement === document.body)
+      root?.querySelector<HTMLElement>(".ow-library-title h2")?.focus();
   }, [openKey]);
+  // The open item left the library (its file deleted outside the app, then a reload): the
+  // Player or viewer has nothing to show, so the library is not left "open" either (Ctrl+A
+  // and Escape would stay with an overlay that is not there). Only a list that came after the
+  // item was opened counts: an item may be opened just before the list has it (an edit kept
+  // as a new clip opens once the reload brings it).
+  const listsAtOpen = useRef<{ key: ItemKey | null; clips: Clip[] | null; shots: Screenshot[] | null }>({
+    key: null,
+    clips: null,
+    shots: null,
+  });
+  useEffect(() => {
+    const atOpen = listsAtOpen.current;
+    if (atOpen.key !== openKey) {
+      listsAtOpen.current = { key: openKey, clips, shots };
+      return;
+    }
+    if (opened === null) return;
+    const list: { id: number }[] | null = opened.kind === "clip" ? clips : shots;
+    const since = opened.kind === "clip" ? atOpen.clips : atOpen.shots;
+    if (list !== null && list !== since && !list.some((x) => x.id === opened.id)) closePlayer();
+  }, [openKey, clips, shots, closePlayer]);
   const openClip = useCallback((id: number) => {
     setOpenKey(clipKey(id));
     setArrivedBy(undefined);
@@ -377,6 +409,35 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
     setOpenKey(shotKey(id));
     setArrivedBy(undefined);
   }, []);
+  // A just-saved screenshot asked for by its file: opened once it is in the list. When it is
+  // not, the list is loaded once more (it may predate the save); still missing, it is let go.
+  // An item already open is not replaced (the Editor may hold unsaved work).
+  const onOpenDoneRef = useRef(onOpenScreenshotDone);
+  onOpenDoneRef.current = onOpenScreenshotDone;
+  const openRequestDone = useRef(-1);
+  const openRequestReloaded = useRef(-1);
+  useEffect(() => {
+    if (openScreenshot === null || openRequestDone.current === openScreenshot.seq) return;
+    const done = () => {
+      openRequestDone.current = openScreenshot.seq;
+      onOpenDoneRef.current?.();
+    };
+    if (openKey !== null) return done();
+    if (shots === null || openRequestReloaded.current === openScreenshot.seq) return;
+    const want = openScreenshot.path.toLowerCase();
+    const find = (list: Screenshot[]) => list.find((s) => s.path.toLowerCase() === want);
+    const found = find(shots);
+    if (found) {
+      openShot(found.id);
+      return done();
+    }
+    openRequestReloaded.current = openScreenshot.seq;
+    loadShots((list) => {
+      const fresh = find(list);
+      if (fresh && openKeyRef.current === null) openShot(fresh.id);
+      done();
+    });
+  }, [openScreenshot, shots, openKey, openShot, loadShots]);
   // Another item in the Player or the viewer: both are keyed on the item, so this closes the
   // one and opens the other (a clip's file let go, the backend told which clip is open, trim
   // state reset).
@@ -479,11 +540,11 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
     gameId === null ? null : (items?.find((i) => i.data.gameId === gameId)?.data.gameName ?? null);
   // What the library holds, whatever the filters: which kinds the words are about. With only
   // one kind in the library, "All" speaks of that kind alone (no "0 screenshots").
-  const inLibrary = items ? kindCounts(items) : { clips: 0, screenshots: 0 };
+  const inLibrary = useMemo(() => (items ? kindCounts(items) : { clips: 0, screenshots: 0 }), [items]);
   const scope: MediaFilter =
     show !== "all" ? show : inLibrary.screenshots === 0 ? "videos" : inLibrary.clips === 0 ? "screenshots" : "all";
-  const shownCounts = kindCounts(shown);
-  const hiddenByTags = items ? hiddenByTagFilter(items, query) : 0;
+  const shownCounts = useMemo(() => kindCounts(shown), [shown]);
+  const hiddenByTags = useMemo(() => (items ? hiddenByTagFilter(items, query) : 0), [items, query]);
   const noun = scope === "videos" ? "clip" : scope === "screenshots" ? "screenshot" : "clip or screenshot";
   const nouns = scope === "videos" ? "clips" : scope === "screenshots" ? "screenshots" : "clips or screenshots";
   // Nothing of the switch's kinds in the whole library (not a filter's doing).
@@ -507,7 +568,7 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
       <div className="ow-library-head">
         <div className="ow-library-title">
           {/* Takes the focus after a delete that left no clip shown. */}
-          <h2 tabIndex={-1}>{gameName ?? "All clips"}</h2>
+          <h2 tabIndex={-1}>{gameName ?? "All"}</h2>
           {items !== null && items.length > 0 && (
             <span className="ow-library-count">
               {countText(shownCounts.clips, shownCounts.screenshots, scope)}
@@ -528,7 +589,7 @@ export default function Library({ gameId, onLibraryMutated }: Props) {
               className="ow-input ow-search"
               type="search"
               aria-label="Search"
-              placeholder={show === "screenshots" ? "Search screenshots" : "Search clips"}
+              placeholder={show === "screenshots" ? "Search screenshots" : show === "videos" ? "Search clips" : "Search everything"}
               value={text}
               onChange={(e) => setText(e.target.value)}
             />

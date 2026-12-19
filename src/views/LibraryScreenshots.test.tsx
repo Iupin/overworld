@@ -182,6 +182,20 @@ describe("the switch", () => {
     expect(screen.getByLabelText("Search")).toHaveAttribute("placeholder", "Search screenshots");
   });
 
+  it("names both kinds where both are meant: the heading, and a search placeholder that follows the switch", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent(/^All$/);
+    const search = screen.getByLabelText("Search");
+    // (At 900 px "Search clips and screenshots" is cut off; "everything" is the All stop's word.)
+    expect(search).toHaveAttribute("placeholder", "Search everything");
+    radio("All").focus();
+    await user.keyboard("{Home}");
+    expect(search).toHaveAttribute("placeholder", "Search clips");
+    await user.keyboard("{End}");
+    expect(search).toHaveAttribute("placeholder", "Search screenshots");
+  });
+
   it("goes to the stop nearest a click on its track", async () => {
     await renderLibrary();
     const track = document.querySelector<HTMLElement>(".ow-media-switch-track")!;
@@ -372,6 +386,48 @@ describe("the viewer", () => {
     expect(cardNames()).toEqual(["Alpha", "Bravo"]);
   });
 
+  it("closes when its screenshot leaves the library (deleted outside the app), and Ctrl+A and Escape work again", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.click(screen.getByRole("button", { name: "Open Sunset" }));
+    expect(dialogName()).toBe("Sunset");
+    vi.mocked(listScreenshots).mockResolvedValue([harbor]);
+    await act(async () => libraryChanged());
+    await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(cardNames()).toEqual(["Alpha", "Bravo", "Harbor"]);
+    // The focus is not left on the page: the heading takes it, as after a delete.
+    expect(screen.getByRole("heading", { level: 2 })).toHaveFocus();
+    await user.keyboard("{Control>}a{/Control}");
+    expect(bar()).toHaveTextContent("3 selected");
+    await user.keyboard("{Escape}");
+    expect(bar()).toBeNull();
+  });
+
+  it("closes the Player the same way when its clip leaves the library", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.click(screen.getByRole("button", { name: "Play Alpha" }));
+    expect(dialogName()).toBe("Alpha");
+    vi.mocked(listClips).mockResolvedValue([bravo]);
+    await act(async () => libraryChanged());
+    await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(cardNames()).toEqual(["Sunset", "Bravo", "Harbor"]);
+    await user.keyboard("{Control>}a{/Control}");
+    expect(bar()).toHaveTextContent("3 selected");
+  });
+
+  it("stays open while the screenshots are still loading after a clip-only reload", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.click(screen.getByRole("button", { name: "Open Sunset" }));
+    let release: (list: Screenshot[]) => void = () => {};
+    vi.mocked(listScreenshots).mockImplementation(() => new Promise((r) => (release = r)));
+    await act(async () => libraryChanged());
+    expect(dialogName()).toBe("Sunset");
+    await act(async () => release([sunset, harbor]));
+    expect(dialogName()).toBe("Sunset");
+  });
+
   it("keeps Ctrl+A and Escape away from the grid while it is open", async () => {
     const user = userEvent.setup();
     await renderLibrary();
@@ -383,5 +439,42 @@ describe("the viewer", () => {
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(bar()).toHaveTextContent("2 selected");
+  });
+});
+
+describe("opening a just-saved screenshot (the toast's Open)", () => {
+  it("opens the screenshot with that path in the viewer, then says it is done", async () => {
+    const done = vi.fn();
+    render(<Library gameId={null} openScreenshot={{ path: sunset.path.toUpperCase(), seq: 1 }} onOpenScreenshotDone={done} />);
+    await vi.waitFor(() => expect(screen.getByRole("dialog")).toHaveAttribute("aria-label", "Sunset"));
+    expect(done).toHaveBeenCalledTimes(1);
+  });
+
+  it("loads the screenshots again when the saved one is not in the list yet", async () => {
+    const fresh = shot({ id: 9, name: "Fresh", createdAt: at(2026, 12, 15) });
+    vi.mocked(listScreenshots).mockResolvedValueOnce([sunset, harbor]).mockResolvedValue([fresh, sunset, harbor]);
+    const done = vi.fn();
+    render(<Library gameId={null} openScreenshot={{ path: fresh.path, seq: 1 }} onOpenScreenshotDone={done} />);
+    await vi.waitFor(() => expect(screen.getByRole("dialog")).toHaveAttribute("aria-label", "Fresh"));
+    expect(done).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives up quietly when it is still missing after that load", async () => {
+    const done = vi.fn();
+    render(<Library gameId={null} openScreenshot={{ path: "D:\\Clips\\Gone.png", seq: 1 }} onOpenScreenshotDone={done} />);
+    await vi.waitFor(() => expect(done).toHaveBeenCalledTimes(1));
+    expect(listScreenshots).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("does not replace an item that is already open", async () => {
+    const user = userEvent.setup();
+    const done = vi.fn();
+    const view = render(<Library gameId={null} />);
+    await screen.findAllByRole("article");
+    await user.click(screen.getByRole("button", { name: "Play Alpha" }));
+    view.rerender(<Library gameId={null} openScreenshot={{ path: sunset.path, seq: 1 }} onOpenScreenshotDone={done} />);
+    await vi.waitFor(() => expect(done).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("dialog")).toHaveAttribute("aria-label", "Alpha");
   });
 });
