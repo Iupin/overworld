@@ -198,6 +198,22 @@ export interface ClipDeleteOutcome {
   detail: string | null;
 }
 
+/** What a batch delete of screenshots (`deleteScreenshots`) did with one screenshot. */
+export interface ScreenshotDeleteOutcome {
+  screenshotId: number;
+  deleted: boolean;
+  /** Set when not deleted. */
+  reason: DeleteSkipReason | null;
+  /** The error, for `notRemoved`. */
+  detail: string | null;
+}
+
+/** What a game's "Delete all…" (`deleteGameClips`) did: the clips' and the screenshots' outcomes. */
+export interface GameDeleteResult {
+  clips: ClipDeleteOutcome[];
+  screenshots: ScreenshotDeleteOutcome[];
+}
+
 export type ClipOrigin = "medal";
 
 /** A normalised clip's mix: integrated loudness before and after, LUFS. Both null: the clip
@@ -289,6 +305,26 @@ export interface GameCount {
   gameId: string;
   gameName: string;
   clips: number;
+  /** The game's screenshots. Absent from older builds (= 0). */
+  screenshots?: number;
+}
+
+/** A screenshot in the library (`listScreenshots`): a PNG in `<clips folder>\<game>\Screenshots`. */
+export interface Screenshot {
+  id: number;
+  path: string;
+  gameId: string;
+  gameName: string;
+  name: string;
+  /** Unix seconds. */
+  createdAt: number;
+  sizeBytes: number;
+  /** Pixels; 0 when not known. */
+  width: number;
+  height: number;
+  /** A small JPEG made after the screenshot; null until it exists. */
+  thumbnailPath: string | null;
+  favourite: boolean;
 }
 
 export type VideoEncoder = "nvenc" | "amf" | "qsv" | "cpu";

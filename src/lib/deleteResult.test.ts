@@ -59,3 +59,46 @@ describe("deleteSummary", () => {
     expect(deleteSummary([done(1), skipped(2, null)]).body).toBe("Not deleted: 1 clip could not go to the Recycle Bin.");
   });
 });
+
+describe("deleteSummary with screenshots", () => {
+  const shotDone = (id: number) => ({ kind: "screenshot" as const, id, deleted: true, reason: null, detail: null });
+  const clipDone = (id: number) => ({ kind: "clip" as const, id, deleted: true, reason: null, detail: null });
+
+  it("names both kinds when every item went", () => {
+    expect(deleteSummary([clipDone(1), clipDone(2), shotDone(1)])).toEqual({ title: "Deleted 2 clips and 1 screenshot" });
+    expect(deleteSummary([shotDone(1), shotDone(2)])).toEqual({ title: "Deleted 2 screenshots" });
+    expect(deleteSummary([shotDone(1)])).toEqual({ title: "Deleted 1 screenshot" });
+  });
+
+  it("says N of M, and the reasons per kind, when some were skipped", () => {
+    expect(
+      deleteSummary([
+        clipDone(1),
+        { kind: "clip", id: 2, deleted: false, reason: "favourite", detail: null },
+        shotDone(1),
+        { kind: "screenshot", id: 2, deleted: false, reason: "notRemoved", detail: "in use" },
+        { kind: "screenshot", id: 3, deleted: false, reason: "favourite", detail: null },
+      ]),
+    ).toEqual({
+      title: "Deleted 2 of 5 items",
+      body: "Not deleted: 1 clip is a favourite (kept); 1 screenshot is a favourite (kept); 1 screenshot could not go to the Recycle Bin (in use).",
+      tone: "info",
+    });
+    expect(
+      deleteSummary([
+        shotDone(1),
+        { kind: "screenshot", id: 2, deleted: false, reason: "notFound", detail: null },
+        { kind: "screenshot", id: 3, deleted: false, reason: "notFound", detail: null },
+      ]),
+    ).toEqual({ title: "Deleted 1 of 3 screenshots", body: "Not deleted: 2 screenshots already gone.", tone: "info" });
+  });
+
+  it("is an error when nothing of a mixed batch went for a reason other than favourites", () => {
+    expect(
+      deleteSummary([
+        { kind: "clip", id: 1, deleted: false, reason: "open", detail: null },
+        { kind: "screenshot", id: 1, deleted: false, reason: "notRemoved", detail: null },
+      ]).tone,
+    ).toBe("error");
+  });
+});

@@ -6,10 +6,11 @@
 //   mix=pending                    a mix change never finishes (the "Updating mix…" state)
 //   gate=on                        the microphone's noise suppression and gate are on
 //   mic=error                      the microphone test cannot start (device in use)
+//   shots=normal|none              the library's screenshots
 // Fictional games only; all artwork is generated (art.ts).
 
-import type { About, AudioApp, AudioDevice, Clip, GameCount, RecorderStatus, Settings, Theme } from "../src/types";
-import { brightCover, brightHero, brightLogo, darkCover, darkHero, thumbnail } from "./art";
+import type { About, AudioApp, AudioDevice, Clip, GameCount, RecorderStatus, Screenshot, Settings, Theme } from "../src/types";
+import { brightCover, brightHero, brightLogo, darkCover, darkHero, screenshotArt, thumbnail } from "./art";
 
 export const params = new URLSearchParams(location.search);
 const param = (name: string, fallback: string) => params.get(name) ?? fallback;
@@ -28,6 +29,7 @@ const GAMES = {
   ember: { id: "steam:910001", name: "Ember Run" },
   harbor: { id: "steam:910002", name: "Night Harbor" },
   saga: { id: "manual:c:\\games\\tidebreaker\\tidebreaker.exe", name: "Tidebreaker Saga: Definitive Edition" },
+  outpost: { id: "steam:910004", name: "Starfall Outpost" },
 };
 
 const THEMES: Record<string, Theme> = {
@@ -112,6 +114,7 @@ export const settings: Settings = {
   },
   saveSound: true,
   ingameNotification: true,
+  screenshotHotkey: "Ctrl+Shift+F9",
 };
 
 export const microphones: AudioDevice[] = [
@@ -186,12 +189,59 @@ export function clips(): Clip[] {
   ];
 }
 
-export function games(list: Clip[]): GameCount[] {
+function screenshot(
+  id: number,
+  game: { id: string; name: string },
+  name: string,
+  opts: Partial<Screenshot> & { ago: number; art?: [number, number]; missing?: boolean },
+): Screenshot {
+  const { art, missing, ...over } = opts;
+  const [width, height] = art ?? [2560, 1440];
+  const path = `D:\\Clips\\${game.name}\\Screenshots\\${name}.png`;
+  const thumbnailPath = `fixture:shot-thumb-${id}`;
+  // A missing file: the viewer cannot show it (its thumbnail is still there).
+  if (!missing) assets[path] = screenshotArt(id, width, height);
+  assets[thumbnailPath] = screenshotArt(id, 480, Math.round((480 * height) / width));
+  return {
+    id,
+    path,
+    gameId: game.id,
+    gameName: game.name,
+    name,
+    createdAt: BASE - opts.ago * 3600,
+    sizeBytes: 3_400_000,
+    width,
+    height,
+    thumbnailPath,
+    favourite: false,
+    ...over,
+  };
+}
+
+/** Screenshots (ids overlap the clips' on purpose); one game has only screenshots. */
+export function screenshots(): Screenshot[] {
+  if (param("clips", "normal") === "empty" || param("shots", "normal") === "none") return [];
+  return [
+    screenshot(1, GAMES.ember, "Ember Run 2026-12-12 20-41-03", { ago: 0.5 }),
+    screenshot(2, GAMES.harbor, "Lighthouse at dawn", { ago: 4, favourite: true }),
+    screenshot(3, GAMES.ember, "Boss arena", { ago: 9, thumbnailPath: null }),
+    screenshot(4, GAMES.saga, "Ultrawide vista", { ago: 27, art: [3440, 1440] }),
+    screenshot(5, GAMES.outpost, "Starfall Outpost 2026-11-02 18-00-12", { ago: 24 * 40, art: [800, 450] }),
+    screenshot(6, GAMES.harbor, "Old pier", { ago: 24 * 31, missing: true }),
+  ];
+}
+
+export function games(list: Clip[], shots: Screenshot[] = []): GameCount[] {
   const counts = new Map<string, GameCount>();
   for (const c of list) {
-    const g = counts.get(c.gameId) ?? { gameId: c.gameId, gameName: c.gameName, clips: 0 };
+    const g = counts.get(c.gameId) ?? { gameId: c.gameId, gameName: c.gameName, clips: 0, screenshots: 0 };
     g.clips++;
     counts.set(c.gameId, g);
+  }
+  for (const s of shots) {
+    const g = counts.get(s.gameId) ?? { gameId: s.gameId, gameName: s.gameName, clips: 0, screenshots: 0 };
+    g.screenshots = (g.screenshots ?? 0) + 1;
+    counts.set(s.gameId, g);
   }
   return [...counts.values()];
 }

@@ -1,11 +1,12 @@
-// Per-game filter tiles with clip counts, shown in the sidebar while the Library is open:
-// "All clips" first, then a tile per game with its artwork (or its monogram). Each tile's accessible name is its
-// label and count ("Ember Run 12"); the tooltip spells it out.
+// Per-game filter tiles with counts (clips and screenshots), shown in the sidebar while the
+// Library is open: "All clips" first, then a tile per game with its artwork (or its monogram);
+// a game with only screenshots is listed too. Each tile's accessible name is its label and
+// count ("Ember Run 12"); the tooltip spells it out ("Ember Run — 9 clips · 3 screenshots").
 //
 // The games are in the user's order (stored by the backend; by name until the user orders
 // them). A game tile can be dragged up or down (a press that does not move is still a click;
 // Escape cancels; near the sidebar's edges it scrolls), and its context menu (right-click,
-// the Menu key or Shift+F10) has Move up, Move down and Delete all clips. On a focused game
+// the Menu key or Shift+F10) has Move up, Move down and Delete all…. On a focused game
 // tile Alt+Up / Alt+Down move it too. "All clips" stays on top and has no menu.
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
@@ -17,6 +18,7 @@ import { isDesktopGame } from "../lib/desktop";
 import { errorMessage } from "../lib/errors";
 import { requestGameArt } from "../lib/gameArt";
 import { autoScrollDelta, inOrder, moveBy, movedText, moveTo, slotAt, startsDrag } from "../lib/gameOrder";
+import { countText } from "../lib/items";
 import type { GameCount } from "../types";
 import ContextMenu, { type MenuItem } from "./ContextMenu";
 import DeleteGameClips from "./DeleteGameClips";
@@ -33,7 +35,10 @@ interface Props {
   reloadKey: number;
 }
 
-const clipsText = (n: number) => `${n} ${n === 1 ? "clip" : "clips"}`;
+/** A game's items: its clips and its screenshots. */
+const totalOf = (g: GameCount) => g.clips + (g.screenshots ?? 0);
+/** "9 clips · 3 screenshots"; a kind with none left out. */
+const itemsText = (clips: number, screenshots: number) => countText(clips, screenshots);
 
 /** A drag in progress: the game and the gap it would drop into (see `moveTo`). */
 interface Drag {
@@ -277,7 +282,9 @@ export default function GameRail({ selected, onSelect, reloadKey }: Props) {
     return y - rail.top;
   }
 
-  const total = games?.reduce((sum, g) => sum + g.clips, 0) ?? 0;
+  const totalClips = games?.reduce((sum, g) => sum + g.clips, 0) ?? 0;
+  const totalShots = games?.reduce((sum, g) => sum + (g.screenshots ?? 0), 0) ?? 0;
+  const total = totalClips + totalShots;
   const menuGame = menu ? games?.find((g) => g.gameId === menu.gameId) : undefined;
   const menuItems: MenuItem[] = menuGame
     ? [
@@ -287,7 +294,7 @@ export default function GameRail({ selected, onSelect, reloadKey }: Props) {
         ...(order.indexOf(menuGame.gameId) < order.length - 1
           ? [{ label: "Move down", onSelect: () => move(menuGame.gameId, 1, true), icon: <ArrowDownIcon size={16} /> }]
           : []),
-        { label: "Delete all clips…", onSelect: () => setDeleting(menuGame), danger: true, icon: <TrashIcon size={16} /> },
+        { label: "Delete all…", onSelect: () => setDeleting(menuGame), danger: true, icon: <TrashIcon size={16} /> },
       ]
     : [];
   const lineTop = drag ? dropLineTop(drag.slot) : null;
@@ -297,7 +304,7 @@ export default function GameRail({ selected, onSelect, reloadKey }: Props) {
       <RailButton
         label="All clips"
         count={total}
-        tip={`All clips — ${clipsText(total)}`}
+        tip={`All clips — ${itemsText(totalClips, totalShots)}`}
         pressed={selected === null}
         onClick={() => onSelect(null)}
         buttonRef={(el) => {
@@ -311,9 +318,9 @@ export default function GameRail({ selected, onSelect, reloadKey }: Props) {
         <RailButton
           key={g.gameId}
           label={g.gameName}
-          count={g.clips}
+          count={totalOf(g)}
           // No tooltips while a tile is dragged over the others.
-          tip={drag ? undefined : `${g.gameName} — ${clipsText(g.clips)}`}
+          tip={drag ? undefined : `${g.gameName} — ${itemsText(g.clips, g.screenshots ?? 0)}`}
           pressed={selected === g.gameId}
           onClick={() => {
             if (swallowClick.current) {

@@ -64,7 +64,7 @@ if (!existsSync(filmstrip)) {
 
 // ---- scenes ----
 const S = { default: 1280, wide: 1920, narrow: 960 };
-const size = (w) => (w === 1920 ? [1920, 1080] : w === 960 ? [960, 600] : [1280, 800]);
+const size = (w) => (w === 1920 ? [1920, 1080] : w === 960 ? [960, 600] : w === 900 ? [900, 600] : [1280, 800]);
 const click = (selector) => ({ do: "click", selector });
 const hover = (selector, fx = 0.5) => ({ do: "hover", selector, fx });
 const wait = (ms) => ({ do: "wait", ms });
@@ -233,6 +233,44 @@ p2("p2-segment-menu-bright-1280", "theme=bright&draft=1", { actions: [videoReady
 p2("p2-unchanged-default-960", "theme=default", { width: 960, actions: [videoReady, ...seconds(5), wait(900)] });
 p2("p2-draft-segment-960", "theme=dark&draft=1", { width: 960, actions: [videoReady, click('[data-segment="s-a"]'), wait(900)] });
 
+// Screenshots in the library (2026-12-19): the videos / all / screenshots switch, screenshot
+// cards, the viewer, counts, the sidebar and "Delete all…" (prefix shots-).
+const shotThumb = (n) => `.ow-shot-card:nth-of-type(${n}) .ow-thumb`;
+const firstShot = ".ow-shot-card .ow-thumb";
+for (const [w, theme] of [[900, "bright"], [900, "dark"], [1920, "bright"], [1280, "default"]]) {
+  scene(`shots-library-all-${theme}-${w}`, `theme=${theme}`, { width: w });
+}
+scene("shots-switch-videos-900-dark", "theme=dark", { width: 900, actions: [click(".ow-media-switch-icon.is-videos"), wait(500)] });
+scene("shots-switch-screenshots-900-bright", "theme=bright", { width: 900, actions: [click(".ow-media-switch-icon.is-screenshots"), wait(500)] });
+scene("shots-switch-screenshots-1920-dark", "theme=dark", { width: 1920, actions: [click(".ow-media-switch-icon.is-screenshots"), wait(500)] });
+scene("shots-switch-focus-ring-900-bright", "theme=bright", { width: 900, actions: [evaluate("document.querySelector('.ow-search').focus()"), key("Tab", 1, true), wait(300)] });
+scene("shots-switch-focus-after-left-900-dark", "theme=dark", { width: 900, actions: [evaluate("document.querySelector('.ow-search').focus()"), key("Tab", 1, true), key("ArrowLeft"), wait(400)] });
+scene("shots-switch-tooltip-right-stop-1280", "theme=dark", { actions: [hover(".ow-media-switch-track", 0.92), wait(900)] });
+scene("shots-switch-mid-drag-1280", "theme=bright", { actions: [{ do: "down", selector: ".ow-media-switch-track", fx: 0.5 }, { do: "move", selector: ".ow-media-switch-track", fx: 0.72 }, wait(200)] });
+scene("shots-switch-after-drag-release-1280", "theme=bright", { actions: [{ do: "down", selector: ".ow-media-switch-track", fx: 0.5 }, { do: "move", selector: ".ow-media-switch-track", fx: 0.72 }, { do: "up", selector: ".ow-media-switch-track", fx: 0.72 }, wait(500)] });
+scene("shots-card-hover-star-1280", "theme=bright", { actions: [hover(firstShot, 0.5), wait(400)] });
+scene("shots-card-menu-1280", "theme=dark", { actions: [{ do: "rightclick", selector: firstShot, fx: 0.5, fy: 0.5 }, wait(300)] });
+scene("shots-tag-filter-hides-screenshots-1280", "theme=dark", { actions: [click(".ow-toolbar .ow-tag-input"), { do: "type", text: "fun" }, wait(500)] });
+scene("shots-tag-filter-screenshots-empty-900", "theme=bright", { width: 900, actions: [click(".ow-toolbar .ow-tag-input"), { do: "type", text: "fun" }, click(".ow-media-switch-icon.is-screenshots"), wait(500)] });
+scene("shots-empty-screenshots-900", "theme=default&shots=none", { width: 900, actions: [click(".ow-media-switch-icon.is-screenshots"), wait(500)] });
+scene("shots-sort-longest-1280", "theme=default", { actions: [evaluate("(() => { const s = document.querySelector('.ow-sort'); s.value = '4'; s.dispatchEvent(new Event('change', { bubbles: true })); return true; })()"), wait(500)] });
+for (const [w, theme] of [[1280, "bright"], [1920, "dark"], [900, "dark"], [900, "bright"]]) {
+  scene(`shots-viewer-${theme}-${w}`, `theme=${theme}`, { width: w, actions: [click(firstShot), wait(900), hover(".ow-viewer-frame", 0.5), wait(300)] });
+}
+scene("shots-viewer-small-image-no-upscale-1920", "theme=dark", { width: 1920, actions: [click(".ow-game[data-game-id='steam:910004']"), wait(900), click(firstShot), wait(900)] });
+scene("shots-viewer-ultrawide-1280", "theme=default", { actions: [click(".ow-game[data-game-id='manual:c:\\\\games\\\\tidebreaker\\\\tidebreaker.exe']"), wait(900), click(".ow-media-switch-icon.is-screenshots"), wait(300), click(firstShot), wait(900)] });
+scene("shots-viewer-missing-file-1280", "theme=dark", { actions: [click(".ow-media-switch-icon.is-screenshots"), wait(300), click("[aria-label='Old pier'] .ow-thumb"), wait(900)] });
+scene("shots-viewer-delete-confirm-1280", "theme=bright", { actions: [click(firstShot), wait(700), { do: "clickText", selector: ".ow-player-actions button", text: "Delete" }, wait(300)] });
+scene("shots-viewer-copied-1280", "theme=dark", { actions: [click(firstShot), wait(700), { do: "clickText", selector: ".ow-player-actions button", text: "Copy image" }, wait(300)] });
+scene("shots-player-next-is-screenshot-1280", "theme=bright", { actions: [click(".ow-card:not(.ow-shot-card) .ow-thumb"), wait(1500), evaluate("const v=document.querySelector('.ow-player-video'); v.pause(); v.currentTime=4.2;"), hover(".ow-video-frame", 0.9), wait(400)] });
+scene("shots-selection-mixed-delete-dialog-1280", "theme=dark", {
+  actions: [click(".ow-card:not(.ow-shot-card) .ow-select-box"), click(".ow-shot-card .ow-select-box"), { do: "clickText", selector: ".ow-selection-bar button", text: "Delete" }, wait(400)],
+});
+scene("shots-sidebar-tooltip-both-counts-1280", "theme=dark", { actions: [hover(".ow-game[data-game-id='steam:910002']"), wait(900)] });
+scene("shots-sidebar-only-screenshots-game-1280", "theme=bright", { actions: [hover(".ow-game[data-game-id='steam:910004']"), wait(900)] });
+scene("shots-delete-all-dialog-1280", "theme=bright", { actions: [{ do: "rightclick", selector: ".ow-game[data-game-id='steam:910001']", fx: 0.5, fy: 0.5 }, wait(300), { do: "clickText", selector: "[role=menuitem]", text: "Delete all" }, wait(600)] });
+scene("shots-delete-all-result-1280", "theme=dark", { actions: [{ do: "rightclick", selector: ".ow-game[data-game-id='steam:910002']", fx: 0.5, fy: 0.5 }, wait(300), { do: "clickText", selector: "[role=menuitem]", text: "Delete all" }, wait(600), { do: "clickText", selector: ".ow-delete-game button", text: "Delete 4" }, wait(600)] });
+
 // ---- DevTools protocol ----
 class Cdp {
   constructor(url) {
@@ -318,6 +356,19 @@ async function run(cdp, a) {
       await mouse(cdp, "mouseMoved", x, y);
       await mouse(cdp, "mousePressed", x, y, "right", 1);
       return mouse(cdp, "mouseReleased", x, y, "right", 1);
+    }
+    case "down":
+    case "move":
+    case "up": {
+      const r = await rectOf(cdp, a.selector);
+      const x = r.x + r.w * a.fx;
+      const y = r.y + r.h / 2;
+      if (a.do === "down") {
+        await mouse(cdp, "mouseMoved", x, y);
+        return mouse(cdp, "mousePressed", x, y, "left", 1);
+      }
+      if (a.do === "move") return cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "left", buttons: 1 });
+      return mouse(cdp, "mouseReleased", x, y, "left", 1);
     }
     case "type":
       return cdp.send("Input.insertText", { text: a.text });

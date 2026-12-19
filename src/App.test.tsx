@@ -29,6 +29,7 @@ vi.mock("./api", () => ({
   listMicrophones: vi.fn(),
   completeSetup: vi.fn(),
   listClips: vi.fn(),
+  listScreenshots: vi.fn(async () => []),
   listGames: vi.fn(),
   listTags: vi.fn(),
   rescanLibrary: vi.fn(),

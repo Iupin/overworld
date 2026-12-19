@@ -1,14 +1,15 @@
-// The library grid's month sections (the date sorts): runs of clips made in the same calendar
-// month, local time, in the order they are shown.
+// The library grid's month sections (the date sorts): runs of items (clips, screenshots) made
+// in the same calendar month, local time, in the order they are shown.
 
 import type { Clip } from "../types";
 
-export interface MonthSection {
+export interface MonthSection<T = Clip> {
   /** "2026-12": unique per month. */
   key: string;
   /** "December 2026". */
   label: string;
-  clips: Clip[];
+  /** The month's items (clips, or the library's items of both kinds). */
+  clips: T[];
 }
 
 // Made once; it keeps the time zone of that moment, so it is given the middle of the month the
@@ -27,10 +28,16 @@ export function monthKey(createdAt: number): string {
 
 /** `clips` (already filtered and sorted by date, either direction) cut into one section per
  *  month, in the same order; a month without clips has no section. */
-export function monthSections(clips: readonly Clip[]): MonthSection[] {
-  const sections: MonthSection[] = [];
+export function monthSections<T extends { createdAt: number }>(clips: readonly T[]): MonthSection<T>[];
+/** The same for items whose creation time `createdAt` reads (Unix seconds). */
+export function monthSections<T>(items: readonly T[], createdAt: (item: T) => number): MonthSection<T>[];
+export function monthSections<T>(
+  clips: readonly T[],
+  createdAt: (item: T) => number = (item) => (item as { createdAt: number }).createdAt,
+): MonthSection<T>[] {
+  const sections: MonthSection<T>[] = [];
   for (const clip of clips) {
-    const key = monthKey(clip.createdAt);
+    const key = monthKey(createdAt(clip));
     const last = sections.at(-1);
     if (last && last.key === key) {
       last.clips.push(clip);

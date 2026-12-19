@@ -118,3 +118,24 @@ export function thumbnail(n: number): string {
     <rect x="${120 + ((n * 211) % 900)}" y="${520 - (n % 4) * 30}" width="46" height="${90 + (n % 3) * 30}" rx="6" fill="#000" opacity="0.5"/>`,
   );
 }
+
+/** A synthetic in-game screenshot of any size: a scene (as `thumbnail`) with a small HUD. */
+export function screenshotArt(n: number, w: number, h: number): string {
+  const [a, b, c] = palettes[(n + 3) % palettes.length];
+  const s = h / 720;
+  return svg(
+    w,
+    h,
+    `<defs>
+      <linearGradient id="g" x1="0" y1="0" x2="0.3" y2="1"><stop offset="0" stop-color="${a}"/><stop offset="0.55" stop-color="${b}"/><stop offset="1" stop-color="${c}"/></linearGradient>
+    </defs>
+    <rect width="${w}" height="${h}" fill="url(#g)"/>
+    <circle cx="${w * (0.25 + ((n * 37) % 50) / 100)}" cy="${h * 0.3}" r="${90 * s}" fill="#fff" opacity="0.5"/>
+    <path d="M0 ${h * 0.68} Q ${w * 0.3} ${h * 0.52} ${w * 0.55} ${h * 0.64} T ${w} ${h * 0.6} V${h} H0Z" fill="${c}" opacity="0.9"/>
+    <path d="M0 ${h * 0.86} Q ${w * 0.4} ${h * 0.76} ${w * 0.7} ${h * 0.84} T ${w} ${h * 0.8} V${h} H0Z" fill="#000" opacity="0.35"/>
+    <rect x="${24 * s}" y="${24 * s}" width="${220 * s}" height="${18 * s}" rx="${9 * s}" fill="#000" opacity="0.45"/>
+    <rect x="${28 * s}" y="${28 * s}" width="${150 * s}" height="${10 * s}" rx="${5 * s}" fill="#ff5d5d"/>
+    <circle cx="${w - 90 * s}" cy="${90 * s}" r="${56 * s}" fill="#000" opacity="0.35" stroke="#fff" stroke-opacity="0.5" stroke-width="${3 * s}"/>
+    <text x="${w - 24 * s}" y="${h - 24 * s}" text-anchor="end" font-family="Segoe UI, sans-serif" font-size="${22 * s}" fill="#fff" opacity="0.8">${w}×${h}</text>`,
+  );
+}

@@ -19,6 +19,7 @@ vi.mock("../api", () => ({
   onClipLoudness: vi.fn(async () => () => {}),
   getTheme: vi.fn(async () => ({ gameId: null, dominant: "#1b1d23", accent: "#7aa2f7", surface: "#111318", text: "#f2f2f2", heroPath: null, coverPath: null, logoPath: null })),
   listClips: vi.fn(),
+  listScreenshots: vi.fn(async () => []),
   listTags: vi.fn(async () => []),
   getSettings: vi.fn(async () => ({ hotkey: "Ctrl+Shift+S" }) as Settings),
   renameClip: vi.fn(),

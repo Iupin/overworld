@@ -86,3 +86,18 @@ describe("monthSections", () => {
     expect(monthSections([])).toEqual([]);
   });
 });
+
+describe("monthSections of library items", () => {
+  it("reads each item's time through the given function and keeps the items", () => {
+    const items = [
+      { key: "screenshot:1", data: { createdAt: at(2026, 12, 20) } },
+      { key: "clip:1", data: { createdAt: at(2026, 12, 3) } },
+      { key: "clip:2", data: { createdAt: at(2026, 11, 30) } },
+    ];
+    const sections = monthSections(items, (i) => i.data.createdAt);
+    expect(sections.map((s) => [s.key, s.clips.map((i) => i.key)])).toEqual([
+      ["2026-12", ["screenshot:1", "clip:1"]],
+      ["2026-11", ["clip:2"]],
+    ]);
+  });
+});

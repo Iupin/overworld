@@ -12,6 +12,7 @@ import type {
   ClipLoudnessEvent,
   ClipSaveFailed,
   GameCount,
+  GameDeleteResult,
   ImportPreview,
   ImportProgress,
   ImportSummary,
@@ -19,6 +20,8 @@ import type {
   MicTestEnded,
   Monitor,
   RecorderStatus,
+  Screenshot,
+  ScreenshotDeleteOutcome,
   ScreenshotFailed,
   ScreenshotSaved,
   Settings,
@@ -118,11 +121,12 @@ export const deleteClip = (id: number) => invoke<void>("delete_clip", { id });
  *  that cannot be deleted is skipped and left whole. Refused (nothing deleted) while the
  *  clips folder is being moved, and while the app is still starting. */
 export const deleteClips = (ids: number[]) => invoke<ClipDeleteOutcome[]>("delete_clips", { ids });
-/** A game's "Delete all clips": deletes the clips `ids` the confirmation counted that are still
- *  of game `gameId`. Favourites are never deleted (the backend decides, on the clip as it is
- *  then): they come back as skipped with the reason "favourite". */
-export const deleteGameClips = (gameId: string, ids: number[]) =>
-  invoke<ClipDeleteOutcome[]>("delete_game_clips", { gameId, ids });
+/** A game's "Delete all…": deletes the clips `ids` and the screenshots `screenshotIds` the
+ *  confirmation counted that are still of game `gameId`. Favourites are never deleted (the
+ *  backend decides, on the item as it is then): they come back as skipped with the reason
+ *  "favourite". The result is read through `lib/deleteOutcomes` (`gameDeleteOutcomes`). */
+export const deleteGameClips = (gameId: string, ids: number[], screenshotIds: number[]) =>
+  invoke<GameDeleteResult>("delete_game_clips", { gameId, ids, screenshotIds });
 /** Makes the clip a favourite or no longer one; returns it as it is now. */
 export const setClipFavourite = (id: number, favourite: boolean) =>
   invoke<Clip>("set_clip_favourite", { id, favourite });
@@ -130,6 +134,25 @@ export const setClipFavourite = (id: number, favourite: boolean) =>
 export const revealClip = (id: number) => invoke<void>("reveal_clip", { id });
 
 export const rescanLibrary = () => invoke<Clip[]>("rescan_library");
+
+// ---- Screenshots in the library ----
+
+/** Every screenshot, newest first. */
+export const listScreenshots = () => invoke<Screenshot[]>("list_screenshots");
+
+/** Renames the screenshot's file (same rules as `renameClip`); returns it as it is now. */
+export const renameScreenshot = (id: number, name: string) => invoke<Screenshot>("rename_screenshot", { id, name });
+
+/** Makes the screenshot a favourite or no longer one; returns it as it is now. */
+export const setScreenshotFavourite = (id: number, favourite: boolean) =>
+  invoke<Screenshot>("set_screenshot_favourite", { id, favourite });
+
+/** Deletes screenshots (files to the Recycle Bin, thumbnails removed); one outcome per
+ *  screenshot. Read through `lib/deleteOutcomes` (`screenshotDeleteOutcomes`). */
+export const deleteScreenshots = (ids: number[]) => invoke<ScreenshotDeleteOutcome[]>("delete_screenshots", { ids });
+
+/** Puts the screenshot on the clipboard as an image. */
+export const copyScreenshot = (id: number) => invoke<void>("copy_screenshot", { id });
 
 // ---- Import from Medal ----
 

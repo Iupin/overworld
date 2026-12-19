@@ -287,3 +287,27 @@ export const ArrowDownIcon = ({ size }: IconProps) => (
     <path d="M12 5v14M6.5 13.5 12 19l5.5-5.5" />
   </Svg>
 );
+
+/** A video camera: videos (the library's switch, left of it). */
+export const VideoIcon = ({ size }: IconProps) => (
+  <Svg size={size}>
+    <rect x="3" y="6.5" width="12.5" height="11" rx="2.2" />
+    <path d="M15.5 10.6l4.6-2.7a.6.6 0 0 1 .9.5v7.2a.6.6 0 0 1-.9.5l-4.6-2.7z" />
+  </Svg>
+);
+
+/** A photo camera: screenshots (the library's switch, right of it; a screenshot's badge). */
+export const CameraIcon = ({ size }: IconProps) => (
+  <Svg size={size}>
+    <path d="M4.5 8.2a1.7 1.7 0 0 1 1.7-1.7h2.2l1.4-2h4.4l1.4 2h2.2a1.7 1.7 0 0 1 1.7 1.7v9.1a1.7 1.7 0 0 1-1.7 1.7H6.2a1.7 1.7 0 0 1-1.7-1.7z" />
+    <circle cx="12" cy="12.6" r="3.4" />
+  </Svg>
+);
+
+/** A copy symbol: "Copy image". */
+export const CopyIcon = ({ size }: IconProps) => (
+  <Svg size={size}>
+    <rect x="8.5" y="8.5" width="11" height="11" rx="2" />
+    <path d="M15.5 8.5V6.5a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2" />
+  </Svg>
+);

@@ -22,6 +22,7 @@ import {
   type MouseEvent,
 } from "react";
 import { deleteClip, normaliseClip, renameClip, revealClip, setClipFavourite, setClipTags } from "../api";
+import { formatCardDate as formatDate, longDate } from "../lib/cardDate";
 import { errorMessage } from "../lib/errors";
 import { formatDuration } from "../lib/filter";
 import { canNormalise, useNormalising } from "../lib/loudness";
@@ -54,15 +55,6 @@ interface Props {
   onDeleteSelection?: () => void;
 }
 
-const shortDate = new Intl.DateTimeFormat(undefined, {
-  month: "short",
-  day: "numeric",
-  hour: "numeric",
-  minute: "2-digit",
-});
-const longDate = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
-/** "Dec 12, 20:15"; the year only when it is not this year. */
-const formatDate = (d: Date) => (d.getFullYear() === new Date().getFullYear() ? shortDate : longDate).format(d);
 
 /** A click that selects rather than opens: what it does, or null to open. */
 function selectGesture(e: MouseEvent<HTMLElement>, selecting: boolean): "toggle" | "range" | null {
@@ -285,6 +277,7 @@ function ClipCard({
       className={cardClass}
       aria-label={clip.name}
       data-clip-id={clip.id}
+      data-item-key={`clip:${clip.id}`}
       tabIndex={0}
       onContextMenu={onContextMenu}
       onKeyDown={onCardKey}

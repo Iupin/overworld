@@ -92,7 +92,16 @@ describe("game order", () => {
   });
 });
 
-import { deleteClips, deleteGameClips, setClipFavourite } from "./api";
+import {
+  copyScreenshot,
+  deleteClips,
+  deleteGameClips,
+  deleteScreenshots,
+  listScreenshots,
+  renameScreenshot,
+  setClipFavourite,
+  setScreenshotFavourite,
+} from "./api";
 
 describe("batch delete and favourites", () => {
   beforeEach(() => {
@@ -106,14 +115,35 @@ describe("batch delete and favourites", () => {
     expect(invoke).toHaveBeenCalledWith("delete_clips", { ids: [1, 2] });
   });
 
-  it("deletes a game's counted clips, the backend keeping its favourites", async () => {
-    invoke.mockResolvedValueOnce([]);
-    await deleteGameClips("steam:1", [3, 4]);
-    expect(invoke).toHaveBeenCalledWith("delete_game_clips", { gameId: "steam:1", ids: [3, 4] });
+  it("deletes a game's counted clips and screenshots, the backend keeping its favourites", async () => {
+    invoke.mockResolvedValueOnce({ clips: [], screenshots: [] });
+    await deleteGameClips("steam:1", [3, 4], [3]);
+    expect(invoke).toHaveBeenCalledWith("delete_game_clips", { gameId: "steam:1", ids: [3, 4], screenshotIds: [3] });
   });
 
   it("sets a clip's favourite", async () => {
     await setClipFavourite(7, true);
     expect(invoke).toHaveBeenCalledWith("set_clip_favourite", { id: 7, favourite: true });
+  });
+});
+
+describe("screenshots in the library", () => {
+  beforeEach(() => {
+    invoke.mockReset();
+  });
+
+  it("calls each command by its name with camelCase arguments", async () => {
+    await listScreenshots();
+    await renameScreenshot(5, "Dusk");
+    await setScreenshotFavourite(5, true);
+    await deleteScreenshots([5, 6]);
+    await copyScreenshot(5);
+    expect(invoke.mock.calls).toEqual([
+      ["list_screenshots"],
+      ["rename_screenshot", { id: 5, name: "Dusk" }],
+      ["set_screenshot_favourite", { id: 5, favourite: true }],
+      ["delete_screenshots", { ids: [5, 6] }],
+      ["copy_screenshot", { id: 5 }],
+    ]);
   });
 });

@@ -514,3 +514,121 @@
 .ow-player-sub .ow-origin-mark {
   margin-left: var(--ow-space-2);
 }
+
+/* ---- The videos / all / screenshots switch (MediaSwitch), first in the toolbar ----
+   A video camera, a track with three marked stops and a knob, a photo camera. The icon of each
+   kind shown is lit. The radios (one per stop, a third of the track each) carry the focus and
+   the tooltips; the focus ring goes round the track. */
+.ow-media-switch {
+  /* The end stops' centres from the track's edges: TRACK_INSET in MediaSwitch.tsx. */
+  --ow-ms-inset: 10px;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  box-sizing: border-box;
+  padding: 0 8px;
+  border-radius: var(--ow-radius-sm);
+  border: 1px solid var(--ow-hairline-strong);
+  background: var(--ow-field);
+  user-select: none;
+}
+.ow-media-switch-icon {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  color: var(--ow-text-faint);
+  cursor: pointer;
+  transition: color var(--ow-dur-fast) linear;
+}
+.ow-media-switch-icon:hover {
+  color: var(--ow-text);
+}
+.ow-media-switch-icon.is-on {
+  color: var(--ow-accent);
+}
+.ow-media-switch-track {
+  position: relative;
+  width: 60px;
+  height: 20px;
+  border-radius: var(--ow-radius-pill);
+  background: color-mix(in srgb, var(--ow-text) 10%, transparent);
+  box-shadow: inset 0 0 0 1px var(--ow-hairline-strong);
+  cursor: pointer;
+  touch-action: none;
+}
+.ow-media-switch-track:has(.ow-media-switch-radio:focus-visible) {
+  box-shadow:
+    inset 0 0 0 1px var(--ow-hairline-strong),
+    var(--ow-focus-ring);
+}
+.ow-media-switch-stop,
+.ow-media-switch-knob {
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  pointer-events: none;
+}
+.ow-media-switch-stop {
+  left: calc(var(--ow-ms-inset) + var(--stop) * (100% - 2 * var(--ow-ms-inset)));
+  width: 5px;
+  height: 5px;
+  background: var(--ow-text-faint);
+}
+.ow-media-switch-knob {
+  left: calc(var(--ow-ms-inset) + var(--at) * (100% - 2 * var(--ow-ms-inset)));
+  width: 16px;
+  height: 16px;
+  background: var(--ow-accent);
+  box-shadow:
+    0 0 0 2px color-mix(in srgb, var(--ow-surface) 70%, transparent),
+    0 1px 3px rgb(0 0 0 / 0.45);
+  transition: left var(--ow-dur) var(--ow-ease);
+}
+.ow-media-switch.is-dragging .ow-media-switch-knob {
+  transition: none;
+}
+.ow-media-switch.is-dragging .ow-media-switch-track {
+  cursor: grabbing;
+}
+.ow-media-switch-radio {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--stop) * 200% / 3);
+  width: calc(100% / 3);
+}
+/* The ring is the track's (above), not a third of it. */
+.ow-media-switch-radio:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
+/* "· 2 screenshots hidden by the tag filter" after the count. */
+.ow-library-note {
+  color: var(--ow-text-faint);
+}
+
+/* A screenshot card: its thumbnail covers the 16:9 box; a camera where a clip has its length;
+   its pixel size where a clip has its tags (the same height, so rows line up). */
+.ow-shot-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 6px;
+}
+.ow-shot-card .ow-card-foot {
+  align-items: center;
+  min-height: 30px;
+}
+.ow-shot-size {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ow-text-faint);
+  font-size: var(--ow-fs-xs);
+  font-variant-numeric: tabular-nums;
+}

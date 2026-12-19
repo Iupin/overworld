@@ -62,3 +62,37 @@ describe("deletePrompt", () => {
     expect(deletePrompt(1, 1).warning).toBe("This clip is a favourite.");
   });
 });
+
+describe("selection of items of two kinds (string keys)", () => {
+  const shown = ["clip:1", "screenshot:1", "clip:2", "screenshot:7"];
+
+  it("tells a clip and a screenshot with the same id apart", () => {
+    let sel = toggle(NO_SELECTION, "clip:1");
+    sel = toggle(sel, "screenshot:1");
+    expect([...sel.ids]).toEqual(["clip:1", "screenshot:1"]);
+    sel = toggle(sel, "clip:1");
+    expect([...sel.ids]).toEqual(["screenshot:1"]);
+  });
+
+  it("selects a range across both kinds in the shown order, and all of them", () => {
+    const sel = selectRange(toggle(NO_SELECTION, "screenshot:1"), "screenshot:7", shown);
+    expect([...sel.ids].sort()).toEqual(["clip:2", "screenshot:1", "screenshot:7"]);
+    expect([...selectAll(shown).ids]).toEqual(shown);
+    expect([...keepShown(sel, ["clip:2"]).ids]).toEqual(["clip:2"]);
+  });
+});
+
+describe("deletePrompt with screenshots", () => {
+  it("names the kinds", () => {
+    expect(deletePrompt(3, 0, 3).title).toBe("Delete 3 screenshots?");
+    expect(deletePrompt(1, 0, 1).title).toBe("Delete 1 screenshot?");
+    expect(deletePrompt(5, 0, 2).title).toBe("Delete 3 clips and 2 screenshots?");
+    expect(deletePrompt(2, 0, 1).title).toBe("Delete 1 clip and 1 screenshot?");
+  });
+
+  it("warns about favourites of both kinds", () => {
+    expect(deletePrompt(1, 1, 1).warning).toBe("This screenshot is a favourite.");
+    expect(deletePrompt(5, 2, 2).warning).toBe("2 of these are favourites.");
+    expect(deletePrompt(3, 3, 1).warning).toBe("All 3 are favourites.");
+  });
+});

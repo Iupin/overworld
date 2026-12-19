@@ -1,9 +1,10 @@
 // Stand-in for @tauri-apps/api/core in the preview harness: commands answer from fixtures.
 
 import { EDITOR_COMMANDS } from "../editor-fixtures";
-import { about, assets, audioApps, clips, games, microphones, params, settings, status, theme } from "../fixtures";
+import { about, assets, audioApps, clips, games, microphones, params, screenshots, settings, status, theme } from "../fixtures";
 
 const library = clips();
+const shots = screenshots();
 
 const never = () => new Promise<never>(() => {});
 
@@ -25,7 +26,7 @@ const COMMANDS: Record<string, (args: Record<string, unknown>) => unknown> = {
     return library;
   },
   rescan_library: () => COMMANDS.list_clips({}),
-  list_games: () => games(library),
+  list_games: () => games(library, shots),
   list_tags: () => [...new Set(library.flatMap((c) => c.tags))],
   rename_clip: (a) => ({ ...library.find((c) => c.id === a.id), name: a.name }),
   set_clip_tags: (a) => ({ ...library.find((c) => c.id === a.id), tags: a.tags }),
@@ -40,12 +41,20 @@ const COMMANDS: Record<string, (args: Record<string, unknown>) => unknown> = {
       ? { clipId, deleted: false, reason: "notRemoved", detail: "the file is used by another program" }
       : { clipId, deleted: true, reason: null, detail: null },
   ),
-  delete_game_clips: (a) =>
-    (a.ids as number[]).map((clipId) =>
+  delete_game_clips: (a) => ({
+    clips: (a.ids as number[]).map((clipId) =>
       library.find((c) => c.id === clipId)?.favourite
         ? { clipId, deleted: false, reason: "favourite", detail: null }
         : { clipId, deleted: true, reason: null, detail: null },
     ),
+    screenshots: ((a.screenshotIds as number[]) ?? []).map((screenshotId) => ({ screenshotId, deleted: true, reason: null, detail: null })),
+  }),
+  list_screenshots: () => shots,
+  rename_screenshot: (a) => ({ ...shots.find((s) => s.id === a.id), name: a.name }),
+  set_screenshot_favourite: (a) => ({ ...shots.find((s) => s.id === a.id), favourite: a.favourite }),
+  delete_screenshots: (a) => (a.ids as number[]).map((screenshotId) => ({ screenshotId, deleted: true, reason: null, detail: null })),
+  copy_screenshot: () => undefined,
+  reveal_screenshot: () => undefined,
   set_clip_favourite: (a) => ({ ...library.find((c) => c.id === a.id), favourite: a.favourite }),
   reveal_clip: () => undefined,
   get_about: () => about,
@@ -66,7 +75,9 @@ export async function invoke<T>(cmd: string, args: Record<string, unknown> = {})
 }
 
 export function convertFileSrc(path: string): string {
-  if (assets[path]) return assets[path];
+  // The app appends "?v=<version>" to media URLs; after a "#" it is the data URL's fragment,
+  // not part of the image.
+  if (assets[path]) return `${assets[path]}#`;
   if (path.toLowerCase().endsWith(".mp4")) return "/sample.webm";
   return `/missing/${encodeURIComponent(path)}`;
 }

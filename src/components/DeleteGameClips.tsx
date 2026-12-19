@@ -1,22 +1,23 @@
-// "Delete all clips" of a game, from the sidebar's menu: counts the game's clips afresh when
-// it opens (favourites are kept), asks once, then deletes the counted clips in one batch (each
-// by the single-delete rules) and hands back what happened for a toast. The backend keeps
-// every favourite whatever this dialog counted (a clip starred since it opened is skipped as a
-// favourite), and deletes only clips it counted (one saved meanwhile stays). A modal
-// ConfirmDialog: the safe choice has the focus, Escape closes (not while deleting).
+// "Delete all…" of a game, from the sidebar's menu: counts the game's clips and screenshots
+// afresh when it opens (favourites are kept), asks once, then deletes the counted items in one
+// batch (each by the single-delete rules) and hands back what happened for a toast. The backend
+// keeps every favourite whatever this dialog counted (an item starred since it opened is
+// skipped as a favourite), and deletes only items it counted (one saved meanwhile stays). A
+// modal ConfirmDialog: the safe choice has the focus, Escape closes (not while deleting).
 
 import { useEffect, useState } from "react";
-import { deleteGameClips, listClips } from "../api";
+import { deleteGameClips, listClips, listScreenshots } from "../api";
 import { deleteAllPlan, deleteAllPrompt, type DeleteAllPlan } from "../lib/deleteAll";
+import { gameDeleteOutcomes, type ItemDeleteOutcome } from "../lib/deleteOutcomes";
 import { errorMessage } from "../lib/errors";
-import type { ClipDeleteOutcome, GameCount } from "../types";
+import type { GameCount } from "../types";
 import ConfirmDialog from "./ConfirmDialog";
 
 interface Props {
   game: GameCount;
   onClose: () => void;
   /** The batch ran. */
-  onDone: (outcomes: ClipDeleteOutcome[]) => void;
+  onDone: (outcomes: ItemDeleteOutcome[]) => void;
 }
 
 export default function DeleteGameClips({ game, onClose, onDone }: Props) {
@@ -26,9 +27,9 @@ export default function DeleteGameClips({ game, onClose, onDone }: Props) {
 
   useEffect(() => {
     let cancelled = false;
-    listClips().then(
-      (clips) => !cancelled && setPlan(deleteAllPlan(clips, game.gameId)),
-      (e) => !cancelled && setError(`Could not count the clips: ${errorMessage(e)}`),
+    Promise.all([listClips(), listScreenshots()]).then(
+      ([clips, shots]) => !cancelled && setPlan(deleteAllPlan(clips, game.gameId, shots)),
+      (e) => !cancelled && setError(`Could not count the clips and screenshots: ${errorMessage(e)}`),
     );
     return () => {
       cancelled = true;
@@ -36,21 +37,21 @@ export default function DeleteGameClips({ game, onClose, onDone }: Props) {
   }, [game.gameId]);
 
   async function confirm() {
-    if (!plan || plan.ids.length === 0) return;
+    if (!plan || plan.ids.length + plan.screenshotIds.length === 0) return;
     setBusy(true);
     setError(null);
     try {
-      onDone(await deleteGameClips(game.gameId, plan.ids));
+      onDone(gameDeleteOutcomes(await deleteGameClips(game.gameId, plan.ids, plan.screenshotIds)));
     } catch (e) {
       setBusy(false);
-      setError(`Could not delete the clips: ${errorMessage(e)}`);
+      setError(`Could not delete ${plan.screenshotIds.length === 0 ? "the clips" : plan.ids.length === 0 ? "the screenshots" : "them"}: ${errorMessage(e)}`);
     }
   }
 
   const prompt = plan ? deleteAllPrompt(game.gameName, plan) : null;
   return (
     <ConfirmDialog
-      title={prompt?.title ?? `Delete all clips of ${game.gameName}`}
+      title={prompt?.title ?? `Delete all of ${game.gameName}`}
       className="ow-delete-game"
       busy={busy}
       loading={!plan && !error}
@@ -74,7 +75,7 @@ export default function DeleteGameClips({ game, onClose, onDone }: Props) {
         )
       }
     >
-      {prompt ? <p>{prompt.body}</p> : !error && <p>Counting the clips…</p>}
+      {prompt ? <p>{prompt.body}</p> : !error && <p>Counting the clips and screenshots…</p>}
       {error && (
         <p className="ow-error" role="alert">
           {error}

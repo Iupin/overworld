@@ -72,9 +72,13 @@ interface Props {
   onEdit?: () => void;
   /** A short note for the details panel (e.g. that an edit is kept as a draft). */
   notice?: string | null;
-  /** Opens the clip before / after this one in the Library's shown order; none at the ends. */
+  /** Opens the item before / after this one in the Library's shown order (a clip, or a
+   *  screenshot in the viewer); none at the ends. */
   onPrevious?: () => void;
   onNext?: () => void;
+  /** The arrows' names, for what they go to; "Previous clip" / "Next clip" by default. */
+  previousLabel?: string;
+  nextLabel?: string;
   /** This Player was opened by going to the previous / next clip: the focus goes to that
    *  arrow (the Player itself at the end of the list) and the clip is announced. */
   arrivedBy?: "previous" | "next";
@@ -129,7 +133,19 @@ function trackIcon(label: string): ReactNode {
   return <AppIcon size={18} />;
 }
 
-export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, notice, onPrevious, onNext, arrivedBy }: Props) {
+export default function Player({
+  clip,
+  onClose,
+  onChanged,
+  onDeleted,
+  onEdit,
+  notice,
+  onPrevious,
+  onNext,
+  previousLabel = "Previous clip",
+  nextLabel = "Next clip",
+  arrivedBy,
+}: Props) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const holdRef = useRef<HTMLCanvasElement>(null);
@@ -570,7 +586,7 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
 
   function arrow(direction: Direction) {
     if (!goTo(direction)) return null;
-    const label = direction === "previous" ? "Previous clip" : "Next clip";
+    const label = direction === "previous" ? previousLabel : nextLabel;
     return (
       <button
         ref={direction === "previous" ? previousRef : nextRef}
@@ -615,6 +631,8 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
     onClose();
   }
 
+  // What the trim question's "Go to the next …" goes to.
+  const leavingTo = (leaving === "previous" ? previousLabel : nextLabel).toLowerCase().includes("screenshot") ? "screenshot" : "clip";
   const date = new Date(clip.createdAt * 1000);
   // A clip imported from Medal: no audio-track switches and no Editor (the backend refuses both).
   const imported = clip.origin === "medal";
@@ -734,13 +752,13 @@ export default function Player({ clip, onClose, onChanged, onDeleted, onEdit, no
           />
           {leaving && (
             <div className="ow-confirm ow-leave-confirm" role="group" aria-label="Leave the trim selection">
-              <span>Your trim selection is not applied. Go to the {leaving} clip anyway?</span>
+              <span>Your trim selection is not applied. Go to the {leaving} {leavingTo} anyway?</span>
               <div className="ow-row">
                 <button ref={stayRef} type="button" className="ow-button ow-button-small" onClick={() => setLeaving(null)}>
                   Stay
                 </button>
                 <button type="button" className="ow-button ow-button-small ow-button-primary" onClick={leave}>
-                  Go to the {leaving} clip
+                  Go to the {leaving} {leavingTo}
                 </button>
               </div>
             </div>
