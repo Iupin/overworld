@@ -308,6 +308,14 @@ export default function ScreenshotViewer({
           >
             {fullscreen ? <ExitFullscreenIcon size={18} /> : <FullscreenIcon size={18} />}
           </button>
+          {/* Full screen hides the side panel: its error shows over the image instead. */}
+          {fullscreen && error && (
+            <div className="ow-fullscreen-errors">
+              <p className="ow-error" role="alert">
+                {error}
+              </p>
+            </div>
+          )}
           {copied > 0 && (
             <span className="ow-video-busy ow-viewer-copied" key={copied}>
               Image copied
@@ -370,7 +378,7 @@ export default function ScreenshotViewer({
             <span className="ow-sr-only" role="status">
               {copied > 0 ? "Image copied" : ""}
             </span>
-            {error && (
+            {!fullscreen && error && (
               <p className="ow-error" role="alert">
                 {error}
               </p>

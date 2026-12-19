@@ -480,6 +480,41 @@
   gap: var(--ow-space-3);
   background: #000;
 }
+/* Over the screen in full screen, above the bar: the trim "leave" question (right) and the
+   errors the hidden side panel would show (left). They never push the video or go below the
+   screen's edge. */
+.ow-fullscreen-host:fullscreen .ow-player-screen,
+.ow-player-screen:fullscreen {
+  position: relative;
+}
+.ow-fullscreen-host:fullscreen .ow-leave-confirm,
+.ow-player-screen:fullscreen .ow-leave-confirm {
+  position: absolute;
+  right: var(--ow-space-5);
+  bottom: calc(var(--ow-player-bar-h) + var(--ow-space-5));
+  z-index: 6;
+  box-shadow: var(--ow-shadow-2);
+}
+.ow-fullscreen-errors {
+  position: absolute;
+  left: var(--ow-space-5);
+  bottom: calc(var(--ow-player-bar-h, 0px) + var(--ow-space-5));
+  z-index: 6;
+  display: grid;
+  gap: var(--ow-space-2);
+  max-width: min(560px, 60%);
+}
+.ow-viewer-frame .ow-fullscreen-errors {
+  left: var(--ow-frame-inset);
+  bottom: var(--ow-frame-inset);
+}
+.ow-fullscreen-errors .ow-error {
+  margin: 0;
+  padding: var(--ow-space-2) var(--ow-space-3);
+  border-radius: var(--ow-radius-md);
+  background: rgb(0 0 0 / 0.75);
+  box-shadow: var(--ow-shadow-2);
+}
 .ow-fullscreen-host:fullscreen .ow-viewer-frame,
 .ow-viewer-frame:fullscreen {
   border-radius: 0;

@@ -45,7 +45,7 @@ vi.mock("../api", () => ({
 
 vi.mock("../editor/Editor", () => ({ default: () => null }));
 
-import { listClips, listScreenshots, onLibraryChanged, rescanLibrary } from "../api";
+import { listClips, listScreenshots, onLibraryChanged, rescanLibrary, setClipFavourite, setScreenshotFavourite } from "../api";
 import Library from "./Library";
 
 const at = (d: number) => new Date(2026, 11, d, 12).getTime() / 1000;
@@ -198,6 +198,57 @@ describe("full screen across previous / next", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it("asks about an unapplied trim over the screen in full screen, and both answers keep full screen", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.click(screen.getByRole("button", { name: "Play Alpha" }));
+    await user.click(inDialog("Full screen"));
+    const theHost = host()!;
+    screen.getByRole("slider", { name: "Trim start" }).focus();
+    await user.keyboard("{Shift>}{ArrowRight}{ArrowRight}{/Shift}");
+    await user.click(inDialog("Next clip"));
+    // The question is inside the screen that is full screen (not the hidden side panel).
+    const ask = screen.getByRole("group", { name: "Leave the trim selection" });
+    expect(theHost.querySelector(".ow-player-screen")).toContainElement(ask);
+    expect(within(ask).getByRole("button", { name: "Stay" })).toHaveFocus();
+    await user.click(within(ask).getByRole("button", { name: "Stay" }));
+    expect(screen.queryByRole("group", { name: "Leave the trim selection" })).toBeNull();
+    expect(dialogName()).toBe("Alpha");
+    // The key asks again; going on goes, still in full screen.
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "ArrowRight" });
+    await user.click(screen.getByRole("button", { name: "Go to the next clip" }));
+    expect(dialogName()).toBe("Charlie");
+    expect(host()).toBe(theHost);
+    expect(full).toBe(theHost);
+    expect(exit).not.toHaveBeenCalled();
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows an error of the hidden side panel over the screen in full screen", async () => {
+    vi.mocked(setClipFavourite).mockRejectedValue({ kind: "db", message: "database is locked" });
+    vi.mocked(setScreenshotFavourite).mockRejectedValue({ kind: "db", message: "database is locked" });
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.click(screen.getByRole("button", { name: "Play Alpha" }));
+    await user.click(inDialog("Full screen"));
+    await user.click(inDialog("Add Alpha to favourites"));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Could not change the favourite: database is locked");
+    expect(host()!.querySelector(".ow-player-screen")).toContainElement(alert);
+    expect(screen.getByRole("complementary", { name: "Clip details" })).not.toContainElement(alert);
+    // Out of full screen it is back in the side panel.
+    await user.click(inDialog("Exit full screen"));
+    expect(screen.getByRole("complementary", { name: "Clip details" })).toContainElement(screen.getByRole("alert"));
+
+    await user.click(inDialog("Close"));
+    await user.click(screen.getByRole("button", { name: "Open Sunset" }));
+    await user.click(inDialog("Full screen"));
+    await user.click(inDialog("Add Sunset to favourites"));
+    const shotAlert = await screen.findByRole("alert");
+    expect(shotAlert).toHaveTextContent("Could not change the favourite: database is locked");
+    expect(screen.getByTestId("viewer-frame")).toContainElement(shotAlert);
+  });
+
   it("leaves full screen for the delete question, which is in the side panel", async () => {
     const user = userEvent.setup();
     await renderLibrary();
@@ -264,6 +315,15 @@ describe("the full-screen host's styles", () => {
     const player = body(".ow-fullscreen-host:fullscreen > .ow-player");
     expect(player).toMatch(/inset:\s*0/);
     expect(player).toMatch(/animation:\s*none/);
+  });
+
+  it("puts the trim question and the side panel's errors over the screen, above the bar", () => {
+    const ask = /\.ow-fullscreen-host:fullscreen \.ow-leave-confirm,\s*\.ow-player-screen:fullscreen \.ow-leave-confirm\s*\{([^}]*)\}/.exec(css)?.[1] ?? "";
+    expect(ask).toMatch(/position:\s*absolute/);
+    expect(ask).toMatch(/bottom:\s*calc\(var\(--ow-player-bar-h\)/);
+    expect(ask).toMatch(/z-index:\s*6/);
+    expect(css).toMatch(/\.ow-fullscreen-host:fullscreen \.ow-player-screen,\s*\.ow-player-screen:fullscreen\s*\{\s*position:\s*relative/);
+    expect(body(".ow-fullscreen-errors")).toMatch(/position:\s*absolute/);
   });
 
   it("still hides the library behind the Player and the viewer, now inside the host", () => {

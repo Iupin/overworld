@@ -31,7 +31,10 @@ interface Props {
  *  value (a datalist pick is "insertReplacementText", or none) counts as a pick. */
 const TYPED = /^(insertText|insertCompositionText|insertFromPaste|insertFromDrop|insertLineBreak|delete|history)/;
 
-const holds = (list: string[], tag: string) => list.some((t) => t.toLocaleLowerCase() === tag.toLocaleLowerCase());
+/** Tags compare as the library stores them: trimmed, whatever the case (it may keep "Boss" as
+ *  "boss"), so a × on the shown tag finds it in a list built from what was typed. */
+const same = (a: string, b: string) => a.trim().toLocaleLowerCase() === b.trim().toLocaleLowerCase();
+const holds = (list: string[], tag: string) => list.some((t) => same(t, tag));
 
 export default function TagEditor({
   tags,
@@ -146,7 +149,7 @@ export default function TagEditor({
             type="button"
             className="ow-tag-remove"
             aria-label={`Remove tag ${tag}`}
-            onClick={() => void commit((list) => list.filter((t) => t !== tag))}
+            onClick={() => void commit((list) => list.filter((t) => !same(t, tag)))}
           >
             ×
           </button>

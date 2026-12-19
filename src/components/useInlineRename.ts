@@ -33,7 +33,12 @@ export function useInlineRename({ current, save, onError, onCancel }: Options) {
     };
   }, []);
 
+  // A save on its way (read by `start`, which may come from a menu while it runs).
+  const savingRef = useRef(false);
+
   function start() {
+    // Not while the last rename is still being saved: its field closes when it lands.
+    if (savingRef.current) return;
     settled.current = false;
     setDraft(current);
   }
@@ -47,11 +52,13 @@ export function useInlineRename({ current, save, onError, onCancel }: Options) {
       return;
     }
     setSaving(true);
+    savingRef.current = true;
     try {
       await save(name);
     } catch (e) {
       onError(e, mounted.current);
     } finally {
+      savingRef.current = false;
       if (mounted.current) {
         setSaving(false);
         setDraft(null);

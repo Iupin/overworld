@@ -623,6 +623,26 @@ export default function Player({
     onClose();
   }
 
+  const errorText =
+    error === null
+      ? null
+      : error.kind === "trimmed"
+        ? error.message
+        : `${
+            error.kind === "delete"
+              ? "Could not delete the clip"
+              : error.kind === "trim"
+                ? "Could not trim the clip"
+                : error.kind === "normalise"
+                  ? "Could not normalise the loudness"
+                  : "Could not change the audio"
+          }: ${error.message}`;
+  const fullscreenErrors = [
+    revealError,
+    favouriteError && `Could not change the favourite: ${favouriteError}`,
+    errorText,
+  ].filter((line): line is string => Boolean(line));
+
   // What the trim question's "Go to the next …" goes to.
   const leavingTo = (leaving === "previous" ? previousLabel : nextLabel).toLowerCase().includes("screenshot") ? "screenshot" : "clip";
   const date = new Date(clip.createdAt * 1000);
@@ -742,6 +762,16 @@ export default function Player({
             onFullscreen={toggleFullscreen}
             playButtonRef={playButtonRef}
           />
+          {/* Full screen hides the side panel: its errors show over the screen instead. */}
+          {fullscreen && fullscreenErrors.length > 0 && (
+            <div className="ow-fullscreen-errors">
+              {fullscreenErrors.map((line) => (
+                <p key={line} className="ow-error" role="alert">
+                  {line}
+                </p>
+              ))}
+            </div>
+          )}
           {leaving && (
             <div className="ow-confirm ow-leave-confirm" role="group" aria-label="Leave the trim selection">
               <span>Your trim selection is not applied. Go to the {leaving} {leavingTo} anyway?</span>
@@ -890,31 +920,21 @@ export default function Player({
                 {notice}
               </p>
             )}
-            {revealError && (
+            {!fullscreen && revealError && (
               <p className="ow-error" role="alert">
                 {revealError}
               </p>
             )}
-            {favouriteError && (
+            {!fullscreen && favouriteError && (
               <p className="ow-error" role="alert">
                 Could not change the favourite: {favouriteError}
               </p>
             )}
           </section>
 
-          {error && (
+          {!fullscreen && errorText && (
             <p className="ow-error" role="alert">
-              {error.kind === "trimmed"
-                ? error.message
-                : `${
-                    error.kind === "delete"
-                      ? "Could not delete the clip"
-                      : error.kind === "trim"
-                        ? "Could not trim the clip"
-                        : error.kind === "normalise"
-                          ? "Could not normalise the loudness"
-                          : "Could not change the audio"
-                  }: ${error.message}`}
+              {errorText}
             </p>
           )}
         </aside>

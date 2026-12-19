@@ -129,6 +129,23 @@ describe("renaming a clip on its card", () => {
     expect(nameField()).toBeNull();
   });
 
+  it("does not reopen the field from the menu while a rename is still being saved", async () => {
+    const pending = deferred<Clip>();
+    vi.mocked(renameClip).mockReturnValue(pending.promise);
+    const user = userEvent.setup();
+    setup();
+    await user.click(within(card("Boss run")).getByRole("button", { name: "Boss run" }));
+    await user.keyboard("{Control>}a{/Control}Once{Enter}");
+    await user.click(screen.getByRole("button", { name: "More actions for Boss run" }));
+    await user.click(screen.getByRole("menuitem", { name: "Rename" }));
+    // Still the field being saved, with what was typed (not reopened with the old name).
+    expect(nameField()).toHaveValue("Once");
+    expect(nameField()).toHaveAttribute("readonly");
+    await act(async () => pending.resolve(clip(1, "Once")));
+    expect(nameField()).toBeNull();
+    expect(renameClip).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps the old name on Escape, also through the blur that follows", async () => {
     const user = userEvent.setup();
     setup();
