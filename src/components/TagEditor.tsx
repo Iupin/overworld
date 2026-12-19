@@ -1,12 +1,16 @@
 // Editing a list of tags: Enter or comma adds (with autocomplete from known tags), × removes.
 // Used for a clip's tags and for the Library's tag filter.
 //
+// In "edit" mode (a clip's tags) clicking away (or Tab, or the window going to the background)
+// adds the typed text as Enter does, and Escape drops it. Changes run one after another, each
+// on the list the one before left, so a × pressed while a tag is being added keeps that tag.
+//
 // In "filter" mode (the Library's tag filter) the field acts at once: picking a suggestion
 // (click or keyboard) adds it straight away, the typed text is reported as it changes
 // (`onDraftChange`, a live filter), and Enter adds the known tag the text names (exactly, or
 // the only one containing it) and otherwise leaves the text as it is.
 
-import { useId, useState, type ChangeEvent, type KeyboardEvent } from "react";
+import { useId, useRef, useState, type ChangeEvent, type KeyboardEvent } from "react";
 
 interface Props {
   tags: string[];
@@ -27,6 +31,8 @@ interface Props {
  *  value (a datalist pick is "insertReplacementText", or none) counts as a pick. */
 const TYPED = /^(insertText|insertCompositionText|insertFromPaste|insertFromDrop|insertLineBreak|delete|history)/;
 
+const holds = (list: string[], tag: string) => list.some((t) => t.toLocaleLowerCase() === tag.toLocaleLowerCase());
+
 export default function TagEditor({
   tags,
   suggestions,
@@ -43,15 +49,37 @@ export default function TagEditor({
   };
   const [busy, setBusy] = useState(false);
   const listId = useId();
-  const has = (tag: string) => tags.some((t) => t.toLocaleLowerCase() === tag.toLocaleLowerCase());
+  const has = (tag: string) => holds(tags, tag);
+  // The list as the last change left it (the prop catches up after it), and the changes queued.
+  const latest = useRef(tags);
+  const pending = useRef(0);
+  const queue = useRef<Promise<unknown>>(Promise.resolve());
+  if (pending.current === 0) latest.current = tags;
+  // An add on its way: Enter, then the blur it may cause, add the text once.
+  const adding = useRef(false);
 
-  async function commit(next: string[]): Promise<boolean> {
+  /** Applies `change` to the list as it is once the changes before it are done. */
+  function commit(change: (list: string[]) => string[]): Promise<boolean> {
+    const step = async () => {
+      try {
+        const next = change(latest.current);
+        const ok = await onChange(next);
+        if (ok) latest.current = next;
+        return ok;
+      } catch {
+        return false;
+      } finally {
+        pending.current -= 1;
+        if (pending.current === 0) setBusy(false);
+      }
+    };
+    // With nothing before it the change starts at once (the filter applies in the same event).
+    const first = pending.current === 0;
+    pending.current += 1;
     setBusy(true);
-    try {
-      return await onChange(next);
-    } finally {
-      setBusy(false);
-    }
+    const run = first ? step() : queue.current.then(step);
+    queue.current = run;
+    return run;
   }
 
   const offered = suggestions.filter((s) => !has(s));
@@ -61,13 +89,18 @@ export default function TagEditor({
   };
 
   async function add(text = draft) {
-    if (busy) return;
+    if (adding.current) return;
     const tag = text.trim();
     if (!tag || has(tag)) {
       setDraft("");
       return;
     }
-    if (await commit([...tags, tag])) setDraft("");
+    adding.current = true;
+    try {
+      if (await commit((list) => (holds(list, tag) ? list : [...list, tag]))) setDraft("");
+    } finally {
+      adding.current = false;
+    }
   }
 
   /** Filter mode's Enter: the known tag the text names, else nothing (the text stays). */
@@ -85,6 +118,11 @@ export default function TagEditor({
       e.preventDefault();
       if (mode === "filter") addKnown();
       else void add();
+    } else if (e.key === "Escape" && mode === "edit" && draft !== "" && !adding.current) {
+      // Drops the typed text; the key does nothing else.
+      e.preventDefault();
+      e.stopPropagation();
+      setDraft("");
     }
   }
 
@@ -92,7 +130,7 @@ export default function TagEditor({
     const value = e.target.value;
     const inputType = (e.nativeEvent as InputEvent).inputType ?? "";
     const picked = mode === "filter" && !TYPED.test(inputType) ? known(value) : undefined;
-    if (picked && !busy) {
+    if (picked && !adding.current) {
       void add(picked);
       return;
     }
@@ -108,8 +146,7 @@ export default function TagEditor({
             type="button"
             className="ow-tag-remove"
             aria-label={`Remove tag ${tag}`}
-            disabled={busy}
-            onClick={() => void commit(tags.filter((t) => t !== tag))}
+            onClick={() => void commit((list) => list.filter((t) => t !== tag))}
           >
             ×
           </button>
@@ -126,6 +163,8 @@ export default function TagEditor({
         aria-busy={busy}
         onChange={onInput}
         onKeyDown={onKeyDown}
+        // A clip's tags: clicking away adds what was typed (the filter keeps its text).
+        onBlur={mode === "edit" ? () => void add() : undefined}
       />
       <datalist id={listId}>
         {offered.map((s) => (

@@ -103,9 +103,31 @@ describe("ScreenshotCard", () => {
     await user.clear(input);
     await user.type(input, "Dusk{Enter}");
     expect(await screen.findByRole("alert")).toHaveTextContent("A file with that name already exists");
+    // The field closed with the old name; the reason stays.
+    expect(screen.queryByRole("textbox", { name: "Screenshot name" })).not.toBeInTheDocument();
+    expect(onChanged).not.toHaveBeenCalled();
     vi.mocked(renameScreenshot).mockResolvedValueOnce({ ...shot, name: "Dusk" });
-    await user.type(input, "{Enter}");
+    await user.click(screen.getByRole("button", { name: "Sunset" }));
+    await user.clear(screen.getByRole("textbox", { name: "Screenshot name" }));
+    await user.type(screen.getByRole("textbox", { name: "Screenshot name" }), "Dusk{Enter}");
     expect(renameScreenshot).toHaveBeenLastCalledWith(7, "Dusk");
+    await vi.waitFor(() => expect(onChanged).toHaveBeenCalledWith({ ...shot, name: "Dusk" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("renames when the field loses the focus, and Escape keeps the old name", async () => {
+    const user = userEvent.setup();
+    const { onChanged } = renderCard();
+    vi.mocked(renameScreenshot).mockResolvedValue({ ...shot, name: "Dusk" });
+    await user.click(screen.getByRole("button", { name: "Sunset" }));
+    await user.keyboard("{Control>}a{/Control}Dawn{Escape}");
+    expect(screen.queryByRole("textbox", { name: "Screenshot name" })).not.toBeInTheDocument();
+    expect(renameScreenshot).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Sunset" }));
+    await user.keyboard("{Control>}a{/Control}Dusk");
+    await user.tab();
+    expect(renameScreenshot).toHaveBeenCalledTimes(1);
+    expect(renameScreenshot).toHaveBeenCalledWith(7, "Dusk");
     await vi.waitFor(() => expect(onChanged).toHaveBeenCalledWith({ ...shot, name: "Dusk" }));
   });
 

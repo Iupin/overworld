@@ -1,5 +1,5 @@
 // A clip tile in the library grid: thumbnail (opens the player) with a hover preview,
-// click-to-rename name, game and date, tags, "Show in folder" and delete with confirmation.
+// click-to-rename name (Enter or clicking away keeps the new name, Escape the old one), game and date, tags, "Show in folder" and delete with confirmation.
 // Right-click, the Menu key, Shift+F10 or the "More" button open a menu with the same
 // actions; Delete on the focused card asks to delete it (while clips are selected, the selection).
 // Over the thumbnail, while the pointer is on the card or it has focus: a star (top right) that
@@ -33,6 +33,8 @@ import GameIcon from "./GameIcon";
 import { useHoverPreview } from "./useHoverPreview";
 import { FolderIcon, MoreIcon, PlayIcon, SpeakerIcon, StarIcon, TagIcon, TextIcon, TrashIcon } from "./Icons";
 import TagEditor from "./TagEditor";
+import { showToast } from "./ToastHost";
+import { useInlineRename } from "./useInlineRename";
 import { ScissorsIcon } from "../editor/icons";
 
 interface Props {
@@ -75,7 +77,6 @@ function ClipCard({
   onSelect,
   onDeleteSelection,
 }: Props) {
-  const [editing, setEditing] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -99,29 +100,18 @@ function ClipCard({
     }
   }
 
-  async function commitRename() {
-    const name = editing?.trim() ?? "";
-    if (!name || name === clip.name) {
-      setEditing(null);
-      return;
-    }
-    const updated = await run(() => renameClip(clip.id, name));
-    if (updated) {
-      setEditing(null);
-      onChanged(updated);
-    }
-  }
-
-  function onNameKey(e: KeyboardEvent<HTMLInputElement>) {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      void commitRename();
-    } else if (e.key === "Escape") {
-      e.preventDefault();
-      setEditing(null);
+  const rename = useInlineRename({
+    current: clip.name,
+    save: async (name) => {
       setError(null);
-    }
-  }
+      onChanged(await renameClip(clip.id, name));
+    },
+    onError: (e, shown) => {
+      if (shown) setError(errorMessage(e));
+      else showToast({ title: "Could not rename the clip", body: errorMessage(e), tone: "error" });
+    },
+    onCancel: () => setError(null),
+  });
 
   async function commitTags(tags: string[]): Promise<boolean> {
     const updated = await run(() => setClipTags(clip.id, tags));
@@ -207,7 +197,7 @@ function ClipCard({
           },
         ]
       : []),
-    { label: "Rename", onSelect: () => setEditing(clip.name), icon: <TextIcon size={16} /> },
+    { label: "Rename", onSelect: rename.start, icon: <TextIcon size={16} /> },
     { label: "Edit tags", onSelect: editTags, icon: <TagIcon size={16} /> },
     {
       label: clip.favourite ? "Remove from favourites" : "Add to favourites",
@@ -358,26 +348,13 @@ function ClipCard({
       </button>
       </div>
       <div className="ow-card-body">
-        {editing === null ? (
-          <button type="button" className="ow-clip-name" title="Click to rename" onClick={() => setEditing(clip.name)}>
+        {!rename.editing ? (
+          <button type="button" className="ow-clip-name" title="Click to rename" onClick={rename.start}>
             {clip.name}
           </button>
         ) : (
-          <input
-            className="ow-input ow-clip-name-input"
-            aria-label="Clip name"
-            value={editing}
-            autoFocus
-            readOnly={saving}
-            onChange={(e) => setEditing(e.target.value)}
-            onKeyDown={onNameKey}
-            // Only Enter renames; clicking away cancels like Escape.
-            onBlur={() => {
-              if (saving) return;
-              setEditing(null);
-              setError(null);
-            }}
-          />
+          // Enter or clicking away renames; Escape keeps the old name.
+          <input className="ow-input ow-clip-name-input" aria-label="Clip name" {...rename.inputProps} />
         )}
         <div className="ow-card-meta">
           <span className="ow-card-meta-text">

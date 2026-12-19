@@ -1,6 +1,6 @@
 // A screenshot tile in the library grid, the twin of ClipCard: its thumbnail (opens the
 // viewer; never the full PNG: a neutral camera placeholder until the thumbnail exists), a camera
-// badge where a clip shows its length, click-to-rename name, game and date, "Show in folder"
+// badge where a clip shows its length, click-to-rename name (as on the clip card), game and date, "Show in folder"
 // and delete with confirmation. Right-click, the Menu key, Shift+F10 or the "More" button open
 // a menu: Open, Rename, Favourite, Copy image, Show in folder, Delete. Delete on the focused
 // card asks to delete it (while items are selected, the selection); Enter opens it. The star
@@ -18,6 +18,7 @@ import ContextMenu, { type MenuItem } from "./ContextMenu";
 import GameIcon from "./GameIcon";
 import { CameraIcon, CopyIcon, FolderIcon, MoreIcon, StarIcon, TextIcon, TrashIcon } from "./Icons";
 import { showToast } from "./ToastHost";
+import { useInlineRename } from "./useInlineRename";
 
 interface Props {
   shot: Screenshot;
@@ -51,7 +52,6 @@ export async function copyImage(shot: Pick<Screenshot, "id" | "name">) {
 }
 
 function ScreenshotCard({ shot, onOpen, onChanged, onDeleted, selected = false, selecting = false, onSelect, onDeleteSelection }: Props) {
-  const [editing, setEditing] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -72,29 +72,18 @@ function ScreenshotCard({ shot, onOpen, onChanged, onDeleted, selected = false, 
     }
   }
 
-  async function commitRename() {
-    const name = editing?.trim() ?? "";
-    if (!name || name === shot.name) {
-      setEditing(null);
-      return;
-    }
-    const updated = await run(() => renameScreenshot(shot.id, name));
-    if (updated) {
-      setEditing(null);
-      onChanged(updated);
-    }
-  }
-
-  function onNameKey(e: KeyboardEvent<HTMLInputElement>) {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      void commitRename();
-    } else if (e.key === "Escape") {
-      e.preventDefault();
-      setEditing(null);
+  const rename = useInlineRename({
+    current: shot.name,
+    save: async (name) => {
       setError(null);
-    }
-  }
+      onChanged(await renameScreenshot(shot.id, name));
+    },
+    onError: (e, shown) => {
+      if (shown) setError(errorMessage(e));
+      else showToast({ title: "Could not rename the screenshot", body: errorMessage(e), tone: "error" });
+    },
+    onCancel: () => setError(null),
+  });
 
   async function confirmDelete() {
     const done = await run(async () => {
@@ -137,7 +126,7 @@ function ScreenshotCard({ shot, onOpen, onChanged, onDeleted, selected = false, 
 
   const menuItems: MenuItem[] = [
     { label: "Open", onSelect: open, icon: <CameraIcon size={16} /> },
-    { label: "Rename", onSelect: () => setEditing(shot.name), icon: <TextIcon size={16} /> },
+    { label: "Rename", onSelect: rename.start, icon: <TextIcon size={16} /> },
     {
       label: shot.favourite ? "Remove from favourites" : "Add to favourites",
       onSelect: () => void toggleFavourite(),
@@ -241,25 +230,13 @@ function ScreenshotCard({ shot, onOpen, onChanged, onDeleted, selected = false, 
         </button>
       </div>
       <div className="ow-card-body">
-        {editing === null ? (
-          <button type="button" className="ow-clip-name" title="Click to rename" onClick={() => setEditing(shot.name)}>
+        {!rename.editing ? (
+          <button type="button" className="ow-clip-name" title="Click to rename" onClick={rename.start}>
             {shot.name}
           </button>
         ) : (
-          <input
-            className="ow-input ow-clip-name-input"
-            aria-label="Screenshot name"
-            value={editing}
-            autoFocus
-            readOnly={saving}
-            onChange={(e) => setEditing(e.target.value)}
-            onKeyDown={onNameKey}
-            onBlur={() => {
-              if (saving) return;
-              setEditing(null);
-              setError(null);
-            }}
-          />
+          // Enter or clicking away renames; Escape keeps the old name.
+          <input className="ow-input ow-clip-name-input" aria-label="Screenshot name" {...rename.inputProps} />
         )}
         <div className="ow-card-meta">
           <span className="ow-card-meta-text">

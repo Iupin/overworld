@@ -257,14 +257,16 @@ describe("Library", () => {
     expect(screen.getByRole("button", { name: "Chase" })).toBeInTheDocument();
   });
 
-  it("shows a rename error and keeps editing", async () => {
+  it("shows a rename error after closing the field, with the old name kept", async () => {
     vi.mocked(renameClip).mockRejectedValue({ kind: "io", message: "file is in use" });
     const user = userEvent.setup();
     await renderLibrary();
     await user.click(screen.getByRole("button", { name: "Chase" }));
     await user.type(screen.getByLabelText("Clip name"), "!{Enter}");
     expect(await screen.findByRole("alert")).toHaveTextContent("file is in use");
-    expect(screen.getByLabelText("Clip name")).toHaveValue("Chase!");
+    // Never trapped in the field: it closes and the old name stays.
+    expect(screen.queryByLabelText("Clip name")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Chase" })).toBeInTheDocument();
   });
 
   it("adds a tag on Enter via setClipTags", async () => {
@@ -368,17 +370,23 @@ describe("Library", () => {
     await vi.waitFor(() => expect(listTags).toHaveBeenCalledTimes(2));
   });
 
-  it("clears the rename error when the edit is cancelled by clicking away", async () => {
+  it("keeps the rename error shown after clicking away, until the next rename", async () => {
     vi.mocked(renameClip).mockRejectedValue({ kind: "io", message: "file is in use" });
     const user = userEvent.setup();
     await renderLibrary();
     const card = screen.getByRole("article", { name: "Chase" });
     await user.click(within(card).getByRole("button", { name: "Chase" }));
-    await user.type(within(card).getByLabelText("Clip name"), "!{Enter}");
-    await within(card).findByRole("alert");
+    await user.type(within(card).getByLabelText("Clip name"), "!");
     await user.click(screen.getByRole("heading", { name: "Library" }));
+    expect(await within(card).findByRole("alert")).toHaveTextContent("file is in use");
     expect(within(card).queryByLabelText("Clip name")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("heading", { name: "Library" }));
+    expect(within(card).getByRole("alert")).toBeInTheDocument();
+    // Escape on the next rename clears it.
+    await user.click(within(card).getByRole("button", { name: "Chase" }));
+    await user.keyboard("{Escape}");
     expect(within(card).queryByRole("alert")).not.toBeInTheDocument();
+    expect(renameClip).toHaveBeenCalledTimes(1);
   });
 
   it("shows the clip in its folder", async () => {
