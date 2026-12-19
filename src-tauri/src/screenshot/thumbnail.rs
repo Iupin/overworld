@@ -43,6 +43,41 @@ pub fn make(png: &Path, thumbs_dir: &Path, id: i64) -> Option<PathBuf> {
     Some(jpg)
 }
 
+/// [`make`] in Windows' background mode (low CPU and I/O priority), so decoding a 4K PNG right
+/// after an in-game screenshot does not compete with the game and the recorder. Only the
+/// picture is made in it: the mode ends before the caller touches the library, whose lock a
+/// low-priority thread must never hold (the next screenshot's row, before its feedback, waits
+/// for that lock).
+pub fn make_in_background(png: &Path, thumbs_dir: &Path, id: i64) -> Option<PathBuf> {
+    in_background_mode(set_thread_background, || make(png, thumbs_dir, id))
+}
+
+/// Runs `work` with `set_mode(true)` before and `set_mode(false)` after, also when `work`
+/// panics.
+pub fn in_background_mode<T>(set_mode: impl Fn(bool), work: impl FnOnce() -> T) -> T {
+    struct Leave<F: Fn(bool)>(F);
+    impl<F: Fn(bool)> Drop for Leave<F> {
+        fn drop(&mut self) {
+            (self.0)(false);
+        }
+    }
+    set_mode(true);
+    let _leave = Leave(set_mode);
+    work()
+}
+
+/// Turns Windows' background mode on or off for the calling thread (as the Medal import does).
+fn set_thread_background(on: bool) {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
+    };
+    let mode = if on { THREAD_MODE_BACKGROUND_BEGIN } else { THREAD_MODE_BACKGROUND_END };
+    // SAFETY: the pseudo-handle of the calling thread is always valid.
+    if let Err(e) = unsafe { SetThreadPriority(GetCurrentThread(), mode) } {
+        crate::applog::warn(&format!("cannot change the screenshot thumbnails' priority: {e}"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -71,6 +106,50 @@ mod tests {
         std::fs::write(&shot, png(200, 100)).unwrap();
         let made = image::open(make(&shot, dir.path(), 1).unwrap()).unwrap();
         assert_eq!((made.width(), made.height()), (200, 100));
+    }
+
+    #[test]
+    fn background_mode_ends_with_the_work_also_when_it_panics() {
+        let log = std::cell::RefCell::new(Vec::new());
+        let set = |on: bool| log.borrow_mut().push(if on { "on" } else { "off" });
+        let made = in_background_mode(set, || {
+            log.borrow_mut().push("work");
+            5
+        });
+        assert_eq!(made, 5);
+        assert_eq!(*log.borrow(), ["on", "work", "off"]);
+        log.borrow_mut().clear();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            in_background_mode(set, || -> () { panic!("decode blew up (expected by this test)") })
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(*log.borrow(), ["on", "off"]);
+    }
+
+    #[test]
+    fn the_library_is_written_only_after_background_mode_has_ended() {
+        use crate::library::backfill::{fill_screenshot_thumbnails, Tries};
+        use std::cell::Cell;
+        let dir = tempfile::tempdir().unwrap();
+        let lib = crate::library::Library::open_in_memory().unwrap();
+        let folder = dir.path().join("Ember Run").join("Screenshots");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.png"), png(8, 8)).unwrap();
+        lib.rescan(dir.path(), |_| None).unwrap();
+        let background = Cell::new(false);
+        let seen_in_background = Cell::new(None);
+        let thumbs = dir.path().join("thumbs");
+        let filled = fill_screenshot_thumbnails(
+            &lib,
+            &mut Tries::new(),
+            |shot| in_background_mode(|on| background.set(on), || make(&shot.path, &thumbs, shot.id)),
+            // Told after the thumbnail was stored.
+            |_| seen_in_background.set(Some(background.get())),
+        )
+        .unwrap();
+        assert_eq!(filled.changed, 1);
+        assert_eq!(seen_in_background.get(), Some(false), "the store ran at normal priority");
+        assert!(lib.list_screenshots().unwrap()[0].thumbnail_path.is_some());
     }
 
     #[test]

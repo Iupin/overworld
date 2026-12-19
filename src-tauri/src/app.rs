@@ -698,25 +698,12 @@ pub fn screenshot_thumbnails_in_background(app: &AppHandle) {
     let spawned = std::thread::Builder::new()
         .name("overworld-screenshot-thumbs".into())
         .spawn(move || {
-            // Decoding a 4K PNG right after an in-game screenshot must not compete with the
-            // game and the recorder: Windows' background mode (low CPU and I/O priority) for
-            // this thread, which does nothing else.
-            set_thread_background();
             while SHOT_THUMBS.next_round() {
                 fill_screenshot_thumbnails(&handle);
             }
         });
     if spawned.is_err() {
         SHOT_THUMBS.give_up();
-    }
-}
-
-/// Turns Windows' background mode (low CPU and I/O priority) on for the calling thread.
-fn set_thread_background() {
-    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
-    // SAFETY: the pseudo-handle of the calling thread is always valid.
-    if let Err(e) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) } {
-        applog::warn(&format!("cannot lower the screenshot thumbnails' priority: {e}"));
     }
 }
 
@@ -728,7 +715,9 @@ fn fill_screenshot_thumbnails(app: &AppHandle) {
     let filled = crate::library::backfill::fill_screenshot_thumbnails(
         &state.library,
         &mut tries,
-        |shot| crate::screenshot::thumbnail::make(&shot.path, &thumbs_dir, shot.id),
+        // Only the picture is made in background mode; the library is written at normal
+        // priority (see `make_in_background`).
+        |shot| crate::screenshot::thumbnail::make_in_background(&shot.path, &thumbs_dir, shot.id),
         |_| {
             let _ = app.emit(events::LIBRARY_CHANGED, ());
         },
