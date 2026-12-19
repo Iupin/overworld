@@ -52,6 +52,8 @@ const NAV: { view: View; label: string; icon: ReactNode }[] = [
 
 /** How long a starting game's theme may take before the default theme stands in. */
 const THEME_STAND_IN_MS = 400;
+/** How long the "Screenshot saved" toast's Open may take before it is let go. */
+export const OPEN_SCREENSHOT_MS = 5000;
 
 
 export default function App() {
@@ -154,16 +156,35 @@ export default function App() {
     );
   }, []);
   // The "Screenshot saved" toast's Open: the Library, with that screenshot in its viewer.
+  // The request lives only for its moment: it is dropped when the Library is left or after
+  // OPEN_SCREENSHOT_MS, so it can never open a screenshot later, unasked.
   const [openShotRequest, setOpenShotRequest] = useState<{ path: string; seq: number } | null>(null);
-  const openSavedScreenshot = useCallback(
-    (path: string, toastId: number) => {
-      setView("library");
-      setOpenShotRequest((r) => ({ path, seq: (r?.seq ?? 0) + 1 }));
-      expireScreenshotToast(toastId);
+  const openShotSeq = useRef(0);
+  const openShotToast = useRef<number | null>(null);
+  const openSavedScreenshot = useCallback((path: string, toastId: number) => {
+    const seq = ++openShotSeq.current;
+    openShotToast.current = toastId;
+    setView("library");
+    setOpenShotRequest({ path, seq });
+    window.setTimeout(() => setOpenShotRequest((r) => (r?.seq === seq ? null : r)), OPEN_SCREENSHOT_MS);
+  }, []);
+  useEffect(() => {
+    if (view !== "library") setOpenShotRequest(null);
+  }, [view]);
+  // Opened: the toast goes. Not opened: the toast stays and says why.
+  const openShotDone = useCallback(
+    (outcome: "opened" | "missing" | "busy") => {
+      setOpenShotRequest(null);
+      const toastId = openShotToast.current;
+      openShotToast.current = null;
+      if (toastId === null) return;
+      if (outcome === "opened") return expireScreenshotToast(toastId);
+      const note =
+        outcome === "busy" ? "Close the clip or screenshot that is open, then try again." : "It is not in the library yet.";
+      setScreenshotToast((t) => (t?.id === toastId && t.kind === "saved" ? { ...t, note } : t));
     },
     [expireScreenshotToast],
   );
-  const openShotDone = useCallback(() => setOpenShotRequest(null), []);
   const expireRestartedToast = useCallback(
     (id: number) => setRestartedToast((t) => (t === id ? null : t)),
     [],

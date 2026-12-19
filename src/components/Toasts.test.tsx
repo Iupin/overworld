@@ -48,6 +48,13 @@ describe("Toasts: screenshots", () => {
     expect(onOpenScreenshot).toHaveBeenCalledWith(path, 6);
   });
 
+  it("a saved screenshot can carry a note in place of its game (an Open that could not happen)", () => {
+    renderShot({ id: 7, kind: "saved", path: "D:\\x.png", gameName: "Lantern Deep", note: "Close the clip or screenshot that is open, then try again." });
+    const toast = screen.getByText("Screenshot saved").closest(".ow-toast") as HTMLElement;
+    expect(toast).toHaveTextContent("Close the clip or screenshot that is open, then try again.");
+    expect(toast).not.toHaveTextContent("Lantern Deep");
+  });
+
   it("nothing being recorded is a quiet note that goes away by itself", () => {
     vi.useFakeTimers();
     const { onScreenshotExpired } = renderShot({ id: 4, kind: "nothing" });

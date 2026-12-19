@@ -455,6 +455,21 @@ describe("Library", () => {
     expect(within(opened).queryByText(/kept as a draft/)).not.toBeInTheDocument();
   });
 
+  it("a replace kept as a new clip still opens when a hotkey save lands before the reload", async () => {
+    const user = userEvent.setup();
+    await renderLibrary();
+    await user.click(screen.getByRole("button", { name: "More actions for Chase" }));
+    await user.click(screen.getByRole("menuitem", { name: "Edit" }));
+    let release: (list: Clip[]) => void = () => {};
+    vi.mocked(listClips).mockImplementation(() => new Promise((r) => (release = r)));
+    await user.click(screen.getByRole("button", { name: "Kept as new" }));
+    // A new list without the kept clip, made by the save's upsert, not by a load.
+    const fresh = clip({ id: 9, name: "Fresh", createdAt: 1_765_600_000 });
+    act(() => clipSaved(fresh));
+    await act(async () => release([fresh, bossRun, chase, halo, { ...chase, id: 900, name: "Chase (edited)" }]));
+    expect(await screen.findByRole("dialog", { name: "Chase (edited)" })).toBeInTheDocument();
+  });
+
   it("after an export as a new clip: toast, the new clip is listed and opens in the Player", async () => {
     const user = userEvent.setup();
     await renderLibrary();

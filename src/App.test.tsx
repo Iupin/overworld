@@ -107,7 +107,7 @@ import {
   saveClipNow,
 } from "./api";
 import { applyTheme } from "./theme";
-import App from "./App";
+import App, { OPEN_SCREENSHOT_MS } from "./App";
 import { RESTARTED_TOAST_MS, SAVED_TOAST_MS } from "./components/Toasts";
 
 beforeEach(() => {
@@ -808,6 +808,56 @@ describe("App", () => {
       expect(screen.getByRole("button", { name: "Library" })).toHaveAttribute("aria-current", "page");
       expect(await screen.findByRole("dialog", { name: "Lantern Deep 2026-12-14 20-01-02" })).toBeInTheDocument();
       expect(screen.queryByText("Screenshot saved")).not.toBeInTheDocument();
+    });
+
+    describe("an Open that cannot be answered at once", () => {
+      const path = "D:\\Clips\\Lantern Deep\\Screenshots\\Lantern Deep 2026-12-14 20-01-02.png";
+      const lantern = { id: 7, path, gameId: "test:lantern", gameName: "Lantern Deep", name: "Lantern Deep 2026-12-14 20-01-02", createdAt: 1797000000, sizeBytes: 10, width: 64, height: 36, thumbnailPath: null, favourite: false };
+
+      async function openWithReloadPending() {
+        let saved: ((s: { path: string; gameName: string }) => void) | null = null;
+        vi.mocked(onScreenshotSaved).mockImplementation(async (h) => ((saved = h), () => {}));
+        let releaseReload: (list: (typeof lantern)[]) => void = () => {};
+        vi.mocked(listScreenshots)
+          .mockResolvedValueOnce([])
+          .mockImplementationOnce(() => new Promise((r) => (releaseReload = r)))
+          .mockResolvedValue([lantern]);
+        const user = vi.isFakeTimers() ? userEvent.setup({ advanceTimers: (ms) => vi.advanceTimersByTime(ms) }) : userEvent.setup();
+        render(<App />);
+        await screen.findByRole("heading", { name: "Library" });
+        await vi.waitFor(() => expect(saved).toBeTruthy());
+        await vi.waitFor(() => expect(listScreenshots).toHaveBeenCalledTimes(1));
+        act(() => saved?.({ path, gameName: "Lantern Deep" }));
+        const savedToast = screen.getByText("Screenshot saved").closest(".ow-toast") as HTMLElement;
+        await user.click(within(savedToast).getByRole("button", { name: "Open" }));
+        await vi.waitFor(() => expect(listScreenshots).toHaveBeenCalledTimes(2));
+        return { user, release: (list: (typeof lantern)[]) => releaseReload(list) };
+      }
+
+      it("is dropped on leaving the Library: coming back later does not open the screenshot", async () => {
+        const { user, release } = await openWithReloadPending();
+        await user.click(screen.getByRole("button", { name: "Settings" }));
+        await act(async () => release([lantern]));
+        await user.click(screen.getByRole("button", { name: "Library" }));
+        await vi.waitFor(() => expect(listScreenshots).toHaveBeenCalledTimes(3));
+        await act(async () => {});
+        expect(screen.queryByRole("dialog")).toBeNull();
+      });
+
+      it("is dropped after a short time: a late answer does not open the screenshot", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          const { release } = await openWithReloadPending();
+          act(() => {
+            vi.advanceTimersByTime(OPEN_SCREENSHOT_MS);
+          });
+          await act(async () => release([lantern]));
+          await act(async () => {});
+          expect(screen.queryByRole("dialog")).toBeNull();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
     });
 
     it("shows a failed save as a toast that stays", async () => {

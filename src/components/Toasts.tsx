@@ -16,7 +16,7 @@ export interface SavedToast {
 
 /** The screenshot hotkey's latest outcome. */
 export type ScreenshotToast =
-  | { id: number; kind: "saved"; path: string; gameName: string }
+  | { id: number; kind: "saved"; path: string; gameName: string; note?: string }
   | { id: number; kind: "failed"; message: string }
   | { id: number; kind: "nothing" };
 
@@ -124,7 +124,7 @@ export default function Toasts({
           </span>
           <span className="ow-toast-text">
             <span className="ow-toast-title">Screenshot saved</span>
-            <span className="ow-toast-body">{screenshot.gameName}</span>
+            <span className="ow-toast-body">{screenshot.note ?? screenshot.gameName}</span>
           </span>
           {onOpenScreenshot && (
             <button

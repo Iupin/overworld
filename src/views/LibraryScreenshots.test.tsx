@@ -448,6 +448,7 @@ describe("opening a just-saved screenshot (the toast's Open)", () => {
     render(<Library gameId={null} openScreenshot={{ path: sunset.path.toUpperCase(), seq: 1 }} onOpenScreenshotDone={done} />);
     await vi.waitFor(() => expect(screen.getByRole("dialog")).toHaveAttribute("aria-label", "Sunset"));
     expect(done).toHaveBeenCalledTimes(1);
+    expect(done).toHaveBeenCalledWith("opened");
   });
 
   it("loads the screenshots again when the saved one is not in the list yet", async () => {
@@ -457,17 +458,57 @@ describe("opening a just-saved screenshot (the toast's Open)", () => {
     render(<Library gameId={null} openScreenshot={{ path: fresh.path, seq: 1 }} onOpenScreenshotDone={done} />);
     await vi.waitFor(() => expect(screen.getByRole("dialog")).toHaveAttribute("aria-label", "Fresh"));
     expect(done).toHaveBeenCalledTimes(1);
+    expect(done).toHaveBeenCalledWith("opened");
   });
 
   it("gives up quietly when it is still missing after that load", async () => {
     const done = vi.fn();
     render(<Library gameId={null} openScreenshot={{ path: "D:\\Clips\\Gone.png", seq: 1 }} onOpenScreenshotDone={done} />);
     await vi.waitFor(() => expect(done).toHaveBeenCalledTimes(1));
+    expect(done).toHaveBeenCalledWith("missing");
     expect(listScreenshots).toHaveBeenCalledTimes(2);
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("does not replace an item that is already open", async () => {
+  it("takes the answer from a newer load that overtakes its reload", async () => {
+    const fresh = shot({ id: 9, name: "Fresh", createdAt: at(2026, 12, 15) });
+    let releaseReload: (list: Screenshot[]) => void = () => {};
+    vi.mocked(listScreenshots)
+      .mockResolvedValueOnce([sunset, harbor])
+      .mockImplementationOnce(() => new Promise((r) => (releaseReload = r)))
+      .mockResolvedValue([fresh, sunset, harbor]);
+    const done = vi.fn();
+    render(<Library gameId={null} openScreenshot={{ path: fresh.path, seq: 1 }} onOpenScreenshotDone={done} />);
+    await vi.waitFor(() => expect(listScreenshots).toHaveBeenCalledTimes(2));
+    await act(async () => libraryChanged());
+    await vi.waitFor(() => expect(screen.getByRole("dialog")).toHaveAttribute("aria-label", "Fresh"));
+    expect(done).toHaveBeenCalledTimes(1);
+    expect(done).toHaveBeenCalledWith("opened");
+    await act(async () => releaseReload([fresh, sunset, harbor]));
+    expect(done).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives up on the first newer list that still lacks it, and never opens it later", async () => {
+    const fresh = shot({ id: 9, name: "Fresh", createdAt: at(2026, 12, 15) });
+    let releaseReload: (list: Screenshot[]) => void = () => {};
+    vi.mocked(listScreenshots)
+      .mockResolvedValueOnce([sunset, harbor])
+      .mockImplementationOnce(() => new Promise((r) => (releaseReload = r)))
+      .mockResolvedValueOnce([sunset, harbor])
+      .mockResolvedValue([fresh, sunset, harbor]);
+    const done = vi.fn();
+    render(<Library gameId={null} openScreenshot={{ path: fresh.path, seq: 1 }} onOpenScreenshotDone={done} />);
+    await vi.waitFor(() => expect(listScreenshots).toHaveBeenCalledTimes(2));
+    await act(async () => libraryChanged());
+    await vi.waitFor(() => expect(done).toHaveBeenCalledWith("missing"));
+    await act(async () => releaseReload([fresh, sunset, harbor]));
+    await act(async () => libraryChanged());
+    await vi.waitFor(() => expect(cardNames()).toContain("Fresh"));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(done).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not replace an item that is already open, and says why", async () => {
     const user = userEvent.setup();
     const done = vi.fn();
     const view = render(<Library gameId={null} />);
@@ -475,6 +516,7 @@ describe("opening a just-saved screenshot (the toast's Open)", () => {
     await user.click(screen.getByRole("button", { name: "Play Alpha" }));
     view.rerender(<Library gameId={null} openScreenshot={{ path: sunset.path, seq: 1 }} onOpenScreenshotDone={done} />);
     await vi.waitFor(() => expect(done).toHaveBeenCalledTimes(1));
+    expect(done).toHaveBeenCalledWith("busy");
     expect(screen.getByRole("dialog")).toHaveAttribute("aria-label", "Alpha");
   });
 });

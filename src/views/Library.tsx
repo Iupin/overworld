@@ -63,10 +63,11 @@ interface Props {
    *  even if that event is missed.) */
   onLibraryMutated?: () => void;
   /** A screenshot to open in the viewer, by its file (the "Screenshot saved" toast's Open).
-   *  `seq` tells requests apart; `onOpenScreenshotDone` is called once it was opened, or given
-   *  up (not in the library after a fresh load, or another item is open already). */
+   *  `seq` tells requests apart; `onOpenScreenshotDone` is called once, with how it ended:
+   *  opened, missing (not in the first list loaded after asking again) or busy (another item
+   *  is open; it is not replaced). */
   openScreenshot?: { path: string; seq: number } | null;
-  onOpenScreenshotDone?: () => void;
+  onOpenScreenshotDone?: (outcome: "opened" | "missing" | "busy") => void;
 }
 
 const SORTS: { label: string; sort: SortKey; ascending: boolean }[] = [
@@ -102,6 +103,10 @@ export default function Library({ gameId, onLibraryMutated, openScreenshot = nul
   const [shots, setShots] = useState<Screenshot[] | null>(null);
   const [shotsError, setShotsError] = useState<string | null>(null);
   const [screenshotHotkey, setScreenshotHotkey] = useState<string | null>(null);
+  // How many loads of each list have landed: a list that came from a load (not from a local
+  // change such as a hotkey save's upsert) is what tells that an item left the library.
+  const [clipLoads, setClipLoads] = useState(0);
+  const [shotLoads, setShotLoads] = useState(0);
   // The switch: what kinds are shown. The middle (everything) after every start.
   const [show, setShow] = useState<MediaFilter>("all");
   const [allTags, setAllTags] = useState<string[]>([]);
@@ -149,6 +154,7 @@ export default function Library({ gameId, onLibraryMutated, openScreenshot = nul
           .map((s) => s.clip);
         savedDuringLoad.current = [];
         setClips([...missed, ...list]);
+        setClipLoads((n) => n + 1);
         setLoadError(null);
         after?.();
       })
@@ -156,14 +162,14 @@ export default function Library({ gameId, onLibraryMutated, openScreenshot = nul
   }, []);
 
   const shotsSeq = useRef(0);
-  const loadShots = useCallback((after?: (list: Screenshot[]) => void) => {
+  const loadShots = useCallback(() => {
     const seq = ++shotsSeq.current;
     listScreenshots()
       .then((list) => {
         if (seq !== shotsSeq.current) return;
         setShots(list);
+        setShotLoads((n) => n + 1);
         setShotsError(null);
-        after?.(list);
       })
       .catch((e) => seq === shotsSeq.current && setShotsError(errorMessage(e)));
   }, []);
@@ -383,24 +389,21 @@ export default function Library({ gameId, onLibraryMutated, openScreenshot = nul
   // The open item left the library (its file deleted outside the app, then a reload): the
   // Player or viewer has nothing to show, so the library is not left "open" either (Ctrl+A
   // and Escape would stay with an overlay that is not there). Only a list that came after the
-  // item was opened counts: an item may be opened just before the list has it (an edit kept
-  // as a new clip opens once the reload brings it).
-  const listsAtOpen = useRef<{ key: ItemKey | null; clips: Clip[] | null; shots: Screenshot[] | null }>({
-    key: null,
-    clips: null,
-    shots: null,
-  });
+  // item was opened, and came from a load, counts: an item may be opened just before the list
+  // has it (an edit kept as a new clip opens once the reload brings it), and a hotkey save's
+  // upsert meanwhile is not a load.
+  const loadsAtOpen = useRef<{ key: ItemKey | null; clips: number; shots: number }>({ key: null, clips: 0, shots: 0 });
   useEffect(() => {
-    const atOpen = listsAtOpen.current;
+    const atOpen = loadsAtOpen.current;
     if (atOpen.key !== openKey) {
-      listsAtOpen.current = { key: openKey, clips, shots };
+      loadsAtOpen.current = { key: openKey, clips: clipLoads, shots: shotLoads };
       return;
     }
     if (opened === null) return;
     const list: { id: number }[] | null = opened.kind === "clip" ? clips : shots;
-    const since = opened.kind === "clip" ? atOpen.clips : atOpen.shots;
-    if (list !== null && list !== since && !list.some((x) => x.id === opened.id)) closePlayer();
-  }, [openKey, clips, shots, closePlayer]);
+    const newer = opened.kind === "clip" ? clipLoads > atOpen.clips : shotLoads > atOpen.shots;
+    if (list !== null && newer && !list.some((x) => x.id === opened.id)) closePlayer();
+  }, [openKey, clips, shots, clipLoads, shotLoads, closePlayer]);
   const openClip = useCallback((id: number) => {
     setOpenKey(clipKey(id));
     setArrivedBy(undefined);
@@ -410,34 +413,34 @@ export default function Library({ gameId, onLibraryMutated, openScreenshot = nul
     setArrivedBy(undefined);
   }, []);
   // A just-saved screenshot asked for by its file: opened once it is in the list. When it is
-  // not, the list is loaded once more (it may predate the save); still missing, it is let go.
-  // An item already open is not replaced (the Editor may hold unsaved work).
+  // not, the list is loaded once more (it may predate the save), and the first list that lands
+  // after that, from whichever load, settles it: opened, or let go. An item already open is
+  // not replaced (the Editor may hold unsaved work). (The App drops a request when the Library
+  // is left or after a short time, so it never opens anything later unasked.)
   const onOpenDoneRef = useRef(onOpenScreenshotDone);
   onOpenDoneRef.current = onOpenScreenshotDone;
   const openRequestDone = useRef(-1);
-  const openRequestReloaded = useRef(-1);
+  const openRequestReload = useRef<{ seq: number; loadsBefore: number } | null>(null);
   useEffect(() => {
     if (openScreenshot === null || openRequestDone.current === openScreenshot.seq) return;
-    const done = () => {
+    const done = (outcome: "opened" | "missing" | "busy") => {
       openRequestDone.current = openScreenshot.seq;
-      onOpenDoneRef.current?.();
+      onOpenDoneRef.current?.(outcome);
     };
-    if (openKey !== null) return done();
-    if (shots === null || openRequestReloaded.current === openScreenshot.seq) return;
+    if (openKey !== null) return done("busy");
+    if (shots === null) return;
     const want = openScreenshot.path.toLowerCase();
-    const find = (list: Screenshot[]) => list.find((s) => s.path.toLowerCase() === want);
-    const found = find(shots);
+    const found = shots.find((s) => s.path.toLowerCase() === want);
     if (found) {
       openShot(found.id);
-      return done();
+      return done("opened");
     }
-    openRequestReloaded.current = openScreenshot.seq;
-    loadShots((list) => {
-      const fresh = find(list);
-      if (fresh && openKeyRef.current === null) openShot(fresh.id);
-      done();
-    });
-  }, [openScreenshot, shots, openKey, openShot, loadShots]);
+    const reload = openRequestReload.current;
+    if (reload === null || reload.seq !== openScreenshot.seq) {
+      openRequestReload.current = { seq: openScreenshot.seq, loadsBefore: shotLoads };
+      loadShots();
+    } else if (shotLoads > reload.loadsBefore) done("missing");
+  }, [openScreenshot, shots, shotLoads, openKey, openShot, loadShots]);
   // Another item in the Player or the viewer: both are keyed on the item, so this closes the
   // one and opens the other (a clip's file let go, the backend told which clip is open, trim
   // state reset).
