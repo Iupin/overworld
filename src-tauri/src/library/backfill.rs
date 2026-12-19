@@ -96,7 +96,7 @@ pub fn fill_screenshot_thumbnails(
             }
             continue;
         };
-        match library.set_screenshot_thumbnail(shot.id, &jpg) {
+        match library.set_screenshot_thumbnail(shot.id, &shot.path, &jpg) {
             Ok(true) => {
                 filled.changed += 1;
                 pending += 1;

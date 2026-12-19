@@ -50,7 +50,12 @@ impl Library {
         probe: impl Fn(&Path) -> FileProbe,
     ) -> Result<bool> {
         let clips = self.rescan_clips(clips_dir, probe)?;
-        let screenshots = self.rescan_screenshots(clips_dir)?;
+        // The clip part has committed: a failing screenshot part must not hide its changes
+        // (the next rescan tries the screenshots again).
+        let screenshots = self.rescan_screenshots(clips_dir).unwrap_or_else(|e| {
+            crate::applog::warn(&format!("the screenshots of {} could not be rescanned: {e}", clips_dir.display()));
+            false
+        });
         Ok(clips || screenshots)
     }
 

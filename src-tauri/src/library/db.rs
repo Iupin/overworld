@@ -102,10 +102,12 @@ ALTER TABLE games ADD COLUMN position INTEGER;
 
 /// Version 5: screenshots as library items, in a table of their own so nothing that works on
 /// clips (normalisation, thumbnails by FFmpeg, trims, the Editor, imports) ever sees one (see
-/// `screenshots`). `game_id` is the games table's text id, as for clips.
+/// `screenshots`). `game_id` is the games table's text id, as for clips. Ids are never reused
+/// (`AUTOINCREMENT`): an id the UI or a thumbnail in the making still holds never names
+/// another screenshot.
 const SCHEMA_V5: &str = "
 CREATE TABLE screenshots (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     path TEXT NOT NULL UNIQUE,
     game_id TEXT NOT NULL REFERENCES games(id),
     name TEXT NOT NULL,

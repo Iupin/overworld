@@ -270,9 +270,10 @@ fn finish(app: &AppHandle, press: Press, frame: Result<Frame>) {
 }
 
 /// Checks that `path` may be shown in Explorer: a screenshot (a `.png` in a `Screenshots`
-/// folder) under the clips folder `clips_dir`, that exists.
-pub fn check_reveal(path: &Path, clips_dir: Option<&Path>) -> Result<()> {
-    let inside = clips_dir.is_some_and(|dir| is_within(path, dir));
+/// folder) under the clips folder `clips_dir`, or one the library has (`in_library`; also one
+/// left in an earlier clips folder), that exists.
+pub fn check_reveal(path: &Path, clips_dir: Option<&Path>, in_library: bool) -> Result<()> {
+    let inside = in_library || clips_dir.is_some_and(|dir| is_within(path, dir));
     if !is_screenshot_path(path) || !inside {
         return Err(AppError::InvalidInput(format!("{} is not a screenshot", path.display())));
     }
@@ -285,10 +286,13 @@ pub fn check_reveal(path: &Path, clips_dir: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-/// Shows the screenshot at `path` selected in Explorer (the toast's "Show in folder").
+/// Shows the screenshot at `path` selected in Explorer (the toast's and the library's "Show
+/// in folder").
 pub fn reveal(app: &AppHandle, path: &Path) -> Result<()> {
-    let clips_dir = app::state(app)?.settings().clips_dir;
-    check_reveal(path, clips_dir.as_deref())?;
+    let state = app::state(app)?;
+    let clips_dir = state.settings().clips_dir;
+    let in_library = state.library.screenshot_at(path)?.is_some();
+    check_reveal(path, clips_dir.as_deref(), in_library)?;
     app::show_in_explorer(path)
 }
 
@@ -386,14 +390,17 @@ mod tests {
     fn only_screenshots_in_the_clips_folder_can_be_revealed() {
         let dir = tempfile::tempdir().unwrap();
         let path = save(frame(), Some(dir.path()), false, "Lantern Deep", at()).unwrap();
-        assert!(check_reveal(&path, Some(dir.path())).is_ok());
+        assert!(check_reveal(&path, Some(dir.path()), false).is_ok());
         let elsewhere = tempfile::tempdir().unwrap();
-        assert!(matches!(check_reveal(&path, Some(elsewhere.path())), Err(AppError::InvalidInput(_))));
-        assert!(matches!(check_reveal(&path, None), Err(AppError::InvalidInput(_))));
+        assert!(matches!(check_reveal(&path, Some(elsewhere.path()), false), Err(AppError::InvalidInput(_))));
+        assert!(matches!(check_reveal(&path, None, false), Err(AppError::InvalidInput(_))));
+        // A library screenshot left in an earlier clips folder can be shown wherever it is.
+        assert!(check_reveal(&path, Some(elsewhere.path()), true).is_ok());
+        assert!(check_reveal(&path, None, true).is_ok());
         let not_a_shot = dir.path().join("Lantern Deep").join("clip.mp4");
         std::fs::write(&not_a_shot, b"x").unwrap();
-        assert!(matches!(check_reveal(&not_a_shot, Some(dir.path())), Err(AppError::InvalidInput(_))));
+        assert!(matches!(check_reveal(&not_a_shot, Some(dir.path()), false), Err(AppError::InvalidInput(_))));
         std::fs::remove_file(&path).unwrap();
-        assert!(matches!(check_reveal(&path, Some(dir.path())), Err(AppError::Io(_))));
+        assert!(matches!(check_reveal(&path, Some(dir.path()), false), Err(AppError::Io(_))));
     }
 }

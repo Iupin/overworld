@@ -17,11 +17,23 @@ const CF_DIB: u32 = 8;
 /// the file is not a picture or the clipboard stays busy (another program holds it).
 pub fn copy_png(png: &Path, owner: Option<isize>) -> Result<()> {
     let bytes = std::fs::read(png)?;
-    let picture = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
-        .map_err(|e| AppError::InvalidInput(format!("the screenshot could not be read as a picture ({e})")))?
-        .to_rgb8();
-    let dib = dib(picture.width(), picture.height(), picture.as_raw())?;
-    set(owner, &[(CF_DIB, &dib), (png_format()?, &bytes)])
+    let dib = {
+        // Converted in place when the PNG is RGB already (ours are), and dropped once the
+        // bitmap is built, so a large screenshot is not held three times over.
+        let picture = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+            .map_err(|e| AppError::InvalidInput(format!("the screenshot could not be read as a picture ({e})")))?
+            .into_rgb8();
+        dib(picture.width(), picture.height(), picture.as_raw())?
+    };
+    // The "PNG" format is a bonus: the bitmap alone is a copied picture.
+    let extra = match png_format() {
+        Ok(format) => vec![(format, bytes.as_slice())],
+        Err(e) => {
+            crate::applog::warn(&format!("the clipboard's PNG format is not available: {e}"));
+            Vec::new()
+        }
+    };
+    set(owner, (CF_DIB, &dib), &extra)
 }
 
 /// A `CF_DIB`: a `BITMAPINFOHEADER` (24 bits, uncompressed), then the rows bottom-up, each
@@ -68,9 +80,10 @@ impl Drop for Opened {
     }
 }
 
-/// Replaces the clipboard's contents with `formats` (format, bytes). Waits a little for a
-/// program that holds the clipboard open.
-fn set(owner: Option<isize>, formats: &[(u32, &[u8])]) -> Result<()> {
+/// Replaces the clipboard's contents with `main` (format, bytes) and, as far as they can be
+/// placed, `extra` (one that fails only gives a log line: the copy has succeeded once `main`
+/// is on the clipboard). Waits a little for a program that holds the clipboard open.
+fn set(owner: Option<isize>, main: (u32, &[u8]), extra: &[(u32, &[u8])]) -> Result<()> {
     use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
     use windows::Win32::System::DataExchange::{EmptyClipboard, OpenClipboard, SetClipboardData};
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
@@ -90,7 +103,7 @@ fn set(owner: Option<isize>, formats: &[(u32, &[u8])]) -> Result<()> {
         )));
     };
     unsafe { EmptyClipboard() }.map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
-    for (format, bytes) in formats {
+    let place = |format: u32, bytes: &[u8]| -> Result<()> {
         let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }
             .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
         let target = unsafe { GlobalLock(memory) };
@@ -103,9 +116,16 @@ fn set(owner: Option<isize>, formats: &[(u32, &[u8])]) -> Result<()> {
             let _ = GlobalUnlock(memory);
         }
         // On success the clipboard owns the memory; otherwise it is ours to free.
-        if let Err(e) = unsafe { SetClipboardData(*format, Some(HANDLE(memory.0))) } {
+        if let Err(e) = unsafe { SetClipboardData(format, Some(HANDLE(memory.0))) } {
             let _ = unsafe { GlobalFree(Some(memory)) };
             return Err(AppError::Io(std::io::Error::other(e.to_string())));
+        }
+        Ok(())
+    };
+    place(main.0, main.1)?;
+    for (format, bytes) in extra {
+        if let Err(e) = place(*format, bytes) {
+            crate::applog::warn(&format!("the copied screenshot is on the clipboard as a bitmap only: {e}"));
         }
     }
     Ok(())

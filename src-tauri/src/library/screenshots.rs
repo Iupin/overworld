@@ -8,7 +8,7 @@
 //! [`Library::repoint_file`]). Each gets a small JPEG thumbnail made after its row exists (see
 //! `backfill::fill_screenshot_thumbnails`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -44,8 +44,9 @@ pub struct NewScreenshot {
 
 impl Library {
     /// Adds a screenshot (and its game, or renames it). If a row has its path already (a
-    /// rescan found the file first) that row is returned, given `s`'s game; its name and
-    /// favourite stay.
+    /// rescan found the file first, maybe while it was still being written) that row is
+    /// returned with `s`'s game, time, size and dimensions (the saved values are the true
+    /// ones); its name, favourite and thumbnail stay.
     pub fn add_screenshot(&self, s: NewScreenshot) -> Result<Screenshot> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -58,7 +59,8 @@ impl Library {
         tx.execute(
             "INSERT INTO screenshots (path, game_id, name, created_at, size_bytes, width, height) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
-             ON CONFLICT(path) DO UPDATE SET game_id = excluded.game_id",
+             ON CONFLICT(path) DO UPDATE SET game_id = excluded.game_id, created_at = excluded.created_at, \
+             size_bytes = excluded.size_bytes, width = excluded.width, height = excluded.height",
             params![path_text(&s.path), s.game_id, name, s.created_at, s.size_bytes, s.width, s.height],
         )?;
         let id: i64 = tx.query_row("SELECT id FROM screenshots WHERE path = ?1", [path_text(&s.path)], |r| r.get(0))?;
@@ -90,14 +92,20 @@ impl Library {
         Ok(shots)
     }
 
-    /// Gives screenshot `id` the thumbnail `jpg` if it has none; whether it took it (not: it
-    /// is gone, or has one already; the caller then deletes `jpg`).
-    pub fn set_screenshot_thumbnail(&self, id: i64, jpg: &Path) -> Result<bool> {
+    /// Gives screenshot `id` the thumbnail `jpg`, made from its file at `made_from`, if it has
+    /// none and its file is still there; whether it took it (not: it is gone, was renamed or
+    /// moved meanwhile, or has one already; the caller then deletes `jpg`).
+    pub fn set_screenshot_thumbnail(&self, id: i64, made_from: &Path, jpg: &Path) -> Result<bool> {
         let changed = self.conn().execute(
-            "UPDATE screenshots SET thumbnail_path = ?1 WHERE id = ?2 AND thumbnail_path IS NULL",
-            params![path_text(jpg), id],
+            "UPDATE screenshots SET thumbnail_path = ?1 WHERE id = ?2 AND path = ?3 AND thumbnail_path IS NULL",
+            params![path_text(jpg), id, path_text(made_from)],
         )?;
         Ok(changed > 0)
+    }
+
+    /// The id of the screenshot stored at `path` (compared case-insensitively), if any.
+    pub fn screenshot_at(&self, path: &Path) -> Result<Option<i64>> {
+        super::db::row_id_at(&self.conn(), "screenshots", path)
     }
 
     /// Renames the screenshot's file to the sanitized `new_name` (numbered if taken), then
@@ -199,24 +207,41 @@ impl Library {
     /// Fails, changing nothing, if `clips_dir` cannot be read.
     pub(super) fn rescan_screenshots(&self, clips_dir: &Path) -> Result<bool> {
         let on_disk = screenshot_files(clips_dir)?;
-        let known: Vec<(i64, PathBuf)> = {
+        let known: Vec<(i64, PathBuf, i64)> = {
             let conn = self.conn();
-            let mut stmt = conn.prepare("SELECT id, path FROM screenshots")?;
+            let mut stmt = conn.prepare("SELECT id, path, size_bytes FROM screenshots")?;
             let rows = stmt
-                .query_map([], |r| Ok((r.get(0)?, PathBuf::from(r.get::<_, String>(1)?))))?
+                .query_map([], |r| Ok((r.get(0)?, PathBuf::from(r.get::<_, String>(1)?), r.get(2)?)))?
                 .collect::<rusqlite::Result<_>>()?;
             rows
         };
         // File checks happen without the lock held.
-        let listed: HashSet<String> = on_disk.iter().map(|(p, _)| path_key(p)).collect();
-        let (gone, present): (Vec<_>, Vec<_>) = known.into_iter().partition(|(_, p)| is_gone(p, clips_dir, &listed));
-        let present: HashSet<String> = present.iter().map(|(_, p)| path_key(p)).collect();
+        let listed: HashMap<String, u64> = on_disk.iter().map(|f| (path_key(&f.path), f.len)).collect();
+        let listed_keys: HashSet<String> = listed.keys().cloned().collect();
+        let (gone, present): (Vec<_>, Vec<_>) =
+            known.into_iter().partition(|(_, p, _)| is_gone(p, clips_dir, &listed_keys));
+        // A row whose file's size is not the size it has (caught by a rescan while the hotkey
+        // was still writing it, and the save could not add its own values; or replaced by
+        // hand): its size and dimensions are read again and its thumbnail is made again. The size comes from the folder listing, so known files
+        // are not opened otherwise.
+        let resized: Vec<(i64, PathBuf, i64, u32, u32)> = present
+            .iter()
+            .filter_map(|(id, path, size)| {
+                let len = *listed.get(&path_key(path))?;
+                let len = i64::try_from(len).unwrap_or(i64::MAX);
+                (len != *size).then(|| {
+                    let (w, h) = png_size(path).unwrap_or((0, 0));
+                    (*id, path.clone(), len, w, h)
+                })
+            })
+            .collect();
+        let present: HashSet<String> = present.iter().map(|(_, p, _)| path_key(p)).collect();
         let new_files: Vec<FoundShot> = on_disk
             .into_iter()
-            .filter(|(p, _)| !present.contains(&path_key(p)))
-            .filter_map(|(path, folder)| FoundShot::describe(path, folder))
+            .filter(|f| !present.contains(&path_key(&f.path)))
+            .filter_map(|f| FoundShot::describe(f.path, f.folder))
             .collect();
-        if gone.is_empty() && new_files.is_empty() {
+        if gone.is_empty() && new_files.is_empty() && resized.is_empty() {
             return Ok(false);
         }
         let mut thumbnails = Vec::new();
@@ -224,7 +249,24 @@ impl Library {
         {
             let mut conn = self.conn();
             let tx = conn.transaction()?;
-            for (id, path) in &gone {
+            for (id, path, len, width, height) in &resized {
+                // Its picture changed too: the thumbnail is made again.
+                let old: Option<Option<String>> = tx
+                    .query_row(
+                        "SELECT thumbnail_path FROM screenshots WHERE id = ?1 AND path = ?2",
+                        params![id, path_text(path)],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(old) = old else { continue };
+                tx.execute(
+                    "UPDATE screenshots SET size_bytes = ?1, width = ?2, height = ?3, thumbnail_path = NULL WHERE id = ?4",
+                    params![len, width, height, id],
+                )?;
+                thumbnails.extend(old);
+                changed = true;
+            }
+            for (id, path, _) in &gone {
                 // The row may have been renamed or repointed since the listing.
                 let dropped: Option<Option<String>> = tx
                     .query_row(
@@ -369,10 +411,19 @@ impl FoundShot {
     }
 }
 
-/// `(path, game folder name)` of each `.png` (any case) directly inside a `Screenshots`
-/// folder of a first-level folder of `clips_dir`. Game folders without one, and unreadable
-/// ones, add nothing; an unreadable `clips_dir` is an error.
-fn screenshot_files(clips_dir: &Path) -> Result<Vec<(PathBuf, String)>> {
+/// A PNG in a `Screenshots` folder, as the folder listing gives it.
+struct ListedShot {
+    path: PathBuf,
+    /// The game folder's name.
+    folder: String,
+    /// Its size in bytes, from the listing.
+    len: u64,
+}
+
+/// Each `.png` (any case) directly inside a `Screenshots` folder of a first-level folder of
+/// `clips_dir`. Game folders without one, and unreadable ones, add nothing; an unreadable
+/// `clips_dir` is an error.
+fn screenshot_files(clips_dir: &Path) -> Result<Vec<ListedShot>> {
     let mut found = Vec::new();
     for entry in fs::read_dir(clips_dir)? {
         let game_dir = entry?.path();
@@ -385,8 +436,10 @@ fn screenshot_files(clips_dir: &Path) -> Result<Vec<(PathBuf, String)>> {
         for entry in files.flatten() {
             let path = entry.path();
             let is_png = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"));
-            if is_png && entry.file_type().is_ok_and(|t| t.is_file()) {
-                found.push((path, folder.clone()));
+            // On Windows the listing carries the metadata: no file is opened for it.
+            let Ok(meta) = entry.metadata() else { continue };
+            if is_png && meta.is_file() {
+                found.push(ListedShot { path, folder: folder.clone(), len: meta.len() });
             }
         }
     }

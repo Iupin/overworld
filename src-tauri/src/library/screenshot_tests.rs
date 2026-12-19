@@ -201,7 +201,7 @@ fn rename_works_like_a_clips_rename() {
     let thumb = dir.path().join("t.jpg");
     fs::write(&thumb, b"jpg").unwrap();
     let a = lib.add_screenshot(new_shot(dir.path(), "a", 1)).unwrap();
-    assert!(lib.set_screenshot_thumbnail(a.id, &thumb).unwrap());
+    assert!(lib.set_screenshot_thumbnail(a.id, &a.path, &thumb).unwrap());
     lib.add_screenshot(new_shot(dir.path(), "Best run", 2)).unwrap();
 
     let renamed = lib.rename_screenshot(a.id, "Best: run?").unwrap();
@@ -242,7 +242,7 @@ fn delete_removes_file_row_and_thumbnail() {
     let thumb = dir.path().join("t.jpg");
     fs::write(&thumb, b"jpg").unwrap();
     let a = lib.add_screenshot(new_shot(dir.path(), "a", 1)).unwrap();
-    lib.set_screenshot_thumbnail(a.id, &thumb).unwrap();
+    lib.set_screenshot_thumbnail(a.id, &a.path, &thumb).unwrap();
     lib.delete_screenshot_with(a.id, remove).unwrap();
     assert!(!a.path.exists() && !thumb.exists());
     assert!(lib.list_screenshots().unwrap().is_empty());
@@ -259,7 +259,7 @@ fn delete_of_a_file_already_gone_removes_the_row_and_a_refused_one_keeps_everyth
     let thumb = dir.path().join("t.jpg");
     fs::write(&thumb, b"jpg").unwrap();
     let locked = lib.add_screenshot(new_shot(dir.path(), "locked", 2)).unwrap();
-    lib.set_screenshot_thumbnail(locked.id, &thumb).unwrap();
+    lib.set_screenshot_thumbnail(locked.id, &locked.path, &thumb).unwrap();
     let refused = lib.delete_screenshot_with(locked.id, |_| Err(AppError::Io(std::io::Error::other("in use"))));
     assert!(refused.is_err());
     assert!(locked.path.exists() && thumb.exists());
@@ -382,7 +382,7 @@ fn a_rescan_drops_the_rows_and_thumbnails_of_screenshots_gone_from_disk() {
     let thumb = dir.path().join("t.jpg");
     fs::write(&thumb, b"jpg").unwrap();
     let gone = lib.add_screenshot(new_shot(dir.path(), "gone", 1)).unwrap();
-    lib.set_screenshot_thumbnail(gone.id, &thumb).unwrap();
+    lib.set_screenshot_thumbnail(gone.id, &gone.path, &thumb).unwrap();
     lib.add_screenshot(new_shot(dir.path(), "kept", 2)).unwrap();
     fs::remove_file(&gone.path).unwrap();
     assert!(lib.rescan(dir.path(), |_| None).unwrap());
@@ -538,7 +538,141 @@ fn a_thumbnail_for_a_screenshot_deleted_meanwhile_is_not_kept() {
     // And one that has a thumbnail keeps it.
     let b = lib.add_screenshot(new_shot(dir.path(), "b", 2)).unwrap();
     let first = dir.path().join("first.jpg");
-    assert!(lib.set_screenshot_thumbnail(b.id, &first).unwrap());
-    assert!(!lib.set_screenshot_thumbnail(b.id, &dir.path().join("second.jpg")).unwrap());
+    assert!(lib.set_screenshot_thumbnail(b.id, &b.path, &first).unwrap());
+    assert!(!lib.set_screenshot_thumbnail(b.id, &b.path, &dir.path().join("second.jpg")).unwrap());
     assert_eq!(lib.get_screenshot(b.id).unwrap().thumbnail_path, Some(first));
+}
+
+#[test]
+fn a_thumbnail_made_from_a_file_renamed_meanwhile_is_not_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open_in_memory().unwrap();
+    let a = lib.add_screenshot(new_shot(dir.path(), "a", 1)).unwrap();
+    let renamed = lib.rename_screenshot(a.id, "b").unwrap();
+    assert!(!lib.set_screenshot_thumbnail(a.id, &a.path, &dir.path().join("t.jpg")).unwrap(), "made from the old path");
+    assert!(lib.set_screenshot_thumbnail(a.id, &renamed.path, &dir.path().join("t.jpg")).unwrap());
+}
+
+#[test]
+fn a_new_screenshot_never_takes_the_id_or_picture_of_one_deleted_while_its_thumbnail_was_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open_in_memory().unwrap();
+    lib.add_screenshot(new_shot(dir.path(), "older", 1)).unwrap();
+    let newest = lib.add_screenshot(new_shot(dir.path(), "newest", 2)).unwrap();
+    let jpg = dir.path().join("newest.jpg");
+    let mut tries = Tries::new();
+    let mut replacement = None;
+    fill_screenshot_thumbnails(&lib, &mut tries, |s| {
+        if s.id == newest.id {
+            fs::write(&jpg, b"jpg").unwrap();
+            // The highest id is deleted, and another screenshot saved, while the picture is made.
+            lib.delete_screenshot_with(s.id, remove).unwrap();
+            replacement = Some(lib.add_screenshot(new_shot(dir.path(), "replacement", 3)).unwrap());
+            Some(jpg.clone())
+        } else {
+            None
+        }
+    }, |_| {})
+    .unwrap();
+    let replacement = replacement.unwrap();
+    assert!(replacement.id > newest.id, "ids are never reused");
+    assert_eq!(lib.get_screenshot(replacement.id).unwrap().thumbnail_path, None, "not the deleted one's picture");
+    assert!(!jpg.exists());
+}
+
+#[test]
+fn a_rescan_that_drops_the_newest_and_adds_another_gives_it_a_new_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open_in_memory().unwrap();
+    lib.add_screenshot(new_shot(dir.path(), "older", 1)).unwrap();
+    let newest = lib.add_screenshot(new_shot(dir.path(), "newest", 2)).unwrap();
+    fs::remove_file(&newest.path).unwrap();
+    shot_file(dir.path(), GAME, "dropped in", 2, 2);
+    assert!(lib.rescan(dir.path(), |_| None).unwrap());
+    let list = lib.list_screenshots().unwrap();
+    let added = list.iter().find(|s| s.name == "dropped in").unwrap();
+    assert!(added.id > newest.id, "{} must not reuse {}", added.id, newest.id);
+    assert!(list.iter().all(|s| s.name != "newest"));
+}
+
+#[test]
+fn a_screenshot_a_rescan_caught_half_written_gets_its_real_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open_in_memory().unwrap();
+    let folder = dir.path().join(GAME).join("Screenshots");
+    fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("Ember Run 2026-12-14 09-05-03.png");
+    let full = png(32, 18);
+    // The hotkey's write is under way when the focus rescan lists the folder.
+    fs::write(&path, &full[..10]).unwrap();
+    assert!(lib.rescan(dir.path(), |_| None).unwrap());
+    let caught = lib.list_screenshots().unwrap().remove(0);
+    assert_eq!((caught.width, caught.height, caught.size_bytes), (0, 0, 10));
+    lib.set_screenshot_favourite(caught.id, true).unwrap();
+    // The write ends: the save's values win.
+    fs::write(&path, &full).unwrap();
+    let saved = lib
+        .add_screenshot(NewScreenshot {
+            path: path.clone(),
+            game_id: GAME_ID.into(),
+            game_name: GAME.into(),
+            created_at: 777,
+            size_bytes: full.len() as i64,
+            width: 32,
+            height: 18,
+        })
+        .unwrap();
+    assert_eq!(saved.id, caught.id);
+    assert_eq!((saved.width, saved.height, saved.size_bytes, saved.created_at), (32, 18, full.len() as i64, 777));
+    assert!(saved.favourite);
+}
+
+#[test]
+fn a_rescan_corrects_a_row_whose_file_changed_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open_in_memory().unwrap();
+    let folder = dir.path().join(GAME).join("Screenshots");
+    fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("a.png");
+    let full = png(32, 18);
+    fs::write(&path, &full[..10]).unwrap();
+    assert!(lib.rescan(dir.path(), |_| None).unwrap());
+    let id = lib.list_screenshots().unwrap()[0].id;
+    let stale = dir.path().join("stale.jpg");
+    fs::write(&stale, b"jpg").unwrap();
+    let partial = lib.get_screenshot(id).unwrap();
+    lib.set_screenshot_thumbnail(id, &partial.path, &stale).unwrap();
+    // The save never added its row (it failed), but the file is complete now.
+    fs::write(&path, &full).unwrap();
+    assert!(lib.rescan(dir.path(), |_| None).unwrap());
+    let fixed = lib.get_screenshot(id).unwrap();
+    assert_eq!((fixed.width, fixed.height, fixed.size_bytes), (32, 18, full.len() as i64));
+    assert_eq!(fixed.thumbnail_path, None, "made again from the whole picture");
+    assert!(!stale.exists());
+    assert!(!lib.rescan(dir.path(), |_| None).unwrap(), "nothing more to correct");
+}
+
+#[test]
+fn a_failed_screenshot_part_does_not_hide_what_the_clip_part_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open_in_memory().unwrap();
+    let clip = lib.add_clip(new_clip(dir.path(), GAME, GAME_ID, "gone")).unwrap();
+    fs::remove_file(&clip.path).unwrap();
+    // The screenshot part fails (its table cannot be written, standing in for the folder
+    // vanishing between the two listings).
+    shot_file(dir.path(), GAME, "new", 2, 2);
+    lib.conn()
+        .execute_batch("CREATE TRIGGER no_shots BEFORE INSERT ON screenshots BEGIN SELECT RAISE(ABORT, 'refused'); END;")
+        .unwrap();
+    assert!(lib.rescan(dir.path(), |_| None).unwrap(), "the clip part's change is reported");
+    assert!(lib.list_clips().unwrap().is_empty());
+}
+
+#[test]
+fn a_screenshot_row_is_found_by_its_path_in_any_case() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open_in_memory().unwrap();
+    let a = lib.add_screenshot(new_shot(&dir.path().join("old clips"), "a", 1)).unwrap();
+    assert_eq!(lib.screenshot_at(&PathBuf::from(a.path.to_string_lossy().to_uppercase())).unwrap(), Some(a.id));
+    assert_eq!(lib.screenshot_at(&dir.path().join("none.png")).unwrap(), None);
 }
