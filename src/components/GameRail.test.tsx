@@ -81,14 +81,14 @@ describe("GameRail", () => {
 
   it("counts screenshots with the clips, lists a game with only screenshots, and spells both out in the tooltip", async () => {
     vi.mocked(listGames).mockResolvedValue([
-      { gameId: "steam:1145360", gameName: "Hades", clips: 12, screenshots: 3 },
-      { gameId: "steam:1240440", gameName: "Halo", clips: 1, screenshots: 0 },
-      { gameId: "steam:99", gameName: "Starfall Outpost", clips: 0, screenshots: 1 },
+      { gameId: "test:ember", gameName: "Ember Run", clips: 12, screenshots: 3 },
+      { gameId: "test:harbor", gameName: "Night Harbor", clips: 1, screenshots: 0 },
+      { gameId: "test:outpost", gameName: "Starfall Outpost", clips: 0, screenshots: 1 },
     ]);
     render(<GameRail selected={null} onSelect={() => {}} reloadKey={0} />);
-    const hades = await screen.findByRole("button", { name: "Hades 15" });
-    expect(hades).toHaveAttribute("data-tip", "Hades — 12 clips · 3 screenshots");
-    expect(screen.getByRole("button", { name: "Halo 1" })).toHaveAttribute("data-tip", "Halo — 1 clip");
+    const ember = await screen.findByRole("button", { name: "Ember Run 15" });
+    expect(ember).toHaveAttribute("data-tip", "Ember Run — 12 clips · 3 screenshots");
+    expect(screen.getByRole("button", { name: "Night Harbor 1" })).toHaveAttribute("data-tip", "Night Harbor — 1 clip");
     expect(screen.getByRole("button", { name: "Starfall Outpost 1" })).toHaveAttribute("data-tip", "Starfall Outpost — 1 screenshot");
     expect(screen.getByRole("button", { name: "All clips 17" })).toHaveAttribute("data-tip", "All clips — 13 clips · 4 screenshots");
   });
