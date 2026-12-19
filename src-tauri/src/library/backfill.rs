@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 use super::db::Library;
 use super::rescan::FileProbe;
 use crate::error::Result;
-use crate::types::Clip;
+use crate::types::{Clip, Screenshot};
 
 /// A file modified more recently than this is probably still being written (copied in by
 /// hand, or an import's copy): it is left for a later round, not marked as tried.
@@ -61,6 +61,63 @@ pub fn fill_missing(
         if still_missing && tried + 1 < MAX_TRIES {
             filled.retry += 1;
         }
+    }
+    Ok(filled)
+}
+
+/// How many screenshot thumbnails are made between two `library-changed` events (a first
+/// start that imports hundreds of screenshots must not send one event per picture).
+pub const SHOT_BATCH: usize = 25;
+
+/// Makes the thumbnail of each screenshot lacking one whose file is there and that was tried
+/// fewer than [`MAX_TRIES`] times in this run (`tries`, by screenshot id; a separate map from
+/// the clips'). `make` gets the screenshot as the library has it now and gives the JPEG, or
+/// `None` when it could not be made; a picture the screenshot does not take (deleted
+/// meanwhile, or given one by another round) is deleted again. `batch` is told how many were
+/// added each time [`SHOT_BATCH`] more have been, and once more for the rest at the end. No
+/// lock is held while `make` runs, so a rename or delete never waits for it.
+pub fn fill_screenshot_thumbnails(
+    library: &Library,
+    tries: &mut Tries,
+    mut make: impl FnMut(&Screenshot) -> Option<PathBuf>,
+    mut batch: impl FnMut(usize),
+) -> Result<Filled> {
+    let mut filled = Filled::default();
+    let mut pending = 0;
+    for shot in library.screenshots_missing_thumbnail()? {
+        let tried = tries.get(&shot.id).copied().unwrap_or(0);
+        if tried >= MAX_TRIES || !shot.path.is_file() {
+            continue;
+        }
+        tries.insert(shot.id, tried + 1);
+        let Some(jpg) = make(&shot) else {
+            if tried + 1 < MAX_TRIES {
+                filled.retry += 1;
+            }
+            continue;
+        };
+        match library.set_screenshot_thumbnail(shot.id, &jpg) {
+            Ok(true) => {
+                filled.changed += 1;
+                pending += 1;
+                if pending == SHOT_BATCH {
+                    batch(std::mem::take(&mut pending));
+                }
+            }
+            Ok(false) => {
+                let _ = std::fs::remove_file(&jpg);
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&jpg);
+                if pending > 0 {
+                    batch(pending);
+                }
+                return Err(e);
+            }
+        }
+    }
+    if pending > 0 {
+        batch(pending);
     }
     Ok(filled)
 }

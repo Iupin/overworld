@@ -1,11 +1,12 @@
-//! Deleting several clips at once from the app (the library's selection, a game's "Delete all
-//! clips"): which clips are refused and why, the normalisation holds, and the scan/move gate.
+//! Deleting several clips or screenshots at once from the app (the library's selection, a
+//! game's "Delete all"): which are refused and why, the normalisation holds, and the
+//! scan/move gate.
 //! The clips' other users (the loudness queue, the Editor) come through [`ClipUsers`], and
 //! the delete itself is supplied, so the rules are tested without the app or the Recycle Bin.
 
 use crate::error::{AppError, Result};
 use crate::library::Library;
-use crate::types::{Clip, ClipDeleteOutcome, DeleteSkipReason};
+use crate::types::{Clip, ClipDeleteOutcome, DeleteSkipReason, GameDeleteResult, Screenshot, ScreenshotDeleteOutcome};
 
 /// Why a batch is refused while the app is starting: until the loudness queue exists nobody
 /// can tell which clip is open in the player or the Editor.
@@ -69,6 +70,19 @@ pub fn delete_batch<U: ClipUsers, G>(
     enter: impl FnOnce() -> Result<G>,
     delete: impl FnMut(i64) -> Result<()>,
 ) -> Result<Vec<ClipDeleteOutcome>> {
+    delete_batch_then(library, users, ids, rules, enter, delete, || ()).map(|(outcomes, ())| outcomes)
+}
+
+/// [`delete_batch`], then `then` with the gate still held.
+fn delete_batch_then<U: ClipUsers, G, T>(
+    library: &Library,
+    users: Option<&U>,
+    ids: &[i64],
+    rules: BatchRules,
+    enter: impl FnOnce() -> Result<G>,
+    delete: impl FnMut(i64) -> Result<()>,
+    then: impl FnOnce() -> T,
+) -> Result<(Vec<ClipDeleteOutcome>, T)> {
     let users = users.ok_or_else(|| AppError::InvalidInput(STARTING_MESSAGE.into()))?;
     // Read before the holds below, which would stop it.
     let normalising = users.running_clip();
@@ -80,7 +94,58 @@ pub fn delete_batch<U: ClipUsers, G>(
         .map(|&id| users.hold(id))
         .collect();
     let _gate = enter()?;
-    Ok(library.delete_clips_by(ids, |clip| refusal(users, normalising, rules, clip), delete))
+    let outcomes = library.delete_clips_by(ids, |clip| refusal(users, normalising, rules, clip), delete);
+    Ok((outcomes, then()))
+}
+
+/// Why screenshot `shot` is not deleted by a batch with `rules`, or `None` to delete it.
+pub fn screenshot_refusal(rules: BatchRules, shot: &Screenshot) -> Option<DeleteSkipReason> {
+    if rules.game_id.is_some_and(|game| game != shot.game_id) {
+        Some(DeleteSkipReason::NotFound)
+    } else if rules.keep_favourites && shot.favourite {
+        Some(DeleteSkipReason::Favourite)
+    } else {
+        None
+    }
+}
+
+/// Deletes the screenshots `ids` (each once, in order; see [`Library::delete_screenshots_by`])
+/// by `rules`, inside the scan/move gate (`enter`; its error refuses the whole batch).
+pub fn delete_screenshot_batch<G>(
+    library: &Library,
+    ids: &[i64],
+    rules: BatchRules,
+    enter: impl FnOnce() -> Result<G>,
+    delete: impl FnMut(i64) -> Result<()>,
+) -> Result<Vec<ScreenshotDeleteOutcome>> {
+    let _gate = enter()?;
+    Ok(library.delete_screenshots_by(ids, |shot| screenshot_refusal(rules, shot), delete))
+}
+
+/// A game's "Delete all": the clips `clip_ids` as [`delete_batch`] deletes them, then the
+/// screenshots `shot_ids`, both only while still of game `game_id` (others are `NotFound`) and
+/// never a favourite (decided here, on the item as it is when the batch reaches it), all in
+/// one pass through the gate. `shot_ids` `None` (asked by a UI that does not know
+/// screenshots): no screenshot is touched and the result is the clips' list as before.
+#[allow(clippy::too_many_arguments)]
+pub fn delete_game_items<U: ClipUsers, G>(
+    library: &Library,
+    users: Option<&U>,
+    game_id: &str,
+    clip_ids: &[i64],
+    shot_ids: Option<&[i64]>,
+    enter: impl FnOnce() -> Result<G>,
+    delete_clip: impl FnMut(i64) -> Result<()>,
+    delete_shot: impl FnMut(i64) -> Result<()>,
+) -> Result<GameDeleteResult> {
+    let rules = BatchRules { keep_favourites: true, game_id: Some(game_id) };
+    let (clips, screenshots) = delete_batch_then(library, users, clip_ids, rules, enter, delete_clip, || {
+        shot_ids.map(|ids| library.delete_screenshots_by(ids, |shot| screenshot_refusal(rules, shot), delete_shot))
+    })?;
+    Ok(match screenshots {
+        None => GameDeleteResult::Clips(clips),
+        Some(screenshots) => GameDeleteResult::Both { clips, screenshots },
+    })
 }
 
 #[cfg(test)]
@@ -320,6 +385,151 @@ mod tests {
         })
         .unwrap();
         assert_eq!(outcomes, vec![deleted(a.id)]);
+    }
+
+    /// Writes `<dir>\<game>\Screenshots\<stem>.png` and adds it as a screenshot of `game`.
+    fn shot_of(lib: &Library, dir: &Path, game: &str, stem: &str) -> crate::types::Screenshot {
+        let folder = dir.join(game).join("Screenshots");
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(format!("{stem}.png"));
+        fs::write(&path, b"png").unwrap();
+        lib.add_screenshot(crate::library::NewScreenshot {
+            path,
+            game_id: format!("test:{}", game.to_lowercase().replace(' ', "-")),
+            game_name: game.into(),
+            created_at: 1,
+            size_bytes: 3,
+            width: 0,
+            height: 0,
+        })
+        .unwrap()
+    }
+
+    fn shot_deleted(id: i64) -> ScreenshotDeleteOutcome {
+        ScreenshotDeleteOutcome { screenshot_id: id, deleted: true, reason: None, detail: None }
+    }
+
+    fn shot_skipped(id: i64, reason: DeleteSkipReason) -> ScreenshotDeleteOutcome {
+        ScreenshotDeleteOutcome { screenshot_id: id, deleted: false, reason: Some(reason), detail: None }
+    }
+
+    #[test]
+    fn a_game_s_delete_all_takes_its_clips_and_screenshots_but_no_favourite_and_nothing_of_another_game() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let pending = pending_in(dir.path());
+        let clip = lib.add_clip(clip_of(dir.path(), "Ember Run", "clip")).unwrap();
+        let star_clip = lib.add_clip(clip_of(dir.path(), "Ember Run", "star")).unwrap();
+        lib.set_favourite(star_clip.id, true).unwrap();
+        let other_clip = lib.add_clip(clip_of(dir.path(), "Tin Comet", "other")).unwrap();
+        let shot = shot_of(&lib, dir.path(), "Ember Run", "shot");
+        let star_shot = shot_of(&lib, dir.path(), "Ember Run", "star shot");
+        // Starred after the dialog counted it.
+        lib.set_screenshot_favourite(star_shot.id, true).unwrap();
+        let other_shot = shot_of(&lib, dir.path(), "Tin Comet", "other shot");
+        let log = Rc::new(RefCell::new(Vec::<String>::new()));
+        let result = delete_game_items(
+            &lib,
+            Some(&Users::default()),
+            "test:ember-run",
+            &[clip.id, star_clip.id, other_clip.id],
+            Some(&[shot.id, star_shot.id, other_shot.id, 999]),
+            || {
+                log.borrow_mut().push("gate".into());
+                Ok(())
+            },
+            |id| {
+                log.borrow_mut().push(format!("clip {id}"));
+                clips_move::delete_clip(&lib, &pending, id, remove)
+            },
+            |id| {
+                log.borrow_mut().push(format!("shot {id}"));
+                clips_move::delete_screenshot(&lib, &pending, id, remove)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            result,
+            GameDeleteResult::Both {
+                clips: vec![
+                    deleted(clip.id),
+                    skipped(star_clip.id, DeleteSkipReason::Favourite),
+                    skipped(other_clip.id, DeleteSkipReason::NotFound),
+                ],
+                screenshots: vec![
+                    shot_deleted(shot.id),
+                    shot_skipped(star_shot.id, DeleteSkipReason::Favourite),
+                    shot_skipped(other_shot.id, DeleteSkipReason::NotFound),
+                    shot_skipped(999, DeleteSkipReason::NotFound),
+                ],
+            }
+        );
+        assert_eq!(*log.borrow(), ["gate".to_string(), format!("clip {}", clip.id), format!("shot {}", shot.id)], "one pass through the gate");
+        assert!(!clip.path.exists() && !shot.path.exists());
+        for kept in [&star_shot.path, &other_shot.path, &star_clip.path, &other_clip.path] {
+            assert!(kept.exists());
+        }
+        let mut left: Vec<String> = lib.list_screenshots().unwrap().into_iter().map(|s| s.name).collect();
+        left.sort();
+        assert_eq!(left, ["other shot", "star shot"]);
+    }
+
+    #[test]
+    fn a_game_s_delete_all_asked_without_screenshot_ids_touches_no_screenshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let pending = pending_in(dir.path());
+        let clip = lib.add_clip(clip_of(dir.path(), "Ember Run", "clip")).unwrap();
+        let shot = shot_of(&lib, dir.path(), "Ember Run", "shot");
+        let result = delete_game_items(
+            &lib,
+            Some(&Users::default()),
+            "test:ember-run",
+            &[clip.id],
+            None,
+            free,
+            |id| clips_move::delete_clip(&lib, &pending, id, remove),
+            |_| panic!("no screenshot is deleted"),
+        )
+        .unwrap();
+        assert_eq!(result, GameDeleteResult::Clips(vec![deleted(clip.id)]));
+        assert!(shot.path.exists() && lib.get_screenshot(shot.id).is_ok());
+    }
+
+    #[test]
+    fn a_clips_folder_move_refuses_a_screenshot_batch_and_deletes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let shot = shot_of(&lib, dir.path(), "Ember Run", "shot");
+        let gate = Mutex::new(());
+        let moving = AtomicBool::new(true);
+        let _move_runs = gate.lock().unwrap();
+        let err = delete_screenshot_batch(
+            &lib,
+            &[shot.id],
+            BatchRules::default(),
+            || crate::app::no_scans_or_moves(&gate, &moving),
+            |_| panic!("nothing is deleted during a move"),
+        )
+        .expect_err("refused");
+        assert!(err.message().contains("being moved"), "{err}");
+        assert!(shot.path.exists() && lib.get_screenshot(shot.id).is_ok());
+    }
+
+    #[test]
+    fn a_selection_of_screenshots_deletes_favourites_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let pending = pending_in(dir.path());
+        let a = shot_of(&lib, dir.path(), "Ember Run", "a");
+        lib.set_screenshot_favourite(a.id, true).unwrap();
+        let b = shot_of(&lib, dir.path(), "Tin Comet", "b");
+        let outcomes = delete_screenshot_batch(&lib, &[a.id, b.id], BatchRules::default(), free, |id| {
+            clips_move::delete_screenshot(&lib, &pending, id, remove)
+        })
+        .unwrap();
+        assert_eq!(outcomes, vec![shot_deleted(a.id), shot_deleted(b.id)]);
+        assert!(lib.list_screenshots().unwrap().is_empty());
     }
 
     #[test]

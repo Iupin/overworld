@@ -20,8 +20,8 @@ use crate::hotkey;
 use crate::updater::{self, machine::UpdateState, whats_new::Notes};
 use crate::desktop;
 use crate::types::{
-    About, AudioApp, AudioDevice, Clip, ClipDeleteOutcome, GameCount, ImportPreview, ImportSummary, Monitor, RecorderStatus, Settings,
-    Theme,
+    About, AudioApp, AudioDevice, Clip, ClipDeleteOutcome, GameCount, GameDeleteResult, ImportPreview, ImportSummary, Monitor,
+    RecorderStatus, Screenshot, ScreenshotDeleteOutcome, Settings, Theme,
 };
 
 #[tauri::command]
@@ -204,11 +204,50 @@ pub async fn delete_clips(app: AppHandle, ids: Vec<i64>) -> Result<Vec<ClipDelet
     blocking(move || app::delete_clips(&app, &ids)).await
 }
 
-/// A game's "Delete all clips": deletes the clips `ids` the confirmation counted that are
-/// still of game `game_id`, keeping every favourite (decided here, not by the caller).
+/// A game's "Delete all": deletes the clips `ids` and the screenshots `screenshotIds` the
+/// confirmation counted that are still of game `game_id`, keeping every favourite of either
+/// kind (decided here, not by the caller). `screenshotIds` may be left out (no screenshot is
+/// deleted, and the result is the clips' outcomes as a plain list, as before); with it, the
+/// result is `{ clips, screenshots }` (see `GameDeleteResult`).
 #[tauri::command]
-pub async fn delete_game_clips(app: AppHandle, game_id: String, ids: Vec<i64>) -> Result<Vec<ClipDeleteOutcome>> {
-    blocking(move || app::delete_game_clips(&app, &game_id, &ids)).await
+pub async fn delete_game_clips(
+    app: AppHandle,
+    game_id: String,
+    ids: Vec<i64>,
+    screenshot_ids: Option<Vec<i64>>,
+) -> Result<GameDeleteResult> {
+    blocking(move || app::delete_game_clips(&app, &game_id, &ids, screenshot_ids.as_deref())).await
+}
+
+/// Every screenshot in the library, newest first.
+#[tauri::command]
+pub async fn list_screenshots(app: AppHandle) -> Result<Vec<Screenshot>> {
+    blocking(move || app::state(&app)?.library.list_screenshots()).await
+}
+
+/// Renames the screenshot's file (as `rename_clip` does a clip's); returns it as it is now.
+#[tauri::command]
+pub async fn rename_screenshot(app: AppHandle, id: i64, name: String) -> Result<Screenshot> {
+    blocking(move || app::rename_screenshot(&app, id, &name)).await
+}
+
+/// Makes the screenshot a favourite or no longer one; returns it as it is now.
+#[tauri::command]
+pub async fn set_screenshot_favourite(app: AppHandle, id: i64, favourite: bool) -> Result<Screenshot> {
+    blocking(move || app::set_screenshot_favourite(&app, id, favourite)).await
+}
+
+/// Deletes screenshots (files to the Recycle Bin, thumbnails removed); one outcome each, in
+/// order.
+#[tauri::command]
+pub async fn delete_screenshots(app: AppHandle, ids: Vec<i64>) -> Result<Vec<ScreenshotDeleteOutcome>> {
+    blocking(move || app::delete_screenshots(&app, &ids)).await
+}
+
+/// Puts the screenshot on the clipboard as a picture.
+#[tauri::command]
+pub async fn copy_screenshot(app: AppHandle, id: i64) -> Result<()> {
+    blocking(move || app::copy_screenshot(&app, id)).await
 }
 
 /// Makes the clip a favourite or no longer one; returns it as it is now.

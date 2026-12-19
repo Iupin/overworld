@@ -88,6 +88,9 @@ features = [
     "Win32_System_WinRT_Graphics_Capture",
     "Win32_Devices",
     "Win32_Devices_Display",
+    # A library screenshot's "Copy image": the clipboard and the memory it takes.
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
 ]
 
 [dev-dependencies]

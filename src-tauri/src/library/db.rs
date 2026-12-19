@@ -15,7 +15,7 @@ use crate::types::{Clip, ClipLoudness, ClipOrigin, ClipTrack, GameCount};
 const MAX_TAG_CHARS: usize = 32;
 
 /// `PRAGMA user_version` once all migrations have run.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 #[cfg(test)]
 pub(super) const SCHEMA_V1_FOR_TESTS: &str = SCHEMA_V1;
@@ -23,6 +23,8 @@ pub(super) const SCHEMA_V1_FOR_TESTS: &str = SCHEMA_V1;
 pub(super) const SCHEMA_V2_FOR_TESTS: &str = SCHEMA_V2;
 #[cfg(test)]
 pub(super) const SCHEMA_V3_FOR_TESTS: &str = SCHEMA_V3;
+#[cfg(test)]
+pub(super) const SCHEMA_V4_FOR_TESTS: &str = SCHEMA_V4;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE games (id TEXT PRIMARY KEY, name TEXT NOT NULL);
@@ -96,6 +98,25 @@ ALTER TABLE clips ADD COLUMN loudness_after REAL;
 const SCHEMA_V4: &str = "
 ALTER TABLE clips ADD COLUMN favourite INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE games ADD COLUMN position INTEGER;
+";
+
+/// Version 5: screenshots as library items, in a table of their own so nothing that works on
+/// clips (normalisation, thumbnails by FFmpeg, trims, the Editor, imports) ever sees one (see
+/// `screenshots`). `game_id` is the games table's text id, as for clips.
+const SCHEMA_V5: &str = "
+CREATE TABLE screenshots (
+    id INTEGER PRIMARY KEY,
+    path TEXT NOT NULL UNIQUE,
+    game_id TEXT NOT NULL REFERENCES games(id),
+    name TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    width INTEGER NOT NULL DEFAULT 0,
+    height INTEGER NOT NULL DEFAULT 0,
+    thumbnail_path TEXT,
+    favourite INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX screenshots_game_id ON screenshots(game_id);
 ";
 
 const SELECT_CLIP: &str = "SELECT c.id, c.path, c.game_id, g.name, c.name, c.created_at, \
@@ -289,13 +310,18 @@ impl Library {
         Ok(changed)
     }
 
-    /// Games that have at least one clip, in the user's order (see `order`; by name until
-    /// the user orders them).
+    /// Games that have at least one clip or screenshot, with how many of each, in the user's
+    /// order (see `order`; by name until the user orders them).
     pub fn list_games(&self) -> Result<Vec<GameCount>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
-            "SELECT g.id, g.name, COUNT(*) FROM games g JOIN clips c ON c.game_id = g.id \
-             GROUP BY g.id ORDER BY {GAME_ORDER}"
+            "SELECT g.id, g.name, \
+             (SELECT COUNT(*) FROM clips c WHERE c.game_id = g.id), \
+             (SELECT COUNT(*) FROM screenshots s WHERE s.game_id = g.id) \
+             FROM games g \
+             WHERE EXISTS (SELECT 1 FROM clips c WHERE c.game_id = g.id) \
+             OR EXISTS (SELECT 1 FROM screenshots s WHERE s.game_id = g.id) \
+             ORDER BY {GAME_ORDER}"
         ))?;
         let games = stmt
             .query_map([], |r| {
@@ -303,6 +329,7 @@ impl Library {
                     game_id: r.get(0)?,
                     game_name: r.get(1)?,
                     clips: r.get(2)?,
+                    screenshots: r.get(3)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -326,26 +353,7 @@ impl Library {
     pub fn rename_clip(&self, id: i64, new_name: &str) -> Result<Clip> {
         let conn = self.conn();
         let clip = get_clip(&conn, id)?;
-        // Fail clearly for a missing file even when the name would not change.
-        fs::metadata(&clip.path)?;
-
-        let dir = clip.path.parent().ok_or_else(|| {
-            AppError::InvalidInput(format!("clip path has no folder: {}", clip.path.display()))
-        })?;
-        let ext = clip
-            .path
-            .extension()
-            .map_or_else(|| "mp4".into(), |e| e.to_string_lossy());
-        let stem = sanitize_file_name(new_name);
-        // The clip's own file does not count as taken, so renaming to the current name
-        // (or a case-only change) does not produce a " (2)".
-        let target = unique_path(dir, &stem, &ext, |p| {
-            !p.as_os_str().eq_ignore_ascii_case(clip.path.as_os_str()) && p.exists()
-        });
-        let name = target
-            .file_stem()
-            .map_or(stem.clone(), |s| s.to_string_lossy().into_owned());
-
+        let (target, name) = rename_target(&clip.path, new_name, "mp4")?;
         let moved = target != clip.path;
         if moved {
             fs::rename(&clip.path, &target)?;
@@ -490,13 +498,18 @@ impl Library {
         Ok(())
     }
 
-    /// Points the clip stored at `from` (compared case-insensitively) at `to`, after its
-    /// file has moved there. No clip at `from` is not an error.
+    /// Points the clip or screenshot stored at `from` (compared case-insensitively) at `to`,
+    /// after its file has moved there. No clip or screenshot at `from` is not an error.
     pub fn repoint_file(&self, from: &Path, to: &Path) -> Result<()> {
         let conn = self.conn();
         if let Some(id) = clip_id_at(&conn, from)? {
             conn.execute(
                 "UPDATE clips SET path = ?1 WHERE id = ?2",
+                params![path_text(to), id],
+            )?;
+        } else if let Some(id) = row_id_at(&conn, "screenshots", from)? {
+            conn.execute(
+                "UPDATE screenshots SET path = ?1 WHERE id = ?2",
                 params![path_text(to), id],
             )?;
         }
@@ -542,12 +555,41 @@ impl Library {
     }
 }
 
+/// Where a library file at `path` goes when renamed to `new_name`, and its new name: the
+/// sanitized name in the same folder with the same extension (`default_ext` if it has none),
+/// numbered (` (2)`, ...) if taken by another file; the file itself does not count as taken,
+/// so its current name (or a case-only change) gets no number. Fails for a missing file even
+/// when the name would not change.
+pub(super) fn rename_target(path: &Path, new_name: &str, default_ext: &str) -> Result<(PathBuf, String)> {
+    fs::metadata(path)?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| AppError::InvalidInput(format!("path has no folder: {}", path.display())))?;
+    let ext = path
+        .extension()
+        .map_or_else(|| default_ext.into(), |e| e.to_string_lossy());
+    let stem = sanitize_file_name(new_name);
+    let target = unique_path(dir, &stem, &ext, |p| {
+        !p.as_os_str().eq_ignore_ascii_case(path.as_os_str()) && p.exists()
+    });
+    let name = target
+        .file_stem()
+        .map_or(stem.clone(), |s| s.to_string_lossy().into_owned());
+    Ok((target, name))
+}
+
 /// The id of the clip stored at `path`: an exact match, else a case-insensitive one (Windows
 /// paths ignore case).
 fn clip_id_at(conn: &Connection, path: &Path) -> Result<Option<i64>> {
+    row_id_at(conn, "clips", path)
+}
+
+/// The id of the row of `table` (`clips` or `screenshots`) stored at `path`, as
+/// [`clip_id_at`] finds it.
+pub(super) fn row_id_at(conn: &Connection, table: &str, path: &Path) -> Result<Option<i64>> {
     let text = path_text(path);
     let exact = conn
-        .query_row("SELECT id FROM clips WHERE path = ?1", [&text], |r| {
+        .query_row(&format!("SELECT id FROM {table} WHERE path = ?1"), [&text], |r| {
             r.get(0)
         })
         .optional()?;
@@ -555,7 +597,7 @@ fn clip_id_at(conn: &Connection, path: &Path) -> Result<Option<i64>> {
         return Ok(exact);
     }
     let wanted = text.to_lowercase();
-    let mut stmt = conn.prepare("SELECT id, path FROM clips")?;
+    let mut stmt = conn.prepare(&format!("SELECT id, path FROM {table}"))?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
     for row in rows {
         let (id, stored) = row?;
@@ -585,7 +627,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     // Each step in its own transaction: a failed step leaves the database at the version
     // before it, still usable.
-    for (step, schema) in [(1, SCHEMA_V1), (2, SCHEMA_V2), (3, SCHEMA_V3), (SCHEMA_VERSION, SCHEMA_V4)] {
+    for (step, schema) in [(1, SCHEMA_V1), (2, SCHEMA_V2), (3, SCHEMA_V3), (4, SCHEMA_V4), (SCHEMA_VERSION, SCHEMA_V5)] {
         if version < step {
             let tx = conn.transaction()?;
             tx.execute_batch(schema)?;
@@ -1326,12 +1368,14 @@ pub(crate) mod tests {
                 GameCount {
                     game_id: "steam:1145360".into(),
                     game_name: "Hades".into(),
-                    clips: 2
+                    clips: 2,
+                    screenshots: 0,
                 },
                 GameCount {
                     game_id: "steam:1057090".into(),
                     game_name: "Ori and the Will of the Wisps".into(),
-                    clips: 1
+                    clips: 1,
+                    screenshots: 0,
                 },
             ]
         );

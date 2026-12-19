@@ -45,7 +45,8 @@ use crate::settings;
 use crate::theme;
 use crate::trim;
 use crate::types::{
-    events, About, CaptureMode, Clip, ClipDeleteOutcome, ClipSaveFailed, Game, InGameNotice, NoticeKind, RecorderStatus,
+    events, About, CaptureMode, Clip, ClipDeleteOutcome, ClipSaveFailed, Game, GameDeleteResult, InGameNotice, NoticeKind, RecorderStatus, Screenshot,
+    ScreenshotDeleteOutcome,
     Settings, Theme, VideoEncoder,
 };
 use crate::updater;
@@ -679,6 +680,57 @@ fn backfill_media(app: &AppHandle) -> bool {
     }
 }
 
+/// How often [`fill_screenshot_thumbnails`] has tried each screenshot in this run, whether it
+/// runs now, and whether the last round left screenshots to try again (see
+/// `library::backfill::fill_screenshot_thumbnails`).
+static SHOT_TRIES: Mutex<std::collections::BTreeMap<i64, u32>> = Mutex::new(std::collections::BTreeMap::new());
+static SHOT_THUMBS: crate::library::backfill::Runner = crate::library::backfill::Runner::new();
+static SHOT_RETRY: AtomicBool = AtomicBool::new(false);
+
+/// Makes the screenshots' missing thumbnails on a thread of its own (just saved ones, and the
+/// ones a rescan imported: hundreds at a first start), telling the UI in batches; when one
+/// runs already, it goes round once more at its end. No FFmpeg needed.
+pub fn screenshot_thumbnails_in_background(app: &AppHandle) {
+    if !SHOT_THUMBS.request() {
+        return;
+    }
+    let handle = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("overworld-screenshot-thumbs".into())
+        .spawn(move || {
+            while SHOT_THUMBS.next_round() {
+                fill_screenshot_thumbnails(&handle);
+            }
+        });
+    if spawned.is_err() {
+        SHOT_THUMBS.give_up();
+    }
+}
+
+/// One round of [`screenshot_thumbnails_in_background`].
+fn fill_screenshot_thumbnails(app: &AppHandle) {
+    let Ok(state) = state(app) else { return };
+    let mut tries: crate::library::backfill::Tries = lock(&SHOT_TRIES).iter().map(|(k, v)| (*k, *v)).collect();
+    let thumbs_dir = state.paths.thumbs_dir.clone();
+    let filled = crate::library::backfill::fill_screenshot_thumbnails(
+        &state.library,
+        &mut tries,
+        |shot| crate::screenshot::thumbnail::make(&shot.path, &thumbs_dir, shot.id),
+        |_| {
+            let _ = app.emit(events::LIBRARY_CHANGED, ());
+        },
+    );
+    *lock(&SHOT_TRIES) = tries.into_iter().collect();
+    SHOT_RETRY.store(filled.as_ref().is_ok_and(|f| f.retry > 0), Ordering::SeqCst);
+    match filled {
+        Ok(filled) if filled.changed > 0 => {
+            applog::info(&format!("{} screenshot(s) got their thumbnail", filled.changed));
+        }
+        Ok(_) => {}
+        Err(e) => applog::warn(&format!("cannot make the screenshots' thumbnails: {e}")),
+    }
+}
+
 /// Shows a file picker for one program (`name`, e.g. `ffmpeg.exe`) without blocking any
 /// thread; `None` if cancelled.
 pub async fn pick_exe(app: &AppHandle, name: &str) -> Result<Option<PathBuf>> {
@@ -718,10 +770,15 @@ pub fn allow_asset_dir(app: &AppHandle, dir: &Path) {
 /// Covers clips left in an earlier clips folder ("Don't move"). A clip with no game folder
 /// (directly in a drive root) adds nothing.
 pub fn clip_folder_parents(clips: &[Clip], exists: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    file_folder_parents(clips.iter().map(|c| c.path.as_path()), exists)
+}
+
+/// [`clip_folder_parents`] for files given by path.
+fn file_folder_parents<'a>(files: impl IntoIterator<Item = &'a Path>, exists: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for clip in clips {
-        let Some(parent) = clip.path.parent().and_then(Path::parent) else {
+    for file in files {
+        let Some(parent) = file.parent().and_then(Path::parent) else {
             continue;
         };
         if parent.as_os_str().is_empty() {
@@ -745,7 +802,18 @@ fn allow_library_dirs(app: &AppHandle, state: &AppState) {
             return;
         }
     };
-    for dir in clip_folder_parents(&clips, Path::is_dir) {
+    // A screenshot's file is `<clips folder>\<game>\Screenshots\<name>.png`: its game folder
+    // stands in for a clip's file, so its clips folder is allowed too (the viewer shows the
+    // full picture).
+    let shots: Vec<PathBuf> = match crate::library::screenshots::screenshot_paths(&state.library) {
+        Ok(paths) => paths.into_iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect(),
+        Err(e) => {
+            applog::warn(&format!("cannot list screenshots for the webview's scope: {e}"));
+            Vec::new()
+        }
+    };
+    let files = clips.iter().map(|c| c.path.as_path()).chain(shots.iter().map(PathBuf::as_path));
+    for dir in file_folder_parents(files, Path::is_dir) {
         if lock(&state.allowed_dirs).insert(dir.to_string_lossy().to_lowercase()) {
             allow_asset_dir(app, &dir);
         }
@@ -1857,6 +1925,8 @@ pub fn move_clips_dir(app: &AppHandle, new_dir: PathBuf, move_files: bool) -> Re
     );
     allow_library_dirs(app, &state);
     let _ = app.emit(events::LIBRARY_CHANGED, ());
+    // Screenshots found by the move's rescan.
+    screenshot_thumbnails_in_background(app);
     result
 }
 
@@ -1930,16 +2000,89 @@ pub fn delete_clips(app: &AppHandle, ids: &[i64]) -> Result<Vec<ClipDeleteOutcom
     run_delete_batch(app, ids, crate::batch_delete::BatchRules::default())
 }
 
-/// A game's "Delete all clips": deletes the clips `ids` (the game's clips the confirmation
-/// counted; one saved since is not among them) like [`delete_clips`], but only those still of
-/// game `game_id`, and never a favourite: whether a clip is one is decided here, on the clip
-/// as it is when the batch reaches it (skipped as `Favourite`).
-pub fn delete_game_clips(app: &AppHandle, game_id: &str, ids: &[i64]) -> Result<Vec<ClipDeleteOutcome>> {
-    run_delete_batch(
-        app,
+/// A game's "Delete all": deletes the clips `ids` and the screenshots `screenshot_ids` (the
+/// game's items the confirmation counted; one saved since is not among them) like
+/// [`delete_clips`] and [`delete_screenshots`], in one pass through the gate, but only those
+/// still of game `game_id`, and never a favourite of either kind: whether an item is one is
+/// decided here, on the item as it is when the batch reaches it (skipped as `Favourite`).
+/// Without `screenshot_ids` (a UI from before screenshots were library items) no screenshot
+/// is deleted and the result is the clips' list, as before (see `GameDeleteResult`).
+pub fn delete_game_clips(
+    app: &AppHandle,
+    game_id: &str,
+    ids: &[i64],
+    screenshot_ids: Option<&[i64]>,
+) -> Result<GameDeleteResult> {
+    let state = state(app)?;
+    let clip_editor = app.try_state::<Editor>();
+    let users = crate::loudness::host::queue(app).map(|queue| AppClipUsers { queue, editor: app.try_state::<Editor>() });
+    let result = crate::batch_delete::delete_game_items(
+        &state.library,
+        users.as_ref(),
+        game_id,
         ids,
-        crate::batch_delete::BatchRules { keep_favourites: true, game_id: Some(game_id) },
-    )
+        screenshot_ids,
+        || no_scans_or_moves(&state.scan_or_move, &state.moving),
+        |id| clips_move::delete_clip(&state.library, &state.pending, id, recycle),
+        |id| clips_move::delete_screenshot(&state.library, &state.pending, id, recycle),
+    )?;
+    let (clips, screenshots) = match &result {
+        GameDeleteResult::Clips(clips) => (clips.as_slice(), &[][..]),
+        GameDeleteResult::Both { clips, screenshots } => (clips.as_slice(), screenshots.as_slice()),
+    };
+    if let Some(clip_editor) = &clip_editor {
+        for outcome in clips.iter().filter(|o| o.deleted) {
+            clip_editor.clip_deleted(outcome.clip_id);
+        }
+    }
+    if clips.iter().any(|o| o.deleted) || screenshots.iter().any(|o| o.deleted) {
+        let _ = app.emit(events::LIBRARY_CHANGED, ());
+    }
+    Ok(result)
+}
+
+// ---- screenshots in the library ----
+
+/// Renames a screenshot (its file, then its row; see `Library::rename_screenshot`). Like a
+/// clip's rename it waits for a rescan and is refused as busy during a clips-folder move.
+pub fn rename_screenshot(app: &AppHandle, id: i64, name: &str) -> Result<Screenshot> {
+    let state = state(app)?;
+    let _no_scans_or_moves = no_scans_or_moves(&state.scan_or_move, &state.moving)?;
+    change_library(app, |library| library.rename_screenshot(id, name))
+}
+
+/// Makes screenshot `id` a favourite or no longer one; emits `library-changed`.
+pub fn set_screenshot_favourite(app: &AppHandle, id: i64, favourite: bool) -> Result<Screenshot> {
+    change_library(app, |library| library.set_screenshot_favourite(id, favourite))
+}
+
+/// Deletes the screenshots `ids` (files to the Recycle Bin, thumbnails removed), with an
+/// outcome each; a file already gone counts as deleted. Like a clip batch it waits for a
+/// rescan and is refused as busy, deleting nothing, during a clips-folder move. Emits
+/// `library-changed` once if anything was deleted.
+pub fn delete_screenshots(app: &AppHandle, ids: &[i64]) -> Result<Vec<ScreenshotDeleteOutcome>> {
+    let state = state(app)?;
+    let outcomes = crate::batch_delete::delete_screenshot_batch(
+        &state.library,
+        ids,
+        crate::batch_delete::BatchRules::default(),
+        || no_scans_or_moves(&state.scan_or_move, &state.moving),
+        |id| clips_move::delete_screenshot(&state.library, &state.pending, id, recycle),
+    )?;
+    if outcomes.iter().any(|o| o.deleted) {
+        let _ = app.emit(events::LIBRARY_CHANGED, ());
+    }
+    Ok(outcomes)
+}
+
+/// Puts screenshot `id` on the clipboard as a picture (see `screenshot::clipboard`).
+pub fn copy_screenshot(app: &AppHandle, id: i64) -> Result<()> {
+    let shot = state(app)?.library.get_screenshot(id)?;
+    let owner = app
+        .get_webview_window(MAIN_WINDOW)
+        .and_then(|w| w.hwnd().ok())
+        .map(|hwnd| hwnd.0 as isize);
+    crate::screenshot::clipboard::copy_png(&shot.path, owner)
 }
 
 fn run_delete_batch(
@@ -2255,6 +2398,11 @@ pub fn rescan_library(app: &AppHandle) -> Result<Vec<Clip>> {
         // an earlier round could not make them for (tried a few times in all).
         if ffmpeg.is_some() && (changed || BACKFILL_RETRY.load(Ordering::SeqCst)) {
             backfill_in_background(app);
+        }
+        // Screenshots the rescan imported get theirs (no FFmpeg needed), and so do those an
+        // earlier round could not make them for.
+        if changed || SHOT_RETRY.load(Ordering::SeqCst) {
+            screenshot_thumbnails_in_background(app);
         }
     }
     allow_library_dirs(app, &state);

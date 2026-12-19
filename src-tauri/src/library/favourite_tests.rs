@@ -69,7 +69,7 @@ fn every_older_library_opens_with_no_favourites_and_no_game_order() {
         old_library(&db, version);
         let lib = Library::open(&db).unwrap();
         let schema: i64 = lib.conn().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(schema, 4, "from version {version}");
+        assert_eq!(schema, 5, "from version {version}");
         let clips = lib.list_clips().unwrap();
         assert_eq!(clips.len(), usize::from(version >= 1), "from version {version}");
         assert!(clips.iter().all(|c| !c.favourite), "from version {version}");

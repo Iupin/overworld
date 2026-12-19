@@ -68,9 +68,9 @@ pub enum MoveFileError {
 pub trait MoveOps {
     /// Moves one file. Never overwrites. On error, see [`MoveFileError`] for where the file is.
     fn move_file(&self, from: &Path, to: &Path) -> std::result::Result<(), MoveFileError>;
-    /// Points the library row of the file at `from` (if any) at `to`.
+    /// Points the library row (clip or screenshot) of the file at `from` (if any) at `to`.
     fn repoint(&self, from: &Path, to: &Path) -> Result<()>;
-    /// The paths of all library rows.
+    /// The paths of all library rows (clips and screenshots).
     fn rows(&self) -> Result<Vec<PathBuf>>;
 }
 
@@ -86,8 +86,11 @@ impl MoveOps for LibraryMoves<'_> {
         self.0.repoint_file(from, to)
     }
 
+    /// Clips' and screenshots' paths.
     fn rows(&self) -> Result<Vec<PathBuf>> {
-        Ok(self.0.list_clips()?.into_iter().map(|c| c.path).collect())
+        let mut rows: Vec<PathBuf> = self.0.list_clips()?.into_iter().map(|c| c.path).collect();
+        rows.extend(crate::library::screenshots::screenshot_paths(self.0)?);
+        Ok(rows)
     }
 }
 
@@ -477,26 +480,52 @@ pub fn delete_clip(
     id: i64,
     recycle: impl Fn(&Path) -> Result<()>,
 ) -> Result<()> {
-    let clip = library.get(id)?;
+    let path = library.get(id)?.path;
+    delete_with_repairs(library, pending, &path, &recycle, || library.delete_clip_with(id, &recycle))
+}
+
+/// Deletes a screenshot like [`Library::delete_screenshot_with`], its file through
+/// `recycle`, with the same care as [`delete_clip`] for one waiting for a repair.
+///
+/// The caller must keep rescans and moves out while this runs.
+pub fn delete_screenshot(
+    library: &Library,
+    pending: &PendingRepoints,
+    id: i64,
+    recycle: impl Fn(&Path) -> Result<()>,
+) -> Result<()> {
+    let path = library.get_screenshot(id)?.path;
+    delete_with_repairs(library, pending, &path, &recycle, || library.delete_screenshot_with(id, &recycle))
+}
+
+/// `delete` (the row at `row` and its file), and first the real file of a pending entry
+/// for `row` that no other row holds; the entry is dropped once `delete` succeeded.
+fn delete_with_repairs(
+    library: &Library,
+    pending: &PendingRepoints,
+    row: &Path,
+    recycle: &impl Fn(&Path) -> Result<()>,
+    delete: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let waiting: Vec<PendingRepoint> = pending
         .entries()?
         .into_iter()
-        .filter(|e| same_path(&e.row, &clip.path))
+        .filter(|e| same_path(&e.row, row))
         .collect();
     if !waiting.is_empty() {
         let rows = LibraryMoves(library).rows()?;
         for entry in &waiting {
             let held = rows
                 .iter()
-                .any(|r| !same_path(r, &clip.path) && same_path(r, &entry.file));
+                .any(|r| !same_path(r, row) && same_path(r, &entry.file));
             if !held && entry.file.try_exists()? {
                 recycle(&entry.file)?;
             }
         }
     }
-    library.delete_clip_with(id, &recycle)?;
+    delete()?;
     if !waiting.is_empty() {
-        pending.remove_for_row(&clip.path)?;
+        pending.remove_for_row(row)?;
     }
     Ok(())
 }

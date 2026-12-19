@@ -37,7 +37,7 @@ fn a_version_2_library_opens_with_every_clip_not_normalised() {
     assert_eq!(clips[0].loudness, None);
     assert_eq!(clips[0].origin, Some(crate::types::ClipOrigin::Medal));
     let version: i64 = lib.conn().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     drop(lib);
     let again = Library::open(&db).unwrap();
     assert_eq!(again.list_clips().unwrap(), clips);

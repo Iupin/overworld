@@ -54,7 +54,7 @@ impl Library {
 /// Why a clip's file was not removed, for the result's toast: an I/O error's own text (the
 /// Recycle Bin's refusals are plain sentences, see `recycle_bin`) without the kind's label;
 /// any other error's message.
-fn skip_detail(e: &AppError) -> String {
+pub(super) fn skip_detail(e: &AppError) -> String {
     match e {
         AppError::Io(io) => io.to_string(),
         other => other.message(),

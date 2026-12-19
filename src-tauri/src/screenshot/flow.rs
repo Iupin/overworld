@@ -6,6 +6,11 @@
 //! while a game is in front, else a silent Windows notification, and in the app a
 //! `screenshot-saved` / `screenshot-failed` event for its toast. With nothing being recorded
 //! the press only sends `screenshot-nothing` (a quiet toast in the app; no sound).
+//!
+//! A saved screenshot gets its library row right after its file (a quick insert, before the
+//! feedback, where a clips-folder move waits for it), and `library-changed` after the
+//! feedback; its thumbnail is made after that on a thread of its own (see
+//! `app::screenshot_thumbnails_in_background`), never in the way of the next press.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -20,7 +25,9 @@ use crate::engine::{ShotSource, ShotTarget};
 use crate::error::{AppError, Result};
 use crate::notice;
 use crate::platform;
-use crate::types::{events, CaptureMode, InGameNotice, NoticeKind, ScreenshotFailed, ScreenshotSaved};
+use crate::library::screenshots::{local_to_unix, png_size};
+use crate::library::{Library, NewScreenshot};
+use crate::types::{events, CaptureMode, Game, InGameNotice, NoticeKind, Screenshot, ScreenshotFailed, ScreenshotSaved};
 
 use super::pixels::{encode_png, Frame};
 use super::{fallback, is_screenshot_path, wgc, write_png, Worker};
@@ -159,7 +166,24 @@ pub fn save(
     write_png(clips_dir, game_name, local, &png)
 }
 
-/// The writing thread's work: save, then the feedback.
+/// Adds the screenshot just written at `path` to the library as `game`'s, taken at local time
+/// `local`: its size and its PNG header's width and height are read, nothing more.
+pub fn add_to_library(library: &Library, path: &Path, game: &Game, local: chrono::NaiveDateTime) -> Result<Screenshot> {
+    let size = std::fs::metadata(path)?.len();
+    let (width, height) = png_size(path).unwrap_or((0, 0));
+    library.add_screenshot(NewScreenshot {
+        path: path.to_path_buf(),
+        game_id: game.id.clone(),
+        game_name: game.name.clone(),
+        created_at: local_to_unix(local).unwrap_or_else(|| chrono::Utc::now().timestamp()),
+        size_bytes: i64::try_from(size).unwrap_or(i64::MAX),
+        width,
+        height,
+    })
+}
+
+/// The writing thread's work: save (the file, then its library row), then the feedback, then
+/// the library is told and the thumbnail asked for.
 fn finish(app: &AppHandle, press: Press, frame: Result<Frame>) {
     let state = app::state(app);
     let sound_on = state.as_ref().map_or(true, |state| state.settings().save_sound);
@@ -172,10 +196,22 @@ fn finish(app: &AppHandle, press: Press, frame: Result<Frame>) {
         // now waits for this write (see `MoveFence`).
         Ok(state) => state.screenshot_write(|moving| {
             let clips_dir = state.settings().clips_dir;
-            save(frame, clips_dir.as_deref(), moving, &game_name, press.local)
+            let path = save(frame, clips_dir.as_deref(), moving, &game_name, press.local)?;
+            // Inside the fence: a clips-folder move that starts now finds the row and carries
+            // it along. A row that could not be added is added by the next rescan.
+            let added = match add_to_library(&state.library, &path, &press.target.game, press.local) {
+                Ok(_) => true,
+                Err(e) => {
+                    applog::warn(&format!("screenshot not added to the library now (the next rescan adds it): {e}"));
+                    false
+                }
+            };
+            Ok((path, added))
         }),
-        Err(_) => save(frame, None, false, &game_name, press.local),
+        Err(_) => save(frame, None, false, &game_name, press.local).map(|path| (path, false)),
     };
+    let added = result.as_ref().is_ok_and(|(_, added)| *added);
+    let result = result.map(|(path, _)| path);
     match &result {
         Ok(path) => applog::info(&format!(
             "screenshot saved {} ms after the press: {}",
@@ -217,6 +253,10 @@ fn finish(app: &AppHandle, press: Press, frame: Result<Frame>) {
             );
             if !shown_in_game {
                 app::notify(app, &format!("Screenshot saved — {game_name}"));
+            }
+            if added {
+                let _ = app.emit(events::LIBRARY_CHANGED, ());
+                app::screenshot_thumbnails_in_background(app);
             }
         }
         Err(_) => {
@@ -310,6 +350,30 @@ mod tests {
             short_message(SKIPPED_MESSAGE),
             "the screenshots before it are still being saved. Press again in a moment."
         );
+    }
+
+    #[test]
+    fn a_saved_screenshot_gets_its_library_row_with_its_game_time_and_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = save(frame(), Some(dir.path()), false, "Desktop", at()).unwrap();
+        let library = Library::open_in_memory().unwrap();
+        let game = Game {
+            id: "desktop".into(),
+            name: "Desktop".into(),
+            install_dir: PathBuf::new(),
+            source: crate::types::GameSource::Manual,
+            steam_app_id: None,
+        };
+        let shot = add_to_library(&library, &path, &game, at()).unwrap();
+        assert_eq!(shot.path, path);
+        assert_eq!((shot.game_id.as_str(), shot.game_name.as_str()), ("desktop", "Desktop"));
+        assert_eq!(shot.name, "Desktop 2026-12-14 20-01-02");
+        assert_eq!(Some(shot.created_at), local_to_unix(at()));
+        assert_eq!((shot.width, shot.height), (2, 1));
+        assert_eq!(shot.size_bytes, std::fs::metadata(&path).unwrap().len() as i64);
+        assert_eq!(shot.thumbnail_path, None, "made later, off the feedback's path");
+        assert_eq!(library.list_screenshots().unwrap(), vec![shot]);
+        assert!(library.list_clips().unwrap().is_empty());
     }
 
     #[test]

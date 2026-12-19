@@ -7,16 +7,21 @@
 //!   that is not available for the target, a one-shot FFmpeg capture of the same source
 //!   ([`fallback`]). Full native size; the pointer only in desktop capture.
 //! - **Where:** `<clips folder>\<game folder>\Screenshots\<game> YYYY-MM-DD HH-mm-ss.png`,
-//!   named like clips and never overwriting (` (2)`, ` (3)`, ...). Not library items: the
-//!   rescan looks only at `.mp4` files directly in the game folders, and a clips-folder
-//!   move carries the `Screenshots` folders with their game folders.
+//!   named like clips and never overwriting (` (2)`, ` (3)`, ...). Library items of their own
+//!   (`library::screenshots`, never clips): a saved screenshot gets its row at once, the
+//!   rescan adds the PNGs of the `Screenshots` folders that have none, and a clips-folder
+//!   move carries the `Screenshots` folders with their game folders and repoints the rows.
+//!   Each gets a small JPEG thumbnail after its feedback ([`thumbnail`]); "Copy image" puts
+//!   one on the clipboard ([`clipboard`]).
 //! - **When:** the hotkey only queues a press ([`Worker::press`]). One thread captures,
 //!   press after press, in order; another converts, encodes and writes. A press that finds
 //!   either queue full is dropped with a log line.
 
+pub mod clipboard;
 pub mod fallback;
 pub mod flow;
 pub mod pixels;
+pub mod thumbnail;
 pub mod wgc;
 
 use std::fs::{File, OpenOptions};
@@ -241,11 +246,11 @@ mod tests {
     }
 
     #[test]
-    fn a_rescan_never_adds_screenshots_or_anything_in_a_screenshots_folder() {
+    fn a_rescan_adds_screenshots_as_screenshots_never_as_clips() {
         let dir = tempfile::tempdir().unwrap();
         let png = b"\x89PNG";
-        write_png(dir.path(), "Lantern Deep", at(1, 2, 3), png).unwrap();
-        write_png(dir.path(), "Skyward Peak", at(1, 2, 4), png).unwrap();
+        let first = write_png(dir.path(), "Lantern Deep", at(1, 2, 3), png).unwrap();
+        let second = write_png(dir.path(), "Skyward Peak", at(1, 2, 4), png).unwrap();
         // Even a video someone put into a Screenshots folder is not a clip.
         std::fs::write(dir.path().join("Lantern Deep").join(FOLDER).join("odd.mp4"), b"mp4").unwrap();
         std::fs::write(dir.path().join("Lantern Deep").join("Lantern Deep 1.mp4"), b"mp4").unwrap();
@@ -254,6 +259,9 @@ mod tests {
         let clips = library.list_clips().unwrap();
         assert_eq!(clips.len(), 1, "{clips:?}");
         assert!(clips[0].path.ends_with(r"Lantern Deep\Lantern Deep 1.mp4"));
+        let mut shots: Vec<PathBuf> = library.list_screenshots().unwrap().into_iter().map(|s| s.path).collect();
+        shots.sort();
+        assert_eq!(shots, [first, second]);
     }
 
     #[test]

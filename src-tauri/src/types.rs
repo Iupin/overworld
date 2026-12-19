@@ -349,6 +349,33 @@ pub struct ClipDeleteOutcome {
     pub detail: Option<String>,
 }
 
+/// What a batch delete of screenshots did with one screenshot (as [`ClipDeleteOutcome`] for a
+/// clip; the two kinds' ids overlap, so the id says which).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenshotDeleteOutcome {
+    pub screenshot_id: i64,
+    pub deleted: bool,
+    /// Set when not deleted.
+    pub reason: Option<DeleteSkipReason>,
+    /// The error, for `NotRemoved`.
+    pub detail: Option<String>,
+}
+
+/// What a game's "Delete all" (`delete_game_clips`) did. Asked with `screenshotIds`: the
+/// clips' and the screenshots' outcomes apart (`{ clips, screenshots }`); asked without (the
+/// UI before screenshots were library items): the clips' outcomes as a plain list, as before.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum GameDeleteResult {
+    Clips(Vec<ClipDeleteOutcome>),
+    #[serde(rename_all = "camelCase")]
+    Both {
+        clips: Vec<ClipDeleteOutcome>,
+        screenshots: Vec<ScreenshotDeleteOutcome>,
+    },
+}
+
 /// A normalised clip's mix: its measured integrated loudness before and after, in LUFS.
 /// Both `None` for a clip without sound (nothing to normalise).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -492,6 +519,29 @@ pub struct GameCount {
     pub game_id: String,
     pub game_name: String,
     pub clips: u32,
+    #[serde(default)]
+    pub screenshots: u32,
+}
+
+/// A screenshot in the library: a PNG in `<clips folder>\<game folder>\Screenshots`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Screenshot {
+    pub id: i64,
+    pub path: PathBuf,
+    pub game_id: String,
+    pub game_name: String,
+    /// The file's name without `.png`.
+    pub name: String,
+    /// Unix seconds.
+    pub created_at: i64,
+    pub size_bytes: i64,
+    /// Pixels; 0 when the file's header could not be read.
+    pub width: u32,
+    pub height: u32,
+    /// A small JPEG in the app's thumbnails folder; `None` until it is made.
+    pub thumbnail_path: Option<PathBuf>,
+    pub favourite: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

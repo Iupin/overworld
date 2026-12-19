@@ -39,8 +39,8 @@ impl Library {
 
     /// Reconciles the database with the clips folder: rows whose file is gone are
     /// removed, and `.mp4` files in a first-level subfolder of `clips_dir` that have no
-    /// row are added (`probe` supplies their duration and track titles). Returns whether
-    /// anything changed.
+    /// row are added (`probe` supplies their duration and track titles); screenshots
+    /// likewise (see `screenshots`). Returns whether anything changed.
     ///
     /// Fails, changing nothing, if `clips_dir` cannot be read, so an unplugged drive does
     /// not empty the library.
@@ -49,6 +49,12 @@ impl Library {
         clips_dir: &Path,
         probe: impl Fn(&Path) -> FileProbe,
     ) -> Result<bool> {
+        let clips = self.rescan_clips(clips_dir, probe)?;
+        let screenshots = self.rescan_screenshots(clips_dir)?;
+        Ok(clips || screenshots)
+    }
+
+    fn rescan_clips(&self, clips_dir: &Path, probe: impl Fn(&Path) -> FileProbe) -> Result<bool> {
         let on_disk = clip_files(clips_dir)?;
 
         let known: Vec<(i64, PathBuf)> = {
@@ -125,8 +131,8 @@ impl Library {
         Ok(changed)
     }
 
-    /// Rewrites clip and thumbnail paths under `old_dir` to the same place under `new_dir`,
-    /// after the clips folder has moved.
+    /// Rewrites clip, screenshot and thumbnail paths under `old_dir` to the same place under
+    /// `new_dir`, after the clips folder has moved.
     pub fn repoint(&self, old_dir: &Path, new_dir: &Path) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -159,6 +165,7 @@ impl Library {
                 ],
             )?;
         }
+        super::screenshots::repoint_screenshots(&tx, moved)?;
         tx.commit()?;
         Ok(())
     }
@@ -249,7 +256,7 @@ fn clip_files(clips_dir: &Path) -> Result<Vec<ClipFile>> {
 /// The existing game whose name is `folder`, else one whose sanitized name (what its clip
 /// folder is called) is `folder`, both compared case-insensitively; else
 /// `folder:<lowercased folder>`.
-fn game_id_for_folder(conn: &Connection, folder: &str) -> Result<String> {
+pub(super) fn game_id_for_folder(conn: &Connection, folder: &str) -> Result<String> {
     let mut stmt = conn.prepare("SELECT id, name FROM games ORDER BY id")?;
     let games = stmt
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
@@ -270,14 +277,14 @@ fn game_id_for_folder(conn: &Connection, folder: &str) -> Result<String> {
 /// Whether the row at `path` should be dropped: only rows under `clips_dir` (whose
 /// listing just succeeded) that were not listed and are confirmed missing. A file whose
 /// existence cannot be determined counts as present.
-fn is_gone(path: &Path, clips_dir: &Path, listed: &HashSet<String>) -> bool {
+pub(super) fn is_gone(path: &Path, clips_dir: &Path, listed: &HashSet<String>) -> bool {
     strip_prefix_ci(path, clips_dir).is_some()
         && !listed.contains(&path_key(path))
         && matches!(path.try_exists(), Ok(false))
 }
 
 /// `path` relative to `dir`, comparing components case-insensitively as Windows does.
-fn strip_prefix_ci(path: &Path, dir: &Path) -> Option<PathBuf> {
+pub(super) fn strip_prefix_ci(path: &Path, dir: &Path) -> Option<PathBuf> {
     let mut rest = path.components();
     for want in dir.components() {
         let got = rest.next()?;
@@ -291,7 +298,7 @@ fn strip_prefix_ci(path: &Path, dir: &Path) -> Option<PathBuf> {
 }
 
 /// Windows paths compare case-insensitively.
-fn path_key(path: &Path) -> String {
+pub(super) fn path_key(path: &Path) -> String {
     path_text(path).to_lowercase()
 }
 
